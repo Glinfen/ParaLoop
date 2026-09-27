@@ -24,11 +24,13 @@ from patchloop.context.presentation import (
     ExecutionEnvironmentV1,
     VerificationEvidenceV1,
     project_execution_state,
+    recovery_tool_observation,
     timestamp_label,
     tool_observation_envelope,
 )
 from patchloop.domain import (
     AgentStep,
+    ContextFeaturesV1,
     ErrorKind,
     PromptCacheLayout,
     StepStatus,
@@ -67,6 +69,11 @@ from patchloop.execution.ownership import (
     ExecutionOwnership,
     ExecutionOwnershipManager,
     LeaseHeartbeat,
+)
+from patchloop.execution.tool_recovery import (
+    RecoveryEvidenceV1,
+    ToolRecoveryStateV1,
+    observe_committed_result,
 )
 from patchloop.memory.episodic import (
     EpisodeWrite,
@@ -161,6 +168,7 @@ from patchloop.sandbox import (
 from patchloop.security import PolicyDecision
 from patchloop.session.models import Turn, TurnRole
 from patchloop.tools.base import PermissionLevel
+from patchloop.tools.contracts import ToolContractError, policy_failure
 from patchloop.tools.gateway import ToolGateway
 
 SYSTEM_PROMPT = """You are PatchLoop, a repository-scoped coding agent.
@@ -234,6 +242,9 @@ class AgentRuntime:
         self._reserved_cost_usd = 0.0
         self._attempt_reservations: dict[str, float] = {}
         self._tool_call_labels: dict[str, tuple[int, object]] = {}
+        self._tool_recovery_state = ToolRecoveryStateV1()
+        self._diagnostic_presentation_tokens = 0
+        self._diagnostic_presented_call_ids: set[str] = set()
         self._context_publication: ContextPublicationSnapshot | None = None
         self._pending_context_compaction: ContextCompactionIntent | None = None
         self._task_deadline_monotonic: float | None = None
@@ -263,6 +274,12 @@ class AgentRuntime:
     def _run_owned(self, task: Task) -> Task:
         if task.execution.append_only_optimization == "layered_v1" and self.state_store is None:
             raise ValueError("layered_v1 requires a persistent SQLiteStore")
+        if task.execution.tool_contract_version == "recovery_v1" and self.state_store is None:
+            raise ValueError("recovery_v1 requires a persistent SQLiteStore")
+        self.gateway.context.tool_contract_version = task.execution.tool_contract_version
+        self._tool_recovery_state = ToolRecoveryStateV1()
+        self._diagnostic_presentation_tokens = 0
+        self._diagnostic_presented_call_ids = set()
         task.transition(TaskStatus.RUNNING)
         self._reset_task_runtime_state(task)
         self._input_tokens = 0
@@ -399,6 +416,14 @@ class AgentRuntime:
             raise ValueError(f"only a running task can resume, got {task.status}")
         if checkpoint.task_id != task.id:
             raise ValueError("checkpoint does not belong to task")
+        if checkpoint.tool_contract_version != task.execution.tool_contract_version:
+            raise CheckpointSchemaError("tool contract version conflicts with checkpoint")
+        if task.execution.tool_contract_version == "recovery_v1" and self.state_store is None:
+            raise ValueError("recovery_v1 requires a persistent SQLiteStore")
+        self.gateway.context.tool_contract_version = task.execution.tool_contract_version
+        self._tool_recovery_state = checkpoint.tool_recovery_state or ToolRecoveryStateV1()
+        self._diagnostic_presentation_tokens = checkpoint.diagnostic_presentation_tokens
+        self._diagnostic_presented_call_ids = set(checkpoint.diagnostic_presented_call_ids)
         self.gateway.context.layered_context = (
             task.execution.append_only_optimization == "layered_v1"
         )
@@ -575,6 +600,12 @@ class AgentRuntime:
         return RuntimeDriver(boundary).run()
 
     def _advance_once(self, task: Task, state: RuntimeCheckpoint) -> Task | RuntimeAdvance:
+        if task.execution.tool_contract_version == "recovery_v1":
+            self._tool_recovery_state = state.tool_recovery_state or ToolRecoveryStateV1()
+            if self._replay_recovery_results(task):
+                return self._fail(
+                    task, ErrorKind.NO_PROGRESS, "a tool failure group reached the retry limit"
+                )
         messages = list(state.messages)
         previous_fingerprint = state.previous_fingerprint
         repeated_actions = state.repeated_actions
@@ -1096,7 +1127,9 @@ class AgentRuntime:
                         return controlled
                     step.tool_results.append(result)
                     observation, truncated = context_engine.compact_tool_result(result)
-                    if task.execution.append_only_optimization == "layered_v1":
+                    if task.execution.tool_contract_version == "recovery_v1" and result.failure:
+                        observation = self._recovery_tool_observation(task, result)
+                    elif task.execution.append_only_optimization == "layered_v1":
                         observation = self._layered_tool_observation(task, result, observation)
                     self._truncated_tool_outputs += int(truncated)
                     self._append_prompt_messages(
@@ -1111,6 +1144,16 @@ class AgentRuntime:
                         ],
                     )
                     self._observe_memory(task, call, result, step_index)
+                    if (
+                        task.execution.tool_contract_version == "recovery_v1"
+                        and not self._is_recovery_retry_placeholder(effect)
+                        and self._observe_recovery_result(task, call, result, effect)
+                    ):
+                        return self._fail(
+                            task,
+                            ErrorKind.NO_PROGRESS,
+                            "a tool failure group reached the retry limit",
+                        )
                     if not result.success and not self._is_recovery_retry_placeholder(effect):
                         tool_failures += 1
                         error_fingerprint = json.dumps(
@@ -1121,10 +1164,15 @@ class AgentRuntime:
                             },
                             sort_keys=True,
                         )
-                        repeated_errors[error_fingerprint] = (
-                            repeated_errors.get(error_fingerprint, 0) + 1
-                        )
-                        if repeated_errors[error_fingerprint] >= task.budget.max_repeated_errors:
+                        if task.execution.tool_contract_version != "recovery_v1":
+                            repeated_errors[error_fingerprint] = (
+                                repeated_errors.get(error_fingerprint, 0) + 1
+                            )
+                        if (
+                            task.execution.tool_contract_version != "recovery_v1"
+                            and repeated_errors[error_fingerprint]
+                            >= task.budget.max_repeated_errors
+                        ):
                             return self._fail(
                                 task,
                                 ErrorKind.NO_PROGRESS,
@@ -1535,7 +1583,10 @@ class AgentRuntime:
         expected_input_sequence: int | None = None,
     ) -> ToolResult:
         self._assert_ownership()
-        if task.execution.append_only_optimization == "layered_v1":
+        if (
+            task.execution.append_only_optimization == "layered_v1"
+            or task.execution.tool_contract_version == "recovery_v1"
+        ):
             guard = self._lease_guard()
             if self.state_store is None or guard is None:
                 raise LeaseLost(task.id)
@@ -1580,7 +1631,23 @@ class AgentRuntime:
         ):
             return self._block_repeated_effect(task, call)
         if effect is not None and self.state_store is not None:
+            if effect.status is EffectStatus.PREPARED and effect.preparation_failure is not None:
+                result = self.gateway.reject_prepared(
+                    task.id,
+                    call,
+                    effect.preparation_failure.message,
+                    failure=effect.preparation_failure,
+                )
+                self._settle_unexecuted_effect(effect, call, result)
+                return result
             if effect.status in {EffectStatus.DENIED, EffectStatus.CANCELLED}:
+                approval_failure = None
+                if effect.approval_id is not None and effect.status is EffectStatus.DENIED:
+                    approval = self.state_store.get_approval(effect.approval_id)
+                    if approval.status is ApprovalStatus.DENIED:
+                        approval_failure = policy_failure(
+                            "approval_denied", "approval denied for this exact request"
+                        )
                 reason = (
                     "Effect was denied before backend execution"
                     if effect.status is EffectStatus.DENIED
@@ -1596,6 +1663,7 @@ class AgentRuntime:
                         if effect.status is EffectStatus.DENIED
                         else "await_updated_requirements"
                     ),
+                    failure=approval_failure,
                 )
                 self._settle_unexecuted_effect(effect, call, result)
                 return result
@@ -1625,6 +1693,7 @@ class AgentRuntime:
                     effect_status=EffectStatus.CANCELLED.value,
                     next_action="await_updated_requirements",
                     error_kind=ErrorKind.EXECUTION_ERROR,
+                    failure=exc.failure if isinstance(exc, ToolContractError) else None,
                 )
                 self._settle_unexecuted_effect(
                     effect,
@@ -1636,7 +1705,12 @@ class AgentRuntime:
             try:
                 executable_call = revalidate_effect_call(effect, call, self.gateway)
             except ValueError as exc:
-                result = self.gateway.reject_prepared(task.id, call, str(exc))
+                result = self.gateway.reject_prepared(
+                    task.id,
+                    call,
+                    str(exc),
+                    failure=exc.failure if isinstance(exc, ToolContractError) else None,
+                )
                 self._settle_unexecuted_effect(effect, call, result)
                 return result
             guard = self._lease_guard()
@@ -1676,6 +1750,7 @@ class AgentRuntime:
                     success=False,
                     error_kind=ErrorKind.EXECUTION_ERROR,
                     output=str(exc),
+                    failure=exc.failure if isinstance(exc, ToolContractError) else None,
                 )
                 self.gateway.history.append(result)
                 return self._commit_claimed_effect(claimed_effect, executable_call, result)
@@ -1739,7 +1814,10 @@ class AgentRuntime:
                         mutation=mutation,
                         history_capture=history_capture,
                     )
-                elif task.execution.append_only_optimization == "layered_v1":
+                elif (
+                    task.execution.append_only_optimization == "layered_v1"
+                    or task.execution.tool_contract_version == "recovery_v1"
+                ):
                     self.state_store.commit_tool_result(
                         task.id,
                         call,
@@ -1766,6 +1844,54 @@ class AgentRuntime:
         self.gateway.context.prepared_mutation = None
         self.gateway.context.raw_history_capture = None
         return result
+
+    def _replay_recovery_results(self, task: Task) -> bool:
+        """Advance the independent cursor from durable results after a crash."""
+
+        if self.state_store is None:
+            return False
+        effects = {item.provider_call_id: item for item in self.state_store.list_effects(task.id)}
+        limit_reached = False
+        for call, result in self.state_store.list_committed_tool_calls(task.id):
+            if call.id in self._tool_recovery_state.counted_call_ids:
+                continue
+            if self._observe_recovery_result(task, call, result, effects.get(call.id)):
+                limit_reached = True
+        return limit_reached
+
+    def _observe_recovery_result(
+        self,
+        task: Task,
+        call: ToolCall,
+        result: ToolResult,
+        effect: Effect | None,
+    ) -> bool:
+        if call.id in self._tool_recovery_state.counted_call_ids:
+            return False
+        resource_version = result.resource_version
+        if result.failure is not None and result.failure.details.kind in {"file", "edit_match"}:
+            resource_version = result.failure.details.file_sha256
+        file_changed = False
+        if result.success and effect is not None and effect.file_preconditions:
+            file_changed = any(
+                item.original_sha256 != item.target_sha256 for item in effect.file_preconditions
+            )
+            resource_version = effect.file_preconditions[-1].target_sha256
+        evidence = RecoveryEvidenceV1(
+            result_ref=f"history:{history_id(task.id, f'tool-result:{call.id}')}",
+            resource_version=resource_version,
+            file_changed=file_changed,
+        )
+        self._tool_recovery_state, events = observe_committed_result(
+            self._tool_recovery_state,
+            call,
+            result,
+            evidence,
+            max_repeated_errors=task.budget.max_repeated_errors,
+        )
+        for event in events:
+            self._emit("tool_recovery." + event.kind, task, event.model_dump(mode="json"))
+        return any(event.kind == "retry_limit_reached" for event in events)
 
     def _block_repeated_effect(self, task: Task, call: ToolCall) -> ToolResult:
         if self._episodic_memory is None:
@@ -2321,6 +2447,30 @@ class AgentRuntime:
                 "cache_write_reported_calls": 0,
             }
         )
+        recovery_enabled = self.gateway.context.tool_contract_version == "recovery_v1"
+        failure_codes = {
+            code: sum(
+                result.failure is not None and result.failure.code == code
+                for result in self.gateway.history
+            )
+            for code in sorted(
+                {
+                    result.failure.code
+                    for result in self.gateway.history
+                    if result.failure is not None
+                }
+            )
+        }
+        recovery_counts = {
+            kind: sum(event.kind == kind for event in self._tool_recovery_state.events)
+            for kind in (
+                "failure_observed",
+                "evidence_acquired",
+                "resource_changed",
+                "issue_resolved",
+                "retry_limit_reached",
+            )
+        }
         return TaskReport(
             summary=summary,
             changed_files=self.gateway.context.changes.changed_paths(),
@@ -2329,6 +2479,11 @@ class AgentRuntime:
             tool_calls=len(self.gateway.history),
             successful_tool_calls=successful_calls,
             failed_tool_calls=len(self.gateway.history) - successful_calls,
+            tool_failure_codes=failure_codes if recovery_enabled else None,
+            tool_recovery=recovery_counts if recovery_enabled else None,
+            diagnostic_presentation_tokens=(
+                self._diagnostic_presentation_tokens if recovery_enabled else None
+            ),
             replans=self.gateway.context.replan_count,
             input_tokens=self._input_tokens,
             output_tokens=self._output_tokens,
@@ -2929,6 +3084,8 @@ class AgentRuntime:
         messages.extend(incoming)
 
     def _tool_observation(self, task: Task, result: ToolResult) -> str:
+        if task.execution.tool_contract_version == "recovery_v1" and result.failure:
+            return self._recovery_tool_observation(task, result)
         if task.execution.prompt_cache_layout is not PromptCacheLayout.APPEND_ONLY:
             return result.output
         engine = self.context_engine or ContextEngine(
@@ -2940,6 +3097,35 @@ class AgentRuntime:
         if task.execution.append_only_optimization == "layered_v1":
             return self._layered_tool_observation(task, result, compacted)
         return compacted
+
+    def _recovery_tool_observation(self, task: Task, result: ToolResult) -> str:
+        if self.state_store is None:
+            raise RuntimeError("recovery diagnostic requires persisted state")
+        ordinal, event_time = self.state_store.get_tool_call_sequence(task.id, result.call_id)
+        diagnostic, status = self.state_store.get_tool_diagnostic(task.id, result.call_id)
+        features = task.execution.context_features or ContextFeaturesV1(
+            message_timestamps=False,
+            tool_call_counter=False,
+            todo_reminders=False,
+            detailed_errors=True,
+            execution_environment=False,
+        )
+        rendered = recovery_tool_observation(
+            task,
+            result,
+            diagnostic=diagnostic,
+            capture_status=status,
+            features=features,
+            ordinal=ordinal,
+            event_time=event_time,
+            max_chars=task.budget.max_tool_output_chars,
+        )
+        if result.call_id not in self._diagnostic_presented_call_ids:
+            self._diagnostic_presentation_tokens += ContextEngine.estimate_message(
+                ModelMessage(role="tool", content=rendered, tool_call_id=result.call_id)
+            )
+            self._diagnostic_presented_call_ids.add(result.call_id)
+        return rendered
 
     def _layered_tool_observation(self, task: Task, result: ToolResult, compacted: str) -> str:
         if self.state_store is None or task.execution.context_features is None:
@@ -4089,6 +4275,7 @@ class AgentRuntime:
             raise RuntimeError("prompt-cache coordinator was not initialized")
         return RuntimeCheckpoint(
             task_id=task.id,
+            tool_contract_version=task.execution.tool_contract_version,
             session_id=task.session_id,
             consumed_input_sequence=consumed_input_sequence,
             event_sequence=self._current_event_sequence(task),
@@ -4131,6 +4318,13 @@ class AgentRuntime:
             previous_fingerprint=previous_fingerprint,
             repeated_actions=repeated_actions,
             repeated_errors=repeated_errors,
+            tool_recovery_state=(
+                self._tool_recovery_state
+                if task.execution.tool_contract_version == "recovery_v1"
+                else None
+            ),
+            diagnostic_presentation_tokens=self._diagnostic_presentation_tokens,
+            diagnostic_presented_call_ids=sorted(self._diagnostic_presented_call_ids),
             tool_failures=tool_failures,
             input_tokens=self._input_tokens,
             output_tokens=self._output_tokens,
@@ -4179,6 +4373,8 @@ class AgentRuntime:
             "state_cap": 512,
             "stale_ratio": 0.20,
         }
+        if task.execution.tool_contract_version != "legacy_v1":
+            payload["tool_contract_version"] = task.execution.tool_contract_version
         return hashlib.sha256(
             json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
         ).hexdigest()

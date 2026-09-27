@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from patchloop.domain import TaskRuntimeCondition
+from patchloop.domain import TaskRuntimeCondition, ToolContractVersion, ToolFailureV1
 from patchloop.execution.policy import ActionDescriptor, ApprovalScopeKind, PolicyEvaluation
 from patchloop.security import CredentialBinding
 from patchloop.session.models import SessionCheckpoint
@@ -170,6 +170,9 @@ class Effect(BaseModel):
     model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     schema_version: Literal["1.0"] = EXECUTION_SCHEMA_VERSION
+    tool_contract_version: ToolContractVersion = Field(
+        default="legacy_v1", exclude_if=lambda value: value == "legacy_v1"
+    )
     id: str = Field(default_factory=lambda: str(uuid4()), min_length=1, max_length=128)
     task_id: str = Field(min_length=1)
     step_id: str = Field(min_length=1)
@@ -185,6 +188,9 @@ class Effect(BaseModel):
     action_descriptor: ActionDescriptor | None = None
     policy_evaluation: PolicyEvaluation | None = None
     preparation_error: str | None = None
+    preparation_failure: ToolFailureV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     file_preconditions: list[FileEffectPrecondition] = Field(default_factory=list)
     credential_bindings: list[CredentialBinding] = Field(default_factory=list)
     redacted_argument_paths: list[str] = Field(default_factory=list)
@@ -233,6 +239,10 @@ class Effect(BaseModel):
             ],
             "tool_name": self.tool_name,
         }
+        if self.preparation_failure is not None:
+            payload["preparation_failure"] = self.preparation_failure.model_dump(mode="json")
+        if self.tool_contract_version != "legacy_v1":
+            payload["tool_contract_version"] = self.tool_contract_version
         # Preserve old persisted fingerprints until a descriptor has been regenerated.
         if self.action_descriptor is not None:
             payload["action_descriptor"] = self.action_descriptor.model_dump(mode="json")

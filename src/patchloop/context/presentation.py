@@ -10,7 +10,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from patchloop.context.engine import ContextEngine
+from patchloop.context.engine import ContextBudgetError, ContextEngine
 from patchloop.context.history import history_id
 from patchloop.context.models import (
     ExecutionStateV1,
@@ -36,7 +36,13 @@ class ToolDiagnosticV1(BaseModel):
     stack: str | None = None
     suggestions: list[str] = Field(default_factory=list)
     history_ref: str
-    producer_version: Literal["p3-02"] = "p3-02"
+    producer_version: Literal["p3-02", "p3-03"] = "p3-02"
+    code: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    phase: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    resource_key: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    details: dict[str, object] | None = Field(default=None, exclude_if=lambda value: value is None)
+    diagnostic_ref: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    capture_incomplete: bool = False
 
 
 class VerificationEvidenceV1(BaseModel):
@@ -186,3 +192,82 @@ def tool_observation_envelope(
         ensure_ascii=False,
         separators=(",", ":"),
     )
+
+
+def recovery_tool_observation(
+    task: Task,
+    result: ToolResult,
+    *,
+    diagnostic: ToolDiagnosticV1 | None,
+    capture_status: str,
+    features: ContextFeaturesV1,
+    ordinal: int,
+    event_time: datetime,
+    max_chars: int,
+) -> str:
+    """Render a complete JSON envelope by removing optional evidence first."""
+
+    failure = result.failure
+    if failure is None:
+        raise ValueError("recovery observation requires a structured failure")
+    result_ref = f"history:{history_id(task.id, f'tool-result:{result.call_id}')}"
+    metadata: dict[str, object] = {"version": "1.0"}
+    if features.message_timestamps:
+        metadata["timestamp_label"] = timestamp_label(event_time)
+    if features.tool_call_counter:
+        metadata["toolcall_label"] = f"Toolcall #{ordinal} for {result.tool_name}"
+    body: dict[str, object] = {
+        "code": failure.code,
+        "category": failure.category,
+        "phase": failure.phase,
+        "message": failure.message,
+        "diagnostic_ref": failure.diagnostic_ref,
+        "capture_status": capture_status,
+    }
+    if features.detailed_errors and diagnostic is not None:
+        body["suggestions"] = diagnostic.suggestions[:3]
+        body["field_paths"] = failure.field_paths
+        body["resource_key"] = failure.resource_key
+        body["details"] = diagnostic.details
+        body["arguments"] = diagnostic.arguments
+        body["stack"] = diagnostic.stack
+    envelope = {
+        "_tool_contract": "recovery_v1",
+        "metadata": metadata,
+        "result": {"diagnostic": body},
+        "history_ref": result_ref,
+    }
+
+    def encoded() -> str:
+        return json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
+
+    def fits(value: str) -> bool:
+        return (
+            len(value) <= max_chars
+            and ContextEngine.estimate_message(
+                ModelMessage(role="tool", content=value, tool_call_id=result.call_id)
+            )
+            <= 512
+        )
+
+    rendered = encoded()
+    for optional in ("stack", "arguments", "details", "resource_key", "field_paths", "suggestions"):
+        if fits(rendered):
+            return rendered
+        body.pop(optional, None)
+        rendered = encoded()
+    if fits(rendered):
+        return rendered
+    metadata.pop("timestamp_label", None)
+    metadata.pop("toolcall_label", None)
+    rendered = encoded()
+    if fits(rendered):
+        return rendered
+    message = str(body["message"])
+    while len(message) > 32:
+        message = message[: max(32, len(message) // 2)]
+        body["message"] = message
+        rendered = encoded()
+        if fits(rendered):
+            return rendered
+    raise ContextBudgetError("minimum recovery diagnostic exceeds the tool observation budget")

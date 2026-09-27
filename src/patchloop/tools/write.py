@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -9,9 +10,80 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
+from patchloop.domain import EditMatchDetails, FileFailureDetails, ToolFailureV1
 from patchloop.tools.base import PermissionLevel, Tool, ToolContext, ToolInputModel
+from patchloop.tools.contracts import ToolContractError
 
 _UNSET_FILE_CONTENT = object()
+
+
+def _file_error(code: str, raw_path: str, context: ToolContext) -> ToolContractError:
+    resource = context.resolve_path(raw_path, must_exist=False).relative_to(context.repository)
+    return ToolContractError(
+        ToolFailureV1(
+            code=code,
+            phase="precondition",
+            category="precondition",
+            message=f"{code.replace('_', ' ')}: {raw_path}",
+            resource_key=resource.as_posix(),
+            backend_invoked=False,
+            details=FileFailureDetails(path=resource.as_posix()),
+        )
+    )
+
+
+def _match_error(
+    *,
+    path: Path,
+    original: str,
+    baseline: str | None,
+    projected: str,
+    old_text: str,
+    expected: int,
+    actual: int,
+    edit_index: int,
+    context: ToolContext,
+) -> ToolContractError:
+    relative = path.relative_to(context.repository).as_posix()
+    code = "edit_match_missing" if actual == 0 else "edit_match_ambiguous"
+    can_disclose = context.diagnostic_read_allowed
+    offsets: list[int] = []
+    if can_disclose:
+        start = 0
+        for _ in range(min(actual, 3)):
+            at = projected.find(old_text, start)
+            if at < 0:
+                break
+            offsets.append(projected.count("\n", 0, at) + 1)
+            start = at + len(old_text)
+    details = EditMatchDetails(
+        path=relative,
+        file_sha256=(
+            None if baseline is None else hashlib.sha256(baseline.encode("utf-8")).hexdigest()
+        ),
+        projected_sha256=hashlib.sha256(projected.encode("utf-8")).hexdigest(),
+        expected_occurrences=expected,
+        actual_occurrences=actual,
+        edit_index=edit_index,
+        coordinate_space=(
+            "original"
+            if baseline is not None and projected == baseline
+            else "projected_after_edits"
+        ),
+        positions=offsets,
+        excerpt=old_text[:160] if can_disclose and actual == 0 else "",
+    )
+    return ToolContractError(
+        ToolFailureV1(
+            code=code,
+            phase="precondition",
+            category="precondition",
+            message=f"edit {edit_index}: expected {expected} occurrences, found {actual}",
+            resource_key=relative,
+            backend_invoked=False,
+            details=details,
+        )
+    )
 
 
 def supports_file_mutation_preview(tool_name: str) -> bool:
@@ -62,6 +134,7 @@ def preview_file_mutation(
     context: ToolContext,
     *,
     current_content: str | object | None = _UNSET_FILE_CONTENT,
+    baseline_content: str | object | None = _UNSET_FILE_CONTENT,
 ) -> FileMutationPreview:
     """Validate a file mutation and calculate its result without writing it."""
 
@@ -72,21 +145,35 @@ def preview_file_mutation(
             path.exists() if current_content is _UNSET_FILE_CONTENT else current_content is not None
         )
         if exists:
+            if context.tool_contract_version == "recovery_v1":
+                raise _file_error("file_exists", create_request.path, context)
             raise ValueError(f"file already exists: {create_request.path}")
         if not path.parent.is_dir():
+            if context.tool_contract_version == "recovery_v1":
+                raise _file_error("file_not_found", create_request.path, context)
             raise ValueError(f"parent directory does not exist: {create_request.path}")
         original = None
         target = create_request.content
     elif tool_name == WriteFileTool.name:
         write_request = WriteFileInput.model_validate(arguments)
         path = context.resolve_path(
-            write_request.path, must_exist=current_content is _UNSET_FILE_CONTENT
+            write_request.path,
+            must_exist=current_content is _UNSET_FILE_CONTENT
+            and context.tool_contract_version != "recovery_v1",
         )
         if current_content is _UNSET_FILE_CONTENT:
             if not path.is_file():
+                if context.tool_contract_version == "recovery_v1":
+                    raise _file_error(
+                        "file_not_found" if not path.exists() else "not_a_file",
+                        write_request.path,
+                        context,
+                    )
                 raise ValueError(f"not a file: {write_request.path}")
             original = path.read_text(encoding="utf-8")
         elif current_content is None:
+            if context.tool_contract_version == "recovery_v1":
+                raise _file_error("file_not_found", write_request.path, context)
             raise ValueError(f"not a file: {write_request.path}")
         else:
             original = cast(str, current_content)
@@ -94,18 +181,44 @@ def preview_file_mutation(
     elif tool_name == ReplaceTextTool.name:
         replace_request = ReplaceTextInput.model_validate(arguments)
         path = context.resolve_path(
-            replace_request.path, must_exist=current_content is _UNSET_FILE_CONTENT
+            replace_request.path,
+            must_exist=current_content is _UNSET_FILE_CONTENT
+            and context.tool_contract_version != "recovery_v1",
         )
         if current_content is _UNSET_FILE_CONTENT:
             if not path.is_file():
+                if context.tool_contract_version == "recovery_v1":
+                    raise _file_error(
+                        "file_not_found" if not path.exists() else "not_a_file",
+                        replace_request.path,
+                        context,
+                    )
                 raise ValueError(f"not a file: {replace_request.path}")
             original = path.read_text(encoding="utf-8")
         elif current_content is None:
+            if context.tool_contract_version == "recovery_v1":
+                raise _file_error("file_not_found", replace_request.path, context)
             raise ValueError(f"not a file: {replace_request.path}")
         else:
             original = cast(str, current_content)
         occurrences = original.count(replace_request.old_text)
         if occurrences != replace_request.expected_occurrences:
+            if context.tool_contract_version == "recovery_v1":
+                raise _match_error(
+                    path=path,
+                    original=original,
+                    baseline=(
+                        original
+                        if baseline_content is _UNSET_FILE_CONTENT
+                        else cast(str | None, baseline_content)
+                    ),
+                    projected=original,
+                    old_text=replace_request.old_text,
+                    expected=replace_request.expected_occurrences,
+                    actual=occurrences,
+                    edit_index=0,
+                    context=context,
+                )
             raise ValueError(
                 f"expected {replace_request.expected_occurrences} occurrences, found {occurrences}"
             )
@@ -117,13 +230,23 @@ def preview_file_mutation(
     elif tool_name == ApplyPatchTool.name:
         patch_request = ApplyPatchInput.model_validate(arguments)
         path = context.resolve_path(
-            patch_request.path, must_exist=current_content is _UNSET_FILE_CONTENT
+            patch_request.path,
+            must_exist=current_content is _UNSET_FILE_CONTENT
+            and context.tool_contract_version != "recovery_v1",
         )
         if current_content is _UNSET_FILE_CONTENT:
             if not path.is_file():
+                if context.tool_contract_version == "recovery_v1":
+                    raise _file_error(
+                        "file_not_found" if not path.exists() else "not_a_file",
+                        patch_request.path,
+                        context,
+                    )
                 raise ValueError(f"not a file: {patch_request.path}")
             original = path.read_text(encoding="utf-8")
         elif current_content is None:
+            if context.tool_contract_version == "recovery_v1":
+                raise _file_error("file_not_found", patch_request.path, context)
             raise ValueError(f"not a file: {patch_request.path}")
         else:
             original = cast(str, current_content)
@@ -131,6 +254,22 @@ def preview_file_mutation(
         for index, edit in enumerate(patch_request.edits):
             occurrences = target.count(edit.old_text)
             if occurrences != edit.expected_occurrences:
+                if context.tool_contract_version == "recovery_v1":
+                    raise _match_error(
+                        path=path,
+                        original=original,
+                        baseline=(
+                            original
+                            if baseline_content is _UNSET_FILE_CONTENT
+                            else cast(str | None, baseline_content)
+                        ),
+                        projected=target,
+                        old_text=edit.old_text,
+                        expected=edit.expected_occurrences,
+                        actual=occurrences,
+                        edit_index=index,
+                        context=context,
+                    )
                 raise ValueError(
                     f"edit {index}: expected {edit.expected_occurrences} occurrences, "
                     f"found {occurrences}"

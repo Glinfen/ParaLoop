@@ -1,0 +1,20 @@
+{
+  "schema_version": "p3-03.v1",
+  "legacy_default": "legacy_v1",
+  "cases": [
+    {"case": "empty_path", "code": "empty_path", "error_kind": "invalid_arguments", "category": "input", "correctable": true},
+    {"case": "whitespace_path", "code": "empty_path", "error_kind": "invalid_arguments", "category": "input", "correctable": true},
+    {"case": "missing_field", "code": "invalid_arguments", "error_kind": "invalid_arguments", "category": "input", "correctable": true},
+    {"case": "invalid_line_range", "code": "invalid_line_range", "error_kind": "invalid_arguments", "category": "input", "correctable": true},
+    {"case": "file_not_found", "code": "file_not_found", "error_kind": "execution_error", "category": "precondition", "correctable": true},
+    {"case": "outside_workspace", "code": "path_outside_workspace", "error_kind": "path_denied", "category": "security", "correctable": false},
+    {"case": "protected_resource", "code": "protected_resource", "error_kind": "path_denied", "category": "security", "correctable": false},
+    {"case": "edit_missing", "code": "edit_match_missing", "error_kind": "execution_error", "category": "precondition", "correctable": true},
+    {"case": "edit_ambiguous", "code": "edit_match_ambiguous", "error_kind": "execution_error", "category": "precondition", "correctable": true},
+    {"case": "projected_edit_failure", "code": "edit_match_missing", "error_kind": "execution_error", "category": "precondition", "correctable": true},
+    {"case": "file_changed", "code": "file_precondition_changed", "error_kind": "execution_error", "category": "precondition", "correctable": true},
+    {"case": "replan", "code": "replan_required", "error_kind": "permission_denied", "category": "control", "correctable": true},
+    {"case": "approval_denied", "code": "approval_denied", "error_kind": "permission_denied", "category": "security", "correctable": false},
+    {"case": "unknown_outcome", "code": "effect_outcome_unknown", "error_kind": "execution_error", "category": "backend", "correctable": false}
+  ]
+}

@@ -82,6 +82,8 @@ class ToolContext:
         self.task_id: str = ""
         self.state_store: SQLiteStore | None = None
         self.layered_context = False
+        self.tool_contract_version = "legacy_v1"
+        self.diagnostic_read_allowed = False
         self.prepared_mutation: PreparedTaskMutation | None = None
         self.call_id: str | None = None
         self.raw_history_capture: tuple[str, bool, int] | None = None
@@ -99,7 +101,12 @@ class ToolContext:
             _invocation.reset(token)
 
     def resolve_path(self, relative_path: str, *, must_exist: bool = True) -> Path:
-        candidate = (self.repository / relative_path).resolve(strict=must_exist)
+        value = (
+            relative_path.replace("\\", "/")
+            if self.tool_contract_version == "recovery_v1"
+            else relative_path
+        )
+        candidate = (self.repository / value).resolve(strict=must_exist)
         try:
             candidate.relative_to(self.repository)
         except ValueError as exc:
@@ -136,7 +143,12 @@ class Tool(ABC):
 
         cls.run = guarded  # type: ignore[method-assign]
 
-    def policy_descriptor(self, arguments: BaseModel, context: ToolContext) -> ActionDescriptor:
+    def input_model_for(self, version: str) -> type[BaseModel]:
+        return self.input_model
+
+    def policy_descriptor(
+        self, arguments: BaseModel, context: ToolContext, *, include_state: bool = True
+    ) -> ActionDescriptor:
         """Describe repository tools; external tools must override this contract."""
         values = arguments.model_dump(mode="json")
         resources: list[ResourceSelector] = []
@@ -145,8 +157,24 @@ class Tool(ABC):
             if name.casefold().endswith("path") and isinstance(value, str):
                 resource = normalize_path(value, context)
                 resources.append(resource)
-                if self.permission is PermissionLevel.WRITE:
+                if include_state and self.permission is PermissionLevel.WRITE:
                     path = context.resolve_path(value, must_exist=False)
+                    if (
+                        context.tool_contract_version == "recovery_v1"
+                        and path.exists()
+                        and not path.is_file()
+                    ):
+                        from patchloop.tools.contracts import ToolContractError, file_failure
+
+                        code = "file_exists" if self.name == "create_file" else "not_a_file"
+                        raise ToolContractError(
+                            file_failure(
+                                code,
+                                f"{code.replace('_', ' ')}: {value}",
+                                value,
+                                invoked=False,
+                            )
+                        )
                     file_states.append(
                         {
                             "path": resource.value,
@@ -182,8 +210,8 @@ class Tool(ABC):
             risk=risk,
         )
 
-    def specification(self) -> ToolSpec:
-        schema: dict[str, Any] = self.input_model.model_json_schema()
+    def specification(self, version: str = "legacy_v1") -> ToolSpec:
+        schema: dict[str, Any] = self.input_model_for(version).model_json_schema()
         return ToolSpec(
             name=self.name,
             description=self.description,

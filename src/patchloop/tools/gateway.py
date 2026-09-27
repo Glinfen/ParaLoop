@@ -4,19 +4,22 @@ from __future__ import annotations
 
 import hashlib
 import json
+import traceback
 from collections.abc import Callable
 from contextlib import suppress
 from time import perf_counter
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from patchloop.domain import ErrorKind, ToolCall, ToolResult
+from patchloop.context.history import history_id
+from patchloop.domain import ErrorKind, ToolCall, ToolFailureV1, ToolResult
 from patchloop.events import Event, EventLogger
 from patchloop.execution.policy import (
     ActionDescriptor,
     PolicyAction,
     PolicyEngine,
     PolicyEvaluation,
+    PolicyNormalizationError,
     PolicyRule,
     digest,
 )
@@ -36,6 +39,15 @@ from patchloop.tools.base import (
     Tool,
     ToolContext,
     ToolTimeoutError,
+)
+from patchloop.tools.contracts import (
+    ERROR_KINDS,
+    ToolContractError,
+    argument_failure,
+    backend_failure,
+    file_failure,
+    policy_failure,
+    validate_arguments,
 )
 
 
@@ -62,6 +74,7 @@ class ToolPolicy:
         self.policy_extension = policy_extension
         self.rules = rules
         self.configuration_fingerprint = configuration_fingerprint
+        self.contract_version = "legacy_v1"
         self.rule_loader: Callable[[str], list[PolicyRule]] | None = None
         self.engine = PolicyEngine()
 
@@ -81,6 +94,8 @@ class ToolPolicy:
             payload["policy_extension"] = True
         if self.configuration_fingerprint:
             payload["configuration_fingerprint"] = self.configuration_fingerprint
+        if self.contract_version != "legacy_v1":
+            payload["tool_contract_version"] = self.contract_version
         digest = hashlib.sha256(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
@@ -107,10 +122,23 @@ class ToolPolicy:
         return self._assess(task_id, call, tool, context)
 
     def evaluate(
-        self, task_id: str, call: ToolCall, tool: Tool, context: ToolContext
+        self,
+        task_id: str,
+        call: ToolCall,
+        tool: Tool,
+        context: ToolContext,
+        *,
+        parsed: BaseModel | None = None,
+        include_state: bool = True,
     ) -> PolicyEvaluation:
-        parsed = tool.input_model.model_validate(call.arguments)
-        descriptor = tool.policy_descriptor(parsed, context)
+        parsed = parsed or tool.input_model_for(context.tool_contract_version).model_validate(
+            call.arguments
+        )
+        descriptor = (
+            tool.policy_descriptor(parsed, context, include_state=include_state)
+            if type(tool).policy_descriptor is Tool.policy_descriptor
+            else tool.policy_descriptor(parsed, context)
+        )
         if (
             descriptor.tool_name != tool.name
             or descriptor.workspace_ref != str(context.repository)
@@ -128,6 +156,11 @@ class ToolPolicy:
             config_version=context.config_version,
         )
         legacy = self._legacy_assess(task_id, call, tool, context)
+        if (
+            context.tool_contract_version == "recovery_v1"
+            and evaluation.decision is PolicyDecision.DENY
+        ):
+            return evaluation
         reason: str | None = None
         if not self.allows(tool):
             reason = f"permission denied for {tool.permission} tool: {call.name}"
@@ -159,6 +192,47 @@ class ToolPolicy:
     def _assess(
         self, task_id: str, call: ToolCall, tool: Tool, context: ToolContext
     ) -> RiskAssessment:
+        if context.tool_contract_version == "recovery_v1":
+            risk = {
+                PermissionLevel.READ: RiskLevel.LOW,
+                PermissionLevel.WRITE: RiskLevel.MEDIUM,
+                PermissionLevel.EXECUTE: RiskLevel.HIGH,
+            }[tool.permission]
+            if not self.allows(tool):
+                return RiskAssessment(
+                    risk=risk,
+                    allowed=False,
+                    decision=PolicyDecision.DENY,
+                    reason=f"permission denied for {tool.permission} tool: {call.name}",
+                )
+            parsed, failure = validate_arguments(
+                tool.input_model_for("recovery_v1"), call.arguments, call.arguments_error
+            )
+            if failure is not None or parsed is None:
+                return RiskAssessment(
+                    risk=risk,
+                    allowed=False,
+                    decision=PolicyDecision.DENY,
+                    reason=failure.message if failure is not None else "invalid arguments",
+                )
+            try:
+                evaluation = self.evaluate(
+                    task_id, call, tool, context, parsed=parsed, include_state=False
+                )
+            except (OSError, ValueError):
+                return RiskAssessment(
+                    risk=RiskLevel.CRITICAL,
+                    allowed=False,
+                    decision=PolicyDecision.DENY,
+                    reason="action descriptor cannot be safely normalized",
+                )
+            return RiskAssessment(
+                risk=evaluation.risk,
+                decision=evaluation.decision,
+                allowed=evaluation.decision is PolicyDecision.ALLOW,
+                approval_required=evaluation.decision is PolicyDecision.REQUIRE_APPROVAL,
+                reason=evaluation.reason,
+            )
         legacy = self._legacy_assess(task_id, call, tool, context)
         if legacy.decision is PolicyDecision.DENY:
             return legacy
@@ -265,6 +339,7 @@ class ToolPreparation(BaseModel):
     policy_evaluation: PolicyEvaluation | None = None
     action_descriptor: ActionDescriptor | None = None
     error: str | None = None
+    failure: ToolFailureV1 | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ToolGateway:
@@ -289,10 +364,17 @@ class ToolGateway:
         self._consumed_approval_calls: set[tuple[str, str]] = set()
 
     def specifications(self) -> list[ToolSpec]:
-        return [tool.specification() for tool in self._tools.values()]
+        self.policy.contract_version = self.context.tool_contract_version
+        return [
+            tool.specification(self.context.tool_contract_version) for tool in self._tools.values()
+        ]
 
     def prepare_call(self, task_id: str, call: ToolCall) -> ToolPreparation:
         """Validate and normalize a call without invoking a tool or approval callback."""
+
+        self.policy.contract_version = self.context.tool_contract_version
+        if self.context.tool_contract_version == "recovery_v1":
+            return self._prepare_recovery(task_id, call)
 
         tool = self._tools.get(call.name)
         if tool is None:
@@ -366,7 +448,136 @@ class ToolGateway:
             error=error,
         )
 
+    def _prepare_recovery(self, task_id: str, call: ToolCall) -> ToolPreparation:
+        self.context.diagnostic_read_allowed = False
+        tool = self._tools.get(call.name)
+        risk = (
+            RiskLevel.CRITICAL
+            if tool is None
+            else {
+                PermissionLevel.READ: RiskLevel.LOW,
+                PermissionLevel.WRITE: RiskLevel.MEDIUM,
+                PermissionLevel.EXECUTE: RiskLevel.HIGH,
+            }[tool.permission]
+        )
+
+        def rejected(
+            failure: ToolFailureV1, normalized: dict[str, object] | None = None
+        ) -> ToolPreparation:
+            return ToolPreparation(
+                tool_name=call.name,
+                action_kind="unknown" if tool is None else tool.permission.value,
+                normalized_arguments=call.arguments if normalized is None else normalized,
+                policy_result=RiskAssessment(
+                    risk=risk,
+                    allowed=False,
+                    approval_required=False,
+                    decision=PolicyDecision.DENY,
+                    reason=failure.message,
+                ),
+                error=failure.message,
+                failure=failure,
+            )
+
+        if tool is None:
+            return rejected(argument_failure("unknown_tool", f"unknown tool: {call.name}"))
+        if not self.policy.allows(tool):
+            return rejected(
+                policy_failure(
+                    "permission_denied",
+                    f"permission denied for {tool.permission} tool: {call.name}",
+                )
+            )
+        parsed, failure = validate_arguments(
+            tool.input_model_for("recovery_v1"), call.arguments, call.arguments_error
+        )
+        if failure is not None or parsed is None:
+            return rejected(failure or argument_failure("invalid_arguments", "invalid arguments"))
+        normalized = parsed.model_dump(mode="json")
+        try:
+            boundary = self.policy.evaluate(
+                task_id, call, tool, self.context, parsed=parsed, include_state=False
+            )
+        except PolicyNormalizationError as exc:
+            return rejected(policy_failure(exc.reason_code, str(exc)), normalized)
+        except PathDeniedError as exc:
+            return rejected(policy_failure("path_outside_workspace", str(exc)), normalized)
+        except (OSError, ValueError) as exc:
+            return rejected(policy_failure("protected_resource", str(exc)), normalized)
+        if boundary.decision is PolicyDecision.DENY:
+            reason = boundary.reason
+            code = (
+                "plan_required"
+                if "execution plan is required" in reason
+                else "replan_required"
+                if "required after the previous failure" in reason
+                else "path_outside_workspace"
+                if reason.startswith("path escapes")
+                else "protected_resource"
+            )
+            return rejected(
+                policy_failure(code, reason, resource_key=boundary.descriptor.resources[0].value),
+                normalized,
+            )
+        if (
+            tool.permission is PermissionLevel.WRITE
+            and PermissionLevel.READ in self.policy.allowed_permissions
+        ):
+            raw_path = normalized.get("path")
+            if isinstance(raw_path, str):
+                from patchloop.tools.readonly import ReadFileTool
+
+                read_call = ToolCall(name="read_file", arguments={"path": raw_path})
+                try:
+                    read_policy = self.policy.evaluate(
+                        task_id,
+                        read_call,
+                        ReadFileTool(),
+                        self.context,
+                        include_state=False,
+                    )
+                    self.context.diagnostic_read_allowed = (
+                        read_policy.decision is PolicyDecision.ALLOW
+                    )
+                except (OSError, ValueError):
+                    self.context.diagnostic_read_allowed = False
+        try:
+            evaluation = self.policy.evaluate(
+                task_id, call, tool, self.context, parsed=parsed, include_state=True
+            )
+        except ToolContractError as exc:
+            return rejected(exc.failure, normalized)
+        except (OSError, ValueError) as exc:
+            return rejected(
+                backend_failure(
+                    "execution_error",
+                    str(exc),
+                    invoked=False,
+                    exception_type=type(exc).__name__,
+                    resource_key=boundary.descriptor.resources[0].value,
+                ),
+                normalized,
+            )
+        assessment = RiskAssessment(
+            risk=evaluation.risk,
+            decision=evaluation.decision,
+            allowed=evaluation.decision is PolicyDecision.ALLOW,
+            approval_required=evaluation.decision is PolicyDecision.REQUIRE_APPROVAL,
+            reason=evaluation.reason,
+        )
+        return ToolPreparation(
+            tool_name=call.name,
+            action_kind=tool.permission.value,
+            normalized_arguments=normalized,
+            policy_result=assessment,
+            policy_evaluation=evaluation,
+            action_descriptor=evaluation.descriptor,
+        )
+
     def execute(self, task_id: str, call: ToolCall) -> ToolResult:
+        self.policy.contract_version = self.context.tool_contract_version
+        if self.context.tool_contract_version == "recovery_v1":
+            return self._execute_recovery(task_id, call)
         started = perf_counter()
         self.context.diagnostics = {}
         tool = self._tools.get(call.name)
@@ -519,6 +730,159 @@ class ToolGateway:
             self.context.requires_replan = True
         return self._finish(task_id, call, result, started)
 
+    def _execute_recovery(self, task_id: str, call: ToolCall) -> ToolResult:
+        started = perf_counter()
+        self.context.diagnostics = {}
+        prepared = self._prepare_recovery(task_id, call)
+        tool = self._tools.get(call.name)
+        if prepared.failure is not None:
+            result = ToolResult(
+                call_id=call.id,
+                tool_name=call.name,
+                success=False,
+                error_kind=ERROR_KINDS[prepared.failure.code],
+                output=prepared.failure.message,
+                failure=prepared.failure,
+            )
+            return self._finish(task_id, call, result, started)
+        assessment = prepared.policy_result
+        resource_key = (
+            prepared.action_descriptor.resources[0].value
+            if prepared.action_descriptor is not None
+            else "unknown_resource"
+        )
+        approval_consumed = (task_id, call.id) in self._consumed_approval_calls
+        self._emit_security(task_id, call, assessment, approval_consumed=approval_consumed)
+        if assessment.decision is not PolicyDecision.ALLOW and not (
+            approval_consumed and assessment.decision is PolicyDecision.REQUIRE_APPROVAL
+        ):
+            failure = policy_failure(
+                "permission_denied", assessment.reason, resource_key=resource_key
+            )
+            result = ToolResult(
+                call_id=call.id,
+                tool_name=call.name,
+                success=False,
+                error_kind=ErrorKind.PERMISSION_DENIED,
+                output=failure.message,
+                failure=failure,
+            )
+            return self._finish(task_id, call, result, started)
+        assert tool is not None
+        if self.ownership_assertion is not None:
+            self.ownership_assertion(tool.permission)
+        try:
+            arguments = tool.input_model_for("recovery_v1").model_validate(
+                prepared.normalized_arguments
+            )
+            self.context.call_id = call.id
+            try:
+                output = self.context._run_policy_checked(tool, arguments)
+            finally:
+                self.context.call_id = None
+            output_error = tool.classify_output(output)
+            output_failure = (
+                None
+                if output_error is None
+                else backend_failure(
+                    output_error.value if output_error.value in ERROR_KINDS else "execution_error",
+                    output,
+                    invoked=True,
+                    resource_key=resource_key,
+                )
+            )
+            result = ToolResult(
+                call_id=call.id,
+                tool_name=call.name,
+                success=output_error is None,
+                output=output,
+                error_kind=output_error,
+                failure=output_failure,
+                resource_version=(
+                    str(self.context.diagnostics["resource_version"])
+                    if output_error is None and "resource_version" in self.context.diagnostics
+                    else None
+                ),
+            )
+        except ToolContractError as exc:
+            result = ToolResult(
+                call_id=call.id,
+                tool_name=call.name,
+                success=False,
+                error_kind=ERROR_KINDS[exc.failure.code],
+                output=exc.failure.message,
+                failure=exc.failure,
+            )
+        except PathDeniedError as exc:
+            failure = policy_failure("path_outside_workspace", str(exc))
+            result = ToolResult(
+                call_id=call.id,
+                tool_name=call.name,
+                success=False,
+                error_kind=ErrorKind.PATH_DENIED,
+                output=str(exc),
+                failure=failure,
+            )
+        except ToolTimeoutError as exc:
+            failure = backend_failure(
+                "timeout",
+                str(exc),
+                invoked=True,
+                exception_type=type(exc).__name__,
+                resource_key=resource_key,
+            )
+            result = ToolResult(
+                call_id=call.id,
+                tool_name=call.name,
+                success=False,
+                error_kind=ErrorKind.TIMEOUT,
+                output=str(exc),
+                failure=failure,
+            )
+            result._captured_stack = traceback.format_exc()
+        except FileNotFoundError:
+            path = call.arguments.get("path")
+            safe_path = path if isinstance(path, str) else "unknown_resource"
+            failure = file_failure(
+                "file_not_found",
+                f"file not found: {safe_path}",
+                safe_path,
+                invoked=True,
+                resource_key=resource_key,
+            )
+            result = ToolResult(
+                call_id=call.id,
+                tool_name=call.name,
+                success=False,
+                error_kind=ErrorKind.EXECUTION_ERROR,
+                output=failure.message,
+                failure=failure,
+            )
+            result._captured_stack = traceback.format_exc()
+        except (OSError, ValueError) as exc:
+            failure = backend_failure(
+                "execution_error",
+                str(exc),
+                invoked=True,
+                exception_type=type(exc).__name__,
+                resource_key=resource_key,
+            )
+            result = ToolResult(
+                call_id=call.id,
+                tool_name=call.name,
+                success=False,
+                error_kind=ErrorKind.EXECUTION_ERROR,
+                output=str(exc),
+                failure=failure,
+            )
+            result._captured_stack = traceback.format_exc()
+        if not result.success and tool.permission in {
+            PermissionLevel.WRITE,
+            PermissionLevel.EXECUTE,
+        }:
+            self.context.requires_replan = True
+        return self._finish(task_id, call, result, started)
+
     def execute_claimed(
         self,
         task_id: str,
@@ -552,13 +916,19 @@ class ToolGateway:
         reason: str,
         *,
         error_kind: ErrorKind | None = None,
+        failure: ToolFailureV1 | None = None,
     ) -> ToolResult:
         """Record a preparation-time rejection without invoking the tool backend."""
 
         started = perf_counter()
-        preparation = self.prepare_call(task_id, call)
+        preparation = None if failure is not None else self.prepare_call(task_id, call)
+        if failure is None and preparation is not None:
+            failure = preparation.failure
         kind = error_kind
+        if kind is None and failure is not None:
+            kind = ERROR_KINDS[failure.code]
         if kind is None:
+            assert preparation is not None
             if call.name not in self._tools:
                 kind = ErrorKind.UNKNOWN_TOOL
             elif preparation.policy_result.reason.startswith("path escapes"):
@@ -572,15 +942,24 @@ class ToolGateway:
                 kind = ErrorKind.INVALID_ARGUMENTS
             else:
                 kind = ErrorKind.EXECUTION_ERROR
-        self._emit_security(task_id, call, preparation.policy_result)
+        if preparation is not None:
+            self._emit_security(task_id, call, preparation.policy_result)
         result = self._unexecuted_result(
             call,
             reason,
             effect_status="denied",
             next_action="choose_alternative",
             error_kind=kind,
+            failure=failure,
         )
-        if preparation.action_kind in {
+        action_kind = (
+            preparation.action_kind
+            if preparation is not None
+            else self._tools[call.name].permission.value
+            if call.name in self._tools
+            else "unknown"
+        )
+        if action_kind in {
             PermissionLevel.WRITE.value,
             PermissionLevel.EXECUTE.value,
         }:
@@ -596,6 +975,7 @@ class ToolGateway:
         effect_status: str,
         next_action: str,
         error_kind: ErrorKind = ErrorKind.PERMISSION_DENIED,
+        failure: ToolFailureV1 | None = None,
     ) -> ToolResult:
         """Create the Provider observation for an action whose backend was not called."""
 
@@ -606,6 +986,7 @@ class ToolGateway:
             effect_status=effect_status,
             next_action=next_action,
             error_kind=error_kind,
+            failure=failure,
         )
         tool = self._tools.get(call.name)
         if tool is not None and tool.permission in {
@@ -623,12 +1004,14 @@ class ToolGateway:
         effect_status: str,
         next_action: str,
         error_kind: ErrorKind,
+        failure: ToolFailureV1 | None = None,
     ) -> ToolResult:
         return ToolResult(
             call_id=call.id,
             tool_name=call.name,
             success=False,
             error_kind=error_kind,
+            failure=failure,
             output=json.dumps(
                 {
                     "backend_invoked": False,
@@ -671,6 +1054,10 @@ class ToolGateway:
         result: ToolResult,
         started: float,
     ) -> ToolResult:
+        if self.context.tool_contract_version == "recovery_v1" and result.failure is not None:
+            reference = f"history:{history_id(task_id, f'tool-diagnostic:{call.id}')}"
+            result.failure = result.failure.model_copy(update={"diagnostic_ref": reference})
+            result._available_tools = set(self._tools)
         result.duration_ms = (perf_counter() - started) * 1_000
         self.history.append(result)
         diagnostics = self.context.diagnostics

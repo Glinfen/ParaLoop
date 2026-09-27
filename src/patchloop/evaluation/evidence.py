@@ -27,6 +27,7 @@ def summarize_failure_evidence(task: Task, events: Sequence[Event]) -> dict[str,
     current_budgets: list[dict[str, Any]] = []
     layered_builds: list[dict[str, Any]] = []
     presentations: dict[str, dict[str, Any]] = {}
+    recovery_events: dict[str, list[dict[str, Any]]] = {}
     for event in unique_events.values():
         if event.type in {"task.started", "task.resumed"}:
             current_decisions = []
@@ -74,9 +75,16 @@ def summarize_failure_evidence(task: Task, events: Sequence[Event]) -> dict[str,
             call_id = event.data.get("call_id")
             if isinstance(call_id, str):
                 presentations[call_id] = dict(event.data)
+        elif event.type.startswith("tool_recovery."):
+            recovery_events.setdefault(event.type.removeprefix("tool_recovery."), []).append(
+                dict(event.data)
+            )
 
     by_tool: Counter[str] = Counter()
     error_kinds: Counter[str] = Counter()
+    failure_codes: Counter[str] = Counter()
+    failure_categories: Counter[str] = Counter()
+    diagnostic_refs: set[str] = set()
     failed_actions: Counter[str] = Counter()
     searches = []
     verification_calls = []
@@ -89,6 +97,12 @@ def summarize_failure_evidence(task: Task, events: Sequence[Event]) -> dict[str,
         if not result["success"]:
             failures += 1
             error_kinds[result.get("error_kind") or "unknown"] += 1
+            failure = result.get("failure")
+            if isinstance(failure, dict):
+                failure_codes[str(failure.get("code", "unknown"))] += 1
+                failure_categories[str(failure.get("category", "unknown"))] += 1
+                if isinstance(failure.get("diagnostic_ref"), str):
+                    diagnostic_refs.add(failure["diagnostic_ref"])
             fingerprint = hashlib.sha256(
                 json.dumps(
                     {"name": name, "arguments": call["arguments"]},
@@ -138,6 +152,8 @@ def summarize_failure_evidence(task: Task, events: Sequence[Event]) -> dict[str,
         terminal_reason = "cumulative_token_budget_exceeded_values_not_recorded"
     elif task.error and "insufficient_rebase_headroom" in task.error:
         terminal_reason = "unattributed_context_budget"
+    elif task.error and "failure group reached the retry limit" in task.error:
+        terminal_reason = "recovery_retry_limit"
 
     layered = task.execution.append_only_optimization == "layered_v1"
     features = task.execution.context_features
@@ -176,7 +192,7 @@ def summarize_failure_evidence(task: Task, events: Sequence[Event]) -> dict[str,
             name: {"availability": "not_implemented", "enabled": None, "input_tokens": None}
             for name in feature_names
         }
-    report = {
+    report: dict[str, Any] = {
         "schema_version": "patchloop.failure-evidence.v1",
         "task_id": task.id,
         "task_status": task.status.value,
@@ -227,14 +243,18 @@ def summarize_failure_evidence(task: Task, events: Sequence[Event]) -> dict[str,
             if layered_builds
             else None
         ),
-        "history_readback_calls": by_tool["read_history"] if layered else None,
+        "history_readback_calls": by_tool["read_history"]
+        if (layered or task.execution.tool_contract_version == "recovery_v1")
+        else None,
         "missing_evidence": (
             [
                 "P3-03 diagnostic recommendations and P3-05 verification "
                 "classification are pending.",
                 "Real cache hit and provider cost require a measured run.",
             ]
-            if layered
+            if layered and task.execution.tool_contract_version != "recovery_v1"
+            else ["P3-05 verification classification and measured provider cost are pending."]
+            if task.execution.tool_contract_version == "recovery_v1"
             else [
                 "Legacy traces lack failed candidate observations; checkpoints "
                 "are not substitutes.",
@@ -245,6 +265,17 @@ def summarize_failure_evidence(task: Task, events: Sequence[Event]) -> dict[str,
     }
     if layered:
         report["layered_context_builds"] = layered_builds
+    if task.execution.tool_contract_version == "recovery_v1":
+        report["tool_contract_version"] = "recovery_v1"
+        report["tool_calls"]["failure_codes"] = dict(failure_codes)
+        report["tool_calls"]["failure_categories"] = dict(failure_categories)
+        report["tool_recovery"] = {
+            "events": recovery_events,
+            "diagnostics_provided": len(diagnostic_refs),
+            "evidence_acquired": len(recovery_events.get("evidence_acquired", [])),
+            "issues_resolved": len(recovery_events.get("issue_resolved", [])),
+            "retry_limits_reached": len(recovery_events.get("retry_limit_reached", [])),
+        }
     return dict(SecretRedactor().redact(report))
 
 

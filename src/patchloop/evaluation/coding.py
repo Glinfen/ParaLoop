@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field, model_validator
 
-from patchloop.domain import Task, TaskBudget, TaskStatus
+from patchloop.domain import Task, TaskBudget, TaskExecutionConfig, TaskStatus, ToolContractVersion
 from patchloop.evaluation.manifest import IGNORED_PARTS, repository_tree_sha256
 from patchloop.evaluation.models import Difficulty, TaskType
 from patchloop.events import EventLogger
@@ -137,6 +137,7 @@ class CodingBenchmarkRunner:
         sandbox_factory: Callable[[], CommandSandbox],
         *,
         repeats: int = 1,
+        tool_contract_version: ToolContractVersion = "legacy_v1",
     ) -> None:
         if repeats < 1:
             raise ValueError("coding benchmark repeats must be positive")
@@ -145,6 +146,7 @@ class CodingBenchmarkRunner:
         self.provider_factory = provider_factory
         self.sandbox_factory = sandbox_factory
         self.repeats = repeats
+        self.tool_contract_version = tool_contract_version
 
     def run(self, manifest: CodingTaskManifest) -> CodingBenchmarkReport:
         first_provider = self.provider_factory()
@@ -213,7 +215,7 @@ class CodingBenchmarkRunner:
         context = ToolContext(workspace, self.sandbox_factory())
         gateway = ToolGateway(
             context,
-            _coding_tools(),
+            _coding_tools(recovery=self.tool_contract_version == "recovery_v1"),
             trace,
             ToolPolicy(
                 frozenset({PermissionLevel.READ, PermissionLevel.WRITE, PermissionLevel.EXECUTE})
@@ -226,6 +228,7 @@ class CodingBenchmarkRunner:
                 max_steps=definition.max_steps,
                 max_cost_usd=definition.max_cost_usd,
             ),
+            execution=TaskExecutionConfig(tool_contract_version=self.tool_contract_version),
         )
         started = perf_counter()
         result = AgentRuntime(provider, gateway, trace, store).run(task)
@@ -321,11 +324,11 @@ class CodingBenchmarkRunner:
             shutil.copy2(source, destination)
 
 
-def _coding_tools(*, layered: bool = False) -> list[Tool]:
+def _coding_tools(*, layered: bool = False, recovery: bool = False) -> list[Tool]:
     plan_tools: list[Tool] = (
         [RewriteTodoListTool(), UpdateTodoStatusTool(), WriteTaskNoteTool(), ReadHistoryTool()]
         if layered
-        else [UpdatePlanTool()]
+        else [UpdatePlanTool(), *([ReadHistoryTool()] if recovery else [])]
     )
     return [
         ListFilesTool(),

@@ -66,7 +66,9 @@ class _RecordingAdapter(Tool):
         self.action = action
         self.calls = 0
 
-    def policy_descriptor(self, arguments: BaseModel, context: ToolContext) -> ActionDescriptor:
+    def policy_descriptor(
+        self, arguments: BaseModel, context: ToolContext, *, include_state: bool = True
+    ) -> ActionDescriptor:
         data = arguments.model_dump(mode="json")
         if self.action == PolicyAction.NETWORK:
             resource = normalize_network_target(data["url"])

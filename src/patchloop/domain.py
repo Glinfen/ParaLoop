@@ -4,14 +4,15 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any, Literal, Self
+from typing import Annotated, Any, Literal, Self
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from patchloop.providers.contracts import ProviderBinding
 
 type AppendOnlyOptimizationVersion = Literal["baseline_v1", "balanced_v1", "layered_v1"]
+type ToolContractVersion = Literal["legacy_v1", "recovery_v1"]
 
 
 class ContextFeaturesV1(BaseModel):
@@ -132,6 +133,115 @@ class ErrorKind(StrEnum):
     COMMAND_FAILURE = "command_failure"
 
 
+class ArgumentFailureDetails(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    kind: Literal["argument"] = "argument"
+    issue: Literal["empty", "missing", "wrong_type", "invalid", "range"] = "invalid"
+
+
+class PolicyFailureDetails(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    kind: Literal["policy"] = "policy"
+    decision: str = "deny"
+
+
+class FileFailureDetails(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    kind: Literal["file"] = "file"
+    path: str
+    file_sha256: str | None = None
+    observed_type: str | None = None
+
+
+class EditMatchDetails(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    kind: Literal["edit_match"] = "edit_match"
+    path: str
+    file_sha256: str | None
+    projected_sha256: str | None = None
+    expected_occurrences: int
+    actual_occurrences: int
+    edit_index: int = 0
+    coordinate_space: Literal["original", "projected_after_edits"] = "original"
+    positions: list[int] = Field(default_factory=list, max_length=3)
+    excerpt: str = Field(default="", max_length=1200)
+
+
+class BackendFailureDetails(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    kind: Literal["backend"] = "backend"
+    exception_type: str | None = None
+    exit_code: int | None = None
+
+
+type ToolFailureDetails = Annotated[
+    ArgumentFailureDetails
+    | PolicyFailureDetails
+    | FileFailureDetails
+    | EditMatchDetails
+    | BackendFailureDetails,
+    Field(discriminator="kind"),
+]
+
+
+class ToolFailureV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    schema_version: Literal["1.0"] = "1.0"
+    code: str
+    phase: Literal["arguments", "policy", "precondition", "execution", "recovery"]
+    category: Literal["input", "security", "precondition", "backend", "control"]
+    message: str
+    field_paths: list[str] = Field(default_factory=list)
+    resource_key: str = "unknown_resource"
+    backend_invoked: bool | None = None
+    effect_certainty: Literal["not_started", "confirmed", "unknown"] = "not_started"
+    details: ToolFailureDetails
+    diagnostic_ref: str | None = None
+
+    @model_validator(mode="after")
+    def validate_details(self) -> Self:
+        expected = {
+            "unknown_tool": "argument",
+            "invalid_arguments": "argument",
+            "empty_path": "argument",
+            "invalid_line_range": "argument",
+            "path_outside_workspace": "policy",
+            "protected_resource": "policy",
+            "permission_denied": "policy",
+            "approval_denied": "policy",
+            "plan_required": "policy",
+            "replan_required": "policy",
+            "file_not_found": "file",
+            "not_a_file": "file",
+            "file_exists": "file",
+            "file_precondition_changed": "file",
+            "edit_match_missing": "edit_match",
+            "edit_match_ambiguous": "edit_match",
+            "timeout": "backend",
+            "command_failure": "backend",
+            "test_failure": "backend",
+            "syntax_error": "backend",
+            "execution_error": "backend",
+            "effect_outcome_unknown": "backend",
+        }
+        if self.code not in expected or self.details.kind != expected[self.code]:
+            raise ValueError("failure code and details kind do not agree")
+        category = (
+            "input"
+            if self.details.kind == "argument"
+            else "control"
+            if self.code in {"plan_required", "replan_required"}
+            else "security"
+            if self.details.kind == "policy"
+            else "precondition"
+            if self.details.kind in {"file", "edit_match"}
+            else "backend"
+        )
+        if self.category != category:
+            raise ValueError("failure code and category do not agree")
+        return self
+
+
 class ValidationRecord(BaseModel):
     tool_name: str
     passed: bool
@@ -148,6 +258,15 @@ class TaskReport(BaseModel):
     tool_calls: int = Field(default=0, ge=0)
     successful_tool_calls: int = Field(default=0, ge=0)
     failed_tool_calls: int = Field(default=0, ge=0)
+    tool_failure_codes: dict[str, int] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    tool_recovery: dict[str, int] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    diagnostic_presentation_tokens: int | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     replans: int = Field(default=0, ge=0)
     input_tokens: int = Field(default=0, ge=0)
     output_tokens: int = Field(default=0, ge=0)
@@ -223,6 +342,9 @@ class TaskBudget(BaseModel):
 
 
 class TaskExecutionConfig(BaseModel):
+    tool_contract_version: ToolContractVersion = Field(
+        default="legacy_v1", exclude_if=lambda value: value == "legacy_v1"
+    )
     allowed_permissions: list[str] = Field(default_factory=lambda: ["read"])
     non_interactive: bool = True
     sandbox_backend: str = Field(default="docker", pattern=r"^(docker|local)$")
@@ -436,12 +558,16 @@ class ToolCall(BaseModel):
 
 
 class ToolResult(BaseModel):
+    _captured_stack: str | None = PrivateAttr(default=None)
+    _available_tools: set[str] = PrivateAttr(default_factory=set)
     call_id: str
     tool_name: str
     success: bool
     output: str = ""
     error_kind: ErrorKind | None = None
     duration_ms: float = Field(default=0.0, ge=0)
+    failure: ToolFailureV1 | None = Field(default=None, exclude_if=lambda value: value is None)
+    resource_version: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class AgentStep(BaseModel):

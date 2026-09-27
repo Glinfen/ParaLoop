@@ -195,10 +195,11 @@ def test_unchanged_repository_reuses_new_index(tmp_path):
     assert trace.read()[-1].data["diagnostics"]["repository_search"]["index_action"] == "reused"
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="P3-03: empty path contract mismatch")
 def test_empty_path_has_a_consistent_contract(tmp_path):
     request = SearchTextInput(path="", query="sample")
-    gateway = ToolGateway(ToolContext(tmp_path), [SearchTextTool()])
+    context = ToolContext(tmp_path)
+    context.tool_contract_version = "recovery_v1"
+    gateway = ToolGateway(context, [SearchTextTool()])
     result = gateway.execute(
         "fixture",
         ToolCall(
@@ -206,7 +207,21 @@ def test_empty_path_has_a_consistent_contract(tmp_path):
             arguments=request.model_dump(mode="json"),
         ),
     )
-    assert result.success or result.error_kind is ErrorKind.INVALID_ARGUMENTS
+    assert result.error_kind is ErrorKind.INVALID_ARGUMENTS
+    assert result.failure is not None and result.failure.code == "empty_path"
+
+
+def test_legacy_empty_path_preserves_old_classification(tmp_path):
+    gateway = ToolGateway(ToolContext(tmp_path), [SearchTextTool()])
+    result = gateway.execute(
+        "fixture",
+        ToolCall(
+            name="search_text",
+            arguments={"path": "", "query": "sample"},
+        ),
+    )
+    assert result.error_kind is ErrorKind.PERMISSION_DENIED
+    assert result.failure is None
 
 
 def completed_event(task, call_id, name="search_text", success=False, arguments=None):

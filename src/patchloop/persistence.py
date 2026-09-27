@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field, ValidationError, model_validator
 from patchloop.context.builder import parse_context_block
 from patchloop.context.history import (
     HISTORY_BODY_QUOTA_BYTES,
+    HISTORY_CAPTURE_LIMIT_BYTES,
     READ_HISTORY_MAX_CHARS,
     HistoryEntry,
     HistoryKind,
@@ -24,6 +25,7 @@ from patchloop.context.history import (
 )
 from patchloop.context.models import ContextCompactionIntent, ContextPublicationSnapshot
 from patchloop.context.mutations import PreparedTaskMutation
+from patchloop.context.presentation import ToolDiagnosticV1
 from patchloop.domain import (
     AgentStep,
     ErrorKind,
@@ -34,6 +36,7 @@ from patchloop.domain import (
     TaskRuntimeCondition,
     TaskStatus,
     ToolCall,
+    ToolContractVersion,
     ToolResult,
     utc_now,
 )
@@ -72,6 +75,7 @@ from patchloop.execution.policy import (
     PolicyRule,
 )
 from patchloop.execution.recovery import validate_recovery_resolution
+from patchloop.execution.tool_recovery import ToolRecoveryStateV1
 from patchloop.memory.episodic import EpisodicMemorySnapshot
 from patchloop.memory.manager import MemoryManagerSnapshot
 from patchloop.memory.models import (
@@ -129,6 +133,7 @@ from patchloop.sqlite_support import (
     runtime_schema_version,
 )
 from patchloop.storage import TaskNotFoundError, decode_task_payload
+from patchloop.tools.diagnostics import suggestions_for
 from patchloop.workspace.store import WORKSPACE_MIGRATION, SQLiteWorkspaceMixin
 
 RUNTIME_SCHEMA_VERSION = 10
@@ -899,6 +904,9 @@ class RuntimeCheckpoint(BaseModel):
     schema_version: str = Field(default="1.0", pattern=r"^1\.0$")
     task_id: str
     session_id: str | None = None
+    tool_contract_version: ToolContractVersion = Field(
+        default="legacy_v1", exclude_if=lambda value: value == "legacy_v1"
+    )
     turn_id: str | None = None
     consumed_input_sequence: int = Field(default=0, ge=0)
     event_sequence: int = Field(default=0, ge=0)
@@ -941,6 +949,15 @@ class RuntimeCheckpoint(BaseModel):
     previous_fingerprint: str | None = None
     repeated_actions: int = Field(default=0, ge=0)
     repeated_errors: dict[str, int] = Field(default_factory=dict)
+    tool_recovery_state: ToolRecoveryStateV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    diagnostic_presentation_tokens: int = Field(
+        default=0, ge=0, exclude_if=lambda value: value == 0
+    )
+    diagnostic_presented_call_ids: list[str] = Field(
+        default_factory=list, exclude_if=lambda value: not value
+    )
     tool_failures: int = Field(default=0, ge=0)
     input_tokens: int = Field(default=0, ge=0)
     output_tokens: int = Field(default=0, ge=0)
@@ -1078,7 +1095,7 @@ class SQLiteStore(SQLiteWorkspaceMixin):
         if existing is not None:
             entry = HistoryEntry.model_validate(dict(existing))
             quota_omitted = (
-                kind == "tool_result"
+                kind in {"tool_result", "tool_diagnostic"}
                 and redacted is not None
                 and entry.content is None
                 and not entry.readable
@@ -1109,7 +1126,7 @@ class SQLiteStore(SQLiteWorkspaceMixin):
             )
             body_size = len(redacted.encode("utf-8"))
             if used + body_size > HISTORY_BODY_QUOTA_BYTES:
-                if kind != "tool_result":
+                if kind not in {"tool_result", "tool_diagnostic"}:
                     raise ValueError("task history body quota exceeded for core content")
                 missing_bytes += body_size
                 redacted = None
@@ -1309,7 +1326,7 @@ class SQLiteStore(SQLiteWorkspaceMixin):
     def register_tool_call(
         self, task_id: str, call: ToolCall, *, lease_guard: LeaseGuard
     ) -> tuple[int, datetime]:
-        safe_call = self._redacted_model(call, ToolCall)
+        safe_call = self._redacted_tool_call(task_id, call)
         with connect_write(self.path) as connection:
             self._assert_guard(connection, lease_guard)
             if lease_guard.task_id != task_id:
@@ -1751,6 +1768,48 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                 (task_id,),
             ).fetchall()
         return [ToolResult.model_validate_json(row["result_json"]) for row in rows]
+
+    def list_committed_tool_calls(self, task_id: str) -> list[tuple[ToolCall, ToolResult]]:
+        """Return committed calls in registration order for recovery cursor replay."""
+
+        with connect(self.path) as connection:
+            rows = connection.execute(
+                """SELECT c.call_json, c.result_json FROM tool_calls AS c
+                   JOIN task_tool_sequences AS s
+                     ON s.task_id = c.task_id AND s.call_id = c.call_id
+                   WHERE c.task_id = ? ORDER BY s.sequence""",
+                (task_id,),
+            ).fetchall()
+        return [
+            (
+                ToolCall.model_validate_json(row["call_json"]),
+                ToolResult.model_validate_json(row["result_json"]),
+            )
+            for row in rows
+        ]
+
+    def get_tool_diagnostic(
+        self,
+        task_id: str,
+        call_id: str,
+    ) -> tuple[ToolDiagnosticV1 | None, str]:
+        """Read only the task's recorded diagnostic; never reconstruct old failures."""
+
+        with connect(self.path) as connection:
+            row = connection.execute(
+                """SELECT * FROM task_history
+                   WHERE task_id = ? AND source_key = ? AND kind = 'tool_diagnostic'""",
+                (task_id, f"tool-diagnostic:{call_id}"),
+            ).fetchone()
+        if row is None:
+            return None, "not_recorded"
+        entry = HistoryEntry.model_validate(dict(row))
+        if entry.content is None or not entry.readable:
+            return None, "capture_incomplete"
+        if content_hash(entry.content) != entry.content_sha256:
+            raise ValueError("historical diagnostic hash mismatch")
+        diagnostic = ToolDiagnosticV1.model_validate_json(entry.content)
+        return diagnostic, "capture_incomplete" if entry.capture_incomplete else "recorded"
 
     def save_checkpoint(
         self, checkpoint: RuntimeCheckpoint, *, lease_guard: LeaseGuard | None = None
@@ -3885,6 +3944,8 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                         actual_input_sequence,
                     )
             actual_workspace = task.repository
+            if task.execution.tool_contract_version != current.tool_contract_version:
+                raise LeaseConflict(effect_id)
             actual_config = (
                 config_version
                 if task.session_id is None
@@ -3900,7 +3961,11 @@ class SQLiteStore(SQLiteWorkspaceMixin):
             if config_version is not None and config_version != actual_config:
                 raise LeaseConflict(effect_id)
             persisted_decision = str(current.policy_result.get("decision", "allow"))
-            if current.preparation_error is not None or persisted_decision == "deny":
+            if (
+                current.preparation_error is not None
+                or current.preparation_failure is not None
+                or persisted_decision == "deny"
+            ):
                 raise ValueError(f"Effect is not executable: {effect_id}")
             if policy_decision is not None and policy_decision != persisted_decision:
                 raise ValueError(f"Effect policy changed before execution: {effect_id}")
@@ -4046,7 +4111,9 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                 raise ValueError(f"effect commit requires a terminal status: {safe.id}")
             if (call is None) is not (result is None):
                 raise ValueError("Effect commit requires both call and result")
-            safe_call = None if call is None else self._redacted_model(call, ToolCall)
+            safe_call = None if call is None else self._redacted_tool_call(safe.task_id, call)
+            if result is not None:
+                self._ensure_diagnostic_ref(safe.task_id, result)
             safe_result = None if result is None else self._redacted_model(result, ToolResult)
             if safe_call is not None and safe_result is not None:
                 if safe_call.id != current.provider_call_id or safe_result.call_id != safe_call.id:
@@ -4094,7 +4161,10 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                     ),
                 )
                 task = self._require_task(connection, safe.task_id)
-                if task.execution.append_only_optimization == "layered_v1":
+                if (
+                    task.execution.append_only_optimization == "layered_v1"
+                    or task.execution.tool_contract_version == "recovery_v1"
+                ):
                     self._append_history_tx(
                         connection,
                         safe.task_id,
@@ -4107,6 +4177,15 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                         missing_bytes=0 if history_capture is None else history_capture[2],
                         call_id=safe_call.id,
                     )
+                    if result is not None:
+                        self._append_tool_diagnostic_tx(
+                            connection,
+                            safe.task_id,
+                            safe_call,
+                            safe_result,
+                            stack=result._captured_stack,
+                            available_tools=result._available_tools,
+                        )
             task = self._require_task(connection, committed.task_id)
             if task.session_id is None:
                 raise ValueError("effect task is not bound to a session")
@@ -4214,11 +4293,12 @@ class SQLiteStore(SQLiteWorkspaceMixin):
 
         if status not in {EffectStatus.DENIED, EffectStatus.CANCELLED}:
             raise ValueError("unexecuted Effect must be denied or cancelled")
-        safe_call = self._redacted_model(call, ToolCall)
-        safe_result = self._redacted_model(result, ToolResult)
+        safe_call = self._redacted_tool_call(self.get_effect(effect_id).task_id, call)
         with connect_write(self.path) as connection:
             execution = self._assert_guard(connection, lease_guard)
             current = self._require_effect(connection, effect_id)
+            self._ensure_diagnostic_ref(current.task_id, result)
+            safe_result = self._redacted_model(result, ToolResult)
             if current.task_id != execution.task_id:
                 raise LeaseLost(current.task_id)
             self._check_version(effect_id, current.version, expected_version)
@@ -4293,7 +4373,10 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                 ),
             )
             task = self._require_task(connection, current.task_id)
-            if task.execution.append_only_optimization == "layered_v1":
+            if (
+                task.execution.append_only_optimization == "layered_v1"
+                or task.execution.tool_contract_version == "recovery_v1"
+            ):
                 self._append_history_tx(
                     connection,
                     current.task_id,
@@ -4301,6 +4384,14 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                     kind="tool_result",
                     content=self._redacted_json(safe_result),
                     call_id=safe_call.id,
+                )
+                self._append_tool_diagnostic_tx(
+                    connection,
+                    current.task_id,
+                    safe_call,
+                    safe_result,
+                    stack=result._captured_stack,
+                    available_tools=result._available_tools,
                 )
             if task.session_id is not None:
                 event, _ = self._journal(
@@ -4758,7 +4849,8 @@ class SQLiteStore(SQLiteWorkspaceMixin):
     ) -> ToolResult:
         """Persist a replayable legacy tool observation with conflict checks."""
 
-        safe_call = self._redacted_model(call, ToolCall)
+        self._ensure_diagnostic_ref(task_id, result)
+        safe_call = self._redacted_tool_call(task_id, call)
         safe_result = self._redacted_model(result, ToolResult)
         if safe_result.call_id != safe_call.id:
             raise ValueError("tool result does not belong to the call")
@@ -4800,7 +4892,10 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                     datetime.now(UTC).isoformat(),
                 ),
             )
-            if task.execution.append_only_optimization == "layered_v1":
+            if (
+                task.execution.append_only_optimization == "layered_v1"
+                or task.execution.tool_contract_version == "recovery_v1"
+            ):
                 self._append_history_tx(
                     connection,
                     task_id,
@@ -4810,6 +4905,14 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                     capture_incomplete=(False if history_capture is None else history_capture[1]),
                     missing_bytes=0 if history_capture is None else history_capture[2],
                     call_id=safe_call.id,
+                )
+                self._append_tool_diagnostic_tx(
+                    connection,
+                    task_id,
+                    safe_call,
+                    safe_result,
+                    stack=result._captured_stack,
+                    available_tools=result._available_tools,
                 )
             if task.session_id is not None:
                 self._journal(
@@ -4841,6 +4944,72 @@ class SQLiteStore(SQLiteWorkspaceMixin):
         )
 
     @staticmethod
+    def _ensure_diagnostic_ref(task_id: str, result: ToolResult) -> None:
+        if result.failure is None:
+            return
+        reference = f"history:{history_id(task_id, f'tool-diagnostic:{result.call_id}')}"
+        if result.failure.diagnostic_ref != reference:
+            result.failure = result.failure.model_copy(update={"diagnostic_ref": reference})
+
+    def _append_tool_diagnostic_tx(
+        self,
+        connection: sqlite3.Connection,
+        task_id: str,
+        call: ToolCall,
+        result: ToolResult,
+        *,
+        stack: str | None,
+        available_tools: set[str],
+    ) -> None:
+        failure = result.failure
+        if failure is None:
+            return
+        diagnostic = ToolDiagnosticV1(
+            type=result.error_kind.value if result.error_kind is not None else "execution_error",
+            message=failure.message,
+            arguments=call.arguments,
+            stack=stack,
+            suggestions=suggestions_for(failure, available_tools)[:3],
+            history_ref=f"history:{history_id(task_id, f'tool-result:{call.id}')}",
+            producer_version="p3-03",
+            code=failure.code,
+            phase=failure.phase,
+            resource_key=failure.resource_key,
+            details=failure.details.model_dump(mode="json"),
+            diagnostic_ref=failure.diagnostic_ref,
+        )
+        content = self.redactor.redact_text(diagnostic.model_dump_json())
+        capture_incomplete = False
+        missing_bytes = 0
+        if len(content.encode("utf-8")) > HISTORY_CAPTURE_LIMIT_BYTES:
+            original_size = len(content.encode("utf-8"))
+            diagnostic = diagnostic.model_copy(
+                update={
+                    "arguments": {},
+                    "stack": None,
+                    "capture_incomplete": True,
+                    "message": diagnostic.message[:400],
+                    "resource_key": None
+                    if diagnostic.resource_key is None
+                    else diagnostic.resource_key[:256],
+                    "details": {"kind": failure.details.kind},
+                }
+            )
+            content = self.redactor.redact_text(diagnostic.model_dump_json())
+            missing_bytes = max(0, original_size - len(content.encode("utf-8")))
+            capture_incomplete = True
+        self._append_history_tx(
+            connection,
+            task_id,
+            source_key=f"tool-diagnostic:{call.id}",
+            kind="tool_diagnostic",
+            content=content,
+            capture_incomplete=capture_incomplete,
+            missing_bytes=missing_bytes,
+            call_id=call.id,
+        )
+
+    @staticmethod
     def _check_version(entity_id: str, actual: int, expected: int | None) -> None:
         if expected is not None and actual != expected:
             raise StaleVersion(entity_id, expected, actual)
@@ -4865,6 +5034,8 @@ class SQLiteStore(SQLiteWorkspaceMixin):
             != requested.execution.append_only_optimization
         ):
             raise ValueError("task append_only optimization is immutable")
+        if current.execution.tool_contract_version != requested.execution.tool_contract_version:
+            raise ValueError("task tool contract version is immutable")
 
     @staticmethod
     def _validate_checkpoint_references(
@@ -4938,6 +5109,12 @@ class SQLiteStore(SQLiteWorkspaceMixin):
         return model_type.model_validate(
             self.continuation_codec.to_storage(model.model_dump(mode="json"))
         )
+
+    def _redacted_tool_call(self, task_id: str, call: ToolCall) -> ToolCall:
+        safe = self._redacted_model(call, ToolCall)
+        if self.get_task(task_id).execution.tool_contract_version == "recovery_v1":
+            safe = safe.model_copy(update={"arguments": self.redactor.redact(safe.arguments)})
+        return safe
 
     def _provider_request_row(
         self, connection: sqlite3.Connection, request_id: str

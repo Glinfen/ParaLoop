@@ -268,6 +268,7 @@ def run_agent(
     env_file: Path | None,
     optimization: str = "balanced_v1",
     context_features: ContextFeaturesV1 | None = None,
+    tool_contract_version: str = "legacy_v1",
 ) -> Task:
     state = workspace / ".patchloop"
     trace = EventLogger(state / "trace.jsonl")
@@ -278,7 +279,9 @@ def run_agent(
     sandbox = sandbox_for(image)
     gateway = ToolGateway(
         ToolContext(workspace, sandbox),
-        _coding_tools(layered=optimization == "layered_v1"),
+        _coding_tools(
+            layered=optimization == "layered_v1", recovery=tool_contract_version == "recovery_v1"
+        ),
         trace,
         ToolPolicy(
             frozenset({PermissionLevel.READ, PermissionLevel.WRITE, PermissionLevel.EXECUTE})
@@ -293,6 +296,7 @@ def run_agent(
             prompt_cache_layout=PromptCacheLayout.APPEND_ONLY,
             append_only_optimization=optimization,
             context_features=context_features,
+            tool_contract_version=tool_contract_version,
             allowed_permissions=["read", "write", "execute"],
             sandbox_image=image,
             provider=binding,
@@ -433,6 +437,9 @@ def main() -> int:
     )
     parser.add_argument("--context-features", help="JSON object of layered display switches")
     parser.add_argument(
+        "--tool-contract-version", choices=["legacy_v1", "recovery_v1"], default="legacy_v1"
+    )
+    parser.add_argument(
         "--harness-python", type=Path, default=Path("/data/PatchLoop/harness-venv/bin/python")
     )
     args = parser.parse_args()
@@ -444,6 +451,7 @@ def main() -> int:
     TaskExecutionConfig(
         append_only_optimization=args.append_only_optimization,
         context_features=selected_features,
+        tool_contract_version=args.tool_contract_version,
     )
     lock = SuiteLock.model_validate_json(LOCK_PATH.read_text(encoding="utf-8"))
     instances = lock.selected(args.stage)
@@ -457,6 +465,7 @@ def main() -> int:
                     "layout": "append_only",
                     "optimization": args.append_only_optimization,
                     "context_features": args.context_features,
+                    "tool_contract_version": args.tool_contract_version,
                     "source_sha256": source_digest(),
                     "model_calls": 0,
                 },
@@ -632,6 +641,7 @@ def main() -> int:
                 args.env_file,
                 args.append_only_optimization,
                 selected_features,
+                args.tool_contract_version,
             )
             result["task_id"] = task.id
             result["task_status"] = task.status.value

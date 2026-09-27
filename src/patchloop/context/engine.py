@@ -76,6 +76,7 @@ class ContextEngine:
 
     def compact_tool_result(self, result: ToolResult) -> tuple[str, bool]:
         payload = self.redactor.redact(result.model_dump(mode="json"))
+        payload.pop("resource_version", None)
         redacted_output = str(payload["output"])
         output, truncated = _truncate_text(redacted_output, self.max_tool_output_chars)
         payload["output"] = output
@@ -313,6 +314,25 @@ class ContextEngine:
         max_chars = (
             self.max_tool_output_chars if message.role == "tool" else self.max_tool_output_chars * 2
         )
+        if message.role == "tool":
+            try:
+                recovery_payload = json.loads(message.content)
+            except json.JSONDecodeError:
+                recovery_payload = None
+            if (
+                isinstance(recovery_payload, dict)
+                and recovery_payload.get("_tool_contract") == "recovery_v1"
+            ):
+                safe_content = json.dumps(
+                    self.redactor.redact(recovery_payload),
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                if len(safe_content) > max_chars:
+                    raise ContextBudgetError(
+                        "minimum recovery diagnostic exceeds the tool observation budget"
+                    )
+                return message.model_copy(update={"content": safe_content}, deep=True), False
         safe_content = (
             self.content_guard.inspect(message.content).safe_text
             if message.role == "tool"

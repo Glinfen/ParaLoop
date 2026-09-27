@@ -9,11 +9,19 @@ from uuid import UUID, uuid5
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from patchloop.domain import AgentStep, Task, ToolCall, ToolResult
+from patchloop.domain import (
+    AgentStep,
+    FileFailureDetails,
+    Task,
+    ToolCall,
+    ToolFailureV1,
+    ToolResult,
+)
 from patchloop.execution.models import Effect, EffectStatus, FileEffectPrecondition
 from patchloop.execution.policy import digest, normalize_path
 from patchloop.providers.base import ModelResponse
 from patchloop.security import PolicyDecision
+from patchloop.tools.contracts import ToolContractError, backend_failure
 from patchloop.tools.gateway import ToolGateway
 from patchloop.tools.write import preview_file_mutation, supports_file_mutation_preview
 
@@ -53,9 +61,11 @@ def persist_model_response_batch(
 
     effects: list[Effect] = []
     projected_files: dict[str, str | None] = {}
+    baseline_files: dict[str, str | None] = {}
     for position, call in enumerate(response.tool_calls):
         preparation = gateway.prepare_call(task.id, call)
         preparation_error = preparation.error
+        preparation_failure = preparation.failure
         preconditions: list[FileEffectPrecondition] = []
         if (
             preparation.action_kind == "write"
@@ -74,6 +84,7 @@ def persist_model_response_batch(
                         preparation.normalized_arguments,
                         gateway.context,
                         current_content=projected_files[relative_path],
+                        baseline_content=baseline_files[relative_path],
                     )
                 else:
                     preview = preview_file_mutation(
@@ -81,6 +92,7 @@ def persist_model_response_batch(
                         preparation.normalized_arguments,
                         gateway.context,
                     )
+                    baseline_files[relative_path] = preview.original_content
                 projected_files[relative_path] = preview.target_content
                 gateway.context.changes.capture_original(preview.path, preview.original_content)
                 preconditions.append(
@@ -98,10 +110,29 @@ def persist_model_response_batch(
                 )
             except (OSError, ValueError) as exc:
                 preparation_error = str(exc)
+                if gateway.context.tool_contract_version == "recovery_v1":
+                    preparation_failure = (
+                        exc.failure
+                        if isinstance(exc, ToolContractError)
+                        else backend_failure(
+                            "execution_error",
+                            str(exc),
+                            invoked=False,
+                            exception_type=type(exc).__name__,
+                            resource_key=(
+                                preparation.action_descriptor.resources[0].value
+                                if preparation.action_descriptor is not None
+                                else "unknown_resource"
+                            ),
+                        )
+                    )
                 preparation = preparation.model_copy(
                     update={
                         "error": preparation_error,
-                        "policy_result": preparation.policy_result.model_copy(
+                        "failure": preparation_failure,
+                        "policy_result": preparation.policy_result
+                        if preparation_failure is not None
+                        else preparation.policy_result.model_copy(
                             update={
                                 "allowed": False,
                                 "approval_required": False,
@@ -133,6 +164,7 @@ def persist_model_response_batch(
         effects.append(
             Effect(
                 id=stable_effect_id(task.id, step.id, position),
+                tool_contract_version=task.execution.tool_contract_version,
                 task_id=task.id,
                 step_id=step.id,
                 batch_position=position,
@@ -145,6 +177,7 @@ def persist_model_response_batch(
                 action_descriptor=descriptor,
                 policy_evaluation=evaluation,
                 preparation_error=preparation_error,
+                preparation_failure=preparation_failure,
                 file_preconditions=preconditions,
             )
         )
@@ -180,10 +213,16 @@ def revalidate_effect_call(effect: Effect, call: ToolCall, gateway: ToolGateway)
 
     if call.id != effect.provider_call_id or call.name != effect.tool_name:
         raise ValueError(f"provider call no longer matches prepared Effect: {effect.id}")
+    if effect.tool_contract_version != gateway.context.tool_contract_version:
+        raise ValueError("tool contract version changed for prepared Effect")
     if effect.preparation_error is not None:
+        if effect.preparation_failure is not None:
+            raise ToolContractError(effect.preparation_failure)
         raise ValueError(effect.preparation_error)
     preparation = gateway.prepare_call(effect.task_id, call)
     if preparation.error is not None:
+        if preparation.failure is not None:
+            raise ToolContractError(preparation.failure)
         raise ValueError(preparation.error)
     if preparation.action_kind != effect.action_kind:
         raise ValueError(f"action kind changed for prepared Effect: {effect.id}")
@@ -221,6 +260,8 @@ def assert_file_preconditions(effect: Effect, gateway: ToolGateway) -> None:
     for precondition in effect.file_preconditions:
         path = gateway.context.resolve_path(precondition.path, must_exist=False)
         if path.exists() != precondition.existed:
+            if gateway.context.tool_contract_version == "recovery_v1":
+                raise _changed_file(precondition.path, precondition.original_sha256)
             raise ValueError(f"file precondition changed: {precondition.path}")
         if not precondition.existed:
             continue
@@ -229,7 +270,23 @@ def assert_file_preconditions(effect: Effect, gateway: ToolGateway) -> None:
         except OSError as exc:
             raise ValueError(f"cannot verify file precondition: {precondition.path}") from exc
         if _content_fingerprint(current) != precondition.original_sha256:
+            if gateway.context.tool_contract_version == "recovery_v1":
+                raise _changed_file(precondition.path, precondition.original_sha256)
             raise ValueError(f"file precondition changed: {precondition.path}")
+
+
+def _changed_file(path: str, original_sha256: str | None) -> ToolContractError:
+    return ToolContractError(
+        ToolFailureV1(
+            code="file_precondition_changed",
+            phase="precondition",
+            category="precondition",
+            message=f"file precondition changed: {path}",
+            resource_key=path,
+            backend_invoked=False,
+            details=FileFailureDetails(path=path, file_sha256=original_sha256),
+        )
+    )
 
 
 def reconcile_effect(

@@ -73,6 +73,10 @@ class PolicyRuleEffect(StrEnum):
 class PolicyNormalizationError(ValueError):
     """A safe reason that can be reported without reproducing unsafe input."""
 
+    def __init__(self, message: str, reason_code: str = "protected_resource") -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+
 
 def _safe(value: str) -> str:
     if (
@@ -123,7 +127,9 @@ def normalize_path(value: str, context: ToolContext) -> ResourceSelector:
         path = context.resolve_path(value.replace("\\", "/"), must_exist=False)
         canonical = path.relative_to(context.repository).as_posix()
     except (OSError, ValueError) as exc:
-        raise PolicyNormalizationError("path escapes repository or cannot be resolved") from exc
+        raise PolicyNormalizationError(
+            "path escapes repository or cannot be resolved", "path_outside_workspace"
+        ) from exc
     if os.name == "nt":
         canonical = canonical.casefold()
     parts = canonical.casefold().split("/")

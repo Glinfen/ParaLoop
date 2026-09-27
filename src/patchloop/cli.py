@@ -28,6 +28,7 @@ from patchloop.domain import (
     TaskExecutionConfig,
     TaskOutcome,
     TaskStatus,
+    ToolContractVersion,
 )
 from patchloop.evaluation import (
     AopEvidenceFile,
@@ -365,6 +366,12 @@ def _parse_context_features(value: str | None) -> ContextFeaturesV1 | None:
         raise CliUsageError(f"invalid --context-features JSON: {exc}") from exc
 
 
+def _parse_tool_contract_version(value: str) -> ToolContractVersion:
+    if value not in {"legacy_v1", "recovery_v1"}:
+        raise CliUsageError("tool contract version must be legacy_v1 or recovery_v1")
+    return cast(ToolContractVersion, value)
+
+
 def _provider_from_env() -> RuntimeProvider:
     """Resolve the legacy environment entry point through the profile gateway."""
 
@@ -443,6 +450,8 @@ def _session_runtime_service(
         ToolContext(Path(task.repository), sandbox),
         _all_tools(layered=True)
         if task.execution.append_only_optimization == "layered_v1"
+        else _all_tools(recovery=True)
+        if task.execution.tool_contract_version == "recovery_v1"
         else _all_tools(),
         trace,
         policy,
@@ -666,6 +675,11 @@ def _execution_projection(services: WorkspaceServices, task: Task) -> dict[str, 
         "generation": execution.generation,
         "prompt_cache_layout": task.execution.prompt_cache_layout.value,
         "append_only_optimization": task.execution.append_only_optimization,
+        **(
+            {"tool_contract_version": task.execution.tool_contract_version}
+            if task.execution.tool_contract_version != "legacy_v1"
+            else {}
+        ),
         "context_features": (
             None
             if task.execution.context_features is None
@@ -1109,6 +1123,10 @@ def start_session_task(
         str | None,
         typer.Option("--context-features", help="JSON object of layered display switches."),
     ] = None,
+    tool_contract_version: Annotated[
+        str,
+        typer.Option("--tool-contract-version", help="legacy_v1 or recovery_v1."),
+    ] = "legacy_v1",
     allow_write: Annotated[bool, typer.Option()] = False,
     allow_execute: Annotated[bool, typer.Option()] = False,
     sandbox: Annotated[
@@ -1170,6 +1188,7 @@ def start_session_task(
                 prompt_cache_layout=cache_layout,
                 append_only_optimization=optimization,
                 context_features=_parse_context_features(context_features),
+                tool_contract_version=_parse_tool_contract_version(tool_contract_version),
                 allowed_permissions=permissions,
                 non_interactive=True,
                 sandbox_backend=sandbox,
@@ -1797,11 +1816,11 @@ def explain_policy(context: typer.Context, identifier: Annotated[str, typer.Argu
             typer.echo(json.dumps(item, ensure_ascii=False, indent=2))
 
 
-def _all_tools(*, layered: bool = False) -> list[Tool]:
+def _all_tools(*, layered: bool = False, recovery: bool = False) -> list[Tool]:
     plan_tools: list[Tool] = (
         [RewriteTodoListTool(), UpdateTodoStatusTool(), WriteTaskNoteTool(), ReadHistoryTool()]
         if layered
-        else [UpdatePlanTool()]
+        else [UpdatePlanTool(), *([ReadHistoryTool()] if recovery else [])]
     )
     return [
         ListFilesTool(),
@@ -1875,10 +1894,17 @@ def list_tools(
         Path,
         typer.Option(exists=True, file_okay=False, resolve_path=True),
     ] = Path("."),
+    tool_contract_version: Annotated[
+        str,
+        typer.Option("--tool-contract-version", help="legacy_v1 or recovery_v1."),
+    ] = "legacy_v1",
 ) -> None:
+    version = _parse_tool_contract_version(tool_contract_version)
+    tool_context = ToolContext(repo)
+    tool_context.tool_contract_version = version
     gateway = ToolGateway(
-        ToolContext(repo),
-        _all_tools(),
+        tool_context,
+        _all_tools(recovery=True) if version == "recovery_v1" else _all_tools(),
     )
     typer.echo(json.dumps([item.model_dump() for item in gateway.specifications()], indent=2))
 
@@ -2025,6 +2051,10 @@ def benchmark_code_tasks(
         typer.Option(dir_okay=False, resolve_path=True),
     ] = Path("benchmarks/results/code_benchmark_latest.json"),
     repeats: Annotated[int, typer.Option(min=1, max=20)] = 1,
+    tool_contract_version: Annotated[
+        str,
+        typer.Option("--tool-contract-version", help="legacy_v1 or recovery_v1."),
+    ] = "legacy_v1",
     task: Annotated[
         str,
         typer.Option("--task", help="Comma-separated task ids to run."),
@@ -2052,6 +2082,7 @@ def benchmark_code_tasks(
             lambda: DeepSeekProvider.from_env(root / ".env"),
             lambda: _create_sandbox(sandbox, sandbox_image),
             repeats=repeats,
+            tool_contract_version=_parse_tool_contract_version(tool_contract_version),
         ).run(task_manifest)
     except (OSError, ValueError) as exc:
         typer.echo(str(exc), err=True)
@@ -2753,6 +2784,10 @@ def run_task(
         str | None,
         typer.Option("--context-features", help="JSON object of layered display switches."),
     ] = None,
+    tool_contract_version: Annotated[
+        str,
+        typer.Option("--tool-contract-version", help="legacy_v1 or recovery_v1."),
+    ] = "legacy_v1",
     provider_profile: Annotated[str | None, typer.Option("--provider")] = None,
     model: Annotated[str | None, typer.Option("--model")] = None,
     provider_config: Annotated[Path | None, typer.Option("--provider-config")] = None,
@@ -2815,6 +2850,7 @@ def run_task(
         prompt_cache_layout=cache_layout,
         append_only_optimization=optimization,
         context_features=_parse_context_features(context_features),
+        tool_contract_version=_parse_tool_contract_version(tool_contract_version),
         provider=binding,
     )
     event_writer: ProviderEventObserver | None

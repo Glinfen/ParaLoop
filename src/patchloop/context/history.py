@@ -17,6 +17,7 @@ type HistoryKind = Literal[
     "model_response",
     "tool_request",
     "tool_result",
+    "tool_diagnostic",
     "program_publication",
     "plan_revision",
     "note_revision",
