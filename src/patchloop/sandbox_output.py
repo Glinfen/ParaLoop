@@ -18,10 +18,14 @@ class CapturedOutput(BaseModel):
     stdout_bytes: int = Field(default=0, ge=0)
     stderr_bytes: int = Field(default=0, ge=0)
     truncated: bool = False
+    stdout_history: str = ""
+    stderr_history: str = ""
+    history_missing_bytes: int = Field(default=0, ge=0)
+    history_capture_incomplete: bool = False
 
 
 class OutputCollectionError(RuntimeError):
-    pass
+    captured: CapturedOutput | None = None
 
 
 class OutputCollectionTimeout(OutputCollectionError):
@@ -60,9 +64,35 @@ class _TailBuffer:
             return self.tail, self.byte_count, self.char_count
 
 
+class _HistoryCapture:
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.stdout = bytearray()
+        self.stderr = bytearray()
+        self.missing_bytes = 0
+        self.lock = threading.Lock()
+
+    def append(self, stream_name: str, raw: bytes) -> None:
+        with self.lock:
+            target = self.stdout if stream_name == "stdout" else self.stderr
+            available = max(0, self.limit - len(self.stdout) - len(self.stderr))
+            target.extend(raw[:available])
+            self.missing_bytes += len(raw) - min(len(raw), available)
+
+    def snapshot(self) -> tuple[str, str, int]:
+        with self.lock:
+            return (
+                bytes(self.stdout).decode("utf-8", errors="replace"),
+                bytes(self.stderr).decode("utf-8", errors="replace"),
+                self.missing_bytes,
+            )
+
+
 def _read_stream(
     stream: BinaryIO,
     buffer: _TailBuffer,
+    history: _HistoryCapture,
+    stream_name: str,
     errors: list[BaseException],
 ) -> None:
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -71,6 +101,7 @@ def _read_stream(
             raw = stream.read(16 * 1024)
             if not raw:
                 break
+            history.append(stream_name, raw)
             buffer.append(raw, decoder.decode(raw, final=False))
         buffer.finish(decoder.decode(b"", final=True))
     except BaseException as exc:
@@ -86,7 +117,7 @@ def collect_process_output(
     terminate: Callable[[str], None],
     readers_started: threading.Event | None = None,
 ) -> CapturedOutput:
-    """Drain both pipes with O(max_output_chars) retained memory.
+    """Drain both pipes with a bounded tail and 2 MiB shared history capture.
 
     ``terminate`` must stop the whole managed process domain and wait for it.  It is
     invoked before readers are joined so descendants cannot keep inherited pipe
@@ -100,16 +131,17 @@ def collect_process_output(
 
     stdout_buffer = _TailBuffer(max_output_chars)
     stderr_buffer = _TailBuffer(max_output_chars)
+    history = _HistoryCapture(2 * 1024 * 1024)
     reader_errors: list[BaseException] = []
     readers = [
         threading.Thread(
             target=_read_stream,
-            args=(process.stdout, stdout_buffer, reader_errors),
+            args=(process.stdout, stdout_buffer, history, "stdout", reader_errors),
             name=f"sandbox-stdout-{process.pid}",
         ),
         threading.Thread(
             target=_read_stream,
-            args=(process.stderr, stderr_buffer, reader_errors),
+            args=(process.stderr, stderr_buffer, history, "stderr", reader_errors),
             name=f"sandbox-stderr-{process.pid}",
         ),
     ]
@@ -154,18 +186,24 @@ def collect_process_output(
             ]
         if termination_error is not None:
             raise termination_error
-        if pending_error is not None:
-            raise pending_error
-
         stdout_tail, stdout_bytes, stdout_chars = stdout_buffer.snapshot()
         stderr_tail, stderr_bytes, stderr_chars = stderr_buffer.snapshot()
-        return CapturedOutput(
+        stdout_history, stderr_history, missing_bytes = history.snapshot()
+        captured = CapturedOutput(
             stdout_tail=stdout_tail,
             stderr_tail=stderr_tail,
             stdout_bytes=stdout_bytes,
             stderr_bytes=stderr_bytes,
             truncated=(stdout_chars + stderr_chars) > max_output_chars,
+            stdout_history=stdout_history,
+            stderr_history=stderr_history,
+            history_missing_bytes=missing_bytes,
+            history_capture_incomplete=missing_bytes > 0,
         )
+        if pending_error is not None:
+            pending_error.captured = captured
+            raise pending_error
+        return captured
     finally:
         if not any(reader.is_alive() for reader in readers):
             process.stdout.close()

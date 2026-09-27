@@ -1,0 +1,7 @@
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+ARG TOOLING_SHA
+LABEL patchloop.test-tools.sha256=${TOOLING_SHA}
+COPY requirements.lock /opt/patchloop-test-tools/requirements.lock
+COPY wheels /opt/patchloop-test-wheels
+RUN /opt/miniconda3/envs/testbed/bin/python -m pip install --disable-pip-version-check --no-cache-dir --no-index --find-links /opt/patchloop-test-wheels --require-hashes --target /opt/patchloop-test-tools -r /opt/patchloop-test-tools/requirements.lock

@@ -123,6 +123,9 @@ class ProviderRequest(BaseModel):
     tools: tuple[ToolSpec, ...] = ()
     output_schema: dict[str, Any] | None = None
     max_output_tokens: int | None = Field(default=None, gt=0)
+    total_timeout_seconds: float | None = Field(
+        default=None, gt=0, exclude_if=lambda value: value is None
+    )
 
 
 class ProviderEventType(StrEnum):

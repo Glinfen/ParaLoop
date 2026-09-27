@@ -4,7 +4,7 @@ from pathlib import Path
 from typer.testing import CliRunner
 
 from patchloop.cli import app
-from patchloop.domain import Task, TaskExecutionConfig, TaskStatus, ToolCall
+from patchloop.domain import PromptCacheLayout, Task, TaskExecutionConfig, TaskStatus, ToolCall
 from patchloop.execution.models import ApprovalStatus
 from patchloop.memory import (
     MemoryKind,
@@ -290,7 +290,10 @@ def test_cli_resumes_running_task(tmp_path: Path, monkeypatch: object) -> None:
     task = Task(
         goal="Resume me",
         repository=str(tmp_path),
-        execution=TaskExecutionConfig(allowed_permissions=["read"]),
+        # The manually constructed checkpoint below predates append-only state.
+        execution=TaskExecutionConfig(
+            allowed_permissions=["read"], prompt_cache_layout=PromptCacheLayout.LEGACY
+        ),
     )
     task.transition(TaskStatus.RUNNING)
     store = SQLiteStore(tmp_path / ".patchloop" / "patchloop.db")

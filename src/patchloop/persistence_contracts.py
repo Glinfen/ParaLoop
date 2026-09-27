@@ -326,6 +326,12 @@ class ProviderAttemptRecord(BaseModel):
     usage: ModelUsage | None = None
     request_sent: bool | None = None
     budget_reservation_usd: float = Field(default=0.0, ge=0.0)
+    input_reservation_tokens: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
+    output_reservation_tokens: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def validate_terminal_state(self) -> ProviderAttemptRecord:

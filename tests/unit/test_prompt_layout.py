@@ -30,7 +30,7 @@ def test_prompt_layout_has_explicit_rollback_and_stable_modes() -> None:
     assert append_only_messages[1].content.startswith("PATCHLOOP_PROJECT_INSTRUCTIONS_V1")
     assert append_only_messages[2].content == "goal"
     assert PromptLayout(PromptCacheLayout.LEGACY).has_frozen_epoch is False
-    assert TaskExecutionConfig().prompt_cache_layout is PromptCacheLayout.LEGACY
+    assert TaskExecutionConfig().prompt_cache_layout is PromptCacheLayout.APPEND_ONLY
 
 
 def test_prompt_layout_freezes_tool_specification_copies() -> None:

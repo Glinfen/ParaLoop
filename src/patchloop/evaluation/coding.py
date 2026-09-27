@@ -27,7 +27,9 @@ from patchloop.tools import (
     ListFilesTool,
     PermissionLevel,
     ReadFileTool,
+    ReadHistoryTool,
     ReplaceTextTool,
+    RewriteTodoListTool,
     RunTestsTool,
     SearchCodeTool,
     SearchTextTool,
@@ -35,7 +37,9 @@ from patchloop.tools import (
     ToolGateway,
     ToolPolicy,
     UpdatePlanTool,
+    UpdateTodoStatusTool,
     WriteFileTool,
+    WriteTaskNoteTool,
 )
 from patchloop.tools.base import Tool
 
@@ -317,13 +321,18 @@ class CodingBenchmarkRunner:
             shutil.copy2(source, destination)
 
 
-def _coding_tools() -> list[Tool]:
+def _coding_tools(*, layered: bool = False) -> list[Tool]:
+    plan_tools: list[Tool] = (
+        [RewriteTodoListTool(), UpdateTodoStatusTool(), WriteTaskNoteTool(), ReadHistoryTool()]
+        if layered
+        else [UpdatePlanTool()]
+    )
     return [
         ListFilesTool(),
         ReadFileTool(),
         SearchTextTool(),
         SearchCodeTool(),
-        UpdatePlanTool(),
+        *plan_tools,
         CreateFileTool(),
         ApplyPatchTool(),
         ReplaceTextTool(),

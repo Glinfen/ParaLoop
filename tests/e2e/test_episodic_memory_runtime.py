@@ -81,7 +81,7 @@ class ResumeAnchorProvider:
 
     @property
     def name(self) -> str:
-        return "episode-resume"
+        return "episode-interrupt"
 
     def complete(
         self,
@@ -91,7 +91,7 @@ class ResumeAnchorProvider:
         del tools
         joined = "\n".join(message.content for message in messages)
         self.saw_anchor = (
-            "PATCHLOOP_EPISODIC_MEMORY_V1" in joined and self.expected_episode_id in joined
+            "last_verified_episode_id" in joined and self.expected_episode_id in joined
         )
         return ModelResponse(content="Resumed from the verified episode without another write.")
 

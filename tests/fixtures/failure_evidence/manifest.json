@@ -1,0 +1,13 @@
+{
+  "schema_version": "patchloop.failure-evidence-index.v1",
+  "source_report": "docs/SWEBENCH_FIRST_BASELINE_RESULTS.md",
+  "source_sha256": "7994790408de237a978015a4ba26271d0f2438e7ec2a3d9fa04ffe8196051973",
+  "cases": [
+    {"id": "snapshot-message-limit", "owner": "P3-02", "fixture": "smoke_snapshot.json", "evidence": "saved checkpoint replay", "expected_snapshot_tokens": 2081, "message_limit": 2048, "limitation": "Not an exact capture of an unsaved failing candidate."},
+    {"id": "xarray-unrecorded-candidate", "owner": "P3-02", "evidence": "historical diagnostic trace plus last checkpoint", "root_cause": null, "limitation": "Last checkpoints fit the message limit; failure candidates were not recorded."},
+    {"id": "empty-search-path", "owner": "P3-03", "evidence": "schema accepts an empty path but Policy denies normalization", "regression": "test_empty_path_has_a_consistent_contract"},
+    {"id": "repeated-index-build", "owner": "P3-04", "evidence": "SearchCode does not persist a newly built index", "regression": "test_unchanged_repository_reuses_new_index", "historical_search_calls": 7, "historical_search_seconds": 612.943},
+    {"id": "cumulative-input-overshoot", "owner": "P3-02", "evidence": "diagnostic sympy__sympy-13551", "accounted_input_tokens": 509829, "limit": 500000, "semantics": "post-call check, not a strict pre-call ceiling"},
+    {"id": "completion-is-not-verification", "owner": "P3-05", "evidence": "diagnostic: nine Runtime completions, seven resolved among them", "limitation": "A successful command or completed TODO does not establish patch correctness."}
+  ]
+}

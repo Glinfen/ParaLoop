@@ -34,10 +34,12 @@ class MemoryKind(StrEnum):
     WORKING = "working"
     SEMANTIC = "semantic"
     EPISODIC = "episodic"
+    TASK_NOTE = "task_note"
 
 
 def _all_memory_kinds() -> list[MemoryKind]:
-    return list(MemoryKind)
+    # Explicit notes are never recalled by the legacy automatic memory path.
+    return [MemoryKind.WORKING, MemoryKind.SEMANTIC, MemoryKind.EPISODIC]
 
 
 class MemoryStatus(StrEnum):

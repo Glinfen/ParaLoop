@@ -41,12 +41,21 @@ def test_plan_rejects_multiple_running_items() -> None:
 
 def test_balanced_append_only_optimization_requires_append_only_layout() -> None:
     with pytest.raises(ValidationError, match="requires append_only prompt layout"):
-        TaskExecutionConfig(append_only_optimization="balanced_v1")
+        TaskExecutionConfig(
+            prompt_cache_layout=PromptCacheLayout.LEGACY,
+            append_only_optimization="balanced_v1",
+        )
 
     execution = TaskExecutionConfig(
         prompt_cache_layout=PromptCacheLayout.APPEND_ONLY,
         append_only_optimization="balanced_v1",
     )
+    assert execution.append_only_optimization == "balanced_v1"
+
+
+def test_new_tasks_default_to_optimized_append_only() -> None:
+    execution = Task(goal="Inspect", repository="repo").execution
+    assert execution.prompt_cache_layout is PromptCacheLayout.APPEND_ONLY
     assert execution.append_only_optimization == "balanced_v1"
 
 

@@ -26,7 +26,8 @@ class InterruptingProvider:
 
     @property
     def name(self) -> str:
-        return "interrupting"
+        # Recovery must keep the same Provider identity as the resumed FakeProvider.
+        return "fake"
 
     def complete(
         self,

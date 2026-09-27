@@ -1,0 +1,457 @@
+{
+  "schema_version": "patchloop.swebench.v1",
+  "dataset": "princeton-nlp/SWE-bench_Verified",
+  "dataset_revision": "c104f840cc67f8b6eec6f759ebc8b2693d585d4a",
+  "parquet_sha256": "a45b1fe4e2f0c8390b2b2938ac83e92ed5979000856808f3679c07812e9e6dcd",
+  "harness_revision": "726c5461e2ef52d83cf1ea2107870a8bb3328d57",
+  "seed": 20260926,
+  "selection": "sorted IDs, seeded shuffle per repo; first 4 diagnostic, next 6 holdout",
+  "eligibility": "Five Python repositories with pytest-compatible public tests; excludes Django's custom test runner and other repositories. This is not a representative full-score sample.",
+  "smoke_ids": [
+    "pytest-dev__pytest-5840",
+    "sphinx-doc__sphinx-8269",
+    "sympy__sympy-24213"
+  ],
+  "instances": [
+    {
+      "instance_id": "astropy__astropy-14365",
+      "repo": "astropy/astropy",
+      "base_commit": "7269fa3e33e8d02485a647da91a5a2a60a06af61",
+      "version": "5.1",
+      "problem_sha256": "615252d5c44819451977588671ce903d3a21c41a8bf011738e2aee39218d56c6",
+      "split": "diagnostic",
+      "image_digest": "sha256:70da5c0d4fcbbc2cbc46bbccf8d9ac2dfd4453cf7a19f9fa150b30bb7346f2f4",
+      "registry_size_bytes": 1138622054
+    },
+    {
+      "instance_id": "astropy__astropy-7671",
+      "repo": "astropy/astropy",
+      "base_commit": "a7141cd90019b62688d507ae056298507678c058",
+      "version": "1.3",
+      "problem_sha256": "90a901a7b3d510c5fe9317b76fc9f83e883b577de167936d9e76ccbd69677f70",
+      "split": "diagnostic",
+      "image_digest": "sha256:ea67d17c5e1832979ba972feb18531110a4ae0bb86e8cbaf951d34aae99598e3",
+      "registry_size_bytes": 1114214600
+    },
+    {
+      "instance_id": "astropy__astropy-7166",
+      "repo": "astropy/astropy",
+      "base_commit": "26d147868f8a891a6009a25cd6a8576d2e1bd747",
+      "version": "1.3",
+      "problem_sha256": "70c79d6da0284ce81f9e951dbab5c77d94bf8a27cd156f54169b424d75d11e43",
+      "split": "diagnostic",
+      "image_digest": "sha256:4b46c92697326df9440868e8990289755954dd739a1ff27a4ad1371da6a63ce2",
+      "registry_size_bytes": 1112606687
+    },
+    {
+      "instance_id": "astropy__astropy-13977",
+      "repo": "astropy/astropy",
+      "base_commit": "5250b2442501e6c671c6b380536f1edb352602d1",
+      "version": "5.1",
+      "problem_sha256": "53b72f8a5aed23f5d11650d7d4ae0e36c820cfade3c8ebcc7b718055a80d1cb2",
+      "split": "diagnostic",
+      "image_digest": "sha256:ec43fcbcea2c26b6f74796a177fbbaceb754a1152b0ce47ecbe4fab2e04caca7",
+      "registry_size_bytes": 1136946721
+    },
+    {
+      "instance_id": "astropy__astropy-13398",
+      "repo": "astropy/astropy",
+      "base_commit": "6500928dc0e57be8f06d1162eacc3ba5e2eff692",
+      "version": "5.0",
+      "problem_sha256": "c26c8dc258dc5cb9dd34f30bdbaaed3f19a8ada137e0f19d81d7f57dc5f11bba",
+      "split": "holdout"
+    },
+    {
+      "instance_id": "astropy__astropy-14182",
+      "repo": "astropy/astropy",
+      "base_commit": "a5917978be39d13cd90b517e1de4e7a539ffaa48",
+      "version": "5.1",
+      "problem_sha256": "2f743a72613ab0e8e063ff7b7f0a233015ad12ba14992625d9f84b315fa885fd",
+      "split": "holdout"
+    },
+    {
+      "instance_id": "astropy__astropy-14508",
+      "repo": "astropy/astropy",
+      "base_commit": "a3f4ae6cd24d5ecdf49f213d77b3513dd509a06c",
+      "version": "5.1",
+      "problem_sha256": "d08eb8c70acd4f003f7f477092385046092d36ff4e4155594b286795e7f9cd9f",
+      "split": "holdout"
+    },
+    {
+      "instance_id": "astropy__astropy-13579",
+      "repo": "astropy/astropy",
+      "base_commit": "0df94ff7097961e92fd7812036a24b145bc13ca8",
+      "version": "5.0",
+      "problem_sha256": "70a48b6e4c77b5abc12b1e750bbb70110b7215d19c9ea3550f2b7261be84021d",
+      "split": "holdout"
+    },
+    {
+      "instance_id": "astropy__astropy-13453",
+      "repo": "astropy/astropy",
+      "base_commit": "19cc80471739bcb67b7e8099246b391c355023ee",
+      "version": "5.0",
+      "problem_sha256": "be929904c3062b54da2fa3ad7de338bd7f1f41a5aa48e64bec41f244d6e17c5a",
+      "split": "holdout"
+    },
+    {
+      "instance_id": "astropy__astropy-14309",
+      "repo": "astropy/astropy",
+      "base_commit": "cdb66059a2feb44ee49021874605ba90801f9986",
+      "version": "5.1",
+      "problem_sha256": "27b74ed7081579a5f310188d6ed6ac4da1d785c492b00052d605b7ba04d036b9",
+      "split": "holdout"
+    },
+    {
+      "instance_id": "pydata__xarray-4094",
+      "repo": "pydata/xarray",
+      "base_commit": "a64cf2d5476e7bbda099b34c40b7be1880dbd39a",
+      "version": "0.12",
+      "problem_sha256": "4c60cee2e4247fd72e76052ae5938216ea38eca360d5b87d2a006d71bf4a91bc",
+      "split": "diagnostic",
+      "image_digest": "sha256:6bcd1fe581af0796691ac3527b940d43e5e1bfd6539adeecebb12f3e4b25dc2c",
+      "registry_size_bytes": 2049552992
+    },
+    {
+      "instance_id": "pydata__xarray-6744",
+      "repo": "pydata/xarray",
+      "base_commit": "7cc6cc991e586a6158bb656b8001234ccda25407",
+      "version": "2022.06",
+      "problem_sha256": "8bdb6741fb6506b53a5a6bd32fb48ce9a45a92641394f0624c98635856bc4ed4",
+      "split": "diagnostic",
+      "image_digest": "sha256:2b2d88a009299437cd61f155bb5a0ecf9a956386ecf4fc2dd765bb79907f3a8f",
+      "registry_size_bytes": 1925678337
+    },
+    {
+      "instance_id": "pydata__xarray-3095",
+      "repo": "pydata/xarray",
+      "base_commit": "1757dffac2fa493d7b9a074b84cf8c830a706688",
+      "version": "0.12",
+      "problem_sha256": "3d8f2d8422b56bd5980ec478be1413ef87805484446fc15dbd482342a59abb25",
+      "split": "diagnostic",
+      "image_digest": "sha256:ad5af107b0b590bb5002ed8b66226a625d34741b6e7fa008c04c481745a2d2eb",
+      "registry_size_bytes": 2047295134
+    },
+    {
+      "instance_id": "pydata__xarray-6992",
+      "repo": "pydata/xarray",
+      "base_commit": "45c0a114e2b7b27b83c9618bc05b36afac82183c",
+      "version": "2022.06",
+      "problem_sha256": "2fd625e5f58b6b7b7c292b9ba90307e8583cad9d4ddb395fe9805bb06c74208b",
+      "split": "diagnostic",
+      "image_digest": "sha256:a70eb8c7e98b984c8c9a75c8e165d564d2f0bd16c1717320dbab40f771691112",
+      "registry_size_bytes": 1929541446
+    },
+    {
+      "instance_id": "pydata__xarray-3993",
+      "repo": "pydata/xarray",
+      "base_commit": "8cc34cb412ba89ebca12fc84f76a9e452628f1bc",
+      "version": "0.12",
+      "problem_sha256": "3d888dbe00aca081458ceccefa5c7b6e323f5d30b3e5f165c668a7cd51260301",
+      "split": "holdout"
+    },
+    {
+      "instance_id": "pydata__xarray-4356",
+      "repo": "pydata/xarray",
+      "base_commit": "e05fddea852d08fc0845f954b79deb9e9f9ff883",
+      "version": "0.12",
+      "problem_sha256": "45eae8de9d15e25d24a44a925c8abe59036ea87382e3c37e60e620e30b2ff0ff",
+      "split": "holdout"
+    },
+    {
+      "instance_id": "pydata__xarray-6461",
+      "repo": "pydata/xarray",
+      "base_commit": "851dadeb0338403e5021c3fbe80cbc9127ee672d",
+      "version": "2022.03",
+      "problem_sha256": "20d71a31e8ed14106420d0641e413897539ac72fd6b4b6ad62270f5ba780de6e",
+      "split": "holdout"
+    },
+    {
+      "instance_id": "pydata__xarray-3677",
+      "repo": "pydata/xarray",
+      "base_commit": "ef6e6a7b86f8479b9a1fecf15ad5b88a2326b31e",
+      "version": "0.12",
+      "problem_sha256": "4d1a08fa41ecef39ce23af292d1139cdc7d030bef74172654e29d4876338b716",
+      "split": "holdout"
+    },
+    {
+      "instance_id": "pydata__xarray-6599",
+      "repo": "pydata/xarray",
+      "base_commit": "6bb2b855498b5c68d7cca8cceb710365d58e6048",
+      "version": "2022.03",
+      "problem_sha256": "96fa37e0c21ff705c55cdf125c413b37779b3ef6566658861e3d00d6cf2fa8c4",
+      "split": "holdout"
+    },
+    {
+      "instance_id": "pydata__xarray-6938",
+      "repo": "pydata/xarray",
+      "base_commit": "c4e40d991c28be51de9ac560ce895ac7f9b14924",
+      "version": "2022.06",
+      "problem_sha256": "80200279ed4af4b8b73e3d9bf2ec5a39dbded0c3e337b1b944253fd7b7b04248",
+      "split": "holdout"
+    },
+    {
+      "instance_id": "pytest-dev__pytest-5840",
+      "repo": "pytest-dev/pytest",
+      "base_commit": "73c5b7f4b11a81e971f7d1bb18072e06a87060f4",
+      "version": "5.1",
+      "problem_sha256": "20d9cc3dd4114c8bc9f5eb76bb16d3c50ff8826b8c106119be6c3cf4ed01f398",
+      "split": "diagnostic",
+      "image_digest": "sha256:21a4deef9114348ab02986927e057d6bc0caf46fceca06414493f91ce4c64283",
+      "registry_size_bytes": 1024458062
+    },
+    {
+      "instance_id": "pytest-dev__pytest-10051",
+      "repo": "pytest-dev/pytest",
+      "base_commit": "aa55975c7d3f6c9f6d7f68accc41bb7cadf0eb9a",
+      "version": "7.2",
+      "problem_sha256": "c8f618a73662951809b75d56e2f6743203138a82223c2a963e6de26f2fa3199c",
+      "split": "diagnostic",
+      "image_digest": "sha256:e38365e835d4ba57f3e7331778894f51ac20bf6c5893827065da8657525e123f",
+      "registry_size_bytes": 1028976800
+    },
+    {
+      "instance_id": "pytest-dev__pytest-7205",
+      "repo": "pytest-dev/pytest",
+      "base_commit": "5e7f1ab4bf58e473e5d7f878eb2b499d7deabd29",
+      "version": "5.4",
+      "problem_sha256": "088371cacf194b0c57058002e7701c7ce885d7c4548fa25d6757305fc33d7ed1",
+      "split": "diagnostic",
+      "image_digest": "sha256:1c6124cd5254db8831df455575eff2795b0cbeb849d10846388e30e00870e495",
+      "registry_size_bytes": 1026041164
+    },
+    {
+      "instance_id": "pytest-dev__pytest-7571",
+      "repo": "pytest-dev/pytest",
+      "base_commit": "422685d0bdc110547535036c1ff398b5e1c44145",
+      "version": "6.0",
+      "problem_sha256": "cb0b950c7e8128160c75093a0472586c438834ff2737056acef74c376ddae034",
+      "split": "diagnostic",
+      "image_digest": "sha256:0a1f84cd32e2c8332f90bfad6f3fd16304f25c01384adb4ffd4f7250316bd60a",
+      "registry_size_bytes": 1026626175
+    },
+    {
+      "instance_id": "pytest-dev__pytest-5787",
+      "repo": "pytest-dev/pytest",
+      "base_commit": "955e54221008aba577ecbaefa15679f6777d3bf8",
+      "version": "5.1",
+      "problem_sha256": "3837cd101981ed22a8c48e65978c0784010ef055a815f30371345aa1220f520e",
+      "split": "holdout"
+    },
+    {
+      "instance_id": "pytest-dev__pytest-7521",
+      "repo": "pytest-dev/pytest",
+      "base_commit": "41d211c24a6781843b174379d6d6538f5c17adb9",
+      "version": "6.0",
+      "problem_sha256": "39f1953e5d5a7481355aa6109b16ecaebbb037957e473cc71e9ab1402d3aa9b9",
+      "split": "holdout"
+    },
+    {
+      "instance_id": "pytest-dev__pytest-7432",
+      "repo": "pytest-dev/pytest",
+      "base_commit": "e6e300e729dd33956e5448d8be9a0b1540b4e53a",
+      "version": "5.4",
+      "problem_sha256": "f8453cfb1e017be81d0fd5ac8fc5b6faeff6045f71763c81e7fd51537a81ef31",
+      "split": "holdout"
+    },
+    {
+      "instance_id": "pytest-dev__pytest-7982",
+      "repo": "pytest-dev/pytest",
+      "base_commit": "a7e38c5c61928033a2dc1915cbee8caa8544a4d0",
+      "version": "6.2",
+      "problem_sha256": "90201d780cf37fdf665a7ea9c601714391d34ccc8bb513bf3e7d5f3e667e49da",
+      "split": "holdout"
+    },
+    {
+      "instance_id": "pytest-dev__pytest-7236",
+      "repo": "pytest-dev/pytest",
+      "base_commit": "c98bc4cd3d687fe9b392d8eecd905627191d4f06",
+      "version": "5.4",
+      "problem_sha256": "b97f13da12adf3cd4fbc5716c51b9b721331b69908c7d76241ad351fd9496845",
+      "split": "holdout"
+    },
+    {
+      "instance_id": "pytest-dev__pytest-7490",
+      "repo": "pytest-dev/pytest",
+      "base_commit": "7f7a36478abe7dd1fa993b115d22606aa0e35e88",
+      "version": "6.0",
+      "problem_sha256": "9a5e8c33368dc3bbe9c5f03d3136a574cebede61fea6c575d39ddf108b92d947",
+      "split": "holdout"
+    },
+    {
+      "instance_id": "sphinx-doc__sphinx-8269",
+      "repo": "sphinx-doc/sphinx",
+      "base_commit": "1e2ccd8f0eca0870cf6f8fce6934e2da8eba9b72",
+      "version": "3.3",
+      "problem_sha256": "f40b2a7070b7417ff6f4fabda0357b7559760868d01607bbdc94f81a459ee0ef",
+      "split": "diagnostic",
+      "image_digest": "sha256:463ca25b904e464131cad1b7cb3f9e5f1db830967fd1d9aa1526fd44c7bfc997",
+      "registry_size_bytes": 1098416376
+    },
+    {
+      "instance_id": "sphinx-doc__sphinx-7910",
+      "repo": "sphinx-doc/sphinx",
+      "base_commit": "27ac10de04697e2372d31db5548e56a7c6d9265d",
+      "version": "3.2",
+      "problem_sha256": "c3d99aeda62cf24ce56a14f0f21c0dc80ac1a4afb3e43e50dbf7bf32a548aa5b",
+      "split": "diagnostic",
+      "image_digest": "sha256:6fdaa2813b52f3878a7c0c8b9bc3241ff8e948d04ae6885cf7983ed0a7543f2c",
+      "registry_size_bytes": 1097935704
+    },
+    {
+      "instance_id": "sphinx-doc__sphinx-9320",
+      "repo": "sphinx-doc/sphinx",
+      "base_commit": "e05cef574b8f23ab1b57f57e7da6dee509a4e230",
+      "version": "4.1",
+      "problem_sha256": "1e80458fcccbe9d7ea035db6f115cf94f82a81db1d68582850a9067f52818ca0",
+      "split": "diagnostic",
+      "image_digest": "sha256:0dd7b74de29c5734fbcd2fb9ab5295f610b5b281bd2fdd87e9c3c1d3f272f28a",
+      "registry_size_bytes": 1099974075
+    },
+    {
+      "instance_id": "sphinx-doc__sphinx-7590",
+      "repo": "sphinx-doc/sphinx",
+      "base_commit": "2e506c5ab457cba743bb47eb5b8c8eb9dd51d23d",
+      "version": "3.1",
+      "problem_sha256": "23b9b88e30541f1109b04492ccf35a93a15fdeecb2b736bf22be5a2a6173f84e",
+      "split": "diagnostic",
+      "image_digest": "sha256:5c86dab7120b83b3bdb4af86743a3910da328029ed92183477fe9865ea76cb2f",
+      "registry_size_bytes": 1097420074
+    },
+    {
+      "instance_id": "sphinx-doc__sphinx-9698",
+      "repo": "sphinx-doc/sphinx",
+      "base_commit": "f050a7775dfc9000f55d023d36d925a8d02ccfa8",
+      "version": "4.3",
+      "problem_sha256": "e2bd3a063a06ffaaccbff166bc0a3c4dc2e1b016c1917f0d21afc9675cb64c41",
+      "split": "holdout"
+    },
+    {
+      "instance_id": "sphinx-doc__sphinx-7440",
+      "repo": "sphinx-doc/sphinx",
+      "base_commit": "9bb204dcabe6ba0fc422bf4a45ad0c79c680d90b",
+      "version": "3.0",
+      "problem_sha256": "d9558af32ba6cbcd6cb5c430f514ed0eebb29d72289dc90fcee26062ca9ff073",
+      "split": "holdout"
+    },
+    {
+      "instance_id": "sphinx-doc__sphinx-8475",
+      "repo": "sphinx-doc/sphinx",
+      "base_commit": "3ea1ec84cc610f7a9f4f6b354e264565254923ff",
+      "version": "3.4",
+      "problem_sha256": "eb853c25d5bef73ec730b1b49aeda892f80fa01bce481e71b1a35942d6c9ca0f",
+      "split": "holdout"
+    },
+    {
+      "instance_id": "sphinx-doc__sphinx-8548",
+      "repo": "sphinx-doc/sphinx",
+      "base_commit": "dd1615c59dc6fff633e27dbb3861f2d27e1fb976",
+      "version": "3.4",
+      "problem_sha256": "f0c8a912cffb03b9d6346146e11cf044329280bfe2a193fd9e46980b193cffb0",
+      "split": "holdout"
+    },
+    {
+      "instance_id": "sphinx-doc__sphinx-8265",
+      "repo": "sphinx-doc/sphinx",
+      "base_commit": "b428cd2404675475a5c3dc2a2b0790ba57676202",
+      "version": "3.3",
+      "problem_sha256": "12de68889c589ea2508d8777d1e79daf4a61a9df309d11d02e9dc7d09bef6178",
+      "split": "holdout"
+    },
+    {
+      "instance_id": "sphinx-doc__sphinx-7889",
+      "repo": "sphinx-doc/sphinx",
+      "base_commit": "ec9af606c6cfa515f946d74da9b51574f2f9b16f",
+      "version": "3.2",
+      "problem_sha256": "79c6d3aae9150c5f5b35229397fdc5a31cd577f78fa37ddb0638a24d7b30d2b2",
+      "split": "holdout"
+    },
+    {
+      "instance_id": "sympy__sympy-24213",
+      "repo": "sympy/sympy",
+      "base_commit": "e8c22f6eac7314be8d92590bfff92ced79ee03e2",
+      "version": "1.12",
+      "problem_sha256": "643ce391df54dc5676bb5ccb2bc1f1a1963be8b0f54cee9bc816a1fe1ca2310b",
+      "split": "diagnostic",
+      "image_digest": "sha256:a458bae7d95f469fa8e438da0a39a2d168e93f70239155dbd833934948f2b296",
+      "registry_size_bytes": 1107034907
+    },
+    {
+      "instance_id": "sympy__sympy-15809",
+      "repo": "sympy/sympy",
+      "base_commit": "28d913d3cead6c5646307ffa6540b21d65059dfd",
+      "version": "1.4",
+      "problem_sha256": "4d0982bb7d0bc25fd0f0c24f136fddb1e2e9e1571502aadcae1c84644c40bd5a",
+      "split": "diagnostic",
+      "image_digest": "sha256:106c6882b193223962fe6bf7ce76b14b3e395c7e0ffc64f5361b6a410a108ab7",
+      "registry_size_bytes": 1075225015
+    },
+    {
+      "instance_id": "sympy__sympy-13551",
+      "repo": "sympy/sympy",
+      "base_commit": "9476425b9e34363c2d9ac38e9f04aa75ae54a775",
+      "version": "1.1",
+      "problem_sha256": "9ab38d31087d297db60978aeca658666788926a0235df297346836b93872311f",
+      "split": "diagnostic",
+      "image_digest": "sha256:42cf3d31011204d6220acf6b415046ea3caee46640f51137ad062cebc868240c",
+      "registry_size_bytes": 1067980514
+    },
+    {
+      "instance_id": "sympy__sympy-13852",
+      "repo": "sympy/sympy",
+      "base_commit": "c935e1d106743efd5bf0705fbeedbd18fadff4dc",
+      "version": "1.1",
+      "problem_sha256": "51eca986eb401e0dc2856252c823632a51285a5a0d70bd046d46c39362d0df02",
+      "split": "diagnostic",
+      "image_digest": "sha256:88a5fc577b1ba9346dd74198c357fb917b58324e40bf7c8e19135e321a4cd31b",
+      "registry_size_bytes": 1068483865
+    },
+    {
+      "instance_id": "sympy__sympy-12489",
+      "repo": "sympy/sympy",
+      "base_commit": "aa9780761ad8c3c0f68beeef3a0ce5caac9e100b",
+      "version": "1.0",
+      "problem_sha256": "33f4a1134633597866883bbd4ac04b3642fda8ae680822b1c44d5a5e82b8ce28",
+      "split": "holdout"
+    },
+    {
+      "instance_id": "sympy__sympy-20154",
+      "repo": "sympy/sympy",
+      "base_commit": "bdb49c4abfb35554a3c8ce761696ffff3bb837fe",
+      "version": "1.7",
+      "problem_sha256": "16cda9e1dbc96941a98fa2f54a1545709b1a3aefe133b20841f69d6391bef6dd",
+      "split": "holdout"
+    },
+    {
+      "instance_id": "sympy__sympy-13615",
+      "repo": "sympy/sympy",
+      "base_commit": "50d8a102f0735da8e165a0369bbb994c7d0592a6",
+      "version": "1.1",
+      "problem_sha256": "0104f2ab13e8c9bc42244c2d12fdc0850b05a7c0723f6303e75c9888ae27f5fb",
+      "split": "holdout"
+    },
+    {
+      "instance_id": "sympy__sympy-22456",
+      "repo": "sympy/sympy",
+      "base_commit": "a3475b3f9ac662cd425157dd3bdb93ad7111c090",
+      "version": "1.10",
+      "problem_sha256": "9311c594ded4da8a3e4ab2bbd4baf262680395c18327a5c827272551798f1eb4",
+      "split": "holdout"
+    },
+    {
+      "instance_id": "sympy__sympy-13647",
+      "repo": "sympy/sympy",
+      "base_commit": "67e3c956083d0128a621f65ee86a7dacd4f9f19f",
+      "version": "1.1",
+      "problem_sha256": "33fdeac33e13d08385f780f3d2aa6f907906d209c24070b75ce407a059c19411",
+      "split": "holdout"
+    },
+    {
+      "instance_id": "sympy__sympy-15349",
+      "repo": "sympy/sympy",
+      "base_commit": "768da1c6f6ec907524b8ebbf6bf818c92b56101b",
+      "version": "1.4",
+      "problem_sha256": "9e23e96a13f172fc27e87972f1f4f86c22ebb28407ed8dbdce0a665c3c04c412",
+      "split": "holdout"
+    }
+  ]
+}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from collections.abc import Sequence
@@ -11,11 +12,22 @@ from typing import Self
 
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
+from patchloop.context.builder import parse_context_block
+from patchloop.context.history import (
+    HISTORY_BODY_QUOTA_BYTES,
+    READ_HISTORY_MAX_CHARS,
+    HistoryEntry,
+    HistoryKind,
+    HistoryPage,
+    content_hash,
+    history_id,
+)
+from patchloop.context.models import ContextCompactionIntent, ContextPublicationSnapshot
+from patchloop.context.mutations import PreparedTaskMutation
 from patchloop.domain import (
     AgentStep,
     ErrorKind,
     Plan,
-    PromptCacheLayout,
     SessionStatus,
     Task,
     TaskOutcome,
@@ -23,6 +35,7 @@ from patchloop.domain import (
     TaskStatus,
     ToolCall,
     ToolResult,
+    utc_now,
 )
 from patchloop.events import (
     SessionEvent,
@@ -61,6 +74,15 @@ from patchloop.execution.policy import (
 from patchloop.execution.recovery import validate_recovery_resolution
 from patchloop.memory.episodic import EpisodicMemorySnapshot
 from patchloop.memory.manager import MemoryManagerSnapshot
+from patchloop.memory.models import (
+    MemoryKind,
+    MemoryRecord,
+    MemoryScope,
+    MemorySource,
+    MemorySourceKind,
+    MemoryStatus,
+)
+from patchloop.memory.notes import TaskNoteContentV1
 from patchloop.memory.store import SQLiteMemoryStore, initialize_memory_schema
 from patchloop.memory.working import WorkingMemorySnapshot
 from patchloop.persistence_contracts import (
@@ -106,10 +128,10 @@ from patchloop.sqlite_support import (
     open_connection,
     runtime_schema_version,
 )
-from patchloop.storage import TaskNotFoundError
+from patchloop.storage import TaskNotFoundError, decode_task_payload
 from patchloop.workspace.store import WORKSPACE_MIGRATION, SQLiteWorkspaceMixin
 
-RUNTIME_SCHEMA_VERSION = 7
+RUNTIME_SCHEMA_VERSION = 10
 _RUNTIME_TABLES = {
     "tasks",
     "agent_steps",
@@ -130,6 +152,9 @@ _RUNTIME_TABLES = {
     "provider_attempts",
     "policy_rules",
     "approval_grants",
+    "task_history",
+    "task_note_revisions",
+    "task_tool_sequences",
 }
 
 _RUNTIME_TASK_COLUMNS = {"session_id", "outcome", "runtime_condition", "version"}
@@ -450,6 +475,59 @@ _RUNTIME_MIGRATION_V6 = (
     "CREATE INDEX idx_approval_grants_scope ON approval_grants(workspace_ref, session_id, status)",
 )
 
+_RUNTIME_MIGRATION_V8 = (
+    """CREATE TABLE IF NOT EXISTS task_history (
+        task_id TEXT NOT NULL,
+        history_id TEXT NOT NULL,
+        sequence INTEGER NOT NULL,
+        source_key TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        content_sha256 TEXT NOT NULL,
+        content TEXT,
+        readable INTEGER NOT NULL,
+        capture_incomplete INTEGER NOT NULL,
+        missing_bytes INTEGER NOT NULL,
+        request_id TEXT,
+        call_id TEXT,
+        event_id TEXT,
+        PRIMARY KEY (task_id, history_id),
+        UNIQUE (task_id, sequence),
+        UNIQUE (task_id, source_key),
+        FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_task_history_kind ON task_history(task_id, kind, sequence)",
+)
+
+_RUNTIME_MIGRATION_V9 = (
+    """CREATE TABLE IF NOT EXISTS task_note_revisions (
+        task_id TEXT NOT NULL,
+        note_id TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        record_id TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        archived INTEGER NOT NULL,
+        PRIMARY KEY (task_id, note_id, revision),
+        FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+        FOREIGN KEY (record_id) REFERENCES memory_records(id)
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_task_notes_current "
+    "ON task_note_revisions(task_id, note_id, revision DESC)",
+)
+
+_RUNTIME_MIGRATION_V10 = (
+    """CREATE TABLE IF NOT EXISTS task_tool_sequences (
+        task_id TEXT NOT NULL,
+        call_id TEXT NOT NULL,
+        sequence INTEGER NOT NULL,
+        call_json TEXT NOT NULL,
+        registered_at TEXT NOT NULL,
+        PRIMARY KEY (task_id, call_id),
+        UNIQUE (task_id, sequence),
+        FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+    )""",
+)
+
 
 class RuntimeSchemaError(RuntimeError):
     """Raised when the runtime schema cannot be migrated or is unusable."""
@@ -545,6 +623,30 @@ def initialize_runtime_schema(connection: sqlite3.Connection) -> None:
                 "UPDATE patchloop_schema_migrations SET version = ?, updated_at = ? "
                 "WHERE component = 'runtime'",
                 (7, datetime.now(UTC).isoformat()),
+            )
+        if version < 8:
+            for statement in _RUNTIME_MIGRATION_V8:
+                connection.execute(statement)
+            connection.execute(
+                "UPDATE patchloop_schema_migrations SET version = ?, updated_at = ? "
+                "WHERE component = 'runtime'",
+                (8, datetime.now(UTC).isoformat()),
+            )
+        if version < 9:
+            for statement in _RUNTIME_MIGRATION_V9:
+                connection.execute(statement)
+            connection.execute(
+                "UPDATE patchloop_schema_migrations SET version = ?, updated_at = ? "
+                "WHERE component = 'runtime'",
+                (9, datetime.now(UTC).isoformat()),
+            )
+        if version < 10:
+            for statement in _RUNTIME_MIGRATION_V10:
+                connection.execute(statement)
+            connection.execute(
+                "UPDATE patchloop_schema_migrations SET version = ?, updated_at = ? "
+                "WHERE component = 'runtime'",
+                (10, datetime.now(UTC).isoformat()),
             )
         tables = {
             str(table[0])
@@ -819,6 +921,18 @@ class RuntimeCheckpoint(BaseModel):
     cache_epoch_state: CacheEpochSnapshot | None = None
     memory_publication_state: MemoryPublicationSnapshot | None = None
     append_only_state: AppendOnlyPromptState | None = None
+    context_publication_state: ContextPublicationSnapshot | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    context_history_cursor: int | None = Field(
+        default=None, ge=0, exclude_if=lambda value: value is None
+    )
+    pending_context_compaction: ContextCompactionIntent | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    context_config_hash: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None
+    )
     plan: Plan | None = None
     requires_replan: bool = False
     replan_count: int = Field(default=0, ge=0)
@@ -899,21 +1013,7 @@ def _provider_usage_status(usage: ModelUsage) -> ProviderUsageStatus:
 
 
 def _decode_task_payload(payload_json: str) -> Task:
-    """Decode one persisted Task JSON, pinning the legacy layout for old rows.
-
-    TaskExecutionConfig defaults may change for new tasks; persisted payloads
-    that never recorded a prompt_cache_layout must keep decoding as legacy.
-    Rows with a structurally invalid execution value still fail validation.
-    """
-
-    payload = json.loads(payload_json)
-    if isinstance(payload, dict):
-        execution = payload.get("execution")
-        if "execution" not in payload:
-            payload["execution"] = {"prompt_cache_layout": PromptCacheLayout.LEGACY.value}
-        elif isinstance(execution, dict) and "prompt_cache_layout" not in execution:
-            execution["prompt_cache_layout"] = PromptCacheLayout.LEGACY.value
-    return Task.model_validate(payload)
+    return decode_task_payload(payload_json)
 
 
 def _adapt_checkpoint_json[ModelT: BaseModel](
@@ -950,6 +1050,558 @@ class SQLiteStore(SQLiteWorkspaceMixin):
     def _redacted_json(self, model: BaseModel) -> str:
         payload = self.continuation_codec.to_storage(model.model_dump(mode="json"))
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+    def _append_history_tx(
+        self,
+        connection: sqlite3.Connection,
+        task_id: str,
+        *,
+        source_key: str,
+        kind: HistoryKind,
+        content: str | None,
+        created_at: datetime | None = None,
+        readable: bool = True,
+        capture_incomplete: bool = False,
+        missing_bytes: int = 0,
+        request_id: str | None = None,
+        call_id: str | None = None,
+        event_id: str | None = None,
+    ) -> HistoryEntry:
+        self._require_task(connection, task_id)
+        redacted = None if content is None else self.redactor.redact_text(content)
+        source_hash = content_hash(redacted or "")
+        key = history_id(task_id, source_key)
+        existing = connection.execute(
+            "SELECT * FROM task_history WHERE task_id = ? AND source_key = ?",
+            (task_id, source_key),
+        ).fetchone()
+        if existing is not None:
+            entry = HistoryEntry.model_validate(dict(existing))
+            quota_omitted = (
+                kind == "tool_result"
+                and redacted is not None
+                and entry.content is None
+                and not entry.readable
+                and entry.capture_incomplete
+                and entry.missing_bytes == missing_bytes + len(redacted.encode("utf-8"))
+                and entry.content_sha256 == source_hash
+            )
+            if (
+                entry.history_id != key
+                or entry.kind != kind
+                or (not quota_omitted and entry.content != redacted)
+                or (not quota_omitted and entry.readable != readable)
+                or (not quota_omitted and entry.capture_incomplete != capture_incomplete)
+                or (not quota_omitted and entry.missing_bytes != missing_bytes)
+                or entry.request_id != request_id
+                or entry.call_id != call_id
+                or entry.event_id != event_id
+            ):
+                raise ValueError(f"history source changed: {source_key}")
+            return entry
+        if redacted is not None:
+            used = int(
+                connection.execute(
+                    "SELECT COALESCE(SUM(LENGTH(CAST(content AS BLOB))), 0) "
+                    "FROM task_history WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()[0]
+            )
+            body_size = len(redacted.encode("utf-8"))
+            if used + body_size > HISTORY_BODY_QUOTA_BYTES:
+                if kind != "tool_result":
+                    raise ValueError("task history body quota exceeded for core content")
+                missing_bytes += body_size
+                redacted = None
+                capture_incomplete = True
+                readable = False
+        sequence = int(
+            connection.execute(
+                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM task_history WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()[0]
+        )
+        entry = HistoryEntry(
+            task_id=task_id,
+            history_id=key,
+            sequence=sequence,
+            source_key=source_key,
+            kind=kind,
+            created_at=created_at or datetime.now(UTC),
+            content_sha256=source_hash,
+            content=redacted,
+            readable=readable,
+            capture_incomplete=capture_incomplete,
+            missing_bytes=missing_bytes,
+            request_id=request_id,
+            call_id=call_id,
+            event_id=event_id,
+        )
+        connection.execute(
+            """INSERT INTO task_history (
+                task_id, history_id, sequence, source_key, kind, created_at,
+                content_sha256, content, readable, capture_incomplete, missing_bytes,
+                request_id, call_id, event_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                entry.task_id,
+                entry.history_id,
+                entry.sequence,
+                entry.source_key,
+                entry.kind,
+                entry.created_at.isoformat(),
+                entry.content_sha256,
+                entry.content,
+                int(entry.readable),
+                int(entry.capture_incomplete),
+                entry.missing_bytes,
+                entry.request_id,
+                entry.call_id,
+                entry.event_id,
+            ),
+        )
+        return entry
+
+    def _apply_task_mutation_tx(
+        self,
+        connection: sqlite3.Connection,
+        task: Task,
+        call: ToolCall,
+        mutation: PreparedTaskMutation | None,
+    ) -> None:
+        if mutation is None or not mutation.changed:
+            return
+        if mutation.kind == "note":
+            self._apply_note_mutation_tx(connection, task, call, mutation)
+            return
+        if mutation.kind != "plan" or mutation.next_plan is None:
+            raise ValueError("unsupported task mutation")
+        actual = 0 if task.plan is None else task.plan.revision
+        if actual != mutation.expected_revision:
+            raise ValueError(f"plan revision conflict: current={actual}, ref=plan:{actual}")
+        self._append_history_tx(
+            connection,
+            task.id,
+            source_key=f"plan-revision:{actual}",
+            kind="plan_revision",
+            content=mutation.history_content,
+            call_id=call.id,
+        )
+        next_task = task.model_copy(update={"plan": mutation.next_plan})
+        connection.execute(
+            "UPDATE tasks SET payload_json = ?, updated_at = ? WHERE id = ?",
+            (self._redacted_json(next_task), datetime.now(UTC).isoformat(), task.id),
+        )
+        row = connection.execute(
+            "SELECT payload_json FROM checkpoints WHERE task_id = ?", (task.id,)
+        ).fetchone()
+        if row is not None:
+            payload = json.loads(row["payload_json"])
+            payload["plan"] = mutation.next_plan.model_dump(mode="json")
+            payload["requires_replan"] = False
+            connection.execute(
+                "UPDATE checkpoints SET payload_json = ?, updated_at = ? WHERE task_id = ?",
+                (
+                    json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                    datetime.now(UTC).isoformat(),
+                    task.id,
+                ),
+            )
+
+    def _apply_note_mutation_tx(
+        self,
+        connection: sqlite3.Connection,
+        task: Task,
+        call: ToolCall,
+        mutation: PreparedTaskMutation,
+    ) -> None:
+        note = mutation.next_note
+        if note is None:
+            raise ValueError("note mutation is missing its revision")
+        row = connection.execute(
+            """SELECT record_id, payload_json FROM task_note_revisions
+            WHERE task_id = ? AND note_id = ? ORDER BY revision DESC LIMIT 1""",
+            (task.id, note.note_id),
+        ).fetchone()
+        current = (
+            None if row is None else TaskNoteContentV1.model_validate_json(row["payload_json"])
+        )
+        actual = 0 if current is None else current.revision
+        if actual != mutation.expected_revision or note.revision != actual + 1:
+            raise ValueError(
+                f"note revision conflict: current={actual}, ref=note:{note.note_id}:{actual}"
+            )
+        source = MemorySource(
+            id=f"s-{hashlib.sha256((task.id + call.id).encode()).hexdigest()}",
+            task_id=task.id,
+            kind=MemorySourceKind.EVENT,
+            evidence_hash=content_hash(note.model_dump_json()),
+            event_id=call.id,
+        )
+        record = MemoryRecord(
+            id=f"r-{hashlib.sha256((task.id + note.ref).encode()).hexdigest()}",
+            task_id=task.id,
+            kind=MemoryKind.TASK_NOTE,
+            scope=MemoryScope.TASK,
+            scope_id=task.id,
+            content=note.model_dump(mode="json"),
+            retrieval_text=note.text,
+            source_ids=[source.id],
+            supersedes_id=None if row is None else row["record_id"],
+        )
+        self.memory.save_batch_in_transaction(connection, sources=[source], records=[record])
+        if row is not None:
+            previous_row = connection.execute(
+                "SELECT payload_json FROM memory_records WHERE id = ?", (row["record_id"],)
+            ).fetchone()
+            if previous_row is None:
+                raise ValueError("previous note memory record is missing")
+            previous_record = MemoryRecord.model_validate_json(previous_row["payload_json"])
+            superseded = previous_record.model_copy(
+                update={
+                    "status": MemoryStatus.SUPERSEDED,
+                    "superseded_by_id": record.id,
+                }
+            )
+            self.memory.save_batch_in_transaction(connection, records=[superseded])
+        connection.execute(
+            """INSERT INTO task_note_revisions
+            (task_id, note_id, revision, record_id, payload_json, archived)
+            VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                task.id,
+                note.note_id,
+                note.revision,
+                record.id,
+                self._redacted_json(note),
+                int(note.archived),
+            ),
+        )
+        self._append_history_tx(
+            connection,
+            task.id,
+            source_key=f"note-revision:{note.ref}",
+            kind="note_revision",
+            content=mutation.history_content,
+            call_id=call.id,
+        )
+
+    def get_task_note(
+        self, task_id: str, note_id: str, revision: int | None = None
+    ) -> TaskNoteContentV1:
+        with connect(self.path) as connection:
+            if revision is None:
+                row = connection.execute(
+                    """SELECT payload_json FROM task_note_revisions WHERE task_id = ?
+                    AND note_id = ? ORDER BY revision DESC LIMIT 1""",
+                    (task_id, note_id),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    """SELECT payload_json FROM task_note_revisions WHERE task_id = ?
+                    AND note_id = ? AND revision = ?""",
+                    (task_id, note_id, revision),
+                ).fetchone()
+        if row is None:
+            raise KeyError(f"note:{note_id}:{revision}")
+        return TaskNoteContentV1.model_validate_json(row["payload_json"])
+
+    def register_tool_call(
+        self, task_id: str, call: ToolCall, *, lease_guard: LeaseGuard
+    ) -> tuple[int, datetime]:
+        safe_call = self._redacted_model(call, ToolCall)
+        with connect_write(self.path) as connection:
+            self._assert_guard(connection, lease_guard)
+            if lease_guard.task_id != task_id:
+                raise LeaseLost(task_id)
+            self._require_task(connection, task_id)
+            row = connection.execute(
+                "SELECT sequence, call_json, registered_at FROM task_tool_sequences "
+                "WHERE task_id = ? AND call_id = ?",
+                (task_id, safe_call.id),
+            ).fetchone()
+            if row is not None:
+                if ToolCall.model_validate_json(row["call_json"]) != safe_call:
+                    raise ValueError("logical tool call ID conflicts with stored arguments")
+                return int(row["sequence"]), datetime.fromisoformat(row["registered_at"])
+            sequence = int(
+                connection.execute(
+                    "SELECT COALESCE(MAX(sequence), 0) + 1 "
+                    "FROM task_tool_sequences WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()[0]
+            )
+            now = datetime.now(UTC)
+            connection.execute(
+                """INSERT INTO task_tool_sequences
+                (task_id, call_id, sequence, call_json, registered_at)
+                VALUES (?, ?, ?, ?, ?)""",
+                (task_id, safe_call.id, sequence, self._redacted_json(safe_call), now.isoformat()),
+            )
+            self._append_history_tx(
+                connection,
+                task_id,
+                source_key=f"tool-request:{safe_call.id}",
+                kind="tool_request",
+                content=self._redacted_json(safe_call),
+                created_at=now,
+                call_id=safe_call.id,
+            )
+            return sequence, now
+
+    def get_tool_call_sequence(self, task_id: str, call_id: str) -> tuple[int, datetime]:
+        with connect(self.path) as connection:
+            row = connection.execute(
+                "SELECT sequence, registered_at FROM task_tool_sequences "
+                "WHERE task_id = ? AND call_id = ?",
+                (task_id, call_id),
+            ).fetchone()
+        if row is None:
+            raise KeyError(call_id)
+        return int(row["sequence"]), datetime.fromisoformat(row["registered_at"])
+
+    def get_registered_tool_call(self, task_id: str, call_id: str) -> ToolCall:
+        with connect(self.path) as connection:
+            row = connection.execute(
+                "SELECT call_json FROM task_tool_sequences WHERE task_id = ? AND call_id = ?",
+                (task_id, call_id),
+            ).fetchone()
+        if row is None:
+            raise KeyError(call_id)
+        return ToolCall.model_validate_json(row["call_json"])
+
+    def list_task_provider_attempts(self, task_id: str) -> list[ProviderAttemptRecord]:
+        with connect(self.path) as connection:
+            rows = connection.execute(
+                """SELECT a.payload_json FROM provider_attempts a
+                JOIN provider_requests r ON r.id = a.provider_request_id
+                WHERE r.task_id = ? ORDER BY a.started_at, a.id""",
+                (task_id,),
+            ).fetchall()
+        return [ProviderAttemptRecord.model_validate_json(row["payload_json"]) for row in rows]
+
+    def list_task_notes(
+        self, task_id: str, *, include_archived: bool = False
+    ) -> list[TaskNoteContentV1]:
+        with connect(self.path) as connection:
+            rows = connection.execute(
+                """SELECT n.payload_json FROM task_note_revisions n
+                JOIN (SELECT note_id, MAX(revision) AS revision FROM task_note_revisions
+                    WHERE task_id = ? GROUP BY note_id) latest
+                ON n.note_id = latest.note_id AND n.revision = latest.revision
+                WHERE n.task_id = ? ORDER BY n.note_id""",
+                (task_id, task_id),
+            ).fetchall()
+        notes = [TaskNoteContentV1.model_validate_json(row["payload_json"]) for row in rows]
+        return notes if include_archived else [note for note in notes if not note.archived]
+
+    def invalidate_task_note(
+        self,
+        task_id: str,
+        note_id: str,
+        *,
+        expected_revision: int,
+        lease_guard: LeaseGuard,
+    ) -> TaskNoteContentV1:
+        with connect_write(self.path) as connection:
+            self._assert_guard(connection, lease_guard)
+            task = self._require_task(connection, task_id)
+            row = connection.execute(
+                """SELECT payload_json FROM task_note_revisions
+                WHERE task_id = ? AND note_id = ? ORDER BY revision DESC LIMIT 1""",
+                (task_id, note_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError(note_id)
+            current = TaskNoteContentV1.model_validate_json(row["payload_json"])
+            if current.revision != expected_revision:
+                raise ValueError("note revision changed during invalidation")
+            if current.validity == "needs_recheck":
+                return current
+            revised = current.model_copy(
+                update={
+                    "revision": current.revision + 1,
+                    "validity": "needs_recheck",
+                    "author": "program",
+                    "created_at": utc_now(),
+                }
+            )
+            call = ToolCall(
+                id=f"program-note-invalidated-{note_id}-{revised.revision}",
+                name="note_dependency_check",
+            )
+            mutation = PreparedTaskMutation(
+                kind="note",
+                expected_revision=current.revision,
+                next_note=revised,
+                history_content=current.model_dump_json(),
+            )
+            self._apply_note_mutation_tx(connection, task, call, mutation)
+            return revised
+
+    def append_history(
+        self,
+        task_id: str,
+        *,
+        source_key: str,
+        kind: HistoryKind,
+        content: str | None,
+        created_at: datetime | None = None,
+        readable: bool = True,
+        capture_incomplete: bool = False,
+        missing_bytes: int = 0,
+        request_id: str | None = None,
+        call_id: str | None = None,
+        event_id: str | None = None,
+        lease_guard: LeaseGuard | None = None,
+    ) -> HistoryEntry:
+        with connect_write(self.path) as connection:
+            task = self._require_task(connection, task_id)
+            if task.session_id is not None:
+                if lease_guard is None:
+                    raise LeaseLost(task_id)
+                self._assert_guard(connection, lease_guard)
+            return self._append_history_tx(
+                connection,
+                task_id,
+                source_key=source_key,
+                kind=kind,
+                content=content,
+                created_at=created_at,
+                readable=readable,
+                capture_incomplete=capture_incomplete,
+                missing_bytes=missing_bytes,
+                request_id=request_id,
+                call_id=call_id,
+                event_id=event_id,
+            )
+
+    def list_task_history(
+        self, task_id: str, *, kind: HistoryKind | None = None
+    ) -> list[HistoryEntry]:
+        with connect(self.path) as connection:
+            self._require_task(connection, task_id)
+            if kind is None:
+                rows = connection.execute(
+                    "SELECT * FROM task_history WHERE task_id = ? ORDER BY sequence",
+                    (task_id,),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT * FROM task_history WHERE task_id = ? AND kind = ? ORDER BY sequence",
+                    (task_id, kind),
+                ).fetchall()
+        return [HistoryEntry.model_validate(dict(row)) for row in rows]
+
+    def get_history_cursor(self, task_id: str) -> int:
+        with connect(self.path) as connection:
+            self._require_task(connection, task_id)
+            return int(
+                connection.execute(
+                    "SELECT COALESCE(MAX(sequence), 0) FROM task_history WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()[0]
+            )
+
+    def read_history(
+        self, task_id: str, ref: str, *, offset: int = 0, limit: int = 4_000
+    ) -> HistoryPage:
+        if (
+            isinstance(offset, bool)
+            or offset < 0
+            or isinstance(limit, bool)
+            or not 1 <= limit <= READ_HISTORY_MAX_CHARS
+        ):
+            raise ValueError("invalid history page bounds")
+        if ref.startswith("note:"):
+            parts = ref.split(":")
+            if len(parts) != 3 or not parts[2].isdigit():
+                raise ValueError("unsupported note reference")
+            note = self.get_task_note(task_id, parts[1], int(parts[2]))
+            return self._history_page_for_content(
+                ref, "note_revision", note.created_at, note.model_dump_json(), offset, limit
+            )
+        if ref.startswith("plan:"):
+            revision_text = ref[5:]
+            if not revision_text.isdigit():
+                raise ValueError("unsupported plan reference")
+            revision = int(revision_text)
+            with connect(self.path) as connection:
+                row = connection.execute(
+                    "SELECT content, created_at FROM task_history "
+                    "WHERE task_id = ? AND source_key = ?",
+                    (task_id, f"plan-revision:{revision}"),
+                ).fetchone()
+            if row is not None and row["content"] is not None:
+                return self._history_page_for_content(
+                    ref,
+                    "plan_revision",
+                    datetime.fromisoformat(row["created_at"]),
+                    row["content"],
+                    offset,
+                    limit,
+                )
+            task = self.get_task(task_id)
+            if task.plan is None or task.plan.revision != revision:
+                raise KeyError(ref)
+            return self._history_page_for_content(
+                ref,
+                "plan_revision",
+                task.plan.updated_at,
+                task.plan.model_dump_json(),
+                offset,
+                limit,
+            )
+        if not ref.startswith("history:h-"):
+            raise ValueError("unsupported history reference")
+        with connect(self.path) as connection:
+            row = connection.execute(
+                "SELECT * FROM task_history WHERE task_id = ? AND history_id = ?",
+                (task_id, ref[8:]),
+            ).fetchone()
+        if row is None:
+            raise KeyError(ref)
+        entry = HistoryEntry.model_validate(dict(row))
+        if not entry.readable or entry.content is None:
+            raise ValueError("historical content is unavailable")
+        if content_hash(entry.content) != entry.content_sha256:
+            raise ValueError("historical content hash mismatch")
+        if offset > len(entry.content):
+            raise ValueError("history offset is beyond content")
+        end = min(len(entry.content), offset + limit)
+        return HistoryPage(
+            ref=ref,
+            kind=entry.kind,
+            timestamp=entry.created_at,
+            hash=entry.content_sha256,
+            content=entry.content[offset:end],
+            next_offset=None if end == len(entry.content) else end,
+            complete=end == len(entry.content) and not entry.capture_incomplete,
+            capture_incomplete=entry.capture_incomplete,
+        )
+
+    @staticmethod
+    def _history_page_for_content(
+        ref: str,
+        kind: HistoryKind,
+        timestamp: datetime,
+        content: str,
+        offset: int,
+        limit: int,
+    ) -> HistoryPage:
+        if offset > len(content):
+            raise ValueError("history offset is beyond content")
+        end = min(len(content), offset + limit)
+        return HistoryPage(
+            ref=ref,
+            kind=kind,
+            timestamp=timestamp,
+            hash=content_hash(content),
+            content=content[offset:end],
+            next_offset=None if end == len(content) else end,
+            complete=end == len(content),
+            capture_incomplete=False,
+        )
 
     def _initialize(self) -> None:
         connection = open_connection(self.path)
@@ -1119,6 +1771,22 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                     checkpoint.updated_at.isoformat(),
                 ),
             )
+            publication = checkpoint.context_publication_state
+            if publication is not None:
+                for index in publication.message_indices:
+                    if index >= len(checkpoint.messages):
+                        raise ValueError("context publication index exceeds checkpoint transcript")
+                    message = checkpoint.messages[index]
+                    if parse_context_block(message) is None:
+                        raise ValueError("context publication index is not a program block")
+                    self._append_history_tx(
+                        connection,
+                        checkpoint.task_id,
+                        source_key=f"publication:{publication.epoch_id}:{index}",
+                        kind="program_publication",
+                        content=message.content,
+                        created_at=checkpoint.updated_at,
+                    )
 
     def get_checkpoint(self, task_id: str) -> RuntimeCheckpoint:
         with connect(self.path) as connection:
@@ -1364,6 +2032,18 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                     self._redacted_json(assigned),
                 ),
             )
+            if assigned.task_id is not None and assigned.role.value == "user":
+                task = self._require_task(connection, assigned.task_id)
+                if task.execution.append_only_optimization == "layered_v1":
+                    self._append_history_tx(
+                        connection,
+                        assigned.task_id,
+                        source_key=f"turn:{assigned.id}",
+                        kind="user_input",
+                        content=assigned.content,
+                        created_at=assigned.created_at,
+                        event_id=assigned.id,
+                    )
             _, _ = self._journal(
                 connection,
                 session.model_copy(
@@ -2503,10 +3183,30 @@ class SQLiteStore(SQLiteWorkspaceMixin):
             )
             self._write_provider_request(connection, updated)
             self._write_provider_attempt(connection, succeeded)
+            task = self._require_task(connection, request.task_id)
+            if task.execution.append_only_optimization == "layered_v1":
+                model_content = json.dumps(
+                    {
+                        "content": safe_response.content,
+                        "tool_calls": [
+                            call.model_dump(mode="json") for call in safe_response.tool_calls
+                        ],
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                self._append_history_tx(
+                    connection,
+                    request.task_id,
+                    source_key=f"provider-response:{request_id}",
+                    kind="model_response",
+                    content=model_content,
+                    created_at=updated.updated_at,
+                    request_id=request_id,
+                )
             self._journal_provider_attempt(
                 connection, request.task_id, succeeded, "provider.attempt.succeeded"
             )
-            task = self._require_task(connection, request.task_id)
             if task.session_id is not None:
                 self._journal(
                     connection,
@@ -3325,6 +4025,8 @@ class SQLiteStore(SQLiteWorkspaceMixin):
         lease_guard: LeaseGuard,
         call: ToolCall | None = None,
         result: ToolResult | None = None,
+        mutation: PreparedTaskMutation | None = None,
+        history_capture: tuple[str, bool, int] | None = None,
     ) -> Effect:
         """Atomically persist an Effect result, replay cursor, and journal event."""
 
@@ -3373,6 +4075,9 @@ class SQLiteStore(SQLiteWorkspaceMixin):
             )
             self._write_effect_row(connection, committed)
             if safe_call is not None and safe_result is not None:
+                task = self._require_task(connection, safe.task_id)
+                if task.execution.append_only_optimization == "layered_v1":
+                    self._apply_task_mutation_tx(connection, task, safe_call, mutation)
                 connection.execute(
                     """
                     INSERT INTO tool_calls
@@ -3388,6 +4093,20 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                         datetime.now(UTC).isoformat(),
                     ),
                 )
+                task = self._require_task(connection, safe.task_id)
+                if task.execution.append_only_optimization == "layered_v1":
+                    self._append_history_tx(
+                        connection,
+                        safe.task_id,
+                        source_key=f"tool-result:{safe_call.id}",
+                        kind="tool_result",
+                        content=self._tool_history_content(safe_result, history_capture),
+                        capture_incomplete=(
+                            False if history_capture is None else history_capture[1]
+                        ),
+                        missing_bytes=0 if history_capture is None else history_capture[2],
+                        call_id=safe_call.id,
+                    )
             task = self._require_task(connection, committed.task_id)
             if task.session_id is None:
                 raise ValueError("effect task is not bound to a session")
@@ -3574,6 +4293,15 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                 ),
             )
             task = self._require_task(connection, current.task_id)
+            if task.execution.append_only_optimization == "layered_v1":
+                self._append_history_tx(
+                    connection,
+                    current.task_id,
+                    source_key=f"tool-result:{safe_call.id}",
+                    kind="tool_result",
+                    content=self._redacted_json(safe_result),
+                    call_id=safe_call.id,
+                )
             if task.session_id is not None:
                 event, _ = self._journal(
                     connection,
@@ -4025,6 +4753,8 @@ class SQLiteStore(SQLiteWorkspaceMixin):
         *,
         expected_version: int | None = None,
         lease_guard: LeaseGuard | None = None,
+        mutation: PreparedTaskMutation | None = None,
+        history_capture: tuple[str, bool, int] | None = None,
     ) -> ToolResult:
         """Persist a replayable legacy tool observation with conflict checks."""
 
@@ -4054,6 +4784,8 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                     )
                 return persisted_result
             self._check_version(task_id, task.version, expected_version)
+            if task.execution.append_only_optimization == "layered_v1":
+                self._apply_task_mutation_tx(connection, task, safe_call, mutation)
             connection.execute(
                 """
                 INSERT INTO tool_calls
@@ -4068,6 +4800,17 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                     datetime.now(UTC).isoformat(),
                 ),
             )
+            if task.execution.append_only_optimization == "layered_v1":
+                self._append_history_tx(
+                    connection,
+                    task_id,
+                    source_key=f"tool-result:{safe_call.id}",
+                    kind="tool_result",
+                    content=self._tool_history_content(safe_result, history_capture),
+                    capture_incomplete=(False if history_capture is None else history_capture[1]),
+                    missing_bytes=0 if history_capture is None else history_capture[2],
+                    call_id=safe_call.id,
+                )
             if task.session_id is not None:
                 self._journal(
                     connection,
@@ -4083,6 +4826,19 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                     },
                 )
             return safe_result
+
+    def _tool_history_content(
+        self,
+        result: ToolResult,
+        capture: tuple[str, bool, int] | None,
+    ) -> str:
+        if capture is None:
+            return self._redacted_json(result)
+        return json.dumps(
+            {"result": json.loads(self._redacted_json(result)), "capture": json.loads(capture[0])},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
 
     @staticmethod
     def _check_version(entity_id: str, actual: int, expected: int | None) -> None:
@@ -4502,6 +5258,15 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                 task.version,
             ),
         )
+        if task.execution.append_only_optimization == "layered_v1":
+            self._append_history_tx(
+                connection,
+                task.id,
+                source_key="root-goal",
+                kind="user_input",
+                content=task.goal,
+                created_at=task.created_at,
+            )
 
     def _write_task_row(self, connection: sqlite3.Connection, task: Task) -> None:
         cursor = connection.execute(

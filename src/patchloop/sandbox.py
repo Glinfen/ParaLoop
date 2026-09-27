@@ -43,7 +43,7 @@ class SandboxError(RuntimeError):
 
 
 class SandboxTimeoutError(TimeoutError):
-    pass
+    captured: CapturedOutput | None = None
 
 
 class SandboxCleanupError(RuntimeError):
@@ -108,6 +108,10 @@ class SandboxResult(BaseModel):
     stdout_bytes: int = Field(default=0, ge=0)
     stderr_bytes: int = Field(default=0, ge=0)
     oom_killed: bool = False
+    history_stdout: str = ""
+    history_stderr: str = ""
+    history_missing_bytes: int = Field(default=0, ge=0)
+    history_capture_incomplete: bool = False
 
 
 class CommandSandbox(Protocol):
@@ -745,10 +749,12 @@ class _ManagedSandboxBase:
                 terminate=lambda reason: self._terminate_and_finish(process, identity, reason),
                 readers_started=readers_started,
             )
-        except OutputCollectionTimeout:
-            raise SandboxTimeoutError(
+        except OutputCollectionTimeout as exc:
+            timeout = SandboxTimeoutError(
                 f"{identity.backend} command timed out after {timeout_seconds:g} seconds"
-            ) from None
+            )
+            timeout.captured = exc.captured
+            raise timeout from None
         except OutputCollectionInterrupted as exc:
             raise SandboxInterruptedError(exc.reason) from None
         except OutputCollectionError as exc:
@@ -816,6 +822,10 @@ class LocalProcessSandbox(_ManagedSandboxBase):
             output_truncated=captured.truncated,
             stdout_bytes=captured.stdout_bytes,
             stderr_bytes=captured.stderr_bytes,
+            history_stdout=captured.stdout_history,
+            history_stderr=captured.stderr_history,
+            history_missing_bytes=captured.history_missing_bytes,
+            history_capture_incomplete=captured.history_capture_incomplete,
         )
 
     def _terminate_process(
@@ -1411,6 +1421,10 @@ class DockerSandbox(_ManagedSandboxBase):
                 stdout_bytes=captured.stdout_bytes,
                 stderr_bytes=captured.stderr_bytes,
                 oom_killed=outcome.oom_killed,
+                history_stdout=captured.stdout_history,
+                history_stderr=captured.stderr_history,
+                history_missing_bytes=captured.history_missing_bytes,
+                history_capture_incomplete=captured.history_capture_incomplete,
             )
         finally:
             self._supervisors.pop(command_id, None)

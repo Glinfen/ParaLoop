@@ -55,7 +55,7 @@ class AppendOnlyOptimizationPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     version: AppendOnlyOptimizationVersion
-    projection_mode: Literal["legacy", "structured_v1"]
+    projection_mode: Literal["legacy", "structured_v1", "layered_v1"]
     soft_limit_ratio: float = Field(gt=0.0, le=1.0)
     soft_compression_backoff_steps: int = Field(ge=0)
     summary_target_max_tokens: int | None = Field(default=None, ge=1)
@@ -78,6 +78,15 @@ class AppendOnlyOptimizationPolicy(BaseModel):
                 soft_compression_backoff_steps=3,
                 summary_target_max_tokens=1_024,
                 fixed_projection_budget=True,
+            )
+        if version == "layered_v1":
+            return cls(
+                version=version,
+                projection_mode="layered_v1",
+                soft_limit_ratio=0.95,
+                soft_compression_backoff_steps=3,
+                summary_target_max_tokens=1_024,
+                fixed_projection_budget=False,
             )
         raise ValueError(f"unsupported append-only optimization version: {version}")
 
@@ -345,6 +354,85 @@ def estimate_append_only_mandatory_rebase_tokens(
     ) + ContextEngine.estimate_tools(tools)
 
 
+class RebaseObservation(BaseModel):
+    """Estimator evidence, independent of the scheduler's compatibility sentinel."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    schema_version: Literal["patchloop.rebase-observation.v1"] = "patchloop.rebase-observation.v1"
+    measurement: Literal["estimated"] = "estimated"
+    estimator: str = "ContextEngine/chars-div-3/epoch-128"
+    root_tokens: int
+    unsent_suffix_tokens: int
+    tool_tokens: int
+    snapshot_tokens: int
+    mandatory_rebase_tokens: int
+    memory_message_limit: int
+    ordinary_limit: int
+    input_limit: int
+    summary_reserve_tokens: int
+    compression_reserve_tokens: int
+    candidate_input_tokens: int
+    candidate_exceeds_ordinary_limit: bool
+    constraints: list[str]
+    publication_message_count: int
+    publication_delta_count: int
+    publication_history_tokens: int
+    publication_item_counts: dict[str, int]
+    invalidation_count: int
+
+
+def observe_append_only_rebase(
+    *,
+    root_messages: list[ModelMessage],
+    unsent_suffix_messages: list[ModelMessage],
+    publication_state: MemoryPublicationSnapshot | None,
+    tools: list[ToolSpec],
+    budget: PrefixBudget,
+    candidate_input_tokens: int,
+) -> RebaseObservation:
+    """Measure a complete candidate even when its independent snapshot limit fails."""
+    snapshot = MemoryDeltaPublisher(publication_state).build_rebase_message("r" * 128)
+    root = ContextEngine.estimate_messages(root_messages)
+    suffix = ContextEngine.estimate_messages(unsent_suffix_messages)
+    tool_tokens = ContextEngine.estimate_tools(tools)
+    snapshot_tokens = ContextEngine.estimate_message(snapshot)
+    mandatory = root + suffix + tool_tokens + snapshot_tokens
+    constraints = []
+    if snapshot_tokens > budget.memory_message_limit:
+        constraints.append("memory_snapshot_limit_exceeded")
+    if mandatory >= budget.ordinary_limit:
+        constraints.append("mandatory_context_limit_exceeded")
+    elif mandatory + budget.summary_limit >= budget.ordinary_limit:
+        constraints.append("summary_reserve_insufficient")
+    return RebaseObservation(
+        root_tokens=root,
+        unsent_suffix_tokens=suffix,
+        tool_tokens=tool_tokens,
+        snapshot_tokens=snapshot_tokens,
+        mandatory_rebase_tokens=mandatory,
+        memory_message_limit=budget.memory_message_limit,
+        ordinary_limit=budget.ordinary_limit,
+        input_limit=budget.input_limit,
+        summary_reserve_tokens=budget.summary_limit,
+        compression_reserve_tokens=budget.input_limit - budget.ordinary_limit,
+        candidate_input_tokens=candidate_input_tokens,
+        candidate_exceeds_ordinary_limit=candidate_input_tokens > budget.ordinary_limit,
+        constraints=constraints,
+        publication_message_count=len(publication_state.messages) if publication_state else 0,
+        publication_delta_count=publication_state.delta_count if publication_state else 0,
+        publication_history_tokens=(
+            ContextEngine.estimate_messages(publication_state.messages) if publication_state else 0
+        ),
+        publication_item_counts=(
+            {key: len(values) for key, values in publication_state.current_payload.items()}
+            if publication_state
+            else {}
+        ),
+        invalidation_count=len(publication_state.invalidated_values) if publication_state else 0,
+    )
+
+
 def _fingerprint_payload(value: object) -> str:
     encoded = json.dumps(
         _json_compatible(value),
@@ -432,6 +520,7 @@ class AppendOnlyPromptState(BaseModel):
             self.compression_source_message_count is not None
             and self.compression_source_epoch_generation in {None, self.epoch_generation}
             and self.compression_source_message_count > self.last_submitted_message_count
+            and self.optimization_version != "layered_v1"
         ):
             raise ValueError("compression source cannot exceed the last submitted message boundary")
         if self.last_submitted_epoch_generation > self.epoch_generation:
@@ -458,7 +547,15 @@ class AppendOnlyPromptState(BaseModel):
                 raise ValueError("pending compression requires complete source metadata")
             if (
                 self.compression_source_request_id != self.last_submitted_request_id
-                or self.compression_source_message_count != self.last_submitted_message_count
+                or (
+                    self.optimization_version != "layered_v1"
+                    and self.compression_source_message_count != self.last_submitted_message_count
+                )
+                or (
+                    self.optimization_version == "layered_v1"
+                    and self.compression_source_message_count is not None
+                    and self.compression_source_message_count < self.last_submitted_message_count
+                )
                 or self.compression_source_epoch_generation != self.last_submitted_epoch_generation
             ):
                 raise ValueError("pending compression source must match the last submitted request")
@@ -737,10 +834,11 @@ class PromptCacheCoordinator:
         *,
         layout: PromptCacheLayout,
         project_instructions: str = "",
+        layered: bool = False,
     ) -> list[ModelMessage]:
         """Build the initial provider message spine for a selected layout."""
 
-        return PromptLayout(layout).initial_messages(
+        return PromptLayout(layout, layered=layered).initial_messages(
             system_prompt,
             goal,
             project_instructions=project_instructions,
@@ -1529,6 +1627,138 @@ class PromptCacheCoordinator:
             summary_estimated_tokens=summary_estimated_tokens,
             summary_target_tokens=prepared.summary_target_tokens,
         )
+
+    def next_layered_local_epoch_id(self) -> str:
+        """Return the deterministic next epoch identity without changing state."""
+        if (
+            self.layout is not PromptCacheLayout.APPEND_ONLY
+            or self._append_only_state is None
+            or self._append_only_state.optimization_version != "layered_v1"
+            or self._epoch is None
+        ):
+            raise PromptCacheCoordinatorError("layered local rebase is unavailable")
+        state = self._append_only_state
+        if state.compression_request_id is not None:
+            raise PromptCacheCoordinatorError("cannot rebase with a pending compression request")
+        generation = state.epoch_generation + 1
+        root_epoch = self._epoch.snapshot.root_epoch_id or self._epoch.snapshot.epoch_id
+        return f"{root_epoch[:80]}-layered-{generation}"
+
+    def begin_layered_compression(
+        self,
+        *,
+        step: int,
+        request_id: str,
+        source_messages: list[ModelMessage],
+        instruction: str,
+        summary_target_tokens: int,
+        max_output_tokens: int,
+    ) -> CacheCompressionRequest:
+        """Freeze the submitted source and compression identity for crash replay."""
+        state = self._append_only_state
+        if (
+            self.layout is not PromptCacheLayout.APPEND_ONLY
+            or state is None
+            or state.optimization_version != "layered_v1"
+            or self._epoch is None
+            or state.last_submitted_request_id is None
+            or len(source_messages) < state.last_submitted_message_count
+            or state.last_submitted_epoch_generation != state.epoch_generation
+        ):
+            raise PromptCacheCoordinatorError("layered compression needs a submitted source")
+        if state.compression_request_id not in {None, request_id}:
+            raise PromptCacheCoordinatorError("another compression request is pending")
+        fingerprints = [
+            _message_fingerprint(message)
+            for message in source_messages[: state.last_submitted_message_count]
+        ]
+        if fingerprints != state.last_submitted_message_fingerprints:
+            raise PromptPrefixViolation("layered compression source changed")
+        request = self._epoch.compression_request(
+            source_messages,
+            self._frozen_tools,
+            boundary=CacheEpochBoundary.CONTEXT_THRESHOLD,
+            append_only_source=True,
+            source_request_id=state.last_submitted_request_id,
+            source_message_count=len(source_messages),
+            instruction=instruction,
+        )
+        self._append_only_state = AppendOnlyPromptState.model_validate(
+            {
+                **state.model_dump(mode="python"),
+                "last_compression_attempt_step": step,
+                "compression_source_request_id": state.last_submitted_request_id,
+                "compression_source_message_count": len(source_messages),
+                "compression_source_epoch_generation": state.epoch_generation,
+                "compression_request_id": request_id,
+                "compression_max_output_tokens": max_output_tokens,
+                "compression_instruction": instruction,
+                "compression_summary_target_tokens": summary_target_tokens,
+            }
+        )
+        return request
+
+    def fail_layered_compression(self, source_fingerprint: str) -> None:
+        state = self._append_only_state
+        if state is None or state.optimization_version != "layered_v1":
+            raise PromptCacheCoordinatorError("layered compression state is unavailable")
+        self._append_only_state = AppendOnlyPromptState.model_validate(
+            {
+                **state.model_dump(mode="python"),
+                "compression_request_id": None,
+                "compression_max_output_tokens": None,
+                "compression_instruction": None,
+                "compression_summary_target_tokens": None,
+                "deferred_compression_fingerprint": source_fingerprint,
+            }
+        )
+
+    def commit_layered_local_rebase(self) -> str:
+        """Start a new epoch after a safe, caller-validated local publication rebase."""
+        epoch_id = self.next_layered_local_epoch_id()
+        assert self._epoch is not None and self._append_only_state is not None
+        state = self._append_only_state
+        generation = state.epoch_generation + 1
+        root = self._epoch.snapshot.prefix_messages[: state.root_prefix_message_count]
+        root_epoch = self._epoch.snapshot.root_epoch_id or self._epoch.snapshot.epoch_id
+        fresh = CacheEpoch.bootstrap(
+            root,
+            prefix_message_count=len(root),
+            epoch_id=epoch_id,
+            root_prefix_message_count=len(root),
+            redactor=self._epoch.redactor,
+        )
+        snapshot = fresh.snapshot.model_copy(
+            update={
+                "generation": generation,
+                "root_epoch_id": root_epoch,
+                "last_boundary": CacheEpochBoundary.EXPLICIT_COMPRESSION,
+            }
+        )
+        self._epoch = CacheEpoch.from_snapshot(snapshot, redactor=self._epoch.redactor)
+        self._cache_epoch_id = epoch_id
+        self._prefix_message_count = len(root)
+        self._append_only_state = AppendOnlyPromptState.model_validate(
+            {
+                **state.model_dump(mode="python"),
+                "last_submitted_message_count": 0,
+                "last_submitted_message_fingerprints": [],
+                "last_submitted_epoch_generation": generation,
+                "last_submitted_tool_fingerprint": None,
+                "last_submitted_binding_fingerprint": None,
+                "last_submitted_request_id": None,
+                "epoch_generation": generation,
+                "compression_source_request_id": None,
+                "compression_source_message_count": None,
+                "compression_source_epoch_generation": None,
+                "compression_request_id": None,
+                "compression_max_output_tokens": None,
+                "compression_instruction": None,
+                "compression_summary_target_tokens": None,
+                "deferred_compression_fingerprint": None,
+            }
+        )
+        return epoch_id
 
     def record_compression_failure(
         self,

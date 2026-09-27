@@ -1,0 +1,16 @@
+# Official SWE-bench v4.1.0 runtime dependencies; no inference extras.
+beautifulsoup4
+chardet
+datasets
+docker
+ghapi
+GitPython
+modal
+pre-commit
+python-dotenv
+requests
+rich
+tenacity
+tqdm
+unidiff
+pyarrow==19.0.1

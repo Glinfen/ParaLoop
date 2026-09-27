@@ -28,6 +28,8 @@ from patchloop.providers.base import ToolSpec
 from patchloop.security import RiskLevel
 
 if TYPE_CHECKING:
+    from patchloop.context.mutations import PreparedTaskMutation
+    from patchloop.persistence import SQLiteStore
     from patchloop.sandbox import CommandSandbox
     from patchloop.workspace.models import WorkspaceHandle
     from patchloop.workspace.ownership import ChangeOwnershipLedger
@@ -77,6 +79,14 @@ class ToolContext:
         self.workspace = workspace
         self.ledger = ledger
         self.effect_id: str | None = None
+        self.task_id: str = ""
+        self.state_store: SQLiteStore | None = None
+        self.layered_context = False
+        self.prepared_mutation: PreparedTaskMutation | None = None
+        self.call_id: str | None = None
+        self.raw_history_capture: tuple[str, bool, int] | None = None
+        # Invocation-local trace evidence, never part of the model-facing tool output.
+        self.diagnostics: dict[str, object] = {}
         if workspace is not None and workspace.effective_root.resolve() != self.repository:
             raise ValueError("workspace does not match tool repository")
 

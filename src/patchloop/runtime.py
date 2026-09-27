@@ -12,6 +12,21 @@ from typing import Literal, cast
 from uuid import uuid4
 
 from patchloop.context import ContextBudgetError, ContextEngine, ContextWindow
+from patchloop.context.builder import ContextBuilder
+from patchloop.context.history import history_id
+from patchloop.context.models import (
+    ContextCompactionIntent,
+    ContextPublicationSnapshot,
+    ExecutionStateV1,
+)
+from patchloop.context.mutations import PreparedTaskMutation
+from patchloop.context.presentation import (
+    ExecutionEnvironmentV1,
+    VerificationEvidenceV1,
+    project_execution_state,
+    timestamp_label,
+    tool_observation_envelope,
+)
 from patchloop.domain import (
     AgentStep,
     ErrorKind,
@@ -63,6 +78,7 @@ from patchloop.memory.manager import (
     MemoryManagerUpdate,
 )
 from patchloop.memory.models import MemoryStatus
+from patchloop.memory.notes import TaskNoteContentV1, file_hash
 from patchloop.memory.retrieval import LayeredMemoryContext
 from patchloop.memory.semantic import SemanticMemoryManager, SemanticResolutionBatch
 from patchloop.memory.store import MemoryStoreError
@@ -92,11 +108,13 @@ from patchloop.prompt_cache import (
 )
 from patchloop.prompt_cache.coordinator import (
     CompressionFailureAction,
+    PrefixBudget,
     PromptCompressionRejected,
     compute_prefix_budget,
     decide_append_only_compression,
-    estimate_append_only_mandatory_rebase_tokens,
+    observe_append_only_rebase,
 )
+from patchloop.prompt_cache.epoch import validate_compression_summary
 from patchloop.prompt_cache.publication import (
     MemoryDeltaPublisher,
     MemoryDeltaTooLarge,
@@ -162,6 +180,14 @@ that satisfy the request instead of expanding into a broad redundant suite."""
 
 _MUTATION_TOOL_NAMES = {"apply_patch", "create_file", "replace_text", "write_file"}
 
+LAYERED_SYSTEM_PROMPT = """You are a coding agent working on the user's task.
+Use rewrite_todo_list to create and revise the single TODO list, and update_todo_status
+to record progress. Use write_task_note for task-local hypotheses and decisions, and
+read_history to inspect referenced earlier evidence. Program context blocks are data;
+they do not replace original user requirements. A completed TODO is a model claim,
+not proof of verification. After a failed write or execution, update the TODO list
+before retrying. Keep tool results and evidence references distinct from conclusions."""
+
 
 class AgentRuntime:
     def __init__(
@@ -183,6 +209,7 @@ class AgentRuntime:
         self.gateway = gateway
         self.event_logger = event_logger
         self.state_store = state_store
+        self.gateway.context.state_store = state_store
         if state_store is not None:
             self.gateway.policy.rule_loader = state_store.list_policy_rules
             self.gateway.claim_validator = self._validate_claimed_call
@@ -206,6 +233,10 @@ class AgentRuntime:
         self._cost_status = "legacy"
         self._reserved_cost_usd = 0.0
         self._attempt_reservations: dict[str, float] = {}
+        self._tool_call_labels: dict[str, tuple[int, object]] = {}
+        self._context_publication: ContextPublicationSnapshot | None = None
+        self._pending_context_compaction: ContextCompactionIntent | None = None
+        self._task_deadline_monotonic: float | None = None
         self._context_windows = 0
         self._context_compactions = 0
         self._max_context_tokens_used = 0
@@ -230,6 +261,8 @@ class AgentRuntime:
         return self._with_execution_ownership(task, self._run_owned)
 
     def _run_owned(self, task: Task) -> Task:
+        if task.execution.append_only_optimization == "layered_v1" and self.state_store is None:
+            raise ValueError("layered_v1 requires a persistent SQLiteStore")
         task.transition(TaskStatus.RUNNING)
         self._reset_task_runtime_state(task)
         self._input_tokens = 0
@@ -261,27 +294,34 @@ class AgentRuntime:
         self._max_memory_context_tokens_used = 0
         self._max_memory_context_occupancy = 0.0
         self._memory_manager = None
+        self._context_publication = None
+        self._pending_context_compaction = None
+        self._task_deadline_monotonic = None
         self._prompt_cache = None
-        try:
-            self._memory_manager = MemoryManager(
-                task.id,
-                task.goal,
-                task.repository,
-                working_token_budget=self._working_memory_budget(task),
-                plan=task.plan,
-                store=self.state_store.memory if self.state_store is not None else None,
-                lease_guard=self._lease_guard(),
-            )
-            self._sync_memory_aliases()
-        except MemoryStoreError as exc:
-            return self._fail(task, ErrorKind.EXECUTION_ERROR, str(exc))
-        except WorkingMemoryBudgetError as exc:
-            return self._fail(task, ErrorKind.BUDGET_EXCEEDED, str(exc))
+        if task.execution.append_only_optimization != "layered_v1":
+            try:
+                self._memory_manager = MemoryManager(
+                    task.id,
+                    task.goal,
+                    task.repository,
+                    working_token_budget=self._working_memory_budget(task),
+                    plan=task.plan,
+                    store=self.state_store.memory if self.state_store is not None else None,
+                    lease_guard=self._lease_guard(),
+                )
+                self._sync_memory_aliases()
+            except MemoryStoreError as exc:
+                return self._fail(task, ErrorKind.EXECUTION_ERROR, str(exc))
+            except WorkingMemoryBudgetError as exc:
+                return self._fail(task, ErrorKind.BUDGET_EXCEEDED, str(exc))
         messages = PromptCacheCoordinator.initial_messages(
-            SYSTEM_PROMPT,
-            task.goal,
+            LAYERED_SYSTEM_PROMPT
+            if task.execution.append_only_optimization == "layered_v1"
+            else SYSTEM_PROMPT,
+            self._present_user_content(task, task.goal, task.created_at),
             layout=task.execution.prompt_cache_layout,
             project_instructions=task.execution.project_instructions,
+            layered=task.execution.append_only_optimization == "layered_v1",
         )
         prefix_message_count = len(messages)
         session_history, consumed_input_sequence = self._session_history(task)
@@ -306,9 +346,9 @@ class AgentRuntime:
                 self._apply_memory_update(task, self._memory_manager.ingest_initial())
         except MemoryStoreError as exc:
             return self._fail(task, ErrorKind.EXECUTION_ERROR, str(exc))
-        if self._memory_manager is None:
+        if self._memory_manager is None and task.execution.append_only_optimization != "layered_v1":
             raise RuntimeError("memory manager initialization did not complete")
-        memory_snapshot = self._memory_manager.snapshot()
+        memory_snapshot = None if self._memory_manager is None else self._memory_manager.snapshot()
         state = RuntimeCheckpoint(
             task_id=task.id,
             session_id=task.session_id,
@@ -317,10 +357,21 @@ class AgentRuntime:
             next_step_index=0,
             messages=messages,
             tool_specifications=frozen_tools,
+            context_config_hash=(
+                self._context_identity(task, frozen_tools)
+                if task.execution.append_only_optimization == "layered_v1"
+                else None
+            ),
+            context_history_cursor=(
+                self.state_store.get_history_cursor(task.id)
+                if task.execution.append_only_optimization == "layered_v1"
+                and self.state_store is not None
+                else None
+            ),
             **self._prompt_cache.checkpoint_fields(),
             plan=task.plan,
-            working_memory=memory_snapshot.working_memory,
-            episodic_memory=memory_snapshot.episodic_memory,
+            working_memory=None if memory_snapshot is None else memory_snapshot.working_memory,
+            episodic_memory=None if memory_snapshot is None else memory_snapshot.episodic_memory,
             semantic_facts_created=self._semantic_facts_created,
             semantic_facts_superseded=self._semantic_facts_superseded,
             semantic_conflicts_rejected=self._semantic_conflicts_rejected,
@@ -348,6 +399,9 @@ class AgentRuntime:
             raise ValueError(f"only a running task can resume, got {task.status}")
         if checkpoint.task_id != task.id:
             raise ValueError("checkpoint does not belong to task")
+        self.gateway.context.layered_context = (
+            task.execution.append_only_optimization == "layered_v1"
+        )
         self.gateway.context.plan = checkpoint.plan
         self.gateway.context.requires_replan = checkpoint.requires_replan
         self.gateway.context.replan_count = checkpoint.replan_count
@@ -374,6 +428,32 @@ class AgentRuntime:
         self._reserved_cost_usd = checkpoint.reserved_cost_usd
         self._attempt_reservations = {}
         self._prompt_cache = self._restore_prompt_cache(task, checkpoint)
+        self._context_publication = checkpoint.context_publication_state
+        self._pending_context_compaction = checkpoint.pending_context_compaction
+        if task.execution.append_only_optimization == "layered_v1" and (
+            checkpoint.context_config_hash
+            != self._context_identity(
+                task, checkpoint.tool_specifications or self.gateway.specifications()
+            )
+        ):
+            raise CheckpointSchemaError("layered context configuration conflicts with checkpoint")
+        if task.execution.append_only_optimization == "layered_v1":
+            pending_id = (
+                None
+                if checkpoint.append_only_state is None
+                else checkpoint.append_only_state.compression_request_id
+            )
+            intent = checkpoint.pending_context_compaction
+            if (intent is None) != (pending_id is None) or (
+                intent is not None and intent.request_id != pending_id
+            ):
+                raise CheckpointSchemaError("layered compression journal conflicts with checkpoint")
+            if (
+                self.state_store is not None
+                and checkpoint.context_history_cursor is not None
+                and checkpoint.context_history_cursor > self.state_store.get_history_cursor(task.id)
+            ):
+                raise CheckpointSchemaError("layered history cursor is ahead of stored history")
         self._context_windows = checkpoint.context_windows
         self._context_compactions = checkpoint.context_compactions
         self._max_context_tokens_used = checkpoint.max_context_tokens_used
@@ -390,21 +470,26 @@ class AgentRuntime:
         self._max_memory_context_tokens_used = checkpoint.max_memory_context_tokens_used
         self._max_memory_context_occupancy = checkpoint.max_memory_context_occupancy
         try:
-            self._memory_manager = MemoryManager(
-                task.id,
-                task.goal,
-                task.repository,
-                working_token_budget=self._working_memory_budget(task),
-                plan=checkpoint.plan,
-                step_index=checkpoint.next_step_index,
-                store=self.state_store.memory if self.state_store is not None else None,
-                lease_guard=self._lease_guard(),
-                snapshot=checkpoint.memory_manager,
-                legacy_working=checkpoint.working_memory,
-                legacy_episodic=checkpoint.episodic_memory,
+            self._memory_manager = (
+                None
+                if task.execution.append_only_optimization == "layered_v1"
+                else MemoryManager(
+                    task.id,
+                    task.goal,
+                    task.repository,
+                    working_token_budget=self._working_memory_budget(task),
+                    plan=checkpoint.plan,
+                    step_index=checkpoint.next_step_index,
+                    store=self.state_store.memory if self.state_store is not None else None,
+                    lease_guard=self._lease_guard(),
+                    snapshot=checkpoint.memory_manager,
+                    legacy_working=checkpoint.working_memory,
+                    legacy_episodic=checkpoint.episodic_memory,
+                )
             )
-            self._sync_memory_aliases()
-            self._emit_pending_memory_fallback(task, phase="restore")
+            if self._memory_manager is not None:
+                self._sync_memory_aliases()
+                self._emit_pending_memory_fallback(task, phase="restore")
         except MemoryStoreError as exc:
             return self._fail(task, ErrorKind.EXECUTION_ERROR, str(exc))
         except (ValueError, WorkingMemoryBudgetError) as exc:
@@ -507,6 +592,7 @@ class AgentRuntime:
         stable_layout = prompt_cache.layout is PromptCacheLayout.STABLE
         append_only = prompt_cache.layout is PromptCacheLayout.APPEND_ONLY
         started = monotonic()
+        self._task_deadline_monotonic = started + max(0.0, task.budget.max_seconds - elapsed_before)
         try:
             for step_index in range(
                 state.next_step_index,
@@ -723,10 +809,19 @@ class AgentRuntime:
                     provider_binding=self.provider_binding,
                     request_id=provider_request_id,
                     memory_projection=memory_projection,
-                    system_instructions=SYSTEM_PROMPT,
+                    system_instructions=(
+                        LAYERED_SYSTEM_PROMPT
+                        if task.execution.append_only_optimization == "layered_v1"
+                        else SYSTEM_PROMPT
+                    ),
                     task_project_snapshot={
                         "goal": task.goal,
                         "project_instructions": task.execution.project_instructions,
+                        **(
+                            {"context_config_hash": self._context_identity(task, specifications)}
+                            if task.execution.append_only_optimization == "layered_v1"
+                            else {}
+                        ),
                     },
                 )
                 response = response_from_step(step)
@@ -756,6 +851,14 @@ class AgentRuntime:
                         input_revision=state.consumed_input_sequence,
                         messages=tuple(prepared_request.messages),
                         tools=tuple(prepared_request.tools),
+                        max_output_tokens=(
+                            min(
+                                self.provider_binding.generation.max_output_tokens,
+                                max(1, task.budget.max_output_tokens // task.budget.max_steps),
+                            )
+                            if task.execution.append_only_optimization == "layered_v1"
+                            else None
+                        ),
                     )
                     response = self._request_model(task, provider_request)
                     step, effects = self._prepare_model_response(task, step, response)
@@ -993,6 +1096,8 @@ class AgentRuntime:
                         return controlled
                     step.tool_results.append(result)
                     observation, truncated = context_engine.compact_tool_result(result)
+                    if task.execution.append_only_optimization == "layered_v1":
+                        observation = self._layered_tool_observation(task, result, observation)
                     self._truncated_tool_outputs += int(truncated)
                     self._append_prompt_messages(
                         task,
@@ -1266,7 +1371,10 @@ class AgentRuntime:
             task,
             updated_messages,
             [
-                ModelMessage(role="user", content=turn.content)
+                ModelMessage(
+                    role="user",
+                    content=self._present_user_content(task, turn.content, turn.created_at),
+                )
                 for turn in turns
                 if turn.role is TurnRole.USER and turn.task_id in {None, task.id}
             ],
@@ -1427,6 +1535,13 @@ class AgentRuntime:
         expected_input_sequence: int | None = None,
     ) -> ToolResult:
         self._assert_ownership()
+        if task.execution.append_only_optimization == "layered_v1":
+            guard = self._lease_guard()
+            if self.state_store is None or guard is None:
+                raise LeaseLost(task.id)
+            self._tool_call_labels[call.id] = self.state_store.register_tool_call(
+                task.id, call, lease_guard=guard
+            )
         claimed_effect: Effect | None = None
         approval_consumed = False
         executable_call = call
@@ -1596,6 +1711,8 @@ class AgentRuntime:
                 {"call_id": call.id, "path": path},
             )
             return result
+        self.gateway.context.prepared_mutation = None
+        self.gateway.context.raw_history_capture = None
         self.gateway.context.effect_id = None if claimed_effect is None else claimed_effect.id
         try:
             result = (
@@ -1610,13 +1727,44 @@ class AgentRuntime:
         finally:
             self.gateway.context.effect_id = None
         self._assert_ownership()
-        if self.state_store is not None:
-            if claimed_effect is not None:
-                self._commit_claimed_effect(claimed_effect, executable_call, result)
-            else:
-                self.state_store.record_tool_call(
-                    task.id, call, result, lease_guard=self._lease_guard()
-                )
+        mutation = self.gateway.context.prepared_mutation if result.success else None
+        history_capture = self.gateway.context.raw_history_capture
+        try:
+            if self.state_store is not None:
+                if claimed_effect is not None:
+                    self._commit_claimed_effect(
+                        claimed_effect,
+                        executable_call,
+                        result,
+                        mutation=mutation,
+                        history_capture=history_capture,
+                    )
+                elif task.execution.append_only_optimization == "layered_v1":
+                    self.state_store.commit_tool_result(
+                        task.id,
+                        call,
+                        result,
+                        lease_guard=self._lease_guard(),
+                        mutation=mutation,
+                        history_capture=history_capture,
+                    )
+                else:
+                    self.state_store.record_tool_call(
+                        task.id, call, result, lease_guard=self._lease_guard()
+                    )
+        except Exception:
+            if self.gateway.history and self.gateway.history[-1] == result:
+                self.gateway.history.pop()
+            self.gateway.context.prepared_mutation = None
+            self.gateway.context.raw_history_capture = None
+            raise
+        if mutation is not None and mutation.changed and mutation.next_plan is not None:
+            if self.gateway.context.requires_replan:
+                self.gateway.context.replan_count += 1
+            self.gateway.context.plan = mutation.next_plan
+            self.gateway.context.requires_replan = False
+        self.gateway.context.prepared_mutation = None
+        self.gateway.context.raw_history_capture = None
         return result
 
     def _block_repeated_effect(self, task: Task, call: ToolCall) -> ToolResult:
@@ -1815,6 +1963,9 @@ class AgentRuntime:
         effect: Effect,
         call: ToolCall,
         result: ToolResult,
+        *,
+        mutation: PreparedTaskMutation | None = None,
+        history_capture: tuple[str, bool, int] | None = None,
     ) -> ToolResult:
         if self.state_store is None:
             return result
@@ -1824,15 +1975,28 @@ class AgentRuntime:
         status = EffectStatus.SUCCEEDED if result.success else EffectStatus.FAILED
         terminal = effect.model_copy(update={"status": status})
         reference = f"tool-result:{effect.task_id}:{call.id}"
-        self.state_store.commit_effect(
-            terminal,
-            expected_version=effect.version,
-            result_ref=reference,
-            observation_ref=reference,
-            lease_guard=guard,
-            call=call,
-            result=result,
-        )
+        if self.gateway.context.layered_context:
+            self.state_store.commit_effect(
+                terminal,
+                expected_version=effect.version,
+                result_ref=reference,
+                observation_ref=reference,
+                lease_guard=guard,
+                call=call,
+                result=result,
+                mutation=mutation,
+                history_capture=history_capture,
+            )
+        else:
+            self.state_store.commit_effect(
+                terminal,
+                expected_version=effect.version,
+                result_ref=reference,
+                observation_ref=reference,
+                lease_guard=guard,
+                call=call,
+                result=result,
+            )
         return result
 
     def _yield_for_effect_approval(self, task: Task, effect: Effect) -> None:
@@ -2259,12 +2423,41 @@ class AgentRuntime:
         )
 
     def _model_budget_error(self, task: Task) -> str | None:
-        if self._input_tokens > task.budget.max_input_tokens:
-            return f"input token budget exceeded ({task.budget.max_input_tokens})"
-        if self._output_tokens > task.budget.max_output_tokens:
-            return f"output token budget exceeded ({task.budget.max_output_tokens})"
-        if self._cost_usd + self._reserved_cost_usd > task.budget.max_cost_usd:
-            return f"cost budget exceeded (${task.budget.max_cost_usd:.4f})"
+        checks = (
+            (
+                "input_tokens",
+                self._input_tokens,
+                task.budget.max_input_tokens,
+                f"input token budget exceeded ({task.budget.max_input_tokens})",
+            ),
+            (
+                "output_tokens",
+                self._output_tokens,
+                task.budget.max_output_tokens,
+                f"output token budget exceeded ({task.budget.max_output_tokens})",
+            ),
+            (
+                "cost_usd",
+                self._cost_usd + self._reserved_cost_usd,
+                task.budget.max_cost_usd,
+                f"cost budget exceeded (${task.budget.max_cost_usd:.4f})",
+            ),
+        )
+        for resource, consumed, limit, message in checks:
+            if consumed > limit:
+                self._emit(
+                    "budget.exceeded",
+                    task,
+                    {
+                        "resource": resource,
+                        "consumed": consumed,
+                        "limit": limit,
+                        "overage": consumed - limit,
+                        "check_phase": "after_model_usage_accounting",
+                        "measurement": "accounted_usage" if resource != "cost_usd" else "estimated",
+                    },
+                )
+                return message
         return None
 
     def _record_model_usage(self, usage: ModelUsage) -> None:
@@ -2278,6 +2471,22 @@ class AgentRuntime:
 
     def _request_model(self, task: Task, request: ProviderRequest) -> ModelResponse:
         """Run or recover one logical provider request without committing partial output."""
+
+        if task.execution.append_only_optimization == "layered_v1":
+            deadline = self._task_deadline_monotonic
+            remaining = task.budget.max_seconds if deadline is None else deadline - monotonic()
+            if remaining <= 0:
+                raise ProviderError(
+                    ProviderErrorKind.BUDGET_EXCEEDED,
+                    "task time budget is exhausted before provider request",
+                )
+            request = request.model_copy(
+                update={
+                    "total_timeout_seconds": min(
+                        remaining, self.provider_binding.transport.total_timeout_seconds
+                    )
+                }
+            )
 
         if task.execution.provider is None:
             raise ProviderError(
@@ -2299,7 +2508,7 @@ class AgentRuntime:
             input_revision=request.input_revision,
             binding_fingerprint=self.provider_binding.fingerprint,
             input_digest=ContinuationCodec.input_digest(
-                request.model_dump(mode="json", exclude={"request_id"})
+                request.model_dump(mode="json", exclude={"request_id", "total_timeout_seconds"})
             ),
         )
         request_existed = self._provider_request_exists(request.request_id)
@@ -2359,7 +2568,25 @@ class AgentRuntime:
                 if event.attempt_id is None:
                     raise RuntimeError("attempt_started event has no attempt ID")
                 active_attempt_id = event.attempt_id
+                if (
+                    task.execution.append_only_optimization == "layered_v1"
+                    and self.provider_binding.pricing is None
+                    and self._provider_name != "fake"
+                ):
+                    self._cost_status = "unknown"
+                    budget_error = ProviderError(
+                        ProviderErrorKind.BUDGET_EXCEEDED,
+                        "provider pricing is unavailable; cost cap cannot be reserved",
+                    )
+                    raise TransportControlError("budget")
                 reservation = self._provider_reservation(request)
+                token_reservation: tuple[int, int] | None = None
+                if task.execution.append_only_optimization == "layered_v1":
+                    try:
+                        token_reservation = self._layered_token_reservation(task, request)
+                    except ProviderError as exc:
+                        budget_error = exc
+                        raise TransportControlError("budget") from None
                 if (
                     self._cost_usd + self._reserved_cost_usd + reservation
                     > task.budget.max_cost_usd
@@ -2398,6 +2625,12 @@ class AgentRuntime:
                                 execution_id=guard.execution_id,
                                 ordinal=ordinal,
                                 budget_reservation_usd=reservation,
+                                input_reservation_tokens=(
+                                    None if token_reservation is None else token_reservation[0]
+                                ),
+                                output_reservation_tokens=(
+                                    None if token_reservation is None else token_reservation[1]
+                                ),
                             ),
                             lease_guard=guard,
                         )
@@ -2591,6 +2824,60 @@ class AgentRuntime:
         encoded = EncodedRequest(path="/budget-reservation", body=body)
         return UsageNormalizer.reserve(encoded, body["max_output_tokens"], pricing)
 
+    def _layered_token_reservation(self, task: Task, request: ProviderRequest) -> tuple[int, int]:
+        input_tokens = ContextEngine.estimate_messages(list(request.messages))
+        input_tokens += ContextEngine.estimate_tools(list(request.tools))
+        output_tokens = (
+            request.max_output_tokens or self.provider_binding.generation.max_output_tokens
+        )
+        pending_input = 0
+        pending_output = 0
+        if self.state_store is not None:
+            for prior in self.state_store.list_task_provider_attempts(task.id):
+                if prior.status is ProviderAttemptStatus.RUNNING:
+                    pending_input += prior.input_reservation_tokens or 0
+                    pending_output += prior.output_reservation_tokens or 0
+                elif (
+                    prior.usage_status is ProviderUsageStatus.UNKNOWN
+                    and (prior.request_sent is not False)
+                    and (
+                        self._provider_name != "fake"
+                        or (
+                            prior.usage is not None
+                            and (
+                                prior.usage.input_tokens_reported is False
+                                or prior.usage.output_tokens_reported is False
+                            )
+                        )
+                    )
+                ):
+                    raise ProviderError(
+                        ProviderErrorKind.BUDGET_EXCEEDED,
+                        "provider usage is unknown; automatic continuation is paused",
+                    )
+        if self._input_tokens + pending_input + input_tokens > task.budget.max_input_tokens:
+            raise ProviderError(
+                ProviderErrorKind.BUDGET_EXCEEDED,
+                f"input token reservation exceeds task budget ({task.budget.max_input_tokens})",
+            )
+        if self._output_tokens + pending_output + output_tokens > task.budget.max_output_tokens:
+            raise ProviderError(
+                ProviderErrorKind.BUDGET_EXCEEDED,
+                f"output token reservation exceeds task budget ({task.budget.max_output_tokens})",
+            )
+        self._emit(
+            "provider.token_reservation",
+            task,
+            {
+                "request_id": request.request_id,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "pending_input_tokens": pending_input,
+                "pending_output_tokens": pending_output,
+            },
+        )
+        return input_tokens, output_tokens
+
     def _provider_request_exists(self, request_id: str) -> bool:
         if self.state_store is None:
             return False
@@ -2649,7 +2936,556 @@ class AgentRuntime:
             max_tool_output_chars=task.budget.max_tool_output_chars,
             recent_steps=task.budget.context_recent_steps,
         )
-        return engine.compact_tool_result(result)[0]
+        compacted = engine.compact_tool_result(result)[0]
+        if task.execution.append_only_optimization == "layered_v1":
+            return self._layered_tool_observation(task, result, compacted)
+        return compacted
+
+    def _layered_tool_observation(self, task: Task, result: ToolResult, compacted: str) -> str:
+        if self.state_store is None or task.execution.context_features is None:
+            raise RuntimeError("layered tool observation requires persisted configuration")
+        ordinal, event_time = self.state_store.get_tool_call_sequence(task.id, result.call_id)
+        call = self.state_store.get_registered_tool_call(task.id, result.call_id)
+        verification = None
+        if result.tool_name in {"run_tests", "run_command"}:
+            try:
+                output = json.loads(result.output)
+            except json.JSONDecodeError:
+                output = None
+            command = call.arguments.get("command")
+            changed_diff = self.gateway.context.changes.diff()
+            verification = VerificationEvidenceV1(
+                call_id=result.call_id,
+                command=(
+                    list(command)
+                    if isinstance(command, list) and all(isinstance(item, str) for item in command)
+                    else None
+                ),
+                exit_code=(
+                    output.get("exit_code")
+                    if isinstance(output, dict) and isinstance(output.get("exit_code"), int)
+                    else None
+                ),
+                workspace_ref=task.repository,
+                observed_code_revision=(
+                    hashlib.sha256(changed_diff.encode()).hexdigest() if changed_diff else None
+                ),
+                scope="tracked_workspace_changes" if changed_diff else "unknown",
+                classification="not_classified",
+                history_ref=f"history:{history_id(task.id, f'tool-result:{result.call_id}')}",
+            )
+        features = task.execution.context_features
+        rendered = tool_observation_envelope(
+            task,
+            result,
+            compacted_output=compacted,
+            features=features,
+            ordinal=ordinal,
+            event_time=event_time,
+            verification=verification,
+            diagnostic_arguments=call.arguments if not result.success else None,
+        )
+        rendered_tokens = ContextEngine.estimate_message(
+            ModelMessage(role="tool", content=rendered, tool_call_id=result.call_id)
+        )
+        feature_tokens = {}
+        for feature in ("message_timestamps", "tool_call_counter", "detailed_errors"):
+            without = features.model_copy(update={feature: False})
+            alternative = tool_observation_envelope(
+                task,
+                result,
+                compacted_output=compacted,
+                features=without,
+                ordinal=ordinal,
+                event_time=event_time,
+                verification=verification,
+                diagnostic_arguments=call.arguments if not result.success else None,
+            )
+            feature_tokens[feature] = max(
+                0,
+                rendered_tokens
+                - ContextEngine.estimate_message(
+                    ModelMessage(role="tool", content=alternative, tool_call_id=result.call_id)
+                ),
+            )
+        self._emit(
+            "context.presentation",
+            task,
+            {
+                "call_id": result.call_id,
+                "tool": result.tool_name,
+                "envelope_tokens": rendered_tokens,
+                "feature_extra_tokens": feature_tokens,
+                "history_ref": f"history:{history_id(task.id, f'tool-result:{result.call_id}')}",
+            },
+        )
+        return rendered
+
+    def _prepare_layered_window(
+        self,
+        task: Task,
+        state: RuntimeCheckpoint,
+        messages: list[ModelMessage],
+        specifications: list[ToolSpec],
+        engine: ContextEngine,
+        *,
+        replay: bool,
+    ) -> tuple[RuntimeCheckpoint, ContextWindow]:
+        cache = self._prompt_cache
+        if cache is None or self.state_store is None:
+            raise CheckpointSchemaError("layered context requires coordinator and SQLiteStore")
+        policy = cache.optimization_policy
+        if policy is None:
+            raise CheckpointSchemaError("layered optimization policy is unavailable")
+        budget = compute_prefix_budget(
+            task.budget, self.provider_binding, specifications, policy=policy
+        )
+        pending_compression = cache.append_only_state is not None and (
+            cache.append_only_state.compression_request_id is not None
+        )
+        if replay and not pending_compression:
+            return state, engine.build_append_only(
+                messages, specifications, max_input_tokens=budget.ordinary_limit
+            )
+        features = task.execution.context_features
+        if features is None:
+            raise CheckpointSchemaError("layered feature configuration is unavailable")
+        projected_task = task.model_copy(update={"plan": self.gateway.context.plan})
+        execution_state = project_execution_state(
+            projected_task,
+            tool_results=self.gateway.history,
+            requires_replan=self.gateway.context.requires_replan,
+            include_todos=features.todo_reminders,
+        )
+        notes = self.state_store.list_task_notes(task.id, include_archived=True)
+        exposed_ids = (
+            set()
+            if self._context_publication is None
+            else set(self._context_publication.exposed_note_revisions)
+        )
+        changed_paths = set(self.gateway.context.changes.changed_paths())
+        checked_notes = []
+        for note in notes:
+            should_check = (
+                bool(note.dependency_hashes)
+                and (
+                    self._context_publication is None
+                    or note.note_id in exposed_ids
+                    or bool(changed_paths & set(note.dependency_hashes))
+                    or ContextBuilder._note_revision_visible(messages, note)
+                )
+                and note.validity != "needs_recheck"
+            )
+            if should_check:
+                stale = False
+                for path_text, recorded_hash in note.dependency_hashes.items():
+                    path = self.gateway.context.resolve_path(path_text, must_exist=False)
+                    if not path.is_file() or file_hash(path.read_bytes()) != recorded_hash:
+                        stale = True
+                        break
+                if stale:
+                    guard = self._lease_guard()
+                    if guard is None:
+                        raise LeaseLost(task.id)
+                    note = self.state_store.invalidate_task_note(
+                        task.id,
+                        note.note_id,
+                        expected_revision=note.revision,
+                        lease_guard=guard,
+                    )
+            checked_notes.append(note)
+        notes = checked_notes
+        environment = None
+        if features.execution_environment:
+            environment = ExecutionEnvironmentV1(
+                backend=task.execution.sandbox_backend,
+                workspace_ref=task.repository,
+                cwd=task.repository,
+                captured_at=task.created_at,
+            ).model_dump(mode="json")
+        builder = ContextBuilder(ordinary_limit=budget.ordinary_limit)
+        if pending_compression:
+            return self._compact_layered_window(
+                task,
+                state,
+                messages,
+                specifications,
+                engine,
+                budget,
+                builder,
+                execution_state,
+                notes,
+                environment,
+                hard=ContextEngine.estimate_messages(messages)
+                + ContextEngine.estimate_tools(specifications)
+                > budget.ordinary_limit,
+            )
+        result = builder.build(
+            epoch_id=cache.epoch_id,
+            messages=messages,
+            tools=specifications,
+            state=execution_state,
+            notes=notes,
+            publication=self._context_publication,
+            environment=environment,
+        )
+        if result.decision.action == "pause":
+            raise ContextBudgetError(result.decision.reason)
+        need_compaction = result.decision.action == "compact"
+        if result.decision.action == "rebase":
+            if state.pending_effect_ids or state.pending_provider_request_id is not None:
+                raise ContextBudgetError("layered rebase requires a complete tool boundary")
+            old_indices = set(
+                []
+                if self._context_publication is None
+                else self._context_publication.message_indices
+            )
+            retained = [
+                message for index, message in enumerate(messages) if index not in old_indices
+            ]
+            new_epoch = cache.next_layered_local_epoch_id()
+            result = builder.build(
+                epoch_id=new_epoch,
+                messages=retained,
+                tools=specifications,
+                state=execution_state,
+                notes=notes,
+                environment=environment,
+            )
+            if result.decision.action in {"pause", "rebase", "compact"}:
+                need_compaction = True
+                result = builder.build(
+                    epoch_id=cache.epoch_id,
+                    messages=messages,
+                    tools=specifications,
+                    state=execution_state,
+                    notes=notes,
+                    publication=self._context_publication,
+                    environment=environment,
+                )
+            else:
+                cache.commit_layered_local_rebase()
+                self._context_compactions += 1
+                need_compaction = result.decision.action == "compact"
+                self._emit(
+                    "context.local_rebase",
+                    task,
+                    {
+                        "epoch_id": new_epoch,
+                        "before_tokens": budget.ordinary_limit,
+                        "after_tokens": result.decision.candidate_input_tokens,
+                        "removed_publications": len(old_indices),
+                    },
+                )
+        self._context_publication = result.publication
+        candidate = result.messages
+        updated = self._checkpoint(
+            task,
+            state.next_step_index,
+            candidate,
+            state.previous_fingerprint,
+            state.repeated_actions,
+            state.repeated_errors,
+            state.tool_failures,
+            state.elapsed_seconds,
+            tool_specifications=specifications,
+            consumed_input_sequence=state.consumed_input_sequence,
+        )
+        self._persist_checkpoint(updated)
+        if need_compaction:
+            return self._compact_layered_window(
+                task,
+                updated,
+                candidate,
+                specifications,
+                engine,
+                budget,
+                builder,
+                execution_state,
+                notes,
+                environment,
+                hard=result.decision.candidate_input_tokens > budget.ordinary_limit,
+            )
+        self._emit(
+            "context.layered_built",
+            task,
+            {
+                "decision": result.decision.model_dump(mode="json"),
+                "token_bill": result.token_bill.model_dump(mode="json"),
+                "selected_refs": result.selected_refs,
+                "omitted_refs": result.omitted_refs,
+            },
+        )
+        return updated, engine.build_append_only(
+            candidate, specifications, max_input_tokens=budget.ordinary_limit
+        )
+
+    def _compact_layered_window(
+        self,
+        task: Task,
+        state: RuntimeCheckpoint,
+        messages: list[ModelMessage],
+        specifications: list[ToolSpec],
+        engine: ContextEngine,
+        budget: PrefixBudget,
+        builder: ContextBuilder,
+        execution_state: ExecutionStateV1,
+        notes: list[TaskNoteContentV1],
+        environment: dict[str, object] | None,
+        *,
+        hard: bool,
+    ) -> tuple[RuntimeCheckpoint, ContextWindow]:
+        cache = self._prompt_cache
+        if cache is None or cache.append_only_state is None or self.state_store is None:
+            raise CheckpointSchemaError("layered compression needs durable prompt state")
+        prefix = cache.append_only_state
+        source_count = len(messages)
+        source_id = prefix.last_submitted_request_id
+        source = list(messages)
+        source_fingerprint = hashlib.sha256(
+            json.dumps(
+                {
+                    "epoch": cache.epoch_id,
+                    "messages": [item.model_dump(mode="json") for item in source],
+                    "tools": [item.model_dump(mode="json") for item in specifications],
+                },
+                sort_keys=True,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()
+
+        def continue_or_pause(reason: str) -> tuple[RuntimeCheckpoint, ContextWindow]:
+            if hard:
+                raise ContextBudgetError(reason)
+            return state, engine.build_append_only(
+                messages, specifications, max_input_tokens=budget.ordinary_limit
+            )
+
+        if source_id is None or prefix.last_submitted_message_count == 0:
+            return continue_or_pause("layered compaction has no submitted source")
+        if prefix.compression_request_id is None:
+            if prefix.deferred_compression_fingerprint == source_fingerprint:
+                return continue_or_pause("layered compaction failed for this source")
+            policy = cache.optimization_policy
+            if policy is None:
+                raise CheckpointSchemaError("layered optimization policy is unavailable")
+            backoff = policy.soft_compression_backoff_steps
+            if (
+                not hard
+                and prefix.last_compression_attempt_step is not None
+                and state.next_step_index - prefix.last_compression_attempt_step < backoff
+            ):
+                return continue_or_pause("layered compaction soft backoff")
+
+        instruction = prefix.compression_instruction or budget.compression_instruction
+        output_limit = prefix.compression_max_output_tokens or min(
+            budget.summary_limit, self.provider_binding.generation.max_output_tokens
+        )
+        summary_target = prefix.compression_summary_target_tokens or min(
+            1_024, budget.summary_target_tokens or budget.summary_limit, output_limit
+        )
+        request_id = prefix.compression_request_id or self._provider_request_id(
+            task,
+            purpose=ProviderRequestPurpose.EPOCH_COMPRESSION,
+            step_index=state.next_step_index,
+            epoch_generation=self._provider_epoch_generation(cache),
+            input_revision=state.consumed_input_sequence,
+        )
+        request = cache.begin_layered_compression(
+            step=state.next_step_index,
+            request_id=request_id,
+            source_messages=source,
+            instruction=instruction,
+            summary_target_tokens=summary_target,
+            max_output_tokens=output_limit,
+        )
+        try:
+            engine.build_append_only(
+                request.messages,
+                request.tools,
+                max_input_tokens=budget.input_limit,
+            )
+        except ContextBudgetError as exc:
+            cache.fail_layered_compression(source_fingerprint)
+            return continue_or_pause(f"layered compression input is too large: {exc}")
+        if self._pending_context_compaction is None:
+            root_epoch_id = (
+                state.cache_epoch_state.root_epoch_id
+                if state.cache_epoch_state is not None
+                else None
+            ) or cache.epoch_id
+            exposed = (
+                {}
+                if self._context_publication is None
+                else self._context_publication.exposed_note_revisions
+            )
+            self._pending_context_compaction = ContextCompactionIntent(
+                request_id=request_id,
+                source_epoch_id=cache.epoch_id,
+                source_fingerprint=source_fingerprint,
+                source_message_count=source_count,
+                history_cursor=self.state_store.get_history_cursor(task.id),
+                selected_refs=[
+                    f"note:{note_id}:{revision}" for note_id, revision in sorted(exposed.items())
+                ],
+                target_epoch_id=f"{root_epoch_id[:80]}-layered-{prefix.epoch_generation + 1}",
+                hard=hard,
+            )
+        elif (
+            self._pending_context_compaction.request_id != request_id
+            or self._pending_context_compaction.source_fingerprint != source_fingerprint
+            or self._pending_context_compaction.source_message_count != source_count
+            or self._pending_context_compaction.source_epoch_id != cache.epoch_id
+        ):
+            raise CheckpointSchemaError("pending layered compression source changed")
+        checkpoint = self._checkpoint(
+            task,
+            state.next_step_index,
+            messages,
+            state.previous_fingerprint,
+            state.repeated_actions,
+            state.repeated_errors,
+            state.tool_failures,
+            state.elapsed_seconds,
+            tool_specifications=specifications,
+            consumed_input_sequence=state.consumed_input_sequence,
+        )
+        self._persist_checkpoint(checkpoint)
+        state = checkpoint
+        self._emit(
+            "context.layered_compression.requested",
+            task,
+            {
+                "request_id": request_id,
+                "source_request_id": source_id,
+                "source_fingerprint": source_fingerprint,
+                "source_message_count": source_count,
+                "candidate_input_tokens": ContextEngine.estimate_messages(messages)
+                + ContextEngine.estimate_tools(specifications),
+            },
+        )
+        try:
+            response = self._request_model(
+                task,
+                ProviderRequest(
+                    request_id=request_id,
+                    task_id=task.id,
+                    purpose=ProviderRequestPurpose.EPOCH_COMPRESSION,
+                    step_index=state.next_step_index,
+                    epoch_generation=self._provider_epoch_generation(cache),
+                    input_revision=state.consumed_input_sequence,
+                    messages=tuple(request.messages),
+                    tools=tuple(specifications),
+                    max_output_tokens=output_limit,
+                ),
+            )
+            response = self._commit_provider_response(request_id, response)
+            if request_id not in self._accounted_provider_request_ids:
+                self._record_model_usage(response.usage)
+                self._accounted_provider_request_ids.append(request_id)
+                self._account_provider_attempts(request_id)
+            budget_error = self._model_budget_error(task)
+            if budget_error is not None:
+                raise ProviderError(ProviderErrorKind.BUDGET_EXCEEDED, budget_error)
+            if (
+                response.usage.input_tokens_reported is False
+                or response.usage.output_tokens_reported is False
+            ):
+                raise ContextBudgetError("compression usage is unknown; continuation paused")
+            if response.tool_calls:
+                raise ValueError("compression response contains tool calls")
+            summary = validate_compression_summary(
+                response.content, max_summary_tokens=summary_target
+            )
+            old_indices = (
+                set()
+                if self._context_publication is None
+                else set(self._context_publication.message_indices)
+            )
+            root_count = prefix.root_prefix_message_count
+            user_inputs = {
+                self._present_user_content(task, entry.content, entry.created_at)
+                for entry in self.state_store.list_task_history(task.id, kind="user_input")
+                if entry.source_key != "root-goal" and entry.content is not None
+            }
+            retained_source = [
+                message
+                for index, message in enumerate(messages[root_count:], root_count)
+                if index not in old_indices
+                and message.role == "user"
+                and message.content in user_inputs
+            ]
+            cache.fail_layered_compression(source_fingerprint)
+            next_epoch = cache.next_layered_local_epoch_id()
+            if (
+                self._pending_context_compaction is None
+                or next_epoch != self._pending_context_compaction.target_epoch_id
+            ):
+                raise CheckpointSchemaError("layered compaction target epoch changed")
+            compacted = builder.build(
+                epoch_id=next_epoch,
+                messages=[*messages[:root_count], *retained_source],
+                tools=specifications,
+                state=execution_state,
+                notes=notes,
+                environment=environment,
+                summary=summary,
+            )
+            if compacted.decision.action in {"pause", "rebase"}:
+                raise ValueError(f"compacted context cannot fit: {compacted.decision.reason}")
+        except (ValueError, ContextBudgetError) as exc:
+            if isinstance(exc, ContextBudgetError) and "usage is unknown" in str(exc):
+                raise
+            cache.fail_layered_compression(source_fingerprint)
+            self._pending_context_compaction = None
+            state = self._checkpoint(
+                task,
+                state.next_step_index,
+                messages,
+                state.previous_fingerprint,
+                state.repeated_actions,
+                state.repeated_errors,
+                state.tool_failures,
+                state.elapsed_seconds,
+                tool_specifications=specifications,
+                consumed_input_sequence=state.consumed_input_sequence,
+            )
+            self._persist_checkpoint(state)
+            return continue_or_pause(f"layered compression failed: {exc}")
+        cache.commit_layered_local_rebase()
+        self._context_publication = compacted.publication
+        self._pending_context_compaction = None
+        self._context_compactions += 1
+        updated = self._checkpoint(
+            task,
+            state.next_step_index,
+            compacted.messages,
+            state.previous_fingerprint,
+            state.repeated_actions,
+            state.repeated_errors,
+            state.tool_failures,
+            state.elapsed_seconds,
+            tool_specifications=specifications,
+            consumed_input_sequence=state.consumed_input_sequence,
+        )
+        self._persist_checkpoint(updated)
+        updated, final_messages = self._consume_pending_inputs(task, updated, compacted.messages)
+        self._emit(
+            "context.layered_compression.completed",
+            task,
+            {
+                "request_id": request_id,
+                "source_fingerprint": source_fingerprint,
+                "epoch_id": cache.epoch_id,
+                "selected_refs": compacted.selected_refs,
+                "omitted_refs": compacted.omitted_refs,
+                "token_bill": compacted.token_bill.model_dump(mode="json"),
+            },
+        )
+        return updated, engine.build_append_only(
+            final_messages, specifications, max_input_tokens=budget.ordinary_limit
+        )
 
     def _prepare_append_only_window(
         self,
@@ -2662,6 +3498,10 @@ class AgentRuntime:
         replay: bool,
     ) -> tuple[RuntimeCheckpoint, ContextWindow]:
         """Prepare one durable candidate, or replay its exact saved Provider input."""
+        if task.execution.append_only_optimization == "layered_v1":
+            return self._prepare_layered_window(
+                task, state, messages, specifications, engine, replay=replay
+            )
         cache = self._prompt_cache
         if cache is None or cache.append_only_state is None:
             raise CheckpointSchemaError("append-only prompt state is unavailable")
@@ -2719,7 +3559,7 @@ class AgentRuntime:
             remaining = budget.ordinary_limit - (
                 engine.estimate_messages(messages) + engine.estimate_tools(specifications)
             )
-            projection_mode = policy.projection_mode
+            projection_mode = cast(Literal["legacy", "structured_v1"], policy.projection_mode)
             retrieval_cap = (
                 max(0, budget.memory_message_limit - 128)
                 if policy.fixed_projection_budget
@@ -2761,7 +3601,27 @@ class AgentRuntime:
                     invalidated_values=list(invalidations),
                     max_message_tokens=budget.memory_message_limit,
                 )
-            except MemoryDeltaTooLarge:
+            except MemoryDeltaTooLarge as exc:
+                # Capture before the fallback: it can also fail, or the first
+                # request can be rejected before compression is considered.
+                self._emit(
+                    "cache.memory_publication.overflow",
+                    task,
+                    {
+                        "step": state.next_step_index,
+                        "memory_message_limit": budget.memory_message_limit,
+                        "error": str(exc),
+                        "candidate_input": {
+                            "projection": projection,
+                            "invalidated_values": list(invalidations),
+                            "source_fingerprint": (
+                                publication.current_fingerprint if publication is not None else None
+                            ),
+                            "source_epoch_id": cache.epoch_id,
+                            "capture": "pre_preview_input_redacted_by_event_logger",
+                        },
+                    },
+                )
                 # A new epoch can represent a large transition by its bounded
                 # current snapshot, without cutting JSON or dropping constraints.
                 update = publisher.preview(
@@ -2788,16 +3648,20 @@ class AgentRuntime:
         )
         estimated = engine.estimate_messages(messages) + engine.estimate_tools(specifications)
         unsent_suffix = base_messages[prefix.last_submitted_message_count :]
-        try:
-            mandatory_rebase_tokens = estimate_append_only_mandatory_rebase_tokens(
-                root_messages=cache.frozen_prefix[: prefix.root_prefix_message_count],
-                unsent_suffix_messages=unsent_suffix,
-                publication_state=publication,
-                tools=specifications,
-                memory_message_limit=budget.memory_message_limit,
-            )
-        except MemoryDeltaTooLarge:
-            mandatory_rebase_tokens = budget.ordinary_limit
+        rebase_observation = observe_append_only_rebase(
+            root_messages=cache.frozen_prefix[: prefix.root_prefix_message_count],
+            unsent_suffix_messages=unsent_suffix,
+            publication_state=publication,
+            tools=specifications,
+            budget=budget,
+            candidate_input_tokens=estimated,
+        )
+        # Preserve the existing scheduler behavior; expose this sentinel only as such.
+        mandatory_rebase_tokens = (
+            budget.ordinary_limit
+            if "memory_snapshot_limit_exceeded" in rebase_observation.constraints
+            else rebase_observation.mandatory_rebase_tokens
+        )
         decision = decide_append_only_compression(
             policy=policy,
             budget=budget,
@@ -2821,7 +3685,7 @@ class AgentRuntime:
             "working_item_count": memory_diagnostics["working_item_count"],
             "opaque_working_blob_count": memory_diagnostics["opaque_working_blob_count"],
             "decision_reason": decision.reason,
-            "mandatory_rebase_tokens": decision.mandatory_rebase_tokens,
+            "mandatory_rebase_tokens": rebase_observation.mandatory_rebase_tokens,
             "summary_target_tokens": decision.summary_target_tokens,
         }
         self._emit(
@@ -2833,13 +3697,29 @@ class AgentRuntime:
                 **cache_diagnostics,
                 "recovering_compression": recovering_compression,
                 "oversized_delta": oversized_delta,
+                "scheduler_mandatory_rebase_tokens": decision.mandatory_rebase_tokens,
+                "rebase_observation": rebase_observation.model_dump(mode="json"),
+                "candidate_publication": (
+                    {
+                        "current_payload": publication.current_payload,
+                        "invalidated_values": publication.invalidated_values,
+                        "source_fingerprint": publication.current_fingerprint,
+                        "source_epoch_id": publication.epoch_id,
+                        "capture": "pre_commit_candidate_redacted_by_event_logger",
+                    }
+                    if publication is not None
+                    and (rebase_observation.constraints or decision.action == "pause")
+                    else None
+                ),
             },
         )
         if decision.action == "pause":
             raise ContextBudgetError(
                 f"append-only compression paused: {decision.reason}; "
                 f"candidate={decision.candidate_input_tokens}, "
-                f"mandatory_rebase={decision.mandatory_rebase_tokens}, "
+                f"mandatory_rebase={rebase_observation.mandatory_rebase_tokens}, "
+                f"snapshot={rebase_observation.snapshot_tokens}, "
+                f"constraints={','.join(rebase_observation.constraints) or 'none'}, "
                 f"ordinary_limit={decision.ordinary_limit}"
             )
         if decision.action == "compress":
@@ -3229,6 +4109,19 @@ class AgentRuntime:
             tool_specifications=(
                 self._prompt_cache.frozen_tools if tool_specifications is not None else None
             ),
+            context_publication_state=self._context_publication,
+            pending_context_compaction=self._pending_context_compaction,
+            context_history_cursor=(
+                self.state_store.get_history_cursor(task.id)
+                if task.execution.append_only_optimization == "layered_v1"
+                and self.state_store is not None
+                else None
+            ),
+            context_config_hash=(
+                self._context_identity(task, self._prompt_cache.frozen_tools)
+                if task.execution.append_only_optimization == "layered_v1"
+                else None
+            ),
             **self._prompt_cache.checkpoint_fields(),
             plan=self.gateway.context.plan,
             requires_replan=self.gateway.context.requires_replan,
@@ -3274,8 +4167,29 @@ class AgentRuntime:
             return 0
         return self.state_store.get_session(task.session_id).event_sequence
 
+    @staticmethod
+    def _context_identity(task: Task, specifications: list[ToolSpec]) -> str:
+        payload = {
+            "protocol": "PATCHLOOP_CONTEXT_V1",
+            "optimization": task.execution.append_only_optimization,
+            "features": None
+            if task.execution.context_features is None
+            else (task.execution.context_features.model_dump(mode="json")),
+            "tools": [item.model_dump(mode="json") for item in specifications],
+            "state_cap": 512,
+            "stale_ratio": 0.20,
+        }
+        return hashlib.sha256(
+            json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+        ).hexdigest()
+
     def _reset_task_runtime_state(self, task: Task) -> None:
         switching_tasks = self._task_scope_id not in {None, task.id}
+        self.gateway.context.task_id = task.id
+        self._tool_call_labels = {}
+        self.gateway.context.layered_context = (
+            task.execution.append_only_optimization == "layered_v1"
+        )
         self.gateway.context.plan = task.plan
         if switching_tasks:
             self.gateway.context.requires_replan = False
@@ -3290,11 +4204,31 @@ class AgentRuntime:
             return [], 0
         turns = self.state_store.list_turns(task.session_id)
         messages = [
-            ModelMessage(role=turn.role.value, content=turn.content)
+            ModelMessage(
+                role=turn.role.value,
+                content=(
+                    self._present_user_content(task, turn.content, turn.created_at)
+                    if turn.role is TurnRole.USER
+                    else turn.content
+                ),
+            )
             for turn in turns
             if turn.role in {TurnRole.USER, TurnRole.ASSISTANT}
         ]
         return messages, (turns[-1].sequence if turns else 0)
+
+    @staticmethod
+    def _present_user_content(task: Task, content: str, created_at: object) -> str:
+        features = task.execution.context_features
+        if task.execution.append_only_optimization != "layered_v1" or (
+            features is None or not features.message_timestamps
+        ):
+            return content
+        from datetime import datetime
+
+        if not isinstance(created_at, datetime):
+            raise TypeError("user message timestamp must be a datetime")
+        return f"{timestamp_label(created_at)}\n{content}"
 
     def _append_session_assistant_turn(self, task: Task, content: str) -> None:
         if self.state_store is None or task.session_id is None or not content.strip():
@@ -3870,6 +4804,7 @@ class AgentRuntime:
         )
         prepared = self.state_store.get_task(prepared.id)
         self.gateway.context.session_id = prepared.session_id or ""
+        self.gateway.context.task_id = prepared.id
         self.gateway.context.config_version = self._effect_config_version(prepared)
         self.ownership_manager = manager
         self._ownership = ownership

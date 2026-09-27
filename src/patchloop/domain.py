@@ -11,7 +11,19 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from patchloop.providers.contracts import ProviderBinding
 
-type AppendOnlyOptimizationVersion = Literal["baseline_v1", "balanced_v1"]
+type AppendOnlyOptimizationVersion = Literal["baseline_v1", "balanced_v1", "layered_v1"]
+
+
+class ContextFeaturesV1(BaseModel):
+    """Frozen task-local presentation choices for the layered protocol."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    message_timestamps: bool = True
+    tool_call_counter: bool = True
+    todo_reminders: bool = True
+    detailed_errors: bool = True
+    execution_environment: bool = True
 
 
 def utc_now() -> datetime:
@@ -61,8 +73,13 @@ class PromptCacheLayout(StrEnum):
     APPEND_ONLY = "append_only"
 
 
-# PPS-09 changes this only after the real-provider acceptance profile passes.
-DEFAULT_PROMPT_CACHE_LAYOUT = PromptCacheLayout.LEGACY
+# Project decision (2026-09-25): adopt append_only for real evaluation while
+# retaining the unmet 70% warm-cache gate and the explicit legacy rollback.
+DEFAULT_PROMPT_CACHE_LAYOUT = PromptCacheLayout.APPEND_ONLY
+
+
+def default_append_only_optimization(layout: PromptCacheLayout) -> AppendOnlyOptimizationVersion:
+    return "balanced_v1" if layout is PromptCacheLayout.APPEND_ONLY else "baseline_v1"
 
 
 class StepStatus(StrEnum):
@@ -70,6 +87,7 @@ class StepStatus(StrEnum):
     RUNNING = "running"
     COMPLETED = "completed"
     FAILED = "failed"
+    CANCELLED = "cancelled"
 
 
 class PlanItem(BaseModel):
@@ -80,6 +98,10 @@ class PlanItem(BaseModel):
     description: str = Field(min_length=1)
     status: StepStatus = StepStatus.PENDING
     evidence: list[str] = Field(default_factory=list)
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    cancel_reason: str | None = None
+    replaced_by: str | None = None
 
 
 class Plan(BaseModel):
@@ -211,7 +233,12 @@ class TaskExecutionConfig(BaseModel):
     sandbox_workspace_limit_mb: int | None = Field(default=None, ge=64, le=16_384)
     sandbox_workspace_inode_limit: int = Field(default=65_536, ge=1024, le=10_000_000)
     prompt_cache_layout: PromptCacheLayout = DEFAULT_PROMPT_CACHE_LAYOUT
-    append_only_optimization: AppendOnlyOptimizationVersion = "baseline_v1"
+    append_only_optimization: AppendOnlyOptimizationVersion = Field(
+        default_factory=lambda data: default_append_only_optimization(data["prompt_cache_layout"])
+    )
+    context_features: ContextFeaturesV1 | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     project_instructions: str = ""
     cache_epoch: str = Field(default="initial", min_length=1, max_length=128)
     provider: ProviderBinding | None = None
@@ -221,10 +248,16 @@ class TaskExecutionConfig(BaseModel):
         if self.sandbox_backend == "local" and self.sandbox_workspace_limit_mb is not None:
             raise ValueError("workspace limits require the Docker sandbox")
         if (
-            self.append_only_optimization == "balanced_v1"
+            self.append_only_optimization in {"balanced_v1", "layered_v1"}
             and self.prompt_cache_layout is not PromptCacheLayout.APPEND_ONLY
         ):
-            raise ValueError("balanced_v1 optimization requires append_only prompt layout")
+            raise ValueError(
+                f"{self.append_only_optimization} optimization requires append_only prompt layout"
+            )
+        if self.append_only_optimization != "layered_v1" and self.context_features is not None:
+            raise ValueError("context_features require layered_v1 optimization")
+        if self.append_only_optimization == "layered_v1" and self.context_features is None:
+            self.context_features = ContextFeaturesV1()
         return self
 
 

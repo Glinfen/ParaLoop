@@ -257,23 +257,43 @@ class SQLiteMemoryStore:
         with connect_write(self.path) as connection:
             if task_ids:
                 self._assert_memory_guard(connection, next(iter(task_ids)), lease_guard)
-            source_id_map: dict[str, str] = {}
-            persisted_sources: list[MemorySource] = []
-            for source in safe_sources:
-                persisted = self._write_source(connection, source)
-                source_id_map[source.id] = persisted.id
-                persisted_sources.append(persisted)
-            record_id_map: dict[str, str] = {}
-            persisted_records: list[MemoryRecord] = []
-            for record in safe_records:
-                canonical = self._canonicalize_record(record, source_id_map, record_id_map)
-                persisted_record = self._write_record(connection, canonical)
-                record_id_map[record.id] = persisted_record.id
-                persisted_records.append(persisted_record)
-            persisted_compactions: list[CompressionReport] = []
-            for report in safe_compactions:
-                canonical_report = self._canonicalize_compaction(report, record_id_map)
-                persisted_compactions.append(self._write_compaction(connection, canonical_report))
+            return self.save_batch_in_transaction(
+                connection,
+                sources=safe_sources,
+                records=safe_records,
+                compactions=safe_compactions,
+            )
+
+    def save_batch_in_transaction(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        sources: Sequence[MemorySource] = (),
+        records: Sequence[MemoryRecord] = (),
+        compactions: Sequence[CompressionReport] = (),
+    ) -> MemoryWriteResult:
+        """Write a batch under the caller's existing SQLite transaction."""
+        source_id_map: dict[str, str] = {}
+        persisted_sources: list[MemorySource] = []
+        for source in sources:
+            persisted = self._write_source(connection, self._redact_source(source))
+            source_id_map[source.id] = persisted.id
+            persisted_sources.append(persisted)
+        record_id_map: dict[str, str] = {}
+        persisted_records: list[MemoryRecord] = []
+        for record in records:
+            canonical = self._canonicalize_record(
+                self._redact_record(record), source_id_map, record_id_map
+            )
+            persisted_record = self._write_record(connection, canonical)
+            record_id_map[record.id] = persisted_record.id
+            persisted_records.append(persisted_record)
+        persisted_compactions: list[CompressionReport] = []
+        for report in compactions:
+            canonical_report = self._canonicalize_compaction(
+                self._redact_compaction(report), record_id_map
+            )
+            persisted_compactions.append(self._write_compaction(connection, canonical_report))
         return MemoryWriteResult(
             sources=tuple(persisted_sources),
             records=tuple(persisted_records),

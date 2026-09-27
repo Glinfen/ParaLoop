@@ -150,6 +150,8 @@ def test_runtime_keeps_working_state_bounded_for_100_steps(tmp_path: Path) -> No
     gateway = ToolGateway(ToolContext(repository), [ReadFileTool()], trace)
     task = Task(
         id="working-memory-100",
+        # This fixture checks legacy working-memory pruning without model summaries.
+        execution=TaskExecutionConfig(prompt_cache_layout=PromptCacheLayout.LEGACY),
         goal="Only inspect src. Do not modify .env.",
         repository=str(repository),
         budget=TaskBudget(

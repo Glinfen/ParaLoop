@@ -33,13 +33,17 @@ def test_cli_task_entries_share_layout_selection(tmp_path, monkeypatch, layout, 
     task = SQLiteStore(tmp_path / ".patchloop" / "patchloop.db").get_task(task_id)
     expected = DEFAULT_PROMPT_CACHE_LAYOUT if layout is None else PromptCacheLayout(layout)
     assert task.execution.prompt_cache_layout is expected
+    assert task.execution.append_only_optimization == (
+        "balanced_v1" if expected is PromptCacheLayout.APPEND_ONLY else "baseline_v1"
+    )
     if expected is PromptCacheLayout.APPEND_ONLY:
         assert any("PATCHLOOP_MEMORY_SNAPSHOT_V2" in m.content for m in provider.requests[0][0])
 
 
 @pytest.mark.parametrize("entry", ["run", "session"])
-def test_cli_creates_balanced_append_only_tasks_without_changing_resume_options(
-    tmp_path, monkeypatch, entry
+@pytest.mark.parametrize("optimization", ["baseline_v1", "balanced_v1"])
+def test_cli_creates_explicit_append_only_tasks_without_changing_resume_options(
+    tmp_path, monkeypatch, entry, optimization
 ):
     provider = FakeProvider([ModelResponse(content="done")])
     monkeypatch.setattr("patchloop.cli._provider_from_env", lambda: provider)
@@ -57,7 +61,7 @@ def test_cli_creates_balanced_append_only_tasks_without_changing_resume_options(
             "--prompt-cache-layout",
             "append_only",
             "--append-only-optimization",
-            "balanced_v1",
+            optimization,
         ]
     )
 
@@ -65,10 +69,10 @@ def test_cli_creates_balanced_append_only_tasks_without_changing_resume_options(
 
     assert result.exit_code == 0, result.output
     payload = json.loads(result.stdout)
-    assert payload["execution"]["append_only_optimization"] == "balanced_v1"
+    assert payload["execution"]["append_only_optimization"] == optimization
     task = SQLiteStore(tmp_path / ".patchloop" / "patchloop.db").get_task(payload["id"])
     assert task.execution.prompt_cache_layout is PromptCacheLayout.APPEND_ONLY
-    assert task.execution.append_only_optimization == "balanced_v1"
+    assert task.execution.append_only_optimization == optimization
 
 
 def test_run_cli_persists_explicit_time_budget(tmp_path, monkeypatch):

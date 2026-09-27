@@ -1,5 +1,7 @@
 # PatchLoop 第二阶段项目目标
 
+2026-09-27 路线更新：完成首轮固定 20 题真实诊断后，当前开发重心转向 [第三阶段：真实任务可靠性与执行效率优化](PHASE_3_PROJECT_GOALS.md)。第二阶段尚未完成的 Skills Runtime、统一 CLI/TUI 等目标保留原状态与退出标准。下文历史顺序以当时记录为准；启动第三阶段不代表第二阶段整体通过验收。
+
 ## 1. 阶段定位
 
 PatchLoop 第一阶段建立了单 Agent 执行闭环、工具协议、持久化、代码检索、记忆、缓存诊断和本地评测基础。第二阶段不再以增加独立算法模块为主要目标，而是把这些能力组合成一个开发者可以持续使用、可以控制、可以恢复且结果可信的本地 Coding Agent。
@@ -8,7 +10,7 @@ PatchLoop 第一阶段建立了单 Agent 执行闭环、工具协议、持久化
 
 阶段完成后，PatchLoop 应从“研究型 Agent Runtime 原型”进入“具备日常试用价值的本地单 Agent”。
 
-当前进展（2026-09-15）：持久化 Session、Effect 恢复、执行所有权、持久化审批和 Session CLI
+历史进展（2026-09-15；Sandbox 后续结果见 2026-09-25 更新）：持久化 Session、Effect 恢复、执行所有权、持久化审批和 Session CLI
 已完成基础实现，SRF-07 故障矩阵、8 进程竞争、安全审计及本机质量门禁通过。Provider Gateway
 两协议和兼容路径已实现，最新离线验收通过，当前 Luna Chat profile 三次基础真实试用通过；
 完整多 Provider 真实矩阵仍未通过。SRF 的真实仓库三次试用已执行但失败，真实 Docker 未验收。
@@ -24,8 +26,16 @@ PPS 最新两场景四任务均完成、隐藏测试 20/20 通过，但它们是
 2026-09-20 更新：[Approval / Policy 扩展](APPROVAL_POLICY_EXTENSION_PLAN.md) TASK-01～07
 已完成控制面实现和本机离线验收。范围授权、撤销/过期、修改后重新审批、跨进程恢复和旧审批
 迁移已有测试证据；全量回归 974 项通过、2 项环境跳过，27 项绕过矩阵与 16 组安全审计通过。
-网络、依赖安装和 Skill 的证据来自计数适配器，真实外部后端及 Sandbox 隔离仍为 `unverified`。
+该轮网络、依赖安装和 Skill 的证据来自计数适配器，真实外部后端及 Sandbox 隔离当时仍为 `unverified`。
 此进展不代表 S2-G4、S2-G5 或第二阶段整体完成，详见[修复后验收报告](../benchmarks/results/policy_fix_acceptance.json)。
+
+2026-09-25 更新：Workspace / Git 开发已完成，见[本地真实 Git 验收报告](../benchmarks/results/workspace_git_acceptance.json)。
+Sandbox 已于 2026-09-22 完成所声明环境的 Linux Docker 完整验收，见[完成记录](SANDBOX_OPTIMIZATION_PLAN.md#10-完成记录2026-09-22)：
+真实对抗矩阵 24 passed、1 not_applicable、0 failed/unverified，SRF Docker 3/3 passed，Policy/Workspace 集成 31 项通过。
+该结论绑定归档源码、镜像和配置，不代表独立 Windows 完整安全矩阵或后续新增 Skills 链路已验收。
+服务器目前被占用，暂不可用；已有通过结论保留。下一开发主线为完整 Skills Runtime（含受控脚本接入），
+本地开发与测试继续，新增真实 Docker 联调待服务器恢复后执行；之后推进 CLI/TUI 集成与阶段真实评测。
+具体顺序见[总路线](PHASE_2_DEVELOPMENT_PLAN.md#51-当前开发批次与模块顺序)，第二阶段整体退出标准不变。
 
 ## 2. 目标用户与核心场景
 
@@ -103,7 +113,10 @@ Skills 应扩展 Agent 的工作方法和领域知识，但不能隐式扩大权
 
 ### S2-G5：把 Sandbox 提升为可验证的隔离边界
 
-当前本地白名单和 Docker 限制只能称为安全护栏。第二阶段需要定义威胁模型，并用攻击性测试证明支持范围内的隔离属性。
+本目标要求定义威胁模型，并用攻击性测试证明支持范围内的隔离属性；local fallback 不构成隔离边界。
+
+当前状态（2026-09-25）：[2026-09-22 Linux Docker 完整验收](SANDBOX_OPTIMIZATION_PLAN.md#10-完成记录2026-09-22)已通过。
+保留报告中的威胁模型、平台和版本边界；服务器当前不可用只推迟新增联调及受变更影响的复验，不改变既有验收结果。
 
 目标结果：
 
@@ -117,6 +130,10 @@ Skills 应扩展 Agent 的工作方法和领域知识，但不能隐式扩大权
 ### S2-G6：建立 Git 原生的工作区与审查流程
 
 Agent 应在可恢复、可审查的 Git 边界内工作，并保护用户已有修改。
+
+当前状态（2026-09-25）：[专项开发](WORKSPACE_GIT_WORKFLOW_PLAN.md)已完成，[本地验收报告](../benchmarks/results/workspace_git_acceptance.json)
+记录 41 passed、0 failed、1 skipped（符号链接权限）、1 unverified（该轮未执行独立 Docker 验收）。
+后续 Sandbox 专项已有独立 Linux Docker 证据；旧报告保留原结果。统一 TUI 与 Skills 集成继续按总路线推进。
 
 目标结果：
 

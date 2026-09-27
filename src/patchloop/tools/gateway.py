@@ -137,7 +137,12 @@ class ToolPolicy:
             if context.plan is None:
                 reason = f"an execution plan is required before using {call.name}"
             elif context.requires_replan:
-                reason = f"update_plan is required after the previous failure before {call.name}"
+                plan_tool = (
+                    "update_todo_status or rewrite_todo_list"
+                    if context.layered_context
+                    else "update_plan"
+                )
+                reason = f"{plan_tool} is required after the previous failure before {call.name}"
         if reason is not None:
             return evaluation.model_copy(update={"decision": PolicyDecision.DENY, "reason": reason})
         if (
@@ -363,6 +368,7 @@ class ToolGateway:
 
     def execute(self, task_id: str, call: ToolCall) -> ToolResult:
         started = perf_counter()
+        self.context.diagnostics = {}
         tool = self._tools.get(call.name)
         if tool is None:
             result = ToolResult(
@@ -421,12 +427,17 @@ class ToolGateway:
             and tool.permission in {PermissionLevel.WRITE, PermissionLevel.EXECUTE}
             and self.context.requires_replan
         ):
+            plan_tool = (
+                "update_todo_status or rewrite_todo_list"
+                if self.context.layered_context
+                else "update_plan"
+            )
             result = ToolResult(
                 call_id=call.id,
                 tool_name=call.name,
                 success=False,
                 error_kind=ErrorKind.PERMISSION_DENIED,
-                output=f"update_plan is required after the previous failure before {call.name}",
+                output=f"{plan_tool} is required after the previous failure before {call.name}",
             )
             return self._finish(task_id, call, result, started)
         assessment = self.policy.assess(task_id, call, tool, self.context)
@@ -456,7 +467,11 @@ class ToolGateway:
             self.ownership_assertion(tool.permission)
         try:
             arguments = tool.input_model.model_validate(call.arguments)
-            output = self.context._run_policy_checked(tool, arguments)
+            self.context.call_id = call.id
+            try:
+                output = self.context._run_policy_checked(tool, arguments)
+            finally:
+                self.context.call_id = None
             output_error = tool.classify_output(output)
             result = ToolResult(
                 call_id=call.id,
@@ -658,6 +673,8 @@ class ToolGateway:
     ) -> ToolResult:
         result.duration_ms = (perf_counter() - started) * 1_000
         self.history.append(result)
+        diagnostics = self.context.diagnostics
+        self.context.diagnostics = {}
         if self.event_logger is not None:
             self.event_logger.emit(
                 Event(
@@ -666,6 +683,7 @@ class ToolGateway:
                     data={
                         "call": call.model_dump(mode="json"),
                         "result": result.model_dump(mode="json"),
+                        "diagnostics": diagnostics,
                     },
                 )
             )

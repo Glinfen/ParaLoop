@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from patchloop.context.models import ContextPublicationSnapshot
 from patchloop.domain import Plan, SessionStatus, ToolResult
 from patchloop.memory.episodic import EpisodicMemorySnapshot
 from patchloop.memory.manager import MemoryManagerSnapshot
@@ -103,6 +104,12 @@ class SessionCheckpoint(BaseModel):
     cache_epoch_state: CacheEpochSnapshot | None = None
     memory_publication_state: MemoryPublicationSnapshot | None = None
     append_only_state: AppendOnlyPromptState | None = None
+    context_publication_state: ContextPublicationSnapshot | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    context_config_hash: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None
+    )
     updated_at: datetime = Field(default_factory=_now)
 
     @model_validator(mode="after")

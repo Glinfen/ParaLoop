@@ -589,7 +589,8 @@ def test_pause_settles_before_release_and_resume_continues_persisted_step(
 
 
 class _PauseBlockingProvider:
-    name = "pause-blocking"
+    # The second process resumes with FakeProvider under the same binding.
+    name = "fake"
 
     def __init__(self) -> None:
         self.started = threading.Event()

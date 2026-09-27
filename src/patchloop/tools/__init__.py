@@ -1,8 +1,10 @@
 from patchloop.tools.base import PermissionLevel, Tool, ToolContext
 from patchloop.tools.execute import RunCommandTool, RunTestsTool
 from patchloop.tools.gateway import ToolGateway, ToolPolicy
+from patchloop.tools.history import ReadHistoryTool
 from patchloop.tools.intelligence import SearchCodeTool
-from patchloop.tools.plan import UpdatePlanTool
+from patchloop.tools.notes import WriteTaskNoteTool
+from patchloop.tools.plan import RewriteTodoListTool, UpdatePlanTool, UpdateTodoStatusTool
 from patchloop.tools.readonly import ListFilesTool, ReadFileTool, SearchTextTool
 from patchloop.tools.write import (
     ApplyPatchTool,
@@ -19,7 +21,9 @@ __all__ = [
     "ListFilesTool",
     "PermissionLevel",
     "ReadFileTool",
+    "ReadHistoryTool",
     "ReplaceTextTool",
+    "RewriteTodoListTool",
     "RunCommandTool",
     "RunTestsTool",
     "SearchCodeTool",
@@ -29,5 +33,7 @@ __all__ = [
     "ToolGateway",
     "ToolPolicy",
     "UpdatePlanTool",
+    "UpdateTodoStatusTool",
     "WriteFileTool",
+    "WriteTaskNoteTool",
 ]

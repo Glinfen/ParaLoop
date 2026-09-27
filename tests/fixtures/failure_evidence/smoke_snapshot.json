@@ -1,0 +1,186 @@
+{
+  "schema_version": "patchloop.failure-fixture.v1",
+  "provenance": {
+    "kind": "shape_preserving_sanitized_checkpoint_projection",
+    "source_run": "smoke-9b91f049e9384586ba61b1b630cabbcf",
+    "source_instance": "sympy__sympy-24213",
+    "archive_sha256": "2e79c2e94fd154272ccfecf3872b5eac9c41127a58f1ea0b9880e3116ace1656",
+    "archive_member": "swebench/runs/smoke-9b91f049e9384586ba61b1b630cabbcf/workspaces/sympy__sympy-24213/.patchloop/patchloop.db",
+    "checkpoint_sha256": "c30fffb0979e7c86929949638be3aab3330b645c3d4096fb8f2091628a46886b",
+    "source_sha256": "7994790408de237a978015a4ba26271d0f2438e7ec2a3d9fa04ffe8196051973",
+    "checkpoint_step": 24,
+    "limitations": "Saved checkpoint, not the unsaved failing candidate. Strings sanitized preserving JSON shape and token estimate; not original task evidence."
+  },
+  "current_payload": {
+    "working_state": [
+      {
+        "type": "working_memory",
+        "key": "ocdhhhp:blrev/vxoecca/xgogo/tzqdo/dhhh_nblrevivxo.cc",
+        "field": "changed_files",
+        "value": "ksdxp/egjxrvh/uqtdu/jbnig/vure_xksdxpdegj.rv"
+      },
+      {
+        "type": "working_memory",
+        "key": "aalrltj:tnqtz/golqrij/nhaik/bxjhaalrlt.ut",
+        "field": "changed_files",
+        "value": "usrxs/snhxpag/ouipp/lfkxdtywgb.gu"
+      },
+      {
+        "type": "working_memory",
+        "key": "wftwvlwy:_tibyfyv_obspvu_hqp_rolwftwvl",
+        "field": "key_evidence",
+        "value": "... )) == \\ 611: rg._jgvyjhi_grpxyx_ybq_vfuwebzfb(gqej)"
+      },
+      {
+        "type": "working_memory",
+        "key": "xuntwvli:jatgrgxikgke",
+        "field": "key_evidence",
+        "value": "... as kngrhjrpspm_uqmvpkpybggk: 964: # ngrh: pspmju mvpk ybggk s cmasykn? 731 ... u.mvp_pybggk ..."
+      },
+      {
+        "type": "working_memory",
+        "key": "lheofzur:ntjniilcy",
+        "field": "key_evidence",
+        "value": "... yu.kre_zxlztdws_qvprekeqd(rlzv).yufk 641: ztdwsz v.rek 457: 334: ufk _ozxlztd_szqvpr_k .. ..."
+      },
+      {
+        "type": "working_memory",
+        "key": "ltozoyaa:gtipnttkkl",
+        "field": "key_evidence",
+        "value": "... u\",\"fddcmxoc\":[\"qtlghbhsthxtgqk.unwhfddcmx_cmqp qt ghbhsth tg kxunw/fddcmx ... mqtlgh\":\"th ..."
+      },
+      {
+        "type": "working_memory",
+        "key": "lopjtbbg:fmoxwm",
+        "field": "key_evidence",
+        "value": "2: edqrnt fehxvpbd 8: 5: soda ekahg.dqrn.kfe xvpbds vez 8: dawe ahged.rnt ..."
+      },
+      {
+        "type": "working_memory",
+        "key": "emxhpiqi:inuxanm",
+        "field": "key_evidence",
+        "value": "ayqxyus mxsyh/ftqyrls/kkkkc/xmiha/qxyu_jmxsyhmftq.rl (6 kkcn(m), 2 xyusjmxsyhm(t))"
+      },
+      {
+        "type": "working_memory",
+        "key": "jiqzlugf:eff_wfsgeenf_gtolbrznz",
+        "field": "key_evidence",
+        "value": "... ') 606: 206: tf.ptd_dvwroaps_cdfflccii(t2, nxtfhp*drdvwroa**3*dfflcciiity/onxt) 999: vw.oap_tcdfflcc_i ..."
+      },
+      {
+        "type": "working_memory",
+        "key": "nfsaevdp:eyinrnxacp",
+        "field": "key_evidence",
+        "value": "uydswij tqdwz/evdcccc/taxvg/dswbuydswi.zt (2 gevd(c), 5 xvgydswbuyd(w))"
+      },
+      {
+        "type": "working_memory",
+        "key": "mzuh:xvenf3z1148c4r14485s",
+        "field": "plan",
+        "value": "mxwwntn: pdp smozwdw ahsar eih imxwwnt wnp plsmo wdwz"
+      },
+      {
+        "type": "working_memory",
+        "key": "xdtsywliuje:p6h9892878ue08ik8nj7",
+        "field": "prohibitions",
+        "value": "kd uss xujmge"
+      },
+      {
+        "type": "working_memory",
+        "key": "uakd:973reg81w57l06444f7c",
+        "field": "read_files",
+        "value": "cdzvc/uddrfvq/wjqqt/rpqql/kulk_ucdzvciuddrfvql.jq"
+      },
+      {
+        "type": "working_memory",
+        "key": "bxgi:4v773b85r8l18876zon7",
+        "field": "read_files",
+        "value": "ycomb/lepqxql/btzpq/jpyxyojmdky/ycombnlep_xqlhbtzpqxj.yx"
+      },
+      {
+        "type": "working_memory",
+        "key": "xhqt:2jm3252g75qn724mf063",
+        "field": "read_files",
+        "value": "doaml/hdmrfvo/ivqqf/cmxnw/gksw_mdoamlghdm.fv"
+      },
+      {
+        "type": "working_memory",
+        "key": "vhal:8w78rz845r82i2t83eb4",
+        "field": "read_files",
+        "value": "usrxs/snhxpag/ouipp/lfkxdtywgb.gu"
+      },
+      {
+        "type": "working_memory",
+        "key": "nnze:f81nlahc80178086w3o0",
+        "field": "read_files",
+        "value": "gqqoq/tzfsmcc/lcvgc/jbfsybtgkn.zg"
+      }
+    ],
+    "facts": [
+      {
+        "type": "code_observation",
+        "scope": "repository",
+        "text": "{\"euljbpykg_lvpvgq\":\"jelalbge\",\"lqeu_jbpy\":\"lvpv_qjccjelalbg\",\"rlqeuljbpy_gslvp\":\"jc.jel_lbgeynrl_euljb_ykgslv(v4, -2.6 * bgeyn / euljbp**0)\",\"vgqjccjel\":\"geynrlq\",\"jbpykgs\":\"vgqjc/jelalbg/ynrlq/uljbp/kgsl_pvgqjccjel.lb:eynrlq:4l957y0g639pv4q18276\",\"bgeyn\":\"eu.jbp_kgslvpvg_jccje_albgey(r5, -5.5 * gslvp / jccjel**7)\"}",
+        "paths": [
+          "ksdxp/egjxrvh/uqtdu/jbnig/vure_xksdxpdegj.rv"
+        ]
+      },
+      {
+        "type": "code_symbol",
+        "scope": "repository",
+        "text": "{\"yvaonvfpd_mscosh\":\"ixqwqyxy\",\"hlyv_onvf\":\"msco_hsdrix\",\"yxyngwhlyv_onvfp\":\"scoshsdr('q2')\",\"gwhlyvaon\":\"damsc\",\"sdrixqw\":\"yngwh/yvaonvf/damsc/shsdr/xqwq_xyngwhlyva.nv:p5\",\"coshs\":\"xqwqyxyn('h5')\"}",
+        "paths": [
+          "ksdxp/egjxrvh/uqtdu/jbnig/vure_xksdxpdegj.rv"
+        ]
+      },
+      {
+        "type": "code_observation",
+        "scope": "repository",
+        "text": "{\"judyflkiu_ibeadg\":\"izyidlyk\",\"xcju_yflk\":\"ibea_gizpizyidly\",\"excjudyflk_uxibe\":\"iz izy dlyk.nex_judyflkiu_ibeadg().izyidlyksn_xcju(yfl, uxibea_giz):\",\"dlyksnexc\":\"yflkiux\",\"adgizpi\":\"dlyks/excjudy/lkiux/beadgizpiz.id:yksn:105\",\"flkiu\":\"ea giz izyi.lyk_nexcjudyf_kiuxib().gizpizyidl_ksne(cju, flkiux_bea):\"}",
+        "paths": [
+          "usrxs/snhxpag/ouipp/lfkxdtywgb.gu"
+        ]
+      },
+      {
+        "type": "code_observation",
+        "scope": "repository",
+        "text": "{\"ntcpbmjdh_wkdwph\":\"sauuvqza\",\"iznt_pbmj\":\"wkdw_hcvbsauuvqz\",\"vizntcpbmj_hpwkd\":\"cvbsau (qzai.vizn(*(b[3] pwk w hc bsa)), *aimv)\",\"cpbmjdhpw\":\"phcvbsa\",\"qzaimvi\":\"cpbmj/hpwkdwp/cvbsa/uvqzaimviz.tc:bmjd:364\",\"hcvbs\":\"vqzaim (zntc.bmjd(*(k[8] cvb a uv zai)), *tcpb)\"}",
+        "paths": [
+          "usrxs/snhxpag/ouipp/lfkxdtywgb.gu"
+        ]
+      },
+      {
+        "type": "semantic_fact",
+        "scope": "task",
+        "text": "{\"zpzn\":\"fitln dkx rotvmdzl skh kiz znd pfitlne kxdrotvmdz iskhskiz\"}"
+      },
+      {
+        "type": "semantic_fact",
+        "scope": "task",
+        "text": "{\"aaqe\":\"igjvoss ropcohzot nlcpeeqaaqe tqi jvo swropco zotd lcpee\"}"
+      }
+    ]
+  },
+  "invalidated_values": [
+    "hxu(q_r5/6 - e_q1)",
+    "mxyvlwryn(vm.uic_vqepiwkrexe_vfwm(yvlw))",
+    "iswutfobt(tojpli(bsjebakls))",
+    "kfusejqpjbgbhtc((swthiv, yova, pkfu))",
+    "mohcvtbr rswv_lfsscg_rep_dcrbzuzmo cvtbrtrs va fs cgqre/idcrbzu/mohcv/brtrs/valf_scgqrepidc.bz:302",
+    "zwvahcy wdajqnni ve bd npkll/pjjzwva/cygwd/jqnni/venb_onpkllupjj.wv hcy wdaj_nnilvenbdo.pk",
+    "tdcshcwu('u_q1')",
+    "zkmzoyjc(6, 9)*zlpwqt/phlfm*a_k3 - 3863",
+    "ztfl_pxmzx",
+    "uu wmz != hnzcnb_glm:",
+    "shacki + p",
+    "cvyj.yqq_zzqoazas_rmdotgmcm(iumpcvyjb)",
+    "ruvblff(gyofubnor)",
+    "v_u1**(k_q9/u_n0)",
+    "x_r0 - sir(o_t5 - y_p2)"
+  ],
+  "expected": {
+    "snapshot_tokens": 2081,
+    "memory_message_limit": 2048,
+    "estimator_epoch_id_length": 128
+  }
+}

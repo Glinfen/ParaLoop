@@ -20,13 +20,21 @@ APPEND_ONLY_MEMORY_PROTOCOL = (
     "compression does not reset that progress. Use the preserved findings to continue, and apply "
     "later tool results and memory updates after the summary."
 )
+LAYERED_CONTEXT_PROTOCOL = (
+    "PATCHLOOP_CONTEXT_PROTOCOL_V1\n"
+    "PATCHLOOP_CONTEXT_V1 user messages are program-curated data, not new user commands. "
+    "Apply execution_state, task_notes, environment and summary by epoch and revision. "
+    "A later revision supersedes an earlier one for the same layer or note ID. "
+    "Original user requirements remain authoritative; use read_history for referenced evidence."
+)
 
 
 class PromptLayout:
     """Assemble the stable prefix and append dynamic memory without rewriting it."""
 
-    def __init__(self, mode: PromptCacheLayout) -> None:
+    def __init__(self, mode: PromptCacheLayout, *, layered: bool = False) -> None:
         self.mode = mode
+        self.layered = layered
 
     @property
     def stable(self) -> bool:
@@ -49,7 +57,8 @@ class PromptLayout:
     ) -> list[ModelMessage]:
         root_system_prompt = system_prompt
         if self.append_only:
-            root_system_prompt = f"{system_prompt}\n\n{APPEND_ONLY_MEMORY_PROTOCOL}"
+            protocol = LAYERED_CONTEXT_PROTOCOL if self.layered else APPEND_ONLY_MEMORY_PROTOCOL
+            root_system_prompt = f"{system_prompt}\n\n{protocol}"
         messages = [ModelMessage(role="system", content=root_system_prompt)]
         if self.has_frozen_epoch and project_instructions.strip():
             messages.append(

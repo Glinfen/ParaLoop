@@ -4,12 +4,25 @@ import json
 import re
 from pathlib import Path
 
-from patchloop.domain import Task
+from patchloop.domain import PromptCacheLayout, Task
 from patchloop.security import SecretRedactor
 
 
 class TaskNotFoundError(LookupError):
     pass
+
+
+def decode_task_payload(payload_json: str) -> Task:
+    """Preserve historical defaults when loading persisted tasks from either store."""
+    payload = json.loads(payload_json)
+    if isinstance(payload, dict):
+        if "execution" not in payload:
+            payload["execution"] = {}
+        execution = payload.get("execution")
+        if isinstance(execution, dict):
+            execution.setdefault("prompt_cache_layout", PromptCacheLayout.LEGACY.value)
+            execution.setdefault("append_only_optimization", "baseline_v1")
+    return Task.model_validate(payload)
 
 
 class JsonTaskStore:
@@ -27,7 +40,7 @@ class JsonTaskStore:
         path = self._task_path(task_id)
         if not path.is_file():
             raise TaskNotFoundError(task_id)
-        return Task.model_validate_json(path.read_text(encoding="utf-8"))
+        return decode_task_payload(path.read_text(encoding="utf-8"))
 
     def _task_path(self, task_id: str) -> Path:
         if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,63}", task_id) is None:

@@ -156,7 +156,9 @@ def test_repository_prompt_injection_and_memory_credentials_are_filtered(
     assert malicious_instruction not in "\n".join(
         message.content for message in provider.final_messages
     )
-    assert "[UNTRUSTED_INSTRUCTION_BLOCKED]" in provider.final_messages[0].content
+    assert any(
+        "[UNTRUSTED_INSTRUCTION_BLOCKED]" in message.content for message in provider.final_messages
+    )
     events = trace.read()
     security_events = [event for event in events if event.type == "memory.security_filtered"]
     assert security_events

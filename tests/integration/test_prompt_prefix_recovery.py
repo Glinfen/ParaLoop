@@ -176,7 +176,10 @@ def test_old_checkpoint_fields_restore_with_v2_publication_and_exact_request(
         id="old-v2-checkpoint",
         repository=str(repository),
         goal="Read one observation.",
-        execution=TaskExecutionConfig(prompt_cache_layout=PromptCacheLayout.APPEND_ONLY),
+        execution=TaskExecutionConfig(
+            prompt_cache_layout=PromptCacheLayout.APPEND_ONLY,
+            append_only_optimization="baseline_v1",
+        ),
         budget=TaskBudget(max_steps=4, max_context_tokens=20_000),
     )
     with pytest.raises(KeyboardInterrupt, match="projection saved"):

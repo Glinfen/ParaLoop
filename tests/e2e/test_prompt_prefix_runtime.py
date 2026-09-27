@@ -442,3 +442,86 @@ def test_append_only_runtime_preserves_six_rounds_and_cyclic_memory(tmp_path: Pa
     assert snapshot.schema_version == "2.0"
     assert snapshot.delta_count == 4
     assert MemoryDeltaPublisher.replay(snapshot)["working_state"][0]["text"] == "C"
+
+
+def test_failed_candidate_is_captured_without_committing_it_or_calling_model(
+    tmp_path: Path,
+) -> None:
+    provider = FakeProvider(_tool_responses(count=2))
+    trace = EventLogger(tmp_path / "trace.jsonl")
+    runtime = _ProjectionSequenceRuntime(
+        provider,
+        ToolGateway(ToolContext(tmp_path), [_ObservationTool()], trace),
+        trace,
+        SQLiteStore(tmp_path / "runtime.sqlite"),
+        projections=["small", "X" * 6500],
+    )
+    task = Task(
+        goal="Observe the fixture",
+        repository=str(tmp_path),
+        budget=TaskBudget(max_context_tokens=24000),
+        execution=TaskExecutionConfig(
+            prompt_cache_layout=PromptCacheLayout.APPEND_ONLY,
+            append_only_optimization="balanced_v1",
+        ),
+    )
+    result = runtime.run(task)
+    decisions = [event for event in trace.read() if event.type == "cache.compression.decision"]
+    failure = decisions[-1].data
+    assert failure["action"] == "pause"
+    observation = failure["rebase_observation"]
+    assert "memory_snapshot_limit_exceeded" in observation["constraints"]
+    assert failure["mandatory_rebase_tokens"] == observation["mandatory_rebase_tokens"]
+    assert failure["mandatory_rebase_tokens"] != failure["scheduler_mandatory_rebase_tokens"]
+    assert len(provider.requests) == 1
+    assert result.runtime_condition.value == "paused"
+    candidate = failure["candidate_publication"]
+    rebuilt = MemoryDeltaPublisher().preview(
+        "r" * 128,
+        candidate["current_payload"],
+        invalidated_values=candidate["invalidated_values"],
+        max_message_tokens=100000,
+    )
+    assert ContextEngine.estimate_messages(rebuilt.messages) == observation["snapshot_tokens"]
+    # The evidence describes a candidate, not a mutation of the committed publication.
+    assert (
+        runtime._prompt_cache.publication_snapshot.current_payload != candidate["current_payload"]
+    )
+
+
+@pytest.mark.parametrize("projection_size", [6500, 100000])
+def test_initial_publication_overflow_records_input_before_any_fallback(
+    tmp_path: Path, projection_size: int
+) -> None:
+    projection = "X " * (projection_size // 2)
+    provider = FakeProvider([])
+    trace = EventLogger(tmp_path / "trace.jsonl")
+    runtime = _ProjectionSequenceRuntime(
+        provider,
+        ToolGateway(ToolContext(tmp_path), [_ObservationTool()], trace),
+        trace,
+        SQLiteStore(tmp_path / "runtime.sqlite"),
+        projections=[projection],
+    )
+    task = Task(
+        goal="Observe the initial overflow",
+        repository=str(tmp_path),
+        budget=TaskBudget(max_context_tokens=24000),
+        execution=TaskExecutionConfig(
+            prompt_cache_layout=PromptCacheLayout.APPEND_ONLY,
+            append_only_optimization="balanced_v1",
+        ),
+    )
+    result = runtime.run(task)
+    overflows = [
+        event for event in trace.read() if event.type == "cache.memory_publication.overflow"
+    ]
+    assert len(overflows) == 1
+    assert overflows[0].data["candidate_input"]["projection"] == {
+        "working_state": [{"text": projection}]
+    }
+    assert overflows[0].data["candidate_input"]["source_fingerprint"] is None
+    assert result.status is TaskStatus.FAILED
+    assert result.error and "memory snapshot" in result.error
+    assert not provider.requests
+    assert runtime._prompt_cache.publication_snapshot is None

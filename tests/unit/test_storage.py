@@ -114,7 +114,10 @@ def test_sqlite_store_rejects_switching_append_only_optimization_for_existing_ta
     task = Task(
         goal="Persist strategy",
         repository=str(tmp_path),
-        execution=TaskExecutionConfig(prompt_cache_layout=PromptCacheLayout.APPEND_ONLY),
+        execution=TaskExecutionConfig(
+            prompt_cache_layout=PromptCacheLayout.APPEND_ONLY,
+            append_only_optimization="baseline_v1",
+        ),
     )
     store.save_task(task)
     switched = task.model_copy(
@@ -345,7 +348,22 @@ def test_decode_task_payload_preserves_explicit_layouts() -> None:
                 "execution": {"prompt_cache_layout": layout.value},
             }
         )
-        assert _decode_task_payload(payload).execution.prompt_cache_layout is layout
+        restored = _decode_task_payload(payload)
+        assert restored.execution.prompt_cache_layout is layout
+        assert restored.execution.append_only_optimization == "baseline_v1"
+
+
+@pytest.mark.parametrize("layout", [None, "legacy", "stable", "append_only"])
+def test_json_store_preserves_historical_defaults(tmp_path: Path, layout: str | None) -> None:
+    payload = {"id": "old-task", "goal": "Resume", "repository": "repo"}
+    if layout is not None:
+        payload["execution"] = {"prompt_cache_layout": layout}
+    (tmp_path / "old-task.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    task = JsonTaskStore(tmp_path).get("old-task")
+
+    assert task.execution.prompt_cache_layout.value == (layout or "legacy")
+    assert task.execution.append_only_optimization == "baseline_v1"
 
 
 def test_decode_task_payload_rejects_structurally_invalid_execution() -> None:

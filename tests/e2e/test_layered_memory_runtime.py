@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from patchloop.domain import Task, TaskStatus, ToolCall
+from patchloop.domain import PromptCacheLayout, Task, TaskExecutionConfig, TaskStatus, ToolCall
 from patchloop.events import EventLogger
 from patchloop.observability import TaskMetrics, TaskReplay
 from patchloop.persistence import SQLiteStore
@@ -104,6 +104,8 @@ def test_runtime_retrieves_only_active_cross_layer_facts_with_reasons(
     )
     task = Task(
         id="layered-runtime",
+        # This Provider inspects the legacy system-message memory projection.
+        execution=TaskExecutionConfig(prompt_cache_layout=PromptCacheLayout.LEGACY),
         goal="Set config.py MODE to new and use only the current value",
         repository=str(repository),
     )

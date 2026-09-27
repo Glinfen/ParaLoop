@@ -339,7 +339,7 @@ class MemoryDeltaPublisher:
             _normalize_invalidated_values(current.invalidated_values) if current is not None else []
         )
         fingerprint = _publication_fingerprint(payload, invalidations)
-        message = _v2_snapshot_message(epoch_id, payload, invalidations, fingerprint)
+        message = self.build_rebase_message(epoch_id, source_state=source_state)
         self._require_message_budget(message, token_budget, "memory snapshot")
         next_state = _v2_state_for(
             epoch_id,
@@ -351,6 +351,24 @@ class MemoryDeltaPublisher:
             delta_count=0,
         )
         return MemoryPublicationUpdate(next_state=next_state, messages=[message])
+
+    def build_rebase_message(
+        self,
+        epoch_id: str,
+        *,
+        source_state: MemoryPublicationSnapshot | None = None,
+    ) -> ModelMessage:
+        """Construct the exact candidate without enforcing budget or committing state."""
+        if not epoch_id or len(epoch_id) > 128:
+            raise ValueError("memory publication epoch id must contain 1 to 128 characters")
+        current = source_state or self._state
+        payload = _normalize_v2_payload(current.current_payload) if current is not None else {}
+        invalidations = (
+            _normalize_invalidated_values(current.invalidated_values) if current is not None else []
+        )
+        return _v2_snapshot_message(
+            epoch_id, payload, invalidations, _publication_fingerprint(payload, invalidations)
+        )
 
     def _build_v2_deltas(
         self,

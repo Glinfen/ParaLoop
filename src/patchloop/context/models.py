@@ -2,9 +2,99 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
 
 from patchloop.providers.base import ModelMessage
+
+
+class ExecutionTodoV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    id: str
+    description: str | None = None
+    status: Literal["pending", "in_progress", "completed", "cancelled"]
+
+
+class VerificationProjectionV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    status: Literal["not_run", "observed", "needs_recheck"] = "not_run"
+    evidence_refs: list[str] = Field(default_factory=list)
+    assertion_status: str = "not_classified"
+
+
+class ExecutionStateV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    goal_ref: str
+    goal_label: str | None = None
+    active_todos: list[ExecutionTodoV1] = Field(default_factory=list, max_length=3)
+    omitted_todo_count: int = Field(default=0, ge=0)
+    plan_ref: str | None = None
+    current_step: str | None = None
+    verification: VerificationProjectionV1 = Field(default_factory=VerificationProjectionV1)
+    blocker: dict[str, str] | None = None
+    plan_revision: int | None = Field(default=None, ge=1)
+
+
+class ContextPublicationSnapshot(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    schema_version: Literal["1.0"] = "1.0"
+    epoch_id: str = Field(min_length=1, max_length=128)
+    message_indices: list[int] = Field(default_factory=list)
+    layer_hashes: dict[str, str] = Field(default_factory=dict)
+    layer_revisions: dict[str, int] = Field(default_factory=dict)
+    exposed_note_revisions: dict[str, int] = Field(default_factory=dict)
+    compaction_cursor: int = Field(default=0, ge=0)
+
+
+class ContextCompactionIntent(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    request_id: str
+    source_epoch_id: str
+    source_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    source_message_count: int = Field(ge=2)
+    history_cursor: int = Field(ge=0)
+    selected_refs: list[str] = Field(default_factory=list)
+    target_epoch_id: str
+    hard: bool
+
+
+class LayerTokenBill(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    mandatory: int = Field(default=0, ge=0)
+    summary: int = Field(default=0, ge=0)
+    execution_state: int = Field(default=0, ge=0)
+    task_notes: int = Field(default=0, ge=0)
+    environment: int = Field(default=0, ge=0)
+    recent_history: int = Field(default=0, ge=0)
+    stale_publications: int = Field(default=0, ge=0)
+    tool_specs: int = Field(default=0, ge=0)
+
+
+class LayeredBudgetDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    action: Literal["continue", "rebase", "compact", "pause"]
+    reason: str
+    candidate_input_tokens: int = Field(ge=0)
+    ordinary_limit: int = Field(ge=1)
+
+
+class ContextBuildResult(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    messages: list[ModelMessage]
+    token_bill: LayerTokenBill
+    publication: ContextPublicationSnapshot
+    selected_refs: list[str] = Field(default_factory=list)
+    omitted_refs: list[str] = Field(default_factory=list)
+    decision: LayeredBudgetDecision
 
 
 class MemoryEvidence(BaseModel):

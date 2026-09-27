@@ -207,7 +207,7 @@ def test_schema6_migration_preserves_session_and_workspace_roundtrip(tmp_path: P
     upgraded = SQLiteStore(path)
     assert upgraded.get_session(session.id) == session
     with connect(path) as connection:
-        assert runtime_schema_version(connection) == 7
+        assert runtime_schema_version(connection) == 10
 
 
 def test_policy_denial_prevents_git_or_file_mutation(service: WorkspaceService) -> None:

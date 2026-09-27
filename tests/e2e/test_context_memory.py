@@ -2,7 +2,14 @@ import json
 from pathlib import Path
 
 from patchloop.context import ContextEngine
-from patchloop.domain import Task, TaskBudget, TaskStatus, ToolCall
+from patchloop.domain import (
+    PromptCacheLayout,
+    Task,
+    TaskBudget,
+    TaskExecutionConfig,
+    TaskStatus,
+    ToolCall,
+)
 from patchloop.events import EventLogger
 from patchloop.providers import ModelMessage, ModelResponse, ToolSpec
 from patchloop.runtime import AgentRuntime
@@ -70,6 +77,8 @@ def test_long_task_stays_in_budget_and_keeps_early_evidence(tmp_path: Path) -> N
     task = Task(
         goal="Find EARLY-CONCLUSION and retain it until the long inspection is complete",
         repository=str(repository),
+        # The archived week-06 fixture exercises legacy context pruning.
+        execution=TaskExecutionConfig(prompt_cache_layout=PromptCacheLayout.LEGACY),
         budget=TaskBudget(
             max_steps=10,
             max_context_tokens=context_budget,

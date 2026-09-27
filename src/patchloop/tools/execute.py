@@ -10,7 +10,7 @@ from typing import ClassVar
 from pydantic import BaseModel, Field
 
 from patchloop.domain import ErrorKind
-from patchloop.sandbox import SandboxError, SandboxTimeoutError
+from patchloop.sandbox import SandboxError, SandboxResult, SandboxTimeoutError
 from patchloop.tools.base import (
     PermissionLevel,
     Tool,
@@ -51,11 +51,13 @@ class RunTestsTool(Tool):
                 max_output_chars=request.max_output_chars,
             )
         except SandboxTimeoutError as exc:
+            _record_timeout_capture(context, exc)
             raise ToolTimeoutError(
                 f"test command timed out after {request.timeout_seconds:g} seconds"
             ) from exc
         except SandboxError as exc:
             raise ValueError(str(exc)) from exc
+        _record_history_capture(context, completed)
         return json.dumps(
             {
                 "exit_code": completed.exit_code,
@@ -148,11 +150,13 @@ class RunCommandTool(Tool):
                 max_output_chars=request.max_output_chars,
             )
         except SandboxTimeoutError as exc:
+            _record_timeout_capture(context, exc)
             raise ToolTimeoutError(
                 f"command timed out after {request.timeout_seconds:g} seconds"
             ) from exc
         except SandboxError as exc:
             raise ValueError(str(exc)) from exc
+        _record_history_capture(context, completed)
         return json.dumps(
             {
                 "exit_code": completed.exit_code,
@@ -230,3 +234,33 @@ class RunCommandTool(Tool):
             targets.append(argument)
         if not targets:
             raise ValueError("compileall requires a repository-relative target")
+
+
+def _record_history_capture(context: ToolContext, completed: SandboxResult) -> None:
+    if not context.layered_context:
+        return
+    body = json.dumps(
+        {"stdout": completed.history_stdout, "stderr": completed.history_stderr},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    context.raw_history_capture = (
+        body,
+        completed.history_capture_incomplete,
+        completed.history_missing_bytes,
+    )
+
+
+def _record_timeout_capture(context: ToolContext, error: SandboxTimeoutError) -> None:
+    if not context.layered_context or error.captured is None:
+        return
+    body = json.dumps(
+        {
+            "stdout": error.captured.stdout_history,
+            "stderr": error.captured.stderr_history,
+            "termination": "timeout",
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    context.raw_history_capture = (body, True, error.captured.history_missing_bytes)

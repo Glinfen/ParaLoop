@@ -1,0 +1,188 @@
+"""Bounded, evidence-aware model presentation for layered context."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from patchloop.context.engine import ContextEngine
+from patchloop.context.history import history_id
+from patchloop.context.models import (
+    ExecutionStateV1,
+    ExecutionTodoV1,
+    VerificationProjectionV1,
+)
+from patchloop.domain import ContextFeaturesV1, StepStatus, Task, ToolResult
+from patchloop.providers.base import ModelMessage
+
+
+def semantic_hash(value: BaseModel | dict[str, object]) -> str:
+    payload = value.model_dump(mode="json") if isinstance(value, BaseModel) else value
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+class ToolDiagnosticV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    type: str
+    message: str
+    arguments: dict[str, object] = Field(default_factory=dict)
+    stack: str | None = None
+    suggestions: list[str] = Field(default_factory=list)
+    history_ref: str
+    producer_version: Literal["p3-02"] = "p3-02"
+
+
+class VerificationEvidenceV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    call_id: str
+    command: list[str] | None = None
+    exit_code: int | None = None
+    workspace_ref: str
+    observed_code_revision: str | None = None
+    environment_ref: str | None = None
+    scope: str = "unknown"
+    classification: str = "not_classified"
+    history_ref: str
+
+
+class ExecutionEnvironmentV1(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    backend: str
+    workspace_ref: str
+    cwd: str
+    os: str = "unknown"
+    shell: str = "unknown"
+    interpreter_path: str = "unknown"
+    interpreter_version: str = "unknown"
+    captured_at: datetime
+    availability: Literal["available", "partial", "unknown"] = "partial"
+
+
+def timestamp_label(value: datetime) -> str:
+    return value.astimezone(UTC).strftime("[%Y-%m-%d %H:%M:%S] UTC")
+
+
+def project_execution_state(
+    task: Task,
+    *,
+    tool_results: Sequence[ToolResult] = (),
+    requires_replan: bool = False,
+    include_todos: bool = True,
+) -> ExecutionStateV1:
+    plan = task.plan
+    active = (
+        []
+        if plan is None
+        else [
+            item
+            for item in plan.items
+            if item.status in {StepStatus.PENDING, StepStatus.RUNNING, StepStatus.FAILED}
+        ]
+    )
+    active.sort(key=lambda item: 0 if item.status is StepStatus.RUNNING else 1)
+    todos = (
+        [
+            ExecutionTodoV1(
+                id=item.id,
+                description=item.description[:160],
+                status="in_progress" if item.status is StepStatus.RUNNING else "pending",
+            )
+            for item in active[:3]
+        ]
+        if include_todos
+        else []
+    )
+    observed = [
+        (index, result)
+        for index, result in enumerate(tool_results)
+        if result.tool_name in {"run_tests", "run_command"}
+    ]
+    newer_change = bool(observed) and any(
+        result.success
+        and result.tool_name in {"apply_patch", "create_file", "replace_text", "write_file"}
+        for result in tool_results[observed[-1][0] + 1 :]
+    )
+    verification = VerificationProjectionV1(
+        status="needs_recheck" if newer_change else "observed" if observed else "not_run",
+        evidence_refs=[
+            f"history:{history_id(task.id, f'tool-result:{item.call_id}')}"
+            for _, item in observed[-3:]
+        ],
+    )
+    step = next((item.id for item in active if item.status is StepStatus.RUNNING), None)
+    return ExecutionStateV1(
+        goal_ref=f"history:{history_id(task.id, 'root-goal')}",
+        goal_label=task.goal[:160],
+        active_todos=todos,
+        omitted_todo_count=max(0, len(active) - len(todos)) if include_todos else 0,
+        plan_ref=None if plan is None else f"plan:{plan.revision}",
+        current_step=step or task.runtime_condition.value,
+        verification=verification,
+        blocker={"kind": "runtime", "reason": "requires_replan"} if requires_replan else None,
+        plan_revision=None if plan is None else plan.revision,
+    )
+
+
+def tool_observation_envelope(
+    task: Task,
+    result: ToolResult,
+    *,
+    compacted_output: str,
+    features: ContextFeaturesV1,
+    ordinal: int,
+    event_time: datetime,
+    verification: VerificationEvidenceV1 | None = None,
+    diagnostic_arguments: dict[str, object] | None = None,
+) -> str:
+    ref = f"history:{history_id(task.id, f'tool-result:{result.call_id}')}"
+    metadata: dict[str, object] = {"version": "1.0"}
+    if features.message_timestamps:
+        metadata["timestamp_label"] = timestamp_label(event_time)
+    if features.tool_call_counter:
+        metadata["toolcall_label"] = f"Toolcall #{ordinal} for {result.tool_name}"
+    try:
+        payload: object = json.loads(compacted_output)
+    except json.JSONDecodeError:
+        payload = compacted_output
+    if not result.success:
+        diagnostic = ToolDiagnosticV1(
+            type=str(result.error_kind or "execution_error"),
+            message=result.output[:1_600] if features.detailed_errors else result.output[:250],
+            arguments=(diagnostic_arguments or {}) if features.detailed_errors else {},
+            history_ref=ref,
+        )
+        diagnostic_data = diagnostic.model_dump(mode="json")
+        while (
+            ContextEngine.estimate_message(
+                ModelMessage(role="tool", content=json.dumps(diagnostic_data, ensure_ascii=False))
+            )
+            > 512
+        ):
+            if len(diagnostic_data["message"]) > 80:
+                diagnostic_data["message"] = diagnostic_data["message"][
+                    : len(diagnostic_data["message"]) // 2
+                ]
+            elif diagnostic_data["arguments"]:
+                diagnostic_data["arguments"] = {}
+            elif diagnostic_data["stack"] is not None:
+                diagnostic_data["stack"] = None
+            else:
+                break
+        payload = {"diagnostic": diagnostic_data}
+    envelope: dict[str, object] = {"metadata": metadata, "result": payload, "history_ref": ref}
+    if verification is not None:
+        envelope["verification"] = verification.model_dump(mode="json")
+    return json.dumps(
+        envelope,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )

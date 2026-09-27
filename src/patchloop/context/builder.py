@@ -1,0 +1,371 @@
+"""Pure selection and publication preview for the layered context protocol."""
+
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import Sequence
+from typing import Literal
+
+from patchloop.context.engine import ContextEngine
+from patchloop.context.models import (
+    ContextBuildResult,
+    ContextPublicationSnapshot,
+    ExecutionStateV1,
+    LayeredBudgetDecision,
+    LayerTokenBill,
+)
+from patchloop.context.presentation import semantic_hash
+from patchloop.memory.notes import TaskNoteContentV1
+from patchloop.providers.base import ModelMessage, ToolSpec
+
+CONTEXT_PREFIX = "PATCHLOOP_CONTEXT_V1\n"
+
+
+def context_block(
+    kind: str, epoch_id: str, revision: int, payload: dict[str, object]
+) -> ModelMessage:
+    content_hash = semantic_hash(payload)
+    envelope = {
+        "kind": kind,
+        "epoch_id": epoch_id,
+        "revision": revision,
+        "content_hash": content_hash,
+        "payload": payload,
+    }
+    return ModelMessage(
+        role="user",
+        content=CONTEXT_PREFIX
+        + json.dumps(envelope, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+    )
+
+
+def parse_context_block(message: ModelMessage) -> dict[str, object] | None:
+    if message.role != "user" or not message.content.startswith(CONTEXT_PREFIX):
+        return None
+    try:
+        value = json.loads(message.content[len(CONTEXT_PREFIX) :])
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(value, dict) or value.get("kind") not in {
+        "execution_state",
+        "task_notes",
+        "environment",
+        "summary",
+    }:
+        return None
+    return value
+
+
+class ContextBuilder:
+    """Select bounded layer messages without Provider or database side effects."""
+
+    def __init__(
+        self,
+        *,
+        ordinary_limit: int,
+        state_cap: int = 512,
+        stale_ratio: float = 0.20,
+    ) -> None:
+        if ordinary_limit <= 0 or state_cap < 128 or not 0 < stale_ratio < 1:
+            raise ValueError("invalid layered context budget parameters")
+        self.ordinary_limit = ordinary_limit
+        self.state_cap = state_cap
+        self.stale_ratio = stale_ratio
+
+    def build(
+        self,
+        *,
+        epoch_id: str,
+        messages: Sequence[ModelMessage],
+        tools: Sequence[ToolSpec],
+        state: ExecutionStateV1,
+        notes: Sequence[TaskNoteContentV1] = (),
+        publication: ContextPublicationSnapshot | None = None,
+        environment: dict[str, object] | None = None,
+        summary: str | None = None,
+    ) -> ContextBuildResult:
+        old = publication if publication is not None and publication.epoch_id == epoch_id else None
+        base = list(messages)
+        indices = [] if old is None else list(old.message_indices)
+        hashes = {} if old is None else dict(old.layer_hashes)
+        revisions = {} if old is None else dict(old.layer_revisions)
+        exposed = {} if old is None else dict(old.exposed_note_revisions)
+        selected: list[str] = []
+        omitted: list[str] = []
+        new_messages: list[ModelMessage] = []
+        tool_tokens = ContextEngine.estimate_tools(list(tools))
+        base_tokens = ContextEngine.estimate_messages(base) + tool_tokens
+
+        state_payload = state.model_dump(mode="json")
+        state_message = context_block(
+            "execution_state",
+            epoch_id,
+            revisions.get("execution_state", 0) + 1,
+            state_payload,
+        )
+        if ContextEngine.estimate_message(state_message) > self.state_cap:
+            state_payload["active_todos"] = [
+                {**item, "description": None} for item in state_payload["active_todos"]
+            ]
+            state_payload["goal_label"] = None
+            state_message = context_block(
+                "execution_state",
+                epoch_id,
+                revisions.get("execution_state", 0) + 1,
+                state_payload,
+            )
+        state_tokens = ContextEngine.estimate_message(state_message)
+        state_hash = semantic_hash(state_payload)
+        if state_tokens > self.state_cap:
+            return self._pause(
+                epoch_id, base, old, tool_tokens, base_tokens, "mandatory_state_limit_exceeded"
+            )
+        state_added = False
+        if hashes.get("execution_state") != state_hash:
+            new_messages.append(state_message)
+            state_added = True
+            hashes["execution_state"] = state_hash
+            revisions["execution_state"] = revisions.get("execution_state", 0) + 1
+
+        optional_budget = max(
+            0, self.ordinary_limit - base_tokens - ContextEngine.estimate_messages(new_messages)
+        )
+        note_budget = min(2_048, math.floor(self.ordinary_limit * 0.10), optional_budget)
+        note_tokens = 0
+        ordered_notes = sorted(
+            notes,
+            key=lambda note: (
+                0
+                if note.related_todo_ids
+                and any(todo.id in note.related_todo_ids for todo in state.active_todos)
+                else 1,
+                -note.revision,
+                note.note_id,
+            ),
+        )
+        for note in ordered_notes:
+            old_revision = exposed.get(note.note_id)
+            if note.archived and old_revision is None:
+                continue
+            if old_revision == note.revision:
+                continue
+            payload = note.model_dump(mode="json")
+            if self._note_revision_visible(base, note):
+                exposed[note.note_id] = note.revision
+                hashes[f"note:{note.note_id}"] = semantic_hash(payload)
+                revisions[f"note:{note.note_id}"] = note.revision
+                selected.append(note.ref)
+                continue
+            message = context_block("task_notes", epoch_id, note.revision, payload)
+            cost = ContextEngine.estimate_message(message)
+            if not note.archived and note_tokens + cost <= note_budget:
+                new_messages.append(message)
+                note_tokens += cost
+                selected.append(note.ref)
+                exposed[note.note_id] = note.revision
+                hashes[f"note:{note.note_id}"] = semantic_hash(payload)
+                revisions[f"note:{note.note_id}"] = note.revision
+            elif old_revision is not None:
+                notice_payload: dict[str, object] = {
+                    "note_id": note.note_id,
+                    "revision": note.revision,
+                    "validity": note.validity,
+                    "archived": note.archived,
+                    "ref": note.ref,
+                    "body_omitted": True,
+                }
+                notice = context_block("task_notes", epoch_id, note.revision, notice_payload)
+                notice_cost = ContextEngine.estimate_message(notice)
+                if note_tokens + notice_cost > optional_budget:
+                    return self._pause(
+                        epoch_id,
+                        base,
+                        old,
+                        tool_tokens,
+                        base_tokens,
+                        "note_invalidation_limit_exceeded",
+                    )
+                new_messages.append(notice)
+                note_tokens += notice_cost
+                exposed[note.note_id] = note.revision
+                hashes[f"note:{note.note_id}"] = semantic_hash(notice_payload)
+                revisions[f"note:{note.note_id}"] = note.revision
+                omitted.append(note.ref)
+            else:
+                omitted.append(note.ref)
+
+        environment_tokens = 0
+        if environment is not None:
+            env_hash = semantic_hash(environment)
+            if hashes.get("environment") != env_hash:
+                candidate = context_block(
+                    "environment",
+                    epoch_id,
+                    revisions.get("environment", 0) + 1,
+                    environment,
+                )
+                environment_tokens = ContextEngine.estimate_message(candidate)
+                if environment_tokens <= 256 and (
+                    base_tokens + ContextEngine.estimate_messages(new_messages) + environment_tokens
+                    <= self.ordinary_limit
+                ):
+                    new_messages.insert(0, candidate)
+                    hashes["environment"] = env_hash
+                    revisions["environment"] = revisions.get("environment", 0) + 1
+                else:
+                    environment_tokens = 0
+                    omitted.append("environment")
+
+        summary_tokens = 0
+        if summary is not None:
+            summary_hash = semantic_hash({"text": summary})
+            if hashes.get("summary") != summary_hash:
+                candidate = context_block(
+                    "summary",
+                    epoch_id,
+                    revisions.get("summary", 0) + 1,
+                    {"text": summary},
+                )
+                summary_tokens = ContextEngine.estimate_message(candidate)
+                if summary_tokens > 1_024 or (
+                    base_tokens + ContextEngine.estimate_messages(new_messages) + summary_tokens
+                    > self.ordinary_limit
+                ):
+                    return self._pause(
+                        epoch_id, base, old, tool_tokens, base_tokens, "summary_space_unavailable"
+                    )
+                new_messages.insert(0, candidate)
+                hashes["summary"] = summary_hash
+                revisions["summary"] = revisions.get("summary", 0) + 1
+
+        new_messages.sort(
+            key=lambda message: (
+                1 if (parse_context_block(message) or {}).get("kind") == "execution_state" else 0
+            )
+        )
+        candidate_messages = [*base, *new_messages]
+        candidate_tokens = ContextEngine.estimate_messages(candidate_messages) + tool_tokens
+        stale_tokens = self._stale_tokens(base, old, hashes)
+        stale_limit = min(4_096, math.floor(self.ordinary_limit * self.stale_ratio))
+        action: Literal["continue", "rebase", "compact", "pause"] = "continue"
+        reason = "within_budget"
+        if candidate_tokens > self.ordinary_limit:
+            if old is not None and old.message_indices:
+                action, reason = "rebase", "ordinary_input_limit_exceeded"
+            elif len(base) > 2:
+                action, reason = "compact", "ordinary_input_limit_exceeded"
+            else:
+                action, reason = "pause", "mandatory_context_limit_exceeded"
+        elif stale_tokens >= stale_limit and stale_limit > 0:
+            action, reason = "rebase", "stale_publication_maintenance_limit"
+        elif candidate_tokens >= math.floor(self.ordinary_limit * 0.95):
+            action, reason = "compact", "soft_context_limit"
+        next_indices = [*indices, *range(len(base), len(candidate_messages))]
+        snapshot = ContextPublicationSnapshot(
+            epoch_id=epoch_id,
+            message_indices=next_indices,
+            layer_hashes=hashes,
+            layer_revisions=revisions,
+            exposed_note_revisions=exposed,
+            compaction_cursor=0 if old is None else old.compaction_cursor,
+        )
+        return ContextBuildResult(
+            messages=candidate_messages,
+            token_bill=LayerTokenBill(
+                mandatory=base_tokens,
+                execution_state=state_tokens if state_added else 0,
+                task_notes=note_tokens,
+                environment=environment_tokens,
+                summary=summary_tokens,
+                stale_publications=stale_tokens,
+                tool_specs=tool_tokens,
+            ),
+            publication=snapshot,
+            selected_refs=selected,
+            omitted_refs=omitted,
+            decision=LayeredBudgetDecision(
+                action=action,
+                reason=reason,
+                candidate_input_tokens=candidate_tokens,
+                ordinary_limit=self.ordinary_limit,
+            ),
+        )
+
+    @staticmethod
+    def _note_revision_visible(messages: list[ModelMessage], note: TaskNoteContentV1) -> bool:
+        calls = {
+            call.id: call
+            for message in messages
+            if message.role == "assistant"
+            for call in message.tool_calls
+            if call.name == "write_task_note"
+        }
+        for message in messages:
+            if message.role != "tool" or message.tool_call_id not in calls:
+                continue
+            arguments = calls[message.tool_call_id].arguments
+            if (
+                arguments.get("text") != note.text
+                or arguments.get("kind") != note.kind
+                or bool(arguments.get("archive", False)) != note.archived
+            ):
+                continue
+            try:
+                envelope = json.loads(message.content)
+                result = envelope.get("result", envelope)
+                if isinstance(result, dict) and isinstance(result.get("output"), str):
+                    result = json.loads(result["output"])
+                if isinstance(result, str):
+                    result = json.loads(result)
+            except (ValueError, TypeError, AttributeError):
+                continue
+            if isinstance(result, dict) and (
+                result.get("note_id") == note.note_id and result.get("revision") == note.revision
+            ):
+                return True
+        return False
+
+    @staticmethod
+    def _stale_tokens(
+        messages: list[ModelMessage],
+        publication: ContextPublicationSnapshot | None,
+        current_hashes: dict[str, str],
+    ) -> int:
+        if publication is None:
+            return 0
+        total = 0
+        for index in publication.message_indices:
+            if index >= len(messages):
+                continue
+            block = parse_context_block(messages[index])
+            if block is None:
+                continue
+            payload = block.get("payload")
+            layer = str(block["kind"])
+            if layer == "task_notes" and isinstance(payload, dict):
+                layer = f"note:{payload.get('note_id')}"
+            if current_hashes.get(layer) != block.get("content_hash"):
+                total += ContextEngine.estimate_message(messages[index])
+        return total
+
+    def _pause(
+        self,
+        epoch_id: str,
+        messages: list[ModelMessage],
+        publication: ContextPublicationSnapshot | None,
+        tool_tokens: int,
+        candidate_tokens: int,
+        reason: str,
+    ) -> ContextBuildResult:
+        return ContextBuildResult(
+            messages=messages,
+            token_bill=LayerTokenBill(mandatory=candidate_tokens, tool_specs=tool_tokens),
+            publication=publication or ContextPublicationSnapshot(epoch_id=epoch_id),
+            decision=LayeredBudgetDecision(
+                action="pause",
+                reason=reason,
+                candidate_input_tokens=candidate_tokens,
+                ordinary_limit=self.ordinary_limit,
+            ),
+        )

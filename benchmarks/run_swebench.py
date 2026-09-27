@@ -1,0 +1,712 @@
+"""Prepare and run a fixed SWE-bench subset. Model execution is explicitly opt-in.
+
+Run from the packaged PatchLoop checkout. All benchmark state belongs outside it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from patchloop.domain import (
+    ContextFeaturesV1,
+    PromptCacheLayout,
+    Task,
+    TaskBudget,
+    TaskExecutionConfig,
+)
+from patchloop.evaluation.coding import _coding_tools
+from patchloop.evaluation.evidence import write_failure_evidence
+from patchloop.evaluation.swebench import (
+    DATASET,
+    DATASET_REVISION,
+    HARNESS_REVISION,
+    EvaluationBudgetError,
+    EvaluationBudgetLedger,
+    SuiteLock,
+    SWEBenchSandbox,
+    export_patch,
+    official_outcome,
+    public_problem,
+    sha256_file,
+    verify_base_checkout,
+    write_json,
+)
+from patchloop.events import EventLogger
+from patchloop.persistence import SQLiteStore
+from patchloop.providers import CredentialResolver, ProfileResolver, ProviderFactory
+from patchloop.providers.transport import HttpxTransport
+from patchloop.runtime import AgentRuntime
+from patchloop.sandbox import DockerSandboxConfig
+from patchloop.tools import PermissionLevel, ToolContext, ToolGateway, ToolPolicy
+
+ROOT = Path(__file__).resolve().parents[1]
+LOCK_PATH = ROOT / "benchmarks/swebench/verified-first.lock.json"
+
+
+def command(argv: list[str], *, cwd: Path | None = None, timeout: int = 120) -> str:
+    result = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    if result.returncode:
+        raise RuntimeError(f"{argv[0]} exited {result.returncode}: {result.stderr[-2000:]}")
+    return result.stdout.strip()
+
+
+def source_digest() -> str:
+    digest = hashlib.sha256()
+    paths = sorted(
+        [
+            *ROOT.joinpath("src").rglob("*.py"),
+            ROOT / "benchmarks/run_swebench.py",
+            LOCK_PATH,
+            ROOT / "pyproject.toml",
+            ROOT / "uv.lock",
+            ROOT / "benchmarks/swebench/harness-requirements.lock",
+            ROOT / "benchmarks/swebench/agent-test-requirements.lock",
+            ROOT / "benchmarks/swebench/Dockerfile.test-tools",
+        ]
+    )
+    for path in paths:
+        digest.update(path.relative_to(ROOT).as_posix().encode())
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def check_host(root: Path, *, initial: bool) -> dict:
+    checks = {"linux": sys.platform == "linux", "x86_64": platform.machine() in ("x86_64", "AMD64")}
+    checks["python_312"] = sys.version_info[:2] == (3, 12)
+    checks["cpu"] = (os.cpu_count() or 0) >= 8
+    memory_gib = 0.0
+    meminfo = Path("/proc/meminfo")
+    if meminfo.exists():
+        memory_gib = (
+            int(
+                next(
+                    x for x in meminfo.read_text().splitlines() if x.startswith("MemTotal:")
+                ).split()[1]
+            )
+            / 1024**2
+        )
+    checks["memory"] = memory_gib >= 14  # a nominal 16GB VM has less usable RAM
+    probe = root if root.exists() else root.parent
+    free_gib = shutil.disk_usage(probe).free / 1024**3
+    checks["disk"] = free_gib >= (120 if initial else 30)
+    checks["cgroup_v2"] = Path("/sys/fs/cgroup/cgroup.controllers").exists()
+    docker = {}
+    try:
+        docker = json.loads(command(["docker", "info", "--format", "{{json .}}"], timeout=30))
+        checks["docker"] = docker.get("OSType") == "linux" and docker.get("CgroupVersion") == "2"
+        docker_root = Path(docker["DockerRootDir"])
+        checks["docker_disk"] = shutil.disk_usage(docker_root).free / 1024**3 >= (
+            120 if initial else 30
+        )
+    except (OSError, RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired):
+        checks["docker"] = False
+    result = {
+        "checks": checks,
+        "passed": all(checks.values()),
+        "memory_gib": memory_gib,
+        "free_gib": free_gib,
+        "docker_version": docker.get("ServerVersion"),
+        "docker_root": docker.get("DockerRootDir"),
+    }
+    return result
+
+
+def load_rows(root: Path, lock: SuiteLock) -> dict[str, dict]:
+    import pyarrow.parquet as pq
+
+    path = root / "evaluator/verified.parquet"
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        url = (
+            f"https://huggingface.co/datasets/{DATASET}/resolve/{DATASET_REVISION}/"
+            "data/test-00000-of-00001.parquet"
+        )
+        temporary = path.with_suffix(".download")
+        with urllib.request.urlopen(url, timeout=90) as response, temporary.open("wb") as stream:
+            shutil.copyfileobj(response, stream)
+        if sha256_file(temporary) != lock.parquet_sha256:
+            raise ValueError("downloaded dataset checksum mismatch")
+        temporary.replace(path)
+    if sha256_file(path) != lock.parquet_sha256:
+        raise ValueError("dataset checksum mismatch")
+    return {r["instance_id"]: r for r in pq.read_table(path).to_pylist()}
+
+
+def prepare_agent_image(root: Path, instance, official_id: str) -> tuple[str, str | None]:
+    """Add isolated pytest only when missing; the official grader keeps the original image."""
+    available = command(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "--entrypoint",
+            "/opt/miniconda3/envs/testbed/bin/python",
+            official_id,
+            "-c",
+            "import importlib.util; print('yes' if importlib.util.find_spec('pytest') else 'no')",
+        ]
+    )
+    if available == "yes":
+        return official_id, None
+    if available != "no":
+        raise ValueError("unexpected pytest availability probe")
+    requirement = ROOT / "benchmarks/swebench/agent-test-requirements.lock"
+    dockerfile = ROOT / "benchmarks/swebench/Dockerfile.test-tools"
+    signature = hashlib.sha256(
+        instance.image_reference.encode() + requirement.read_bytes() + dockerfile.read_bytes()
+    ).hexdigest()
+    tag = "patchloop-swe-test-tools:" + signature[:20]
+    context = root.parent / "agent-test-tools"
+    if not (context / "wheels").is_dir():
+        raise ValueError("fixed pytest wheels missing; complete CVM bootstrap first")
+    shutil.copyfile(requirement, context / "requirements.lock")
+    shutil.copyfile(dockerfile, context / "Dockerfile")
+    command(
+        [
+            "docker",
+            "build",
+            "--network",
+            "none",
+            "--pull=false",
+            "--tag",
+            tag,
+            "--build-arg",
+            "BASE_IMAGE=" + instance.image_reference,
+            "--build-arg",
+            "TOOLING_SHA=" + signature,
+            str(context),
+        ],
+        timeout=300,
+    )
+    built = json.loads(command(["docker", "image", "inspect", tag]))[0]
+    if built["Config"]["Labels"].get("patchloop.test-tools.sha256") != signature:
+        raise ValueError("test tooling image identity mismatch")
+    return built["Id"], tag
+
+
+def prepare_workspace(root: Path, instance, workspace: Path) -> tuple[str, str]:
+    """Only official base repository files are copied; gold/test patches stay in evaluator data."""
+    image_lock_path = root / "images.lock.json"
+    image_locks = json.loads(image_lock_path.read_text()) if image_lock_path.exists() else {}
+    reference = instance.image_reference
+    if (
+        instance.instance_id in image_locks
+        and image_locks[instance.instance_id]["digest"] != reference
+    ):
+        raise ValueError("saved image lock conflicts with suite lock")
+    command(["docker", "pull", reference], timeout=1200)
+    info = json.loads(command(["docker", "image", "inspect", reference]))[0]
+    if reference not in info["RepoDigests"]:
+        raise ValueError("image digest changed")
+    digest = reference
+    image_locks[instance.instance_id] = {"digest": digest, "id": info["Id"]}
+    write_json(image_lock_path, image_locks)
+    name = "patchloop-extract-" + uuid4().hex
+    command(["docker", "create", "--name", name, digest, "true"])
+    try:
+        workspace.mkdir(parents=True, exist_ok=False)
+        command(["docker", "cp", f"{name}:/testbed/.", str(workspace)], timeout=300)
+    finally:
+        command(["docker", "rm", name])
+    # Fresh history prevents future commits in the official checkout from leaking answers.
+    git_path = workspace / ".git"
+    if git_path.is_symlink() or not git_path.is_dir():
+        raise ValueError("unexpected image Git metadata")
+    git_path.resolve().relative_to(workspace.resolve())
+    # Official images commit dependency/test-runner setup edits. Restore the task's
+    # tracked source in this fresh private copy, keeping installed/compiled dependencies.
+    command(["git", "reset", "--hard", instance.base_commit], cwd=workspace)
+    verify_base_checkout(workspace, instance.base_commit)
+    shutil.rmtree(git_path)
+    if (workspace / ".patchloop").exists():
+        raise ValueError("base image unexpectedly contains PatchLoop state")
+    command(["git", "init", "-q"], cwd=workspace)
+    command(["git", "config", "user.name", "PatchLoop Evaluation"], cwd=workspace)
+    command(["git", "config", "user.email", "evaluation@patchloop.invalid"], cwd=workspace)
+    command(["git", "config", "core.autocrlf", "false"], cwd=workspace)
+    command(["git", "add", "-A"], cwd=workspace)
+    command(["git", "commit", "-qm", "chore:固定评测初始代码"], cwd=workspace)
+    agent_id, agent_tag = prepare_agent_image(root, instance, info["Id"])
+    image_locks[instance.instance_id].update(agent_id=agent_id, agent_tag=agent_tag)
+    write_json(image_lock_path, image_locks)
+    return digest, agent_id
+
+
+def sandbox_for(image: str) -> SWEBenchSandbox:
+    return SWEBenchSandbox(
+        DockerSandboxConfig(
+            image=image,
+            cpus=4,
+            memory_mb=6144,
+            pids_limit=512,
+            tmpfs_mb=512,
+        )
+    )
+
+
+def run_agent(
+    instance,
+    row: dict,
+    workspace: Path,
+    image: str,
+    binding,
+    budget: TaskBudget,
+    env_file: Path | None,
+    optimization: str = "balanced_v1",
+    context_features: ContextFeaturesV1 | None = None,
+) -> Task:
+    state = workspace / ".patchloop"
+    trace = EventLogger(state / "trace.jsonl")
+    store = SQLiteStore(state / "patchloop.db")
+    credential = CredentialResolver().resolve(binding, env_file=env_file)
+    transport = HttpxTransport(binding.base_url, credential=credential, config=binding.transport)
+    provider = ProviderFactory().create(binding, transport)
+    sandbox = sandbox_for(image)
+    gateway = ToolGateway(
+        ToolContext(workspace, sandbox),
+        _coding_tools(layered=optimization == "layered_v1"),
+        trace,
+        ToolPolicy(
+            frozenset({PermissionLevel.READ, PermissionLevel.WRITE, PermissionLevel.EXECUTE})
+        ),
+    )
+    task = Task(
+        id="swe-" + uuid4().hex,
+        goal=public_problem(instance, row),
+        repository=str(workspace),
+        budget=budget,
+        execution=TaskExecutionConfig(
+            prompt_cache_layout=PromptCacheLayout.APPEND_ONLY,
+            append_only_optimization=optimization,
+            context_features=context_features,
+            allowed_permissions=["read", "write", "execute"],
+            sandbox_image=image,
+            provider=binding,
+        ),
+    )
+    return AgentRuntime(provider, gateway, trace, store).run(task)
+
+
+def grade(
+    root: Path,
+    run_dir: Path,
+    instance,
+    row: dict,
+    prediction: dict,
+    harness_python: Path,
+    grading_proxy: str | None = None,
+) -> str:
+    pinned = json.loads((root / "images.lock.json").read_text())[instance.instance_id]
+    # The official v4 harness resolves a tag; restore it to our pinned digest before grading.
+    command(["docker", "tag", pinned["digest"], instance.image])
+    evaluation = run_dir / "grading" / instance.instance_id
+    evaluation.mkdir(parents=True, exist_ok=False)
+    dataset_file = evaluation / "dataset.json"
+    prediction_file = evaluation / "prediction.jsonl"
+    write_json(dataset_file, [row])
+    prediction_file.write_text(json.dumps(prediction) + "\n", encoding="utf-8")
+    # A unique evaluation directory AND run ID prevent stale harness result reuse.
+    run_id = "pl-" + uuid4().hex
+    environment = dict(os.environ)
+    if grading_proxy:
+        parsed = urlsplit(grading_proxy)
+        if parsed.scheme != "http" or not parsed.hostname or parsed.username or parsed.password:
+            raise ValueError("grading proxy must be an HTTP URL without credentials")
+        config = evaluation / "docker-client"
+        write_json(
+            config / "config.json",
+            {
+                "proxies": {
+                    "default": {
+                        "httpProxy": grading_proxy,
+                        "httpsProxy": grading_proxy,
+                        "noProxy": "localhost,127.0.0.1,::1",
+                    }
+                }
+            },
+        )
+        environment["DOCKER_CONFIG"] = str(config)
+    with (evaluation / "harness.log").open("w", encoding="utf-8") as output:
+        completed = subprocess.run(
+            [
+                str(harness_python),
+                "-m",
+                "swebench.harness.run_evaluation",
+                "--dataset_name",
+                str(dataset_file),
+                "--predictions_path",
+                str(prediction_file),
+                "--instance_ids",
+                instance.instance_id,
+                "--run_id",
+                run_id,
+                "--max_workers",
+                "1",
+                "--timeout",
+                "1200",
+                "--cache_level",
+                "instance",
+                "--clean",
+                "False",
+                "--report_dir",
+                str(evaluation),
+            ],
+            cwd=evaluation,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            timeout=1500,
+            env=environment,
+        )
+    report_files = list((evaluation / "logs/run_evaluation" / run_id).rglob("report.json"))
+    if completed.returncode or len(report_files) != 1:
+        return "empty_patch" if not prediction["model_patch"].strip() else "evaluation_error"
+    return official_outcome(
+        json.loads(report_files[0].read_text()), instance.instance_id, prediction["model_patch"]
+    )
+
+
+def release_image(root: Path, instance) -> None:
+    """Remove only the exact image pinned by this suite, never a global prune."""
+    locks = json.loads((root / "images.lock.json").read_text())
+    pinned = locks[instance.instance_id]
+    if pinned.get("agent_tag"):
+        agent_id = command(
+            ["docker", "image", "inspect", "--format", "{{.Id}}", pinned["agent_tag"]]
+        )
+        if agent_id != pinned["agent_id"]:
+            raise ValueError("agent tooling image changed during cleanup")
+        command(["docker", "image", "rm", pinned["agent_tag"]], timeout=120)
+    if (
+        command(["docker", "image", "inspect", "--format", "{{.Id}}", instance.image])
+        != pinned["id"]
+    ):
+        raise ValueError("refusing to remove an image tag that no longer belongs to this suite")
+    for reference in (instance.image, pinned["digest"]):
+        inspected = subprocess.run(
+            ["docker", "image", "inspect", "--format", "{{.Id}}", reference],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if inspected.returncode == 0:
+            if inspected.stdout.strip() != pinned["id"]:
+                raise ValueError("image reference changed during cleanup")
+            command(["docker", "image", "rm", reference], timeout=120)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["plan", "preflight", "environment-check", "run"])
+    parser.add_argument("--work-root", type=Path, default=Path("/data/PatchLoop/swebench"))
+    parser.add_argument("--stage", choices=["smoke", "diagnostic"], default="smoke")
+    parser.add_argument("--provider")
+    parser.add_argument("--model")
+    parser.add_argument("--provider-config", type=Path)
+    parser.add_argument("--env-file", type=Path)
+    parser.add_argument("--grading-proxy", help="HTTP proxy for official grader containers only")
+    parser.add_argument("--execute-real", action="store_true")
+    parser.add_argument("--task-cost-usd", type=float)
+    parser.add_argument("--batch-cost-usd", type=float)
+    parser.add_argument("--max-steps", type=int, default=60)
+    parser.add_argument("--max-seconds", type=int, default=1200)
+    parser.add_argument("--input-tokens", type=int, default=500_000)
+    parser.add_argument("--output-tokens", type=int, default=50_000)
+    parser.add_argument("--context-tokens", type=int, default=24_000)
+    parser.add_argument(
+        "--append-only-optimization",
+        choices=["baseline_v1", "balanced_v1", "layered_v1"],
+        default="balanced_v1",
+    )
+    parser.add_argument("--context-features", help="JSON object of layered display switches")
+    parser.add_argument(
+        "--harness-python", type=Path, default=Path("/data/PatchLoop/harness-venv/bin/python")
+    )
+    args = parser.parse_args()
+    selected_features = (
+        None
+        if args.context_features is None
+        else ContextFeaturesV1.model_validate_json(args.context_features)
+    )
+    TaskExecutionConfig(
+        append_only_optimization=args.append_only_optimization,
+        context_features=selected_features,
+    )
+    lock = SuiteLock.model_validate_json(LOCK_PATH.read_text(encoding="utf-8"))
+    instances = lock.selected(args.stage)
+    if args.action == "plan" or (args.action == "run" and not args.execute_real):
+        print(
+            json.dumps(
+                {
+                    "status": "dry_run",
+                    "stage": args.stage,
+                    "instances": [i.instance_id for i in instances],
+                    "layout": "append_only",
+                    "optimization": args.append_only_optimization,
+                    "context_features": args.context_features,
+                    "source_sha256": source_digest(),
+                    "model_calls": 0,
+                },
+                indent=2,
+            )
+        )
+        return 0
+    root = args.work_root.resolve()
+    if root == ROOT or ROOT in root.parents or root in ROOT.parents:
+        raise ValueError("benchmark work root must be separate from the PatchLoop checkout")
+    root.mkdir(parents=True, exist_ok=True)
+    host = check_host(root, initial=True)
+    write_json(root / "preflight.json", host)
+    if not host["passed"]:
+        print(json.dumps(host, indent=2))
+        return 2
+    # venv/bin/python is normally a symlink; resolving it would escape the venv.
+    harness_python = args.harness_python.absolute()
+    harness_repo = harness_python.parents[2] / "SWE-bench"
+    if command(["git", "rev-parse", "HEAD"], cwd=harness_repo) != HARNESS_REVISION:
+        raise ValueError("harness revision mismatch")
+    loaded = command([str(harness_python), "-c", "import swebench; print(swebench.__file__)"])
+    if not Path(loaded).resolve().is_relative_to(harness_repo.resolve()):
+        raise ValueError("harness Python imports a different checkout")
+    rows = load_rows(root, lock)
+    for instance in instances:
+        public_problem(instance, rows[instance.instance_id])
+    if args.action == "preflight":
+        print(json.dumps({"status": "host_preflight_passed", "model_calls": 0}))
+        return 0
+    if args.action == "environment-check":
+        if args.stage != "smoke":
+            raise ValueError("environment controls run on the three smoke instances only")
+        controls_dir = root / "controls" / uuid4().hex
+        controls = []
+        for instance in instances:
+            print(json.dumps({"phase": "prepare", "instance_id": instance.instance_id}), flush=True)
+            workspace = controls_dir / "workspaces" / instance.instance_id
+            digest, image_id = prepare_workspace(root, instance, workspace)
+            probe = sandbox_for(image_id).execute(
+                ["python", "-m", "pytest", "--version"],
+                workspace,
+                timeout_seconds=60,
+                max_output_chars=4000,
+            )
+            if probe.exit_code:
+                raise RuntimeError("public test environment unavailable: " + probe.output)
+            row = rows[instance.instance_id]
+            statuses = {}
+            # Gold remains inside the official grader; neither control changes Agent workspace.
+            noop = (
+                "diff --git a/PATCHLOOP_ENV_CONTROL.txt b/PATCHLOOP_ENV_CONTROL.txt\n"
+                "new file mode 100644\n--- /dev/null\n+++ b/PATCHLOOP_ENV_CONTROL.txt\n"
+                "@@ -0,0 +1 @@\n+Environment control only.\n"
+            )
+            for label, patch in (("gold", row["patch"]), ("noop", noop)):
+                prediction = {
+                    "instance_id": instance.instance_id,
+                    "model_name_or_path": "patchloop",
+                    "model_patch": patch,
+                }
+                statuses[label] = grade(
+                    root,
+                    controls_dir / label,
+                    instance,
+                    row,
+                    prediction,
+                    harness_python,
+                    args.grading_proxy,
+                )
+                print(
+                    json.dumps({"instance_id": instance.instance_id, label: statuses[label]}),
+                    flush=True,
+                )
+            controls.append(
+                {
+                    "instance_id": instance.instance_id,
+                    "image_digest": digest,
+                    "agent_image_id": image_id,
+                    **statuses,
+                }
+            )
+            release_image(root, instance)
+            write_json(controls_dir / "results.json", controls)
+        report = {
+            "source_sha256": source_digest(),
+            "controls_dir": str(controls_dir),
+            "controls": controls,
+            "model_calls": 0,
+            "grading_proxy": args.grading_proxy,
+            "passed": all(c["gold"] == "resolved" and c["noop"] == "unresolved" for c in controls),
+        }
+        write_json(root / "environment-readiness.json", report)
+        print(json.dumps(report, indent=2))
+        return 0 if report["passed"] else 2
+    readiness = json.loads((root / "environment-readiness.json").read_text())
+    if not readiness.get("passed") or readiness.get("source_sha256") != source_digest():
+        raise ValueError("matching environment controls must pass before paid model calls")
+    if readiness.get("grading_proxy") != args.grading_proxy:
+        raise ValueError("grading proxy must match the validated environment controls")
+    if (
+        not args.provider
+        or not args.model
+        or args.task_cost_usd is None
+        or args.batch_cost_usd is None
+    ):
+        raise ValueError("real runs require provider, model, task cost and batch cost")
+    if not (0 < args.task_cost_usd <= args.batch_cost_usd < float("inf")):
+        raise ValueError("evaluation budget must cover at least one task cap")
+    ledger = EvaluationBudgetLedger(root / "evaluation-budget.json", args.batch_cost_usd)
+    budget = TaskBudget(
+        max_steps=args.max_steps,
+        max_seconds=args.max_seconds,
+        max_cost_usd=args.task_cost_usd,
+        max_input_tokens=args.input_tokens,
+        max_output_tokens=args.output_tokens,
+        max_context_tokens=args.context_tokens,
+    )
+    binding = ProfileResolver().resolve(
+        args.provider, args.model, args.provider_config, args.env_file
+    )
+    if binding.pricing is None or binding.pricing.input_per_million <= 0:
+        raise ValueError("a nonzero, reviewed Provider pricing configuration is required")
+    run_dir = root / "runs" / (args.stage + "-" + uuid4().hex)
+    run_dir.mkdir(parents=True)
+    write_json(
+        run_dir / "configuration.json",
+        {
+            "stage": args.stage,
+            "source_sha256": source_digest(),
+            "suite": lock.model_dump(),
+            "provider": binding.model_dump(mode="json"),
+            "budget": budget.model_dump(),
+            "batch_cost_usd": args.batch_cost_usd,
+            "budget_ledger": str(ledger.path),
+            "grading_proxy": args.grading_proxy,
+            "policy": "existing coding benchmark permissions",
+            "sandbox": {"cpus": 4, "memory_mb": 6144, "pids_limit": 512, "network": "none"},
+        },
+    )
+    results = []
+    stop = False
+    for instance in instances:
+        result = {"instance_id": instance.instance_id, "outcome": "not_run"}
+        if stop:
+            results.append(result)
+            continue
+        started = time.monotonic()
+        workspace = run_dir / "workspaces" / instance.instance_id
+        try:
+            if not check_host(root, initial=False)["passed"]:
+                raise RuntimeError("host resources below minimum before next task")
+            digest, image_id = prepare_workspace(root, instance, workspace)
+            result["image_digest"] = digest
+            # No credential is resolved until the exact image passes the managed sandbox probe.
+            probe = sandbox_for(image_id).execute(
+                ["python", "-m", "pytest", "--version"],
+                workspace,
+                timeout_seconds=60,
+                max_output_chars=4000,
+            )
+            if probe.exit_code:
+                raise RuntimeError("public test environment probe failed: " + probe.output)
+            reservation = run_dir.name + ":" + instance.instance_id
+            ledger.reserve(reservation, args.task_cost_usd)
+            task = run_agent(
+                instance,
+                rows[instance.instance_id],
+                workspace,
+                image_id,
+                binding,
+                budget,
+                args.env_file,
+                args.append_only_optimization,
+                selected_features,
+            )
+            result["task_id"] = task.id
+            result["task_status"] = task.status.value
+            result["runtime_condition"] = task.runtime_condition.value
+            result["metrics"] = task.report.model_dump(mode="json") if task.report else None
+            write_json(run_dir / f"{instance.instance_id}.task.json", task.model_dump(mode="json"))
+            usage_known = bool(
+                task.report is not None
+                and task.report.cost_status == "estimated"
+                and not task.report.unknown_usage_attempts
+                and not task.report.unknown_model_usage_calls
+                and task.report.reserved_cost_usd == 0
+            )
+            ledger.settle(
+                reservation, task.report.cost_usd if task.report else 0, usage_known=usage_known
+            )
+            write_failure_evidence(
+                run_dir / f"{instance.instance_id}.task.json",
+                workspace / ".patchloop/trace.jsonl",
+                run_dir / f"{instance.instance_id}.evidence.json",
+            )
+            patch = export_patch(workspace)
+            prediction = {
+                "instance_id": instance.instance_id,
+                "model_name_or_path": "patchloop",
+                "model_patch": patch,
+            }
+            with (run_dir / "predictions.jsonl").open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(prediction) + "\n")
+            result["patch_sha256"] = hashlib.sha256(patch.encode()).hexdigest()
+            result["outcome"] = grade(
+                root,
+                run_dir,
+                instance,
+                rows[instance.instance_id],
+                prediction,
+                harness_python,
+                args.grading_proxy,
+            )
+            if not usage_known:
+                result["stop_reason"] = "incomplete_usage_or_cost"
+                stop = True
+            if result["outcome"] == "evaluation_error":
+                stop = True
+            release_image(root, instance)
+        except EvaluationBudgetError as exc:
+            result["outcome"] = "not_run"
+            result["stop_reason"] = "evaluation_budget_guard"
+            result["error"] = str(exc)
+            stop = True
+        except Exception as exc:
+            result["outcome"] = "infrastructure_error"
+            result["error"] = f"{type(exc).__name__}: {exc}"[:4000]
+            stop = True  # Keep evidence; never silently replace or retry a task.
+        result["seconds"] = time.monotonic() - started
+        results.append(result)
+        write_json(run_dir / "results.json", {"results": results, "expected": len(instances)})
+        print(
+            json.dumps({"instance_id": instance.instance_id, "outcome": result["outcome"]}),
+            flush=True,
+        )
+    write_json(
+        run_dir / "results.json",
+        {
+            "results": results,
+            "expected": len(instances),
+            "resolved": sum(r["outcome"] == "resolved" for r in results),
+            "resolved_fraction": sum(r["outcome"] == "resolved" for r in results) / len(instances),
+            "complete": not stop,
+            "stage": args.stage,
+        },
+    )
+    print(str(run_dir))
+    return 1 if stop else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

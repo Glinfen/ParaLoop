@@ -46,6 +46,12 @@ def test_collect_process_output_is_bounded_for_large_dual_streams() -> None:
     assert captured.stdout_bytes == 8 * 1024 * 1024
     assert captured.stderr_bytes == 8 * 1024 * 1024
     assert captured.truncated is True
+    assert (
+        len(captured.stdout_history.encode()) + len(captured.stderr_history.encode())
+        == 2 * 1024 * 1024
+    )
+    assert captured.history_missing_bytes == 14 * 1024 * 1024
+    assert captured.history_capture_incomplete is True
 
 
 def test_collect_process_output_decodes_split_and_invalid_utf8() -> None:
@@ -82,9 +88,12 @@ def test_collect_process_output_stops_process_and_closes_readers(mode: str) -> N
         "terminate": lambda reason: _terminate(process, reason),
     }
     expected = OutputCollectionTimeout if mode == "timeout" else OutputCollectionInterrupted
-    with pytest.raises(expected):
+    with pytest.raises(expected) as raised:
         collect_process_output(**kwargs)
 
+    assert raised.value.captured is not None
+    assert len(raised.value.captured.stdout_history.encode()) <= raised.value.captured.stdout_bytes
+    assert raised.value.captured.history_capture_incomplete is False
     assert process.poll() is not None
     assert process.stdout is not None and process.stdout.closed
     assert process.stderr is not None and process.stderr.closed

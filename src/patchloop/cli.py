@@ -21,6 +21,7 @@ from patchloop.context import ContextDebug
 from patchloop.domain import (
     DEFAULT_PROMPT_CACHE_LAYOUT,
     AppendOnlyOptimizationVersion,
+    ContextFeaturesV1,
     PromptCacheLayout,
     Task,
     TaskBudget,
@@ -112,7 +113,9 @@ from patchloop.tools import (
     ListFilesTool,
     PermissionLevel,
     ReadFileTool,
+    ReadHistoryTool,
     ReplaceTextTool,
+    RewriteTodoListTool,
     RunCommandTool,
     RunTestsTool,
     SearchCodeTool,
@@ -121,7 +124,9 @@ from patchloop.tools import (
     ToolGateway,
     ToolPolicy,
     UpdatePlanTool,
+    UpdateTodoStatusTool,
     WriteFileTool,
+    WriteTaskNoteTool,
 )
 from patchloop.tools.base import Tool
 from patchloop.workspace.cli import prepare_session_workspace, workspace_app
@@ -333,15 +338,31 @@ def _command_error(exc: Exception) -> Never:
 
 
 def _parse_append_only_optimization(
-    value: str,
+    value: str | None,
     layout: PromptCacheLayout,
 ) -> AppendOnlyOptimizationVersion:
-    if value not in {"baseline_v1", "balanced_v1"}:
-        raise CliUsageError("append_only_optimization must be baseline_v1 or balanced_v1")
+    if value is None:
+        return TaskExecutionConfig(prompt_cache_layout=layout).append_only_optimization
+    if value not in {"baseline_v1", "balanced_v1", "layered_v1"}:
+        raise CliUsageError(
+            "append_only_optimization must be baseline_v1, balanced_v1 or layered_v1"
+        )
     optimization = cast(AppendOnlyOptimizationVersion, value)
-    if optimization == "balanced_v1" and layout is not PromptCacheLayout.APPEND_ONLY:
-        raise CliUsageError("balanced_v1 optimization requires append_only prompt layout")
+    if (
+        optimization in {"balanced_v1", "layered_v1"}
+        and layout is not PromptCacheLayout.APPEND_ONLY
+    ):
+        raise CliUsageError(f"{optimization} optimization requires append_only prompt layout")
     return optimization
+
+
+def _parse_context_features(value: str | None) -> ContextFeaturesV1 | None:
+    if value is None:
+        return None
+    try:
+        return ContextFeaturesV1.model_validate_json(value)
+    except ValueError as exc:
+        raise CliUsageError(f"invalid --context-features JSON: {exc}") from exc
 
 
 def _provider_from_env() -> RuntimeProvider:
@@ -420,7 +441,9 @@ def _session_runtime_service(
     trace = EventLogger(_state_dir(services.repository) / "traces" / f"{task.id}.jsonl")
     gateway = ToolGateway(
         ToolContext(Path(task.repository), sandbox),
-        _all_tools(),
+        _all_tools(layered=True)
+        if task.execution.append_only_optimization == "layered_v1"
+        else _all_tools(),
         trace,
         policy,
     )
@@ -643,6 +666,11 @@ def _execution_projection(services: WorkspaceServices, task: Task) -> dict[str, 
         "generation": execution.generation,
         "prompt_cache_layout": task.execution.prompt_cache_layout.value,
         "append_only_optimization": task.execution.append_only_optimization,
+        "context_features": (
+            None
+            if task.execution.context_features is None
+            else task.execution.context_features.model_dump(mode="json")
+        ),
         "owner": lease_owner_summary(execution.owner_id),
         "lease_expires_at": execution.lease_expires_at.isoformat(),
         "active": active,
@@ -1071,12 +1099,16 @@ def start_session_task(
         str, typer.Option(help="Prompt layout: legacy, stable or append_only.")
     ] = DEFAULT_PROMPT_CACHE_LAYOUT.value,
     append_only_optimization: Annotated[
-        str,
+        str | None,
         typer.Option(
             "--append-only-optimization",
-            help="Append-only optimization: baseline_v1 or balanced_v1.",
+            help="Optimization: balanced_v1 by default for append_only; baseline_v1 otherwise.",
         ),
-    ] = "baseline_v1",
+    ] = None,
+    context_features: Annotated[
+        str | None,
+        typer.Option("--context-features", help="JSON object of layered display switches."),
+    ] = None,
     allow_write: Annotated[bool, typer.Option()] = False,
     allow_execute: Annotated[bool, typer.Option()] = False,
     sandbox: Annotated[
@@ -1137,6 +1169,7 @@ def start_session_task(
             execution=TaskExecutionConfig(
                 prompt_cache_layout=cache_layout,
                 append_only_optimization=optimization,
+                context_features=_parse_context_features(context_features),
                 allowed_permissions=permissions,
                 non_interactive=True,
                 sandbox_backend=sandbox,
@@ -1764,13 +1797,18 @@ def explain_policy(context: typer.Context, identifier: Annotated[str, typer.Argu
             typer.echo(json.dumps(item, ensure_ascii=False, indent=2))
 
 
-def _all_tools() -> list[Tool]:
+def _all_tools(*, layered: bool = False) -> list[Tool]:
+    plan_tools: list[Tool] = (
+        [RewriteTodoListTool(), UpdateTodoStatusTool(), WriteTaskNoteTool(), ReadHistoryTool()]
+        if layered
+        else [UpdatePlanTool()]
+    )
     return [
         ListFilesTool(),
         ReadFileTool(),
         SearchTextTool(),
         SearchCodeTool(),
-        UpdatePlanTool(),
+        *plan_tools,
         CreateFileTool(),
         ApplyPatchTool(),
         ReplaceTextTool(),
@@ -2705,12 +2743,16 @@ def run_task(
         typer.Option(help="Prompt layout: legacy (rollback), stable, or append_only (PPS)."),
     ] = DEFAULT_PROMPT_CACHE_LAYOUT.value,
     append_only_optimization: Annotated[
-        str,
+        str | None,
         typer.Option(
             "--append-only-optimization",
-            help="Append-only optimization: baseline_v1 or balanced_v1.",
+            help="Optimization: balanced_v1 by default for append_only; baseline_v1 otherwise.",
         ),
-    ] = "baseline_v1",
+    ] = None,
+    context_features: Annotated[
+        str | None,
+        typer.Option("--context-features", help="JSON object of layered display switches."),
+    ] = None,
     provider_profile: Annotated[str | None, typer.Option("--provider")] = None,
     model: Annotated[str | None, typer.Option("--model")] = None,
     provider_config: Annotated[Path | None, typer.Option("--provider-config")] = None,
@@ -2772,6 +2814,7 @@ def run_task(
         sandbox_workspace_inode_limit=sandbox_workspace_inode_limit,
         prompt_cache_layout=cache_layout,
         append_only_optimization=optimization,
+        context_features=_parse_context_features(context_features),
         provider=binding,
     )
     event_writer: ProviderEventObserver | None

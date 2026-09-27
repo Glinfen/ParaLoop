@@ -186,7 +186,11 @@ class ProviderGateway(ProviderGatewayPort):
         on_event: ProviderEventObserver | None,
     ) -> ModelResponse:
         publisher = _EventPublisher(request.request_id, on_event)
-        deadline = self.clock() + self.binding.transport.total_timeout_seconds
+        request_timeout = min(
+            self.binding.transport.total_timeout_seconds,
+            request.total_timeout_seconds or self.binding.transport.total_timeout_seconds,
+        )
+        deadline = self.clock() + request_timeout
         try:
             publisher.emit(ProviderEventType.REQUEST_STARTED)
             self._validate_request(request)
@@ -206,7 +210,7 @@ class ProviderGateway(ProviderGatewayPort):
                     attempt_config = self.binding.transport.model_copy(
                         update={
                             "total_timeout_seconds": min(
-                                self.binding.transport.total_timeout_seconds,
+                                request_timeout,
                                 remaining,
                             )
                         }

@@ -231,13 +231,20 @@ python -m patchloop.evaluation.provider \
 ## Prompt 前缀稳定性（PPS）
 
 `run` 和 `session start` 都支持 `--prompt-cache-layout legacy|stable|append_only`。
-当前新任务默认仍为 `legacy`；真实 Provider 配对试跑已执行，质量修复已通过最新小样本验证，正式收益验收仍未通过，默认切换等待 PPS 发布门禁。
+2026-09-25 项目决定：为开展真实评测，新任务默认使用 `append_only + balanced_v1`，两个 CLI 入口与 Task 配置一致。显式选择 `legacy` 或 `stable` 时，优化版本默认使用 `baseline_v1`；也可通过 `--append-only-optimization baseline_v1` 对照未优化的 append_only。
+此前修订 `a21862e` 的 L2 十二项任务完成，其余检查通过，warm 命中率为 69.17%，比 70% 门槛低 0.83 个百分点。本次默认切换是项目决策，不代表正式收益门禁全部通过；70% 检查及原始报告保留，后续继续提高缓存命中率并验证真实任务的 token 与费用收益，70% 不是最终优化目标。
+已有任务恢复沿用保存的布局与优化版本；旧记录缺失字段时保留历史 `legacy` / `baseline_v1` 默认值，不迁移运行中的任务。
 `append_only` 在同一 epoch 内保持已发送消息及工具顺序，新输入和记忆增量只追加到末尾；
 预算压缩会显式创建新 epoch，保留固定根前缀和最新摘要。
+
+P3-02 的分层上下文策略可在新任务上显式启用。它提供 TODO 修订、任务笔记、按引用读取历史及有界状态发布；需要 SQLite 持久化与 `append_only` 布局。五项展示开关默认开启，可通过 `--context-features` 的 JSON 对象分别设置 `message_timestamps`、`tool_call_counter`、`todo_reminders`、`detailed_errors`、`execution_environment`。已保存任务的配置在恢复时保持不变。实现和离线验证见[交付记录](docs/PHASE_3_CONTEXT_BUILDER_DELIVERY.md)。
 
 ```bash
 patchloop run "检查仓库" --repo /path/to/repo --prompt-cache-layout append_only
 patchloop session --repo /path/to/repo start SESSION_ID "检查仓库" --prompt-cache-layout append_only
+
+# 显式选择 P3-02 分层策略。
+patchloop run "检查仓库" --repo /path/to/repo --prompt-cache-layout append_only --append-only-optimization layered_v1
 
 # 回退通过新建任务选择 legacy；已有任务 resume 使用保存的布局与 Provider 配置。
 patchloop run "检查仓库" --repo /path/to/repo --prompt-cache-layout legacy

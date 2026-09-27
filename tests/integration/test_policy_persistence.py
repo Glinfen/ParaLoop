@@ -215,7 +215,7 @@ def test_lazy_expiry_is_persisted_once(
     )
 
 
-def test_v5_database_upgrades_to_v7_without_changing_legacy_approval_defaults(
+def test_v5_database_upgrades_to_v10_without_changing_legacy_approval_defaults(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "legacy.db"
@@ -235,7 +235,7 @@ def test_v5_database_upgrades_to_v7_without_changing_legacy_approval_defaults(
         )
     restored = SQLiteStore(path)
     with connect(restored.path) as connection:
-        assert runtime_schema_version(connection) == 7
+        assert runtime_schema_version(connection) == 10
     legacy = Approval(
         effect_id="effect", action_summary="write", policy_version="p1", config_version="1"
     )
