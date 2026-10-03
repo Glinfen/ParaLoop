@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from enum import IntEnum
 from functools import cached_property
 from pathlib import Path
-from typing import Annotated, Never, Optional, cast
+from typing import Annotated, Literal, Never, Optional, cast
 from uuid import uuid4
 
 import typer
@@ -372,6 +372,18 @@ def _parse_tool_contract_version(value: str) -> ToolContractVersion:
     return cast(ToolContractVersion, value)
 
 
+def _parse_retrieval_profile(value: str) -> Literal["legacy_v1", "evidence_v1"]:
+    if value not in {"legacy_v1", "evidence_v1"}:
+        raise CliUsageError("retrieval profile must be legacy_v1 or evidence_v1")
+    return cast(Literal["legacy_v1", "evidence_v1"], value)
+
+
+def _parse_exploration_policy(value: str) -> Literal["legacy_v1", "bounded_v1"]:
+    if value not in {"legacy_v1", "bounded_v1"}:
+        raise CliUsageError("exploration policy must be legacy_v1 or bounded_v1")
+    return cast(Literal["legacy_v1", "bounded_v1"], value)
+
+
 def _provider_from_env() -> RuntimeProvider:
     """Resolve the legacy environment entry point through the profile gateway."""
 
@@ -448,7 +460,7 @@ def _session_runtime_service(
     trace = EventLogger(_state_dir(services.repository) / "traces" / f"{task.id}.jsonl")
     gateway = ToolGateway(
         ToolContext(Path(task.repository), sandbox),
-        _all_tools(layered=True)
+        _all_tools(layered=True, retrieval_profile=task.execution.retrieval_profile)
         if task.execution.append_only_optimization == "layered_v1"
         else _all_tools(recovery=True)
         if task.execution.tool_contract_version == "recovery_v1"
@@ -1816,7 +1828,9 @@ def explain_policy(context: typer.Context, identifier: Annotated[str, typer.Argu
             typer.echo(json.dumps(item, ensure_ascii=False, indent=2))
 
 
-def _all_tools(*, layered: bool = False, recovery: bool = False) -> list[Tool]:
+def _all_tools(
+    *, layered: bool = False, recovery: bool = False, retrieval_profile: str = "legacy_v1"
+) -> list[Tool]:
     plan_tools: list[Tool] = (
         [RewriteTodoListTool(), UpdateTodoStatusTool(), WriteTaskNoteTool(), ReadHistoryTool()]
         if layered
@@ -1826,7 +1840,7 @@ def _all_tools(*, layered: bool = False, recovery: bool = False) -> list[Tool]:
         ListFilesTool(),
         ReadFileTool(),
         SearchTextTool(),
-        SearchCodeTool(),
+        SearchCodeTool(retrieval_profile),
         *plan_tools,
         CreateFileTool(),
         ApplyPatchTool(),
@@ -2788,6 +2802,9 @@ def run_task(
         str,
         typer.Option("--tool-contract-version", help="legacy_v1 or recovery_v1."),
     ] = "legacy_v1",
+    retrieval_profile: Annotated[str, typer.Option("--retrieval-profile")] = "legacy_v1",
+    exploration_policy: Annotated[str, typer.Option("--exploration-policy")] = "legacy_v1",
+    max_logical_tool_calls: Annotated[int | None, typer.Option(min=1)] = None,
     provider_profile: Annotated[str | None, typer.Option("--provider")] = None,
     model: Annotated[str | None, typer.Option("--model")] = None,
     provider_config: Annotated[Path | None, typer.Option("--provider-config")] = None,
@@ -2830,6 +2847,7 @@ def run_task(
         _command_error(exc)
     budget = TaskBudget(
         max_steps=max_steps,
+        max_logical_tool_calls=max_logical_tool_calls,
         max_seconds=max_seconds,
         max_input_tokens=max_input_tokens,
         max_output_tokens=max_output_tokens,
@@ -2851,6 +2869,8 @@ def run_task(
         append_only_optimization=optimization,
         context_features=_parse_context_features(context_features),
         tool_contract_version=_parse_tool_contract_version(tool_contract_version),
+        retrieval_profile=_parse_retrieval_profile(retrieval_profile),
+        exploration_policy=_parse_exploration_policy(exploration_policy),
         provider=binding,
     )
     event_writer: ProviderEventObserver | None

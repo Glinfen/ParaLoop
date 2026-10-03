@@ -129,6 +129,8 @@ def test_compression_response_replays_without_duplicate_provider_call(
                 usage=usage,
             ),
             ModelResponse(content=summary, usage=usage),
+            ModelResponse(content=summary, usage=usage),
+            ModelResponse(content=summary, usage=usage),
         ]
     )
     task = Task(
@@ -143,7 +145,12 @@ def test_compression_response_replays_without_duplicate_provider_call(
             ToolGateway(ToolContext(repository), [ReadFileTool()]),
             state_store=store,
         ).run(task)
-    assert len(first_provider.requests) == 2
+    # Slice count is capacity-dependent. There is one ordinary read request,
+    # followed by bounded compression requests, with no duplicate payload.
+    assert 2 <= len(first_provider.requests) <= 6
+    assert len({repr(messages) for messages, _ in first_provider.requests}) == len(
+        first_provider.requests
+    )
 
     final_provider = FakeProvider([ModelResponse(content="Done.", usage=usage)])
     result = AgentRuntime(
@@ -329,7 +336,10 @@ def test_registered_compression_request_is_sent_once_after_recovery(tmp_path: Pa
         '"tests":[],"unfinished":["review evidence"],"next_step":"respond"}'
     )
     provider = FakeProvider(
-        [ModelResponse(content=summary, usage=usage), ModelResponse(content="Done.", usage=usage)]
+        [
+            *[ModelResponse(content=summary, usage=usage) for _ in range(3)],
+            ModelResponse(content="Done.", usage=usage),
+        ]
     )
     result = AgentRuntime(
         provider,
@@ -337,7 +347,8 @@ def test_registered_compression_request_is_sent_once_after_recovery(tmp_path: Pa
         state_store=store,
     ).resume(store.get_task(task.id), checkpoint)
     assert result.status is TaskStatus.COMPLETED, result.error
-    assert len(provider.requests) == 2
+    assert 2 <= len(provider.requests) <= 6
+    assert len({repr(messages) for messages, _ in provider.requests}) == len(provider.requests)
     assert len(store.list_task_history(task.id, kind="tool_result")) == 1
 
 
@@ -385,3 +396,113 @@ def test_captured_read_without_commit_requires_effect_reconciliation(tmp_path: P
     assert len(provider.requests) == 0
     assert store.get_tool_result(task.id, "read-small") is None
     assert store.list_task_history(task.id, kind="tool_result") == []
+
+
+@pytest.mark.parametrize(
+    "point", ["prepared", "response", "committed", "accepted", "epoch_before", "epoch_after"]
+)
+def test_repair_crash_reuses_frozen_request_and_usage(tmp_path, point):
+    import json
+
+    class CrashStore(SQLiteStore):
+        armed = True
+
+        def commit_provider_response(self, request_id, response, **kwargs):
+            result = super().commit_provider_response(request_id, response, **kwargs)
+            if self.armed and point == "response" and request_id.startswith("compression-repair-"):
+                self.armed = False
+                raise KeyboardInterrupt(point)
+            return result
+
+        def save_checkpoint(self, checkpoint, **kwargs):
+            intent = checkpoint.pending_context_compaction
+            matched = intent is not None and (
+                (point == "prepared" and intent.repair_state == "prepared")
+                or (point == "committed" and intent.repair_state == "committed")
+                or (point == "accepted" and intent.accepted_response_ref is not None)
+            )
+            epoch = checkpoint.cache_epoch_state
+            matched = matched or (point.startswith("epoch_") and epoch and epoch.generation == 1)
+            if self.armed and matched:
+                self.armed = False
+                if point != "epoch_before":
+                    super().save_checkpoint(checkpoint, **kwargs)
+                raise KeyboardInterrupt(point)
+            return super().save_checkpoint(checkpoint, **kwargs)
+
+    store = CrashStore(tmp_path / "state.db")
+    repository = tmp_path / "repo"
+    repository.mkdir()
+    (repository / "large.txt").write_text("evidence " * 3000)
+    fixture = Path(__file__).parents[1] / "fixtures/context_builder/compression_overflow/A.json"
+    overflow = ModelResponse.model_validate_json(fixture.read_bytes())
+    usage = ModelUsage(
+        input_tokens=100, output_tokens=20, input_tokens_reported=True, output_tokens_reported=True
+    )
+    short = json.dumps(
+        {
+            **{
+                k: []
+                for k in ("constraints", "paths", "decisions", "failures", "tests", "unfinished")
+            },
+            "next_step": "report uncertainty",
+        }
+    )
+    first = FakeProvider(
+        [
+            *[
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(
+                            id=f"read-{i}",
+                            name="read_file",
+                            arguments={"path": "large.txt", "max_chars": 15000},
+                        )
+                    ],
+                    usage=usage,
+                )
+                for i in range(2)
+            ],
+            overflow,
+            ModelResponse(content=short, usage=usage),
+            *[ModelResponse(content=short, usage=usage) for _ in range(5)],
+        ]
+    )
+    task = Task(
+        goal="Read and report.",
+        repository=str(repository),
+        budget=TaskBudget(max_steps=4, max_context_tokens=6000, max_tool_output_chars=16000),
+        execution=TaskExecutionConfig(
+            append_only_optimization="layered_v1", compression_policy="summary_repair_v1"
+        ),
+    )
+
+    def runtime(provider):
+        return AgentRuntime(
+            provider, ToolGateway(ToolContext(repository), [ReadFileTool()]), state_store=store
+        )
+
+    with pytest.raises(KeyboardInterrupt, match=point):
+        runtime(first).run(task)
+    second = FakeProvider([ModelResponse(content=short, usage=usage) for _ in range(6)])
+    result = runtime(second).resume(store.get_task(task.id), store.get_checkpoint(task.id))
+    assert result.status is TaskStatus.COMPLETED, result.error
+    all_calls = [*first.requests, *second.requests]
+    repairs = [
+        m
+        for messages, _ in all_calls
+        for m in messages
+        if "PATCHLOOP_SUMMARY_REPAIR_V1" in m.content
+    ]
+    assert len(repairs) == 1
+    assert store.get_checkpoint(task.id).cache_epoch_state.generation == 1
+    assert len(store.list_task_history(task.id, kind="tool_result")) == 2
+    assert result.report.output_tokens == sum(
+        (
+            overflow.usage.output_tokens
+            if any("PATCHLOOP_COMPRESSION_LOCAL_UNITS_V1" in m.content for m in messages)
+            and not any("PATCHLOOP_SUMMARY_REPAIR_V1" in m.content for m in messages)
+            else 20
+        )
+        for messages, _ in all_calls
+    )

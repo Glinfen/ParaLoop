@@ -17,7 +17,92 @@ jobs:
           version: "0.12.12"
           enable-cache: true
       - run: uv sync --frozen --extra dev
-      - run: uv run --frozen ruff check .
-      - run: uv run --frozen ruff format --check .
-      - run: uv run --frozen mypy
-      - run: uv run --frozen pytest --cov=patchloop --cov-branch --cov-report=term-missing --cov-fail-under=80
+      - run: uv run --frozen ruff check src tests benchmarks
+      - if: always()
+        run: uv run --frozen ruff format --check src tests benchmarks
+      - if: always()
+        run: uv run --frozen mypy
+      - if: always()
+        env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+        run: >-
+          uv run --frozen pytest -p pytest_cov.plugin -p tests.support.integration_stability_evidence
+          --stability-evidence-dir=.patchloop/integration-stability-v1/ci-linux
+          --junitxml=.patchloop/integration-stability-v1/ci-linux/pytest.xml
+          --cov=patchloop --cov-branch --cov-report=term-missing --cov-fail-under=80
+
+      - name: Retain linux stability evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-stability-linux
+          retention-days: 7
+          if-no-files-found: warn
+          include-hidden-files: true
+          path: |
+            .patchloop/integration-stability-v1/ci-linux/pytest.xml
+            .patchloop/integration-stability-v1/ci-linux/pytest-evidence.json
+
+  windows-contracts:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v10.2.0
+        with:
+          version: "0.12.12"
+      - run: uv sync --frozen --extra dev
+      - env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+        run: >-
+          uv run --frozen python -m tests.support.integration_stability_evidence
+          --matrix tests/fixtures/integration_stability_matrix.json
+          --output .patchloop/integration-stability-v1/ci-windows
+
+      - name: Retain windows stability evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-stability-windows
+          retention-days: 7
+          if-no-files-found: warn
+          include-hidden-files: true
+          path: |
+            .patchloop/integration-stability-v1/ci-windows/contracts.xml
+            .patchloop/integration-stability-v1/ci-windows/contracts-evidence.json
+            .patchloop/integration-stability-v1/ci-windows/inventory-evidence.json
+
+  dependency-lower-bounds:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v10.2.0
+        with:
+          version: "0.12.12"
+      - run: uv sync --frozen --extra dev
+      - run: uv pip install 'httpx==0.28.0' 'jsonschema==4.23.0' 'pydantic==2.13.5' 'typer==0.9.0'
+      - env:
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+        run: >-
+          .venv/bin/python -m pytest -p tests.support.integration_stability_evidence
+          --stability-evidence-dir=.patchloop/integration-stability-v1/ci-lower-bounds
+          --junitxml=.patchloop/integration-stability-v1/ci-lower-bounds/pytest.xml
+          tests/unit/test_domain.py tests/unit/test_compression_contract.py
+          tests/integration/test_session_migration.py
+
+      - name: Retain lower-bounds stability evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-stability-lower-bounds
+          retention-days: 7
+          if-no-files-found: warn
+          include-hidden-files: true
+          path: |
+            .patchloop/integration-stability-v1/ci-lower-bounds/pytest.xml
+            .patchloop/integration-stability-v1/ci-lower-bounds/pytest-evidence.json

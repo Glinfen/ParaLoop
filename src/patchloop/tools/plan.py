@@ -8,8 +8,52 @@ from typing import Any
 from pydantic import BaseModel, Field, field_validator
 
 from patchloop.context.mutations import PreparedTaskMutation
-from patchloop.domain import Plan, PlanItem, StepStatus, utc_now
+from patchloop.domain import (
+    ArgumentFailureDetails,
+    Plan,
+    PlanItem,
+    StepStatus,
+    ToolFailureV1,
+    utc_now,
+)
 from patchloop.tools.base import Tool, ToolContext, ToolInputModel
+from patchloop.tools.contracts import ToolContractError
+
+
+class TodoInputError(ToolContractError):
+    """Correctable TODO precondition failure, without a committed mutation."""
+
+    def __init__(self, code: str, message: str, plan: Plan | None, expected: int) -> None:
+        current = 0 if plan is None else plan.revision
+        feedback = {
+            "expected_revision": expected,
+            "current_revision": current,
+            "plan_ref": f"plan:{current}",
+            "committed": False,
+            "items": []
+            if plan is None
+            else [
+                {"id": item.id, "status": _external_item(item)["status"]} for item in plan.items[:8]
+            ],
+            "items_truncated": plan is not None and len(plan.items) > 8,
+        }
+        action = (
+            "Read plan_ref with read_history; copy current IDs and revision; "
+            "omit id for new TODOs; use readable task history refs for evidence. "
+            "Submit at most one plan revision per model turn."
+        )
+        super().__init__(
+            ToolFailureV1(
+                code=code,
+                phase="precondition",
+                category="input",
+                message=message,
+                resource_key="task_plan",
+                backend_invoked=False,
+                effect_certainty="not_started",
+                details=ArgumentFailureDetails(next_action=action, plan_feedback=feedback),
+            )
+        )
 
 
 def _external_item(item: PlanItem) -> dict[str, object]:
@@ -42,7 +86,12 @@ class PlanRevisionService:
     def _check_revision(plan: Plan | None, expected: int) -> None:
         actual = 0 if plan is None else plan.revision
         if actual != expected:
-            raise ValueError(f"plan revision conflict: current={actual}, ref=plan:{actual}")
+            raise TodoInputError(
+                "revision_conflict",
+                f"plan revision conflict: current={actual}, ref=plan:{actual}",
+                plan,
+                expected,
+            )
 
     @classmethod
     def rewrite(
@@ -68,7 +117,12 @@ class PlanRevisionService:
                 )
                 continue
             if item.id in seen or item.id not in old_items:
-                raise ValueError(f"unknown or duplicate TODO ID: {item.id}")
+                raise TodoInputError(
+                    "unknown_todo_id",
+                    f"unknown or duplicate TODO ID: {item.id}",
+                    previous,
+                    request.expected_revision,
+                )
             seen.add(item.id)
             old = old_items[item.id]
             if old.status in {StepStatus.COMPLETED, StepStatus.CANCELLED} and item.status in {
@@ -131,7 +185,9 @@ class PlanRevisionService:
             raise ValueError("no TODO list exists")
         old = next((item for item in previous.items if item.id == request.item_id), None)
         if old is None:
-            raise ValueError("unknown TODO ID")
+            raise TodoInputError(
+                "unknown_todo_id", "unknown TODO ID", previous, request.expected_revision
+            )
         status = _internal_status(request.status)
         if (
             old.status in {StepStatus.COMPLETED, StepStatus.CANCELLED}
@@ -143,8 +199,23 @@ class PlanRevisionService:
             raise ValueError("cancelling a TODO requires a reason")
         for ref in request.evidence_refs:
             if context.state_store is None or not context.task_id:
-                raise ValueError("evidence references require task history")
-            context.state_store.read_history(context.task_id, ref, limit=1)
+                raise TodoInputError(
+                    "invalid_evidence_ref",
+                    "evidence references require task history",
+                    previous,
+                    request.expected_revision,
+                )
+            try:
+                page = context.state_store.read_history(context.task_id, ref, limit=1)
+                if not page.content and page.capture_incomplete:
+                    raise ValueError("evidence is not readable")
+            except (ValueError, KeyError) as exc:
+                raise TodoInputError(
+                    "invalid_evidence_ref",
+                    f"invalid evidence ref: {ref}",
+                    previous,
+                    request.expected_revision,
+                ) from exc
         changed = status != old.status or bool(request.reason) or bool(request.evidence_refs)
         if not changed:
             return PreparedTaskMutation(
@@ -181,7 +252,13 @@ def _internal_status(status: str) -> StepStatus:
 
 
 class RewriteTodoItemInput(ToolInputModel):
-    id: str | None = None
+    id: str | None = Field(
+        default=None,
+        description=(
+            "New TODO: omit id or use null. Existing TODO: copy the exact ID returned by the "
+            "last committed TODO tool result; never invent a new ID."
+        ),
+    )
     description: str = Field(min_length=1, max_length=500)
     status: str = Field(default="pending", pattern=r"^(pending|in_progress|completed|cancelled)$")
 
@@ -193,22 +270,41 @@ class RemovedTodoInput(ToolInputModel):
 
 
 class RewriteTodoListInput(ToolInputModel):
-    expected_revision: int = Field(ge=0)
+    expected_revision: int = Field(
+        ge=0,
+        description=(
+            "Use 0 before the first TODO list. Afterwards copy revision from the most recent "
+            "successfully committed result. Perform at most one plan revision per model turn."
+        ),
+    )
     items: list[RewriteTodoItemInput] = Field(min_length=1, max_length=50)
     removed_items: list[RemovedTodoInput] = Field(default_factory=list)
 
 
 class UpdateTodoStatusInput(ToolInputModel):
-    expected_revision: int = Field(ge=1)
-    item_id: str
+    expected_revision: int = Field(
+        ge=1, description=("Copy revision from the most recent successfully committed TODO result.")
+    )
+    item_id: str = Field(description="Copy the exact existing TODO ID returned by the tool.")
     status: str = Field(pattern=r"^(pending|in_progress|completed|cancelled)$")
     reason: str | None = Field(default=None, max_length=500)
-    evidence_refs: list[str] = Field(default_factory=list, max_length=8)
+    evidence_refs: list[str] = Field(
+        default_factory=list,
+        max_length=8,
+        description=(
+            "Readable history references from this task, such as history:h-...; not path:line. "
+            "Changing status does not declare verification success."
+        ),
+    )
 
 
 class RewriteTodoListTool(Tool):
     name = "rewrite_todo_list"
-    description = "Revise the single task TODO list using its current revision and stable item IDs."
+    description = (
+        "Revise the single TODO list once per turn. First call example: "
+        '{"expected_revision":0,"items":[{"description":"Inspect files"}]}. '
+        "For existing items copy IDs and revision from the last committed result."
+    )
     input_model = RewriteTodoListInput
 
     def run(self, arguments: BaseModel, context: ToolContext) -> str:

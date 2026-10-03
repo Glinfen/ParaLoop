@@ -1,6 +1,15 @@
 from pathlib import Path
 
-from patchloop.domain import Task, TaskBudget, TaskExecutionConfig, TaskStatus, ToolCall
+import pytest
+
+from patchloop.domain import (
+    Task,
+    TaskBudget,
+    TaskExecutionConfig,
+    TaskRuntimeCondition,
+    TaskStatus,
+    ToolCall,
+)
 from patchloop.persistence import SQLiteStore
 from patchloop.providers import FakeProvider, ModelResponse
 from patchloop.providers.base import ModelUsage
@@ -115,6 +124,8 @@ def test_layered_compaction_keeps_user_input_and_changes_epoch(tmp_path: Path) -
                 usage=usage,
             ),
             ModelResponse(content=summary, usage=usage),
+            ModelResponse(content=summary, usage=usage),
+            ModelResponse(content=summary, usage=usage),
             ModelResponse(content="Done.", usage=usage),
         ]
     )
@@ -129,11 +140,12 @@ def test_layered_compaction_keeps_user_input_and_changes_epoch(tmp_path: Path) -
     result = AgentRuntime(provider, gateway, state_store=store).run(task)
 
     assert result.status is TaskStatus.COMPLETED, (result.error, len(provider.requests))
-    assert len(provider.requests) == 3
+    assert 3 <= len(provider.requests) <= 7
+    assert len({repr(messages) for messages, _ in provider.requests}) == len(provider.requests)
     checkpoint = store.get_checkpoint(task.id)
     assert checkpoint.cache_epoch_state is not None
     assert checkpoint.cache_epoch_state.generation == 1
-    assert any("PATCHLOOP_CONTEXT_V1" in item.content for item in provider.requests[2][0])
+    assert any("PATCHLOOP_CONTEXT_V1" in item.content for item in provider.requests[-1][0])
 
 
 def test_layered_input_reservation_stops_before_provider_call(tmp_path: Path) -> None:
@@ -151,8 +163,8 @@ def test_layered_input_reservation_stops_before_provider_call(tmp_path: Path) ->
         ToolGateway(ToolContext(repository), [ReadHistoryTool()]),
         state_store=SQLiteStore(tmp_path / "state.db"),
     ).run(task)
-    assert result.status is TaskStatus.FAILED
-    assert "input token reservation" in (result.error or "")
+    assert result.runtime_condition is TaskRuntimeCondition.PAUSED
+    assert "input token reservation" in result.report.summary
     assert provider.requests == []
 
 
@@ -191,8 +203,8 @@ def test_layered_explicit_unknown_usage_stops_next_request(tmp_path: Path) -> No
         ToolGateway(ToolContext(repository), [ReadFileTool()]),
         state_store=SQLiteStore(tmp_path / "state.db"),
     ).run(task)
-    assert result.status is TaskStatus.FAILED
-    assert "usage is unknown" in (result.error or "")
+    assert result.runtime_condition is TaskRuntimeCondition.PAUSED
+    assert "usage is unknown" in result.report.summary
     assert len(provider.requests) == 1
 
 
@@ -216,8 +228,8 @@ def test_layered_nonfake_provider_requires_pricing_before_call(tmp_path: Path) -
         ToolGateway(ToolContext(repository), [ReadHistoryTool()]),
         state_store=SQLiteStore(tmp_path / "state.db"),
     ).run(task)
-    assert result.status is TaskStatus.FAILED
-    assert "pricing is unavailable" in (result.error or "")
+    assert result.runtime_condition is TaskRuntimeCondition.PAUSED
+    assert "pricing is unavailable" in result.report.summary
     assert provider.requests == []
 
 
@@ -266,3 +278,99 @@ def test_changed_note_dependency_is_invalidated_before_next_request(tmp_path: Pa
     note = store.list_task_notes(task.id)[0]
     assert note.revision == 2 and note.validity == "needs_recheck"
     assert store.get_task_note(task.id, note.note_id, 1).validity == "unverified"
+
+
+@pytest.mark.parametrize("arm", ["A", "B0"])
+@pytest.mark.parametrize("exhausted", [False, True])
+@pytest.mark.parametrize("hard", [False, True])
+def test_real_overflow_repairs_once_or_pauses(tmp_path, arm, exhausted, hard):
+    import json
+
+    from patchloop.events import EventLogger
+
+    fixture = Path(__file__).parents[1] / "fixtures/context_builder/compression_overflow"
+    overflow = ModelResponse.model_validate_json((fixture / f"{arm}.json").read_bytes())
+    # Remove provider-specific continuation (fixture already excludes it).
+    short = json.dumps(
+        {
+            "constraints": ["read only"],
+            "paths": ["large.txt"],
+            "decisions": [],
+            "failures": [],
+            "tests": ["not run"],
+            "unfinished": ["verify evidence"],
+            "next_step": "respond with uncertainty",
+        }
+    )
+    usage = ModelUsage(
+        input_tokens=100, output_tokens=20, input_tokens_reported=True, output_tokens_reported=True
+    )
+    repository = tmp_path / "repo"
+    repository.mkdir()
+    (repository / "large.txt").write_text("evidence " * 3000)
+    provider = FakeProvider(
+        [
+            ModelResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="large",
+                        name="read_file",
+                        arguments={"path": "large.txt", "max_chars": 15000},
+                    )
+                ],
+                usage=usage,
+            ),
+            ModelResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="large2",
+                        name="read_file",
+                        arguments={"path": "large.txt", "max_chars": 15000},
+                    )
+                ],
+                usage=usage,
+            ),
+            overflow,
+            overflow if exhausted else ModelResponse(content=short, usage=usage),
+            *[ModelResponse(content=short, usage=usage) for _ in range(5)],
+        ]
+    )
+    trace = EventLogger(tmp_path / "trace.jsonl")
+    store = SQLiteStore(tmp_path / "state.db")
+    task = Task(
+        goal="Read and report, do not modify.",
+        repository=str(repository),
+        budget=TaskBudget(max_steps=4, max_context_tokens=6000, max_tool_output_chars=16000),
+        execution=TaskExecutionConfig(
+            append_only_optimization="layered_v1", compression_policy="summary_repair_v1"
+        ),
+    )
+
+    class ForceHardRuntime(AgentRuntime):
+        def _compact_layered_window(self, *args, **kwargs):
+            return super()._compact_layered_window(*args, **{**kwargs, "hard": hard})
+
+    result = ForceHardRuntime(
+        provider,
+        ToolGateway(ToolContext(repository), [ReadFileTool()]),
+        state_store=store,
+        event_logger=trace,
+    ).run(task)
+    repairs = [
+        r
+        for r in provider.requests
+        if any("PATCHLOOP_SUMMARY_REPAIR_V1" in m.content for m in r[0])
+    ]
+    assert len(repairs) == 1, (result.error, [e.type for e in trace.read()])
+    assert repairs[0][1] == []
+    if exhausted:
+        if hard:
+            assert result.runtime_condition is TaskRuntimeCondition.PAUSED
+        else:
+            assert result.status is TaskStatus.COMPLETED
+        assert any(e.data.get("reason_code") == "summary_repair_exhausted" for e in trace.read())
+        assert store.get_checkpoint(task.id).cache_epoch_state.generation == 0
+    else:
+        assert result.status is TaskStatus.COMPLETED, result.error
+        assert store.get_checkpoint(task.id).cache_epoch_state.generation >= 1
+    assert store.list_task_history(task.id, kind="tool_result")

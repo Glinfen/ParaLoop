@@ -173,6 +173,17 @@ class ProviderHTTPServer:
         with self._lock:
             self._responses[path].append(ScriptedHTTPResponse(status=status, body=encoded))
 
+    def enqueue_sse(self, path: str, frames: list[dict[str, object] | str]) -> None:
+        """Script complete or deliberately unterminated SSE bodies on loopback."""
+        body = "".join(
+            "data: " + (frame if isinstance(frame, str) else json.dumps(frame)) + "\n\n"
+            for frame in frames
+        ).encode("utf-8")
+        with self._lock:
+            self._responses[path].append(
+                ScriptedHTTPResponse(status=200, body=body, content_type="text/event-stream")
+            )
+
     def take_response(self, path: str) -> ScriptedHTTPResponse | None:
         with self._lock:
             queue = self._responses[path]

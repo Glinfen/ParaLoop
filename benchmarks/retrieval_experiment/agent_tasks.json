@@ -1,0 +1,182 @@
+[
+  {
+    "id": "agent-p01",
+    "repository_id": "patchloop",
+    "family_id": "agent-p01",
+    "split": "development",
+    "category": "feature",
+    "language": "zh",
+    "prompt": "命令工具执行前，参数如何被规范化并接受策略检查？定位至少两处代码证据，说明拒绝路径。",
+    "revision": "6cf045d0539e985816c66922b600c11e9fb6ef74"
+  },
+  {
+    "id": "agent-p02",
+    "repository_id": "patchloop",
+    "family_id": "agent-p02",
+    "split": "development",
+    "category": "cross_file",
+    "language": "en",
+    "prompt": "How does a persisted effect journal connect a model tool call to its committed tool result? Locate at least two code locations and explain the link.",
+    "revision": "6cf045d0539e985816c66922b600c11e9fb6ef74"
+  },
+  {
+    "id": "agent-p03",
+    "repository_id": "patchloop",
+    "family_id": "agent-p03",
+    "split": "holdout",
+    "category": "feature",
+    "language": "en",
+    "prompt": "How is an ownership claim renewed while a provider or tool call may block? Locate the renewal logic and its Runtime use, and state any uncertainty.",
+    "revision": "6cf045d0539e985816c66922b600c11e9fb6ef74"
+  },
+  {
+    "id": "agent-p04",
+    "repository_id": "patchloop",
+    "family_id": "agent-p04",
+    "split": "holdout",
+    "category": "cross_file",
+    "language": "zh",
+    "prompt": "WorkspaceService 如何取得变更所有权账本，并用它判定文件改动归属？给出至少两处来源。",
+    "revision": "6cf045d0539e985816c66922b600c11e9fb6ef74"
+  },
+  {
+    "id": "agent-p05",
+    "repository_id": "patchloop",
+    "family_id": "agent-p05",
+    "split": "holdout",
+    "category": "test_config",
+    "language": "en",
+    "prompt": "Where are sandbox resource limits configured and which test verifies an enforced limit? Cite configuration and test evidence.",
+    "revision": "6cf045d0539e985816c66922b600c11e9fb6ef74"
+  },
+  {
+    "id": "agent-p06",
+    "repository_id": "patchloop",
+    "family_id": "agent-p06",
+    "split": "holdout",
+    "category": "test_config",
+    "language": "zh",
+    "prompt": "审批范围如何限制一次工具调用，哪个测试验证范围不匹配会被拒绝？给出实现和测试证据。",
+    "revision": "6cf045d0539e985816c66922b600c11e9fb6ef74"
+  },
+  {
+    "id": "agent-r01",
+    "repository_id": "requests",
+    "family_id": "agent-r01",
+    "split": "development",
+    "category": "feature",
+    "language": "en",
+    "prompt": "How does redirect handling decide when to remove Authorization? Locate the decision and the redirect path using it.",
+    "revision": "0e322af87745eff34caffe4df68456ebc20d9068"
+  },
+  {
+    "id": "agent-r02",
+    "repository_id": "requests",
+    "family_id": "agent-r02",
+    "split": "development",
+    "category": "test_config",
+    "language": "zh",
+    "prompt": "包元数据在哪里声明最低 Python 版本，包访问的 smoke test 在哪里？说明该测试是否直接验证版本约束。",
+    "revision": "0e322af87745eff34caffe4df68456ebc20d9068"
+  },
+  {
+    "id": "agent-r03",
+    "repository_id": "requests",
+    "family_id": "agent-r03",
+    "split": "holdout",
+    "category": "feature",
+    "language": "zh",
+    "prompt": "响应体按块迭代时如何处理解码与已消费状态？定位实现与相应测试。",
+    "revision": "0e322af87745eff34caffe4df68456ebc20d9068"
+  },
+  {
+    "id": "agent-r04",
+    "repository_id": "requests",
+    "family_id": "agent-r04",
+    "split": "holdout",
+    "category": "cross_file",
+    "language": "en",
+    "prompt": "How are case-insensitive header keys represented and used when preparing a request? Cite both components.",
+    "revision": "0e322af87745eff34caffe4df68456ebc20d9068"
+  },
+  {
+    "id": "agent-r05",
+    "repository_id": "requests",
+    "family_id": "agent-r05",
+    "split": "holdout",
+    "category": "cross_file",
+    "language": "zh",
+    "prompt": "HTTPS 证书校验如何使用默认 CA 证书路径？定位适配器与路径提供处，并说明能否仅凭仓库确定部署时实际使用的 CA 包。",
+    "revision": "0e322af87745eff34caffe4df68456ebc20d9068"
+  },
+  {
+    "id": "agent-r06",
+    "repository_id": "requests",
+    "family_id": "agent-r06",
+    "split": "holdout",
+    "category": "test_config",
+    "language": "en",
+    "prompt": "Where is netrc authentication documented, and which test verifies that credentials are picked up? Cite both.",
+    "revision": "0e322af87745eff34caffe4df68456ebc20d9068"
+  },
+  {
+    "id": "agent-d01",
+    "repository_id": "django",
+    "family_id": "agent-d01",
+    "split": "development",
+    "category": "cross_file",
+    "language": "zh",
+    "prompt": "Django 管理站点如何自动发现各应用的 admin 模块？定位调用入口及通用模块发现逻辑。",
+    "revision": "bc833e8883db4a333a6485d91637b78c85e2b13b"
+  },
+  {
+    "id": "agent-d02",
+    "repository_id": "django",
+    "family_id": "agent-d02",
+    "split": "development",
+    "category": "test_config",
+    "language": "en",
+    "prompt": "How is a database backend selected from settings, and which test covers an invalid backend? Cite both sources.",
+    "revision": "bc833e8883db4a333a6485d91637b78c85e2b13b"
+  },
+  {
+    "id": "agent-d03",
+    "repository_id": "django",
+    "family_id": "agent-d03",
+    "split": "holdout",
+    "category": "feature",
+    "language": "zh",
+    "prompt": "URL 路由转换器如何注册并参与路由正则编译？给出至少两处代码证据。",
+    "revision": "bc833e8883db4a333a6485d91637b78c85e2b13b"
+  },
+  {
+    "id": "agent-d04",
+    "repository_id": "django",
+    "family_id": "agent-d04",
+    "split": "holdout",
+    "category": "feature",
+    "language": "en",
+    "prompt": "How do upload handlers differ for small in-memory files and temporary files? Locate both implementations and explain the threshold's role.",
+    "revision": "bc833e8883db4a333a6485d91637b78c85e2b13b"
+  },
+  {
+    "id": "agent-d05",
+    "repository_id": "django",
+    "family_id": "agent-d05",
+    "split": "holdout",
+    "category": "cross_file",
+    "language": "en",
+    "prompt": "How does the cache handler turn a configured backend path into an instance? Cite the configuration and handler, and say whether the active deployment value is knowable from this repository alone.",
+    "revision": "bc833e8883db4a333a6485d91637b78c85e2b13b"
+  },
+  {
+    "id": "agent-d06",
+    "repository_id": "django",
+    "family_id": "agent-d06",
+    "split": "holdout",
+    "category": "test_config",
+    "language": "zh",
+    "prompt": "迁移自动检测器如何产生字段重命名操作，哪个测试覆盖该行为？给出实现和测试证据。",
+    "revision": "bc833e8883db4a333a6485d91637b78c85e2b13b"
+  }
+]

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from patchloop.providers.base import ModelMessage
+from patchloop.providers.base import ModelMessage, ProviderRequest
 
 
 class ExecutionTodoV1(BaseModel):
@@ -62,6 +62,24 @@ class ContextCompactionIntent(BaseModel):
     selected_refs: list[str] = Field(default_factory=list)
     target_epoch_id: str
     hard: bool
+    mode: Literal["full_source_v1", "bounded_history_v1"] = "full_source_v1"
+    segment_requests: list[ProviderRequest] = Field(default_factory=list, max_length=4)
+    segment_fingerprints: list[str] = Field(default_factory=list)
+    segment_source_ranges: list[tuple[int, int]] = Field(default_factory=list)
+    response_refs: list[str] = Field(default_factory=list)
+    merge_request: ProviderRequest | None = None
+    compression_policy: Literal["legacy_v1", "summary_repair_v1"] = Field(
+        default="legacy_v1", exclude_if=lambda value: value == "legacy_v1"
+    )
+    repair_state: Literal["unused", "prepared", "committed", "failed"] = Field(
+        default="unused", exclude_if=lambda value: value == "unused"
+    )
+    repair_request: ProviderRequest | None = Field(default=None, exclude_if=lambda v: v is None)
+    repair_original_ref: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    repair_input_fingerprint: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    repair_measurement: dict[str, Any] | None = Field(default=None, exclude_if=lambda v: v is None)
+    repair_stage: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    accepted_response_ref: str | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class LayerTokenBill(BaseModel):

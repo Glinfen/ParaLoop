@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from enum import StrEnum
 from typing import Any, Self
 
@@ -299,6 +300,7 @@ class ProviderErrorKind(StrEnum):
     TRUNCATED = "truncated"
     CANCELLED = "cancelled"
     CAPABILITY = "capability"
+    CONTEXT_LIMIT = "context_limit"
     TRANSPORT_CLEANUP_FAILED = "transport_cleanup_failed"
     OBSERVER = "observer_error"
     STRUCTURED_OUTPUT_INVALID = "structured_output_invalid"
@@ -322,6 +324,7 @@ class ProviderError(Exception):
         partial_output: bool = False,
         retryable: bool = False,
         usage_unknown: bool = False,
+        details: Mapping[str, object] | None = None,
     ) -> None:
         self.kind = ProviderErrorKind(kind)
         self.safe_message = safe_message
@@ -331,9 +334,10 @@ class ProviderError(Exception):
         self.partial_output = partial_output
         self.retryable = retryable
         self.usage_unknown = usage_unknown
+        self.details = dict(details or {})
         super().__init__(safe_message)
 
-    def to_dict(self) -> dict[str, str | int | float | bool | None]:
+    def to_dict(self) -> dict[str, object]:
         return {
             "kind": self.kind.value,
             "safe_message": self.safe_message,
@@ -343,6 +347,7 @@ class ProviderError(Exception):
             "partial_output": self.partial_output,
             "retryable": self.retryable,
             "usage_unknown": self.usage_unknown,
+            **({"details": self.details} if self.details else {}),
         }
 
 
@@ -359,3 +364,38 @@ def resolve_credential(binding: ProviderBinding, environment: dict[str, str]) ->
             f"credential environment variable {binding.credential_env} is not set",
         )
     return SecretStr(value)
+
+
+def termination_details(**values: object) -> dict[str, str]:
+    """Persist protocol enums, never arbitrary upstream text or secret strings."""
+    allowed = {
+        "finish_reason": {
+            "stop",
+            "tool_calls",
+            "length",
+            "cancelled",
+            "canceled",
+            "incomplete",
+            "completed",
+            "failed",
+            "error",
+            "content_filter",
+            "resource_exhausted",
+            "resource_unavailable",
+            "insufficient_system_resource",
+        },
+        "response_status": {
+            "completed",
+            "incomplete",
+            "cancelled",
+            "failed",
+            "in_progress",
+            "queued",
+        },
+        "incomplete_reason": {"max_output_tokens", "max_tokens", "content_filter", "cancelled"},
+    }
+    return {
+        key: str(value) if value in allowed[key] else "unknown"
+        for key, value in values.items()
+        if key in allowed and isinstance(value, str)
+    }

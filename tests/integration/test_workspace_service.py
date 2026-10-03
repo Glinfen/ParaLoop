@@ -13,7 +13,7 @@ import pytest
 from patchloop.domain import Task
 from patchloop.execution.approvals import ApprovalPending, ApprovalService
 from patchloop.execution.ownership import ExecutionOwnershipManager
-from patchloop.persistence import SQLiteStore
+from patchloop.persistence import RUNTIME_SCHEMA_VERSION, SQLiteStore
 from patchloop.persistence_contracts import LeaseLost
 from patchloop.workspace.models import OwnershipKind, VerificationInput
 from patchloop.workspace.ownership import WorkspaceConflict, file_state
@@ -207,7 +207,7 @@ def test_schema6_migration_preserves_session_and_workspace_roundtrip(tmp_path: P
     upgraded = SQLiteStore(path)
     assert upgraded.get_session(session.id) == session
     with connect(path) as connection:
-        assert runtime_schema_version(connection) == 10
+        assert runtime_schema_version(connection) == RUNTIME_SCHEMA_VERSION
 
 
 def test_policy_denial_prevents_git_or_file_mutation(service: WorkspaceService) -> None:

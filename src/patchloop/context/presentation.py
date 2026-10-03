@@ -224,6 +224,9 @@ def recovery_tool_observation(
         "diagnostic_ref": failure.diagnostic_ref,
         "capture_status": capture_status,
     }
+    if failure.details.kind == "argument" and failure.details.next_action is not None:
+        body["next_action"] = failure.details.next_action
+        body["plan_feedback"] = failure.details.plan_feedback
     if features.detailed_errors and diagnostic is not None:
         body["suggestions"] = diagnostic.suggestions[:3]
         body["field_paths"] = failure.field_paths

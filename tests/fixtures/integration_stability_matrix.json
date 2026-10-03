@@ -1,0 +1,472 @@
+{
+  "schema_version": 1,
+  "scenarios": [
+    {
+      "scenario_id": "M01-default",
+      "chain": "M01",
+      "contract_ids": [
+        "C01",
+        "C02",
+        "C04",
+        "C10"
+      ],
+      "nodeids": [
+        "tests/e2e/test_working_memory_runtime.py::test_balanced_append_only_runtime_publishes_structured_working_memory",
+        "tests/e2e/test_calculator_repair.py::test_agent_repairs_calculator_fixture_and_runs_tests"
+      ],
+      "configuration": {
+        "layout": "append_only",
+        "optimization": "balanced_v1"
+      },
+      "fault_point": "none",
+      "invariants": [
+        "default state projection is durable"
+      ],
+      "requires": [],
+      "coverage": "cross_module",
+      "critical": true
+    },
+    {
+      "scenario_id": "M01-switches",
+      "chain": "M01",
+      "contract_ids": [
+        "C01",
+        "C02",
+        "C04",
+        "C10"
+      ],
+      "nodeids": [
+        "tests/integration/test_integration_stability_context.py::test_feature_switches_preserve_state_notes_denials_and_tool_pairs"
+      ],
+      "configuration": {
+        "optimization": "layered_v1",
+        "compression": "summary_repair_v1",
+        "tools": "recovery_v1",
+        "features": [
+          "all_on",
+          "all_off",
+          "disable_each_of_five"
+        ]
+      },
+      "fault_point": "protected read",
+      "invariants": [
+        "seven switch combinations preserve plan/notes/audit and safety denial",
+        "tool call/result pairing stays complete"
+      ],
+      "requires": [],
+      "coverage": "cross_module",
+      "critical": true
+    },
+    {
+      "scenario_id": "M02-legacy",
+      "chain": "M02",
+      "contract_ids": [
+        "C01",
+        "C02",
+        "C03",
+        "C09"
+      ],
+      "nodeids": [
+        "tests/e2e/test_layered_context_runtime.py::test_layered_compaction_keeps_user_input_and_changes_epoch"
+      ],
+      "configuration": {
+        "optimization": "layered_v1",
+        "compression": "legacy_v1"
+      },
+      "fault_point": "context capacity",
+      "invariants": [
+        "original user input survives successful epoch commit"
+      ],
+      "requires": [],
+      "coverage": "cross_module",
+      "critical": true
+    },
+    {
+      "scenario_id": "M02-recovery",
+      "chain": "M02",
+      "contract_ids": [
+        "C01",
+        "C02",
+        "C03",
+        "C06",
+        "C07",
+        "C08"
+      ],
+      "nodeids": [
+        "tests/integration/test_integration_stability_context.py::test_long_task_preserves_todo_note_failure_and_history_across_compression",
+        "tests/integration/test_runtime_reliability.py::test_thirty_step_script_recovers_compression_receipt_without_repaying",
+        "tests/integration/test_context_recovery.py::test_compression_response_replays_without_duplicate_provider_call"
+      ],
+      "configuration": {
+        "optimization": "layered_v1",
+        "compression": "summary_repair_v1"
+      },
+      "fault_point": "segment/merge/epoch",
+      "invariants": [
+        "committed compression response replay avoids new payment",
+        "only committed epoch advances"
+      ],
+      "requires": [],
+      "coverage": "cross_module",
+      "critical": true
+    },
+    {
+      "scenario_id": "M03-repair",
+      "chain": "M03",
+      "contract_ids": [
+        "C03",
+        "C05",
+        "C06",
+        "C07",
+        "C08"
+      ],
+      "nodeids": [
+        "tests/e2e/test_layered_context_runtime.py::test_real_overflow_repairs_once_or_pauses",
+        "tests/integration/test_runtime_reliability.py::test_bounded_segments_share_one_repair_allowance"
+      ],
+      "configuration": {
+        "optimization": "layered_v1",
+        "compression": "summary_repair_v1",
+        "arms": [
+          "A",
+          "B0"
+        ]
+      },
+      "fault_point": "full/segment/merge overflow; repair limit",
+      "invariants": [
+        "repair allowance shared across segments and merge",
+        "no invalid epoch publication"
+      ],
+      "requires": [],
+      "coverage": "cross_module",
+      "critical": true
+    },
+    {
+      "scenario_id": "M03-admission",
+      "chain": "M03",
+      "contract_ids": [
+        "C03",
+        "C06"
+      ],
+      "nodeids": [
+        "tests/integration/test_runtime_reliability.py::test_shared_admission_exact_boundary_and_zero_transport_on_reject",
+        "tests/integration/test_runtime_reliability.py::test_unrecoverable_capacity_and_budget_pause_with_bounded_attempts"
+      ],
+      "configuration": {
+        "optimization": "layered_v1"
+      },
+      "fault_point": "schemas/mandatory context/budget",
+      "invariants": [
+        "failed admission sends zero transport requests"
+      ],
+      "requires": [],
+      "coverage": "cross_module",
+      "critical": true
+    },
+    {
+      "scenario_id": "M04-json",
+      "chain": "M04",
+      "contract_ids": [
+        "C05",
+        "C06",
+        "C07"
+      ],
+      "nodeids": [
+        "tests/unit/test_deepseek_provider.py::test_provider_preserves_inconsistent_cache_usage_and_marks_cost_unknown",
+        "tests/integration/test_integration_stability_provider.py::test_failure_usage_and_diagnostics_cross_http_runtime_sqlite_cny",
+        "tests/integration/test_integration_stability_provider.py::test_json_truncation_publishes_usage_before_failure_without_completion"
+      ],
+      "configuration": {
+        "protocol": [
+          "chat_completions",
+          "responses"
+        ],
+        "stream": false
+      },
+      "fault_point": "known/missing usage; terminal failure",
+      "invariants": [
+        "failure never produces a success receipt",
+        "final trustworthy usage settles exactly once",
+        "termination diagnostics persist"
+      ],
+      "requires": [
+        "localhost_http"
+      ],
+      "coverage": "cross_module",
+      "critical": true
+    },
+    {
+      "scenario_id": "M04-sse",
+      "chain": "M04",
+      "contract_ids": [
+        "C05",
+        "C06",
+        "C07"
+      ],
+      "nodeids": [
+        "tests/integration/test_integration_stability_provider.py::test_chat_sse_final_usage_missing_terminal_duplicates_and_conflicts",
+        "tests/integration/test_integration_stability_provider.py::test_responses_sse_incomplete_retains_final_usage"
+      ],
+      "configuration": {
+        "protocol": [
+          "chat_completions",
+          "responses"
+        ],
+        "stream": true
+      },
+      "fault_point": "missing terminal/duplicate/conflicting usage",
+      "invariants": [
+        "only final cumulative usage can settle",
+        "duplicate totals never double charge",
+        "conflicting totals remain unknown"
+      ],
+      "requires": [
+        "localhost_http"
+      ],
+      "coverage": "cross_module",
+      "critical": true
+    },
+    {
+      "scenario_id": "M05-tool-crash",
+      "chain": "M05",
+      "contract_ids": [
+        "C04",
+        "C06",
+        "C08"
+      ],
+      "nodeids": [
+        "tests/e2e/test_session_runtime_baseline.py::test_runtime_fault_matrix_hits_real_execution_boundaries",
+        "tests/integration/test_context_recovery.py::test_committed_tool_result_replays_without_reexecuting_after_crash"
+      ],
+      "configuration": {
+        "optimization": [
+          "balanced_v1",
+          "layered_v1"
+        ]
+      },
+      "fault_point": "tool dispatch/external effect/result/checkpoint",
+      "invariants": [
+        "parent barriers control real process termination",
+        "independent action audit proves no duplicate effect"
+      ],
+      "requires": [
+        "subprocess"
+      ],
+      "coverage": "cross_module",
+      "critical": true
+    },
+    {
+      "scenario_id": "M05-repair",
+      "chain": "M05",
+      "contract_ids": [
+        "C06",
+        "C07",
+        "C08"
+      ],
+      "nodeids": [
+        "tests/integration/test_context_recovery.py::test_repair_crash_reuses_frozen_request_and_usage"
+      ],
+      "configuration": {
+        "optimization": "layered_v1",
+        "compression": "summary_repair_v1"
+      },
+      "fault_point": "repair/epoch commit",
+      "invariants": [
+        "frozen identity and committed usage survive restart"
+      ],
+      "requires": [],
+      "coverage": "cross_module",
+      "critical": true
+    },
+    {
+      "scenario_id": "M05-usage-crash",
+      "chain": "M05",
+      "contract_ids": [
+        "C05",
+        "C06",
+        "C07",
+        "C08"
+      ],
+      "nodeids": [
+        "tests/integration/test_prompt_prefix_recovery.py::test_unknown_attempt_reuses_saved_input_without_claiming_known_usage",
+        "tests/integration/test_session_runtime.py::test_in_flight_unpersisted_response_marks_remote_usage_unknown",
+        "tests/integration/test_integration_stability_crash.py::test_final_usage_crash_reconciles_once_without_resend",
+        "tests/integration/test_integration_stability_crash.py::test_sent_request_crash_without_usage_pauses_before_transport_replay"
+      ],
+      "configuration": {
+        "optimization": "layered_v1"
+      },
+      "fault_point": "usage commit/failed attempt/CNY settlement",
+      "invariants": [
+        "durable usage candidates survive process kill",
+        "unknown business result never resends",
+        "SQLite/CNY reconciliation detects conflicts"
+      ],
+      "requires": [
+        "subprocess",
+        "localhost_http"
+      ],
+      "coverage": "cross_module",
+      "critical": true
+    },
+    {
+      "scenario_id": "M06-staleness",
+      "chain": "M06",
+      "contract_ids": [
+        "C01",
+        "C09"
+      ],
+      "nodeids": [
+        "tests/e2e/test_layered_context_runtime.py::test_changed_note_dependency_is_invalidated_before_next_request",
+        "tests/integration/test_context_history.py::test_history_pages_preserve_old_redacted_content_and_task_scope"
+      ],
+      "configuration": {
+        "optimization": "layered_v1"
+      },
+      "fault_point": "file changed after evidence capture",
+      "invariants": [
+        "stale notes are invalidated before next request",
+        "old history remains historical evidence"
+      ],
+      "requires": [],
+      "coverage": "cross_module",
+      "critical": true
+    },
+    {
+      "scenario_id": "M07-diagnostic",
+      "chain": "M07",
+      "contract_ids": [
+        "C01",
+        "C04",
+        "C08"
+      ],
+      "nodeids": [
+        "tests/integration/test_runtime_reliability.py::test_large_backend_failure_preserves_readable_diagnostic_and_valid_batch",
+        "tests/e2e/test_tool_recovery_runtime.py::test_layered_failure_detail_switch_keeps_code_and_ref",
+        "tests/e2e/test_tool_recovery_runtime.py::test_protected_read_stays_denied_and_next_safe_read_succeeds",
+        "tests/integration/test_runtime_reliability.py::test_consecutive_rewrites_sequential_conflict_and_noop_keep_one_committed_plan"
+      ],
+      "configuration": {
+        "optimization": "layered_v1",
+        "tools": "recovery_v1"
+      },
+      "fault_point": "argument/revision/permission",
+      "invariants": [
+        "bounded display preserves diagnostic code/ref",
+        "rejected action has no backend effect",
+        "legal next action succeeds"
+      ],
+      "requires": [],
+      "coverage": "cross_module",
+      "critical": true
+    },
+    {
+      "scenario_id": "M08-legacy",
+      "chain": "M08",
+      "contract_ids": [
+        "C06",
+        "C10",
+        "C12"
+      ],
+      "nodeids": [
+        "tests/e2e/test_checkpoint_resume.py::test_resume_after_interruption_does_not_repeat_confirmed_write",
+        "tests/e2e/test_episodic_memory_runtime.py::test_resume_uses_last_verified_episode_without_repeating_write",
+        "tests/integration/test_session_migration.py::test_legacy_checkpoint_and_task_associations_survive_session_mapping",
+        "tests/integration/test_provider_persistence.py::test_provider_attempt_recovery_fences_old_owner_and_separates_input_revisions"
+      ],
+      "configuration": {
+        "session": "legacy_fixture"
+      },
+      "fault_point": "missing fields/old owner",
+      "invariants": [
+        "old associations and frozen request identity survive recovery",
+        "old owner cannot commit"
+      ],
+      "requires": [],
+      "coverage": "cross_module",
+      "critical": true
+    },
+    {
+      "scenario_id": "M09-stopping",
+      "chain": "M09",
+      "contract_ids": [
+        "C05",
+        "C07",
+        "C11"
+      ],
+      "nodeids": [
+        "tests/integration/test_integration_stability_provider.py::test_real_paused_runtime_batch_stops_before_seventh_transport"
+      ],
+      "configuration": {
+        "protocol": "chat_completions",
+        "arms": [
+          "A",
+          "B0",
+          "B1"
+        ]
+      },
+      "fault_point": "three infrastructure failures after three successes",
+      "invariants": [
+        "real Gateway to paused Runtime to scoring to batch gate stops after sixth trial",
+        "seventh transport and reservation count zero"
+      ],
+      "requires": [
+        "localhost_http"
+      ],
+      "coverage": "cross_module",
+      "critical": true
+    },
+    {
+      "scenario_id": "M10-isolation",
+      "chain": "M10",
+      "contract_ids": [
+        "C09",
+        "C10"
+      ],
+      "nodeids": [
+        "tests/integration/test_integration_stability_context.py::test_same_path_and_named_notes_are_isolated_between_tasks_and_workspaces"
+      ],
+      "configuration": {
+        "optimization": "layered_v1",
+        "workspaces": 2
+      },
+      "fault_point": "same path/call/note identity",
+      "invariants": [
+        "task history/note identities are scoped",
+        "same relative paths retain distinct contents"
+      ],
+      "requires": [],
+      "coverage": "cross_module",
+      "critical": true
+    },
+    {
+      "scenario_id": "C12-audit",
+      "chain": "M08",
+      "contract_ids": [
+        "C12"
+      ],
+      "nodeids": [
+        "tests/unit/test_integration_stability_audit.py::test_audit_expands_every_parameter_and_requires_full_contract_inventory",
+        "tests/unit/test_integration_stability_audit.py::test_audit_rejects_missing_failed_skipped_duplicate_or_uncollected_results",
+        "tests/unit/test_integration_stability_audit.py::test_audit_rejects_false_provenance_and_unresolved_requirements",
+        "tests/unit/test_integration_stability_audit.py::test_audit_retains_same_revision_failure_even_after_later_pass",
+        "tests/unit/test_integration_stability_audit.py::test_partial_parameter_selection_cannot_hide_unrun_members"
+      ],
+      "configuration": {
+        "audit": "read_only"
+      },
+      "fault_point": "missing/skip/duplicate/revision mismatch",
+      "invariants": [
+        "audit rejects incomplete or unstable evidence"
+      ],
+      "requires": [],
+      "coverage": "cross_module",
+      "critical": true
+    }
+  ],
+  "environment_obligations": [
+    "linux full regression",
+    "real docker/sandbox mounting semantics"
+  ],
+  "real_provider": "separate STAB-08 authorization; excluded from local checks"
+}

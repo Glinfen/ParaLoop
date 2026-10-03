@@ -231,9 +231,23 @@ class EvaluationBudgetLedger:
     neither a new run ID nor restarting the process resets the authorized budget.
     """
 
-    def __init__(self, path: Path, limit_usd: float) -> None:
+    def __init__(
+        self,
+        path: Path,
+        limit_usd: float,
+        *,
+        currency: Literal["USD", "CNY"] = "USD",
+        allow_unknown: bool = False,
+    ) -> None:
         self.path = path
         self.limit = Decimal(str(limit_usd))
+        if currency not in {"USD", "CNY"}:
+            raise ValueError("unsupported ledger currency")
+        self.currency = currency
+        self.allow_unknown = allow_unknown
+        self.limit_key = f"limit_{currency.lower()}"
+        self.cap_key = f"cap_{currency.lower()}"
+        self.cost_key = f"cost_{currency.lower()}"
         if not self.limit.is_finite() or self.limit <= 0:
             raise ValueError("invalid evaluation budget")
 
@@ -246,9 +260,9 @@ class EvaluationBudgetLedger:
             data = (
                 json.loads(self.path.read_text())
                 if self.path.exists()
-                else {"limit_usd": str(self.limit), "entries": {}}
+                else {self.limit_key: str(self.limit), "entries": {}}
             )
-            if Decimal(str(data["limit_usd"])) != self.limit:
+            if self.limit_key not in data or Decimal(str(data[self.limit_key])) != self.limit:
                 raise EvaluationBudgetError("evaluation budget differs from existing ledger")
             yield data
             write_json(self.path, data)
@@ -261,14 +275,21 @@ class EvaluationBudgetLedger:
             raise ValueError("invalid task budget")
         with self._transaction() as data:
             entries = data["entries"]
-            if identity in entries or any(e["state"] != "settled" for e in entries.values()):
+            allowed = {"settled", "unknown"} if self.allow_unknown else {"settled"}
+            if identity in entries or any(e["state"] not in allowed for e in entries.values()):
                 raise EvaluationBudgetError(
                     "outstanding or duplicate request budget; audit before continuing"
                 )
-            spent = sum((Decimal(e["cost_usd"]) for e in entries.values()), Decimal(0))
+            spent = sum(
+                (
+                    Decimal(e[self.cap_key] if e["state"] == "unknown" else e[self.cost_key])
+                    for e in entries.values()
+                ),
+                Decimal(0),
+            )
             if spent + cap > self.limit:
                 raise EvaluationBudgetError("remaining evaluation budget cannot cover the task cap")
-            entries[identity] = {"state": "reserved", "cap_usd": str(cap)}
+            entries[identity] = {"state": "reserved", self.cap_key: str(cap)}
 
     def settle(self, identity: str, cost_usd: float, *, usage_known: bool) -> None:
         with self._transaction() as data:
@@ -276,6 +297,7 @@ class EvaluationBudgetLedger:
             if entry["state"] != "reserved":
                 raise ValueError("request budget is not reserved")
             cost = Decimal(str(cost_usd))
-            if not cost.is_finite() or cost < 0 or cost > Decimal(entry["cap_usd"]):
+            if not cost.is_finite() or cost < 0 or cost > Decimal(entry[self.cap_key]):
                 raise ValueError("reported cost is outside the reserved budget")
-            entry.update(state="settled" if usage_known else "unknown", cost_usd=str(cost))
+            entry.update(state="settled" if usage_known else "unknown")
+            entry[self.cost_key] = str(cost)

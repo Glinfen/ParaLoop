@@ -91,8 +91,62 @@ class UsageNormalizer:
             raise cls._invalid("provider returned invalid usage data")
         prices = cls._prices(pricing, legacy_default=legacy_pricing)
         if protocol is ProviderProtocol.CHAT_COMPLETIONS:
-            return cls._chat(raw_usage, prices)
-        return cls._responses(raw_usage, prices)
+            result = cls._chat(raw_usage, prices)
+        else:
+            result = cls._responses(raw_usage, prices)
+        total = cls._integer(raw_usage, "total_tokens")
+        inconsistent_total = (
+            total is not None
+            and result.input_tokens_reported is True
+            and result.output_tokens_reported is True
+            and total != result.input_tokens + result.output_tokens
+        )
+        inconsistent_cache = result.input_tokens_reported is True and (
+            (result.cache_hit_tokens is not None and result.cache_hit_tokens > result.input_tokens)
+            or (
+                result.cache_miss_tokens is not None
+                and result.cache_miss_tokens > result.input_tokens
+            )
+            or (
+                result.cache_hit_tokens is not None
+                and result.cache_miss_tokens is not None
+                and result.cache_hit_tokens + result.cache_miss_tokens != result.input_tokens
+            )
+        )
+        cache_alias_conflict = False
+        if protocol is ProviderProtocol.CHAT_COMPLETIONS:
+            details = raw_usage.get("prompt_tokens_details") or {}
+            standard = cls._integer(details, "cached_tokens")
+            custom = cls._integer(raw_usage, "prompt_cache_hit_tokens")
+            cache_alias_conflict = (
+                standard is not None and custom is not None and standard != custom
+            )
+        if inconsistent_total or inconsistent_cache or cache_alias_conflict:
+            result = result.model_copy(
+                update={"usage_consistent": False, "cost_status": "unknown", "cost_usd": 0.0}
+            )
+        return result
+
+    @classmethod
+    def attach_failure_usage(
+        cls,
+        error: ProviderError,
+        protocol: ProviderProtocol,
+        raw_usage: Any,
+        pricing: ProviderPricing | None,
+    ) -> None:
+        """Attach a validated final snapshot without creating a successful response."""
+        try:
+            usage = cls.normalize(protocol, raw_usage, pricing)
+        except ProviderError:
+            return
+        if (
+            usage.input_tokens_reported is True
+            and usage.output_tokens_reported is True
+            and usage.usage_consistent
+        ):
+            error.details["final_usage"] = usage.model_dump(mode="json")
+            error.usage_unknown = False
 
     @staticmethod
     def unknown() -> ModelUsage:

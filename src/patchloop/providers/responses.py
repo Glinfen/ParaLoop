@@ -25,6 +25,7 @@ from patchloop.providers.contracts import (
     ProviderErrorKind,
     ProviderProtocol,
     ValidatedResponseItem,
+    termination_details,
 )
 from patchloop.providers.sse import SSEFrame
 from patchloop.providers.usage import UsageNormalizer
@@ -110,9 +111,33 @@ class ResponsesAdapter(ProviderAdapter):
 
     def parse_json(self, body: dict[str, Any], binding: ProviderBinding) -> ModelResponse:
         self._validate_binding(binding)
-        if body.get("error") is not None:
-            raise _error(ProviderErrorKind.CONNECTION, "provider reported a service error")
-        return _parse_completed_response(body, binding)
+        try:
+            if body.get("model", binding.model) != binding.model:
+                raise _error(
+                    ProviderErrorKind.PROTOCOL, "provider response model identity mismatch"
+                )
+            if body.get("error") is not None:
+                raise _error(ProviderErrorKind.CONNECTION, "provider reported a service error")
+            return _parse_completed_response(body, binding)
+        except ProviderError as error:
+            incomplete = body.get("incomplete_details")
+            details = termination_details(
+                finish_reason=body.get("status"),
+                response_status=body.get("status"),
+                incomplete_reason=incomplete.get("reason")
+                if isinstance(incomplete, dict)
+                else None,
+            )
+            error.details.update(details)
+            if (
+                body.get("object") == "response"
+                and body.get("model", binding.model) == binding.model
+                and body.get("status") in {"completed", "incomplete", "cancelled", "failed"}
+            ):
+                UsageNormalizer.attach_failure_usage(
+                    error, binding.protocol, body.get("usage"), binding.pricing
+                )
+            raise
 
     def new_reducer(self, binding: ProviderBinding) -> ResponsesStreamReducer:
         self._validate_binding(binding)
@@ -208,12 +233,18 @@ class ResponsesStreamReducer(StreamReducer):
             )
             return []
         if event_type == "response.incomplete":
+            response = data.get("response")
+            if isinstance(response, dict) and response.get("status") == "incomplete":
+                ResponsesAdapter().parse_json({"object": "response", **response}, self.binding)
             raise _error(
                 ProviderErrorKind.TRUNCATED,
                 "provider response ended before generation completed",
                 partial=bool(self._items),
             )
         if event_type == "response.failed":
+            response = data.get("response")
+            if isinstance(response, dict) and response.get("status") == "failed":
+                ResponsesAdapter().parse_json({"object": "response", **response}, self.binding)
             raise _error(
                 ProviderErrorKind.CONNECTION,
                 "provider reported a failed response",
@@ -540,6 +571,7 @@ def _parse_completed_response(body: dict[str, Any], binding: ProviderBinding) ->
         continuation=continuation,
         usage=_parse_usage(body.get("usage"), binding.pricing),
         finish_reason="completed",
+        response_status="completed",
     )
 
 

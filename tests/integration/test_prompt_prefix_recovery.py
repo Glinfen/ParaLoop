@@ -353,9 +353,11 @@ def test_unknown_attempt_reuses_saved_input_without_claiming_known_usage(tmp_pat
         ToolGateway(ToolContext(tmp_path), []),
         state_store=store,
     ).resume(store.get_task(task.id), checkpoint)
-    assert result.status is TaskStatus.COMPLETED
-    assert retry.requests[0] == provider.requests[0]
+    # Reuse the frozen input as evidence; unknown remote outcomes cannot authorize replay.
+    assert result.runtime_condition is TaskRuntimeCondition.PAUSED
+    assert retry.requests == []
     final = store.get_checkpoint(task.id)
+    assert final.messages == checkpoint.messages
     assert final.unknown_model_usage_steps == [0]
     assert final.unknown_usage_attempts >= 1
     assert final.cost_status == "unknown"

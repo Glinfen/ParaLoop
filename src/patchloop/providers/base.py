@@ -58,6 +58,7 @@ class ModelUsage(BaseModel):
     cache_miss_tokens_source: Literal["reported", "derived"] | None = None
     cost_status: Literal["estimated", "unknown", "legacy"] = "legacy"
     pricing_version: str | None = None
+    usage_consistent: bool = Field(default=True, exclude_if=lambda value: value is True)
 
     @model_serializer(mode="wrap")
     def serialize_compatibly(
@@ -89,6 +90,12 @@ class ModelResponse(BaseModel):
     continuation: ProviderContinuation | None = None
     request_id: str | None = None
     finish_reason: str | None = None
+    response_status: str | None = Field(
+        default=None, max_length=128, exclude_if=lambda v: v is None
+    )
+    incomplete_reason: str | None = Field(
+        default=None, max_length=128, exclude_if=lambda v: v is None
+    )
 
     @model_serializer(mode="wrap")
     def serialize_compatibly(
@@ -123,6 +130,9 @@ class ProviderRequest(BaseModel):
     tools: tuple[ToolSpec, ...] = ()
     output_schema: dict[str, Any] | None = None
     max_output_tokens: int | None = Field(default=None, gt=0)
+    compression_part: str = Field(
+        default="", pattern=r"^(|segment-[0-3]|merge|repair)$", exclude_if=lambda value: value == ""
+    )
     total_timeout_seconds: float | None = Field(
         default=None, gt=0, exclude_if=lambda value: value is None
     )
@@ -156,6 +166,17 @@ class ProviderEvent(BaseModel):
     safe_message: str | None = None
     request_sent: bool | None = None
     usage_unknown: bool | None = None
+    usage_final: bool = Field(default=False, exclude_if=lambda value: value is False)
+    usage_conflict: bool = Field(default=False, exclude_if=lambda value: value is False)
+    finish_reason: str | None = Field(
+        default=None, max_length=128, exclude_if=lambda value: value is None
+    )
+    response_status: str | None = Field(
+        default=None, max_length=128, exclude_if=lambda value: value is None
+    )
+    incomplete_reason: str | None = Field(
+        default=None, max_length=128, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def validate_payload(self) -> ProviderEvent:

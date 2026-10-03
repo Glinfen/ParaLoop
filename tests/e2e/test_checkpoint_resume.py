@@ -23,6 +23,7 @@ from patchloop.tools import (
 class InterruptingProvider:
     def __init__(self, responses: list[ModelResponse]) -> None:
         self.responses = iter(responses)
+        self.remaining = len(responses)
 
     @property
     def name(self) -> str:
@@ -36,7 +37,9 @@ class InterruptingProvider:
     ) -> ModelResponse:
         del messages, tools
         try:
-            return next(self.responses)
+            response = next(self.responses)
+            self.remaining -= 1
+            return response
         except StopIteration:
             raise KeyboardInterrupt("simulated process termination") from None
 
@@ -104,8 +107,16 @@ def test_resume_after_interruption_does_not_repeat_confirmed_write(tmp_path: Pat
     )
     task = Task(goal="Resume calculator repair", repository=str(repository))
 
+    class InterruptBeforeRequestRuntime(AgentRuntime):
+        def _request_model(self, task, request):
+            # This fixture stops before dispatch; an in-flight request is unknown
+            # and must not be automatically replayed after recovery.
+            if first_provider.remaining == 0:
+                raise KeyboardInterrupt("simulated process termination")
+            return super()._request_model(task, request)
+
     with pytest.raises(KeyboardInterrupt, match="simulated process termination"):
-        AgentRuntime(first_provider, first_gateway, trace, store).run(task)
+        InterruptBeforeRequestRuntime(first_provider, first_gateway, trace, store).run(task)
 
     persisted = store.get_task(task.id)
     checkpoint = store.get_checkpoint(task.id)
@@ -188,8 +199,8 @@ def test_resume_after_interruption_does_not_repeat_confirmed_write(tmp_path: Pat
     assert result.report.cache_write_tokens == 3
     assert result.report.cache_hit_rate == 0.81
     assert result.report.cache_usage_reported_calls == 4
-    assert not result.report.model_usage_exact
-    assert result.report.unknown_model_usage_calls == 1
+    assert result.report.model_usage_exact
+    assert result.report.unknown_model_usage_calls == 0
     assert store.get_task(task.id).status is TaskStatus.COMPLETED
     assert len(store.list_steps(task.id)) == 4
     assert len(store.list_tool_results(task.id)) == 3

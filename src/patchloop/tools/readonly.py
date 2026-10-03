@@ -148,6 +148,16 @@ class ReadFileTool(Tool):
         ]
         output = "\n".join(numbered)
         if len(output) > request.max_chars:
+            if context.exploration_policy == "bounded_v1":
+                kept = []
+                used = 0
+                for row in numbered:
+                    if used + len(row) + 1 > request.max_chars:
+                        break
+                    kept.append(row)
+                    used += len(row) + 1
+                next_line = request.start_line + len(kept)
+                return "\n".join(kept) + f"\n... truncated; next_start_line={next_line}"
             return output[: request.max_chars] + "\n... truncated"
         return output
 

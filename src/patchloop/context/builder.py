@@ -17,7 +17,9 @@ from patchloop.context.models import (
 )
 from patchloop.context.presentation import semantic_hash
 from patchloop.memory.notes import TaskNoteContentV1
-from patchloop.providers.base import ModelMessage, ToolSpec
+from patchloop.providers.base import ModelMessage, ProviderRequest, ProviderRequestPurpose, ToolSpec
+from patchloop.providers.context_budget import admit_context, context_safety_units
+from patchloop.providers.contracts import ProviderBinding
 
 CONTEXT_PREFIX = "PATCHLOOP_CONTEXT_V1\n"
 
@@ -65,13 +67,43 @@ class ContextBuilder:
         *,
         ordinary_limit: int,
         state_cap: int = 512,
+        summary_cap: int = 1_024,
         stale_ratio: float = 0.20,
+        provider_binding: ProviderBinding | None = None,
+        max_output_tokens: int | None = None,
+        reserved_guard_units: int = 0,
     ) -> None:
-        if ordinary_limit <= 0 or state_cap < 128 or not 0 < stale_ratio < 1:
+        if ordinary_limit <= 0 or state_cap < 128 or summary_cap < 128 or not 0 < stale_ratio < 1:
             raise ValueError("invalid layered context budget parameters")
         self.ordinary_limit = ordinary_limit
         self.state_cap = state_cap
+        self.summary_cap = summary_cap
         self.stale_ratio = stale_ratio
+        self.provider_binding = provider_binding
+        self.max_output_tokens = max_output_tokens
+        self.reserved_guard_units = reserved_guard_units
+
+    def _fits(self, messages: Sequence[ModelMessage], tools: Sequence[ToolSpec]) -> bool:
+        if self.provider_binding is None:
+            return (
+                ContextEngine.estimate_messages(list(messages))
+                + ContextEngine.estimate_tools(list(tools))
+                <= self.ordinary_limit
+            )
+        return admit_context(
+            ProviderRequest(
+                request_id="candidate",
+                task_id="candidate",
+                step_index=0,
+                purpose=ProviderRequestPurpose.AGENT_STEP,
+                messages=tuple(messages),
+                tools=tuple(tools),
+                max_output_tokens=self.max_output_tokens,
+            ),
+            self.provider_binding,
+            task_input_limit=self.ordinary_limit,
+            safety_units=context_safety_units(self.provider_binding) + self.reserved_guard_units,
+        ).fits
 
     def build(
         self,
@@ -159,7 +191,11 @@ class ContextBuilder:
                 continue
             message = context_block("task_notes", epoch_id, note.revision, payload)
             cost = ContextEngine.estimate_message(message)
-            if not note.archived and note_tokens + cost <= note_budget:
+            if (
+                not note.archived
+                and note_tokens + cost <= note_budget
+                and self._fits([*base, *new_messages, message], tools)
+            ):
                 new_messages.append(message)
                 note_tokens += cost
                 selected.append(note.ref)
@@ -206,9 +242,15 @@ class ContextBuilder:
                     environment,
                 )
                 environment_tokens = ContextEngine.estimate_message(candidate)
-                if environment_tokens <= 256 and (
-                    base_tokens + ContextEngine.estimate_messages(new_messages) + environment_tokens
-                    <= self.ordinary_limit
+                if (
+                    environment_tokens <= 256
+                    and self._fits([*base, *new_messages, candidate], tools)
+                    and (
+                        base_tokens
+                        + ContextEngine.estimate_messages(new_messages)
+                        + environment_tokens
+                        <= self.ordinary_limit
+                    )
                 ):
                     new_messages.insert(0, candidate)
                     hashes["environment"] = env_hash
@@ -228,9 +270,13 @@ class ContextBuilder:
                     {"text": summary},
                 )
                 summary_tokens = ContextEngine.estimate_message(candidate)
-                if summary_tokens > 1_024 or (
-                    base_tokens + ContextEngine.estimate_messages(new_messages) + summary_tokens
-                    > self.ordinary_limit
+                if (
+                    summary_tokens > self.summary_cap
+                    or not self._fits([*base, *new_messages, candidate], tools)
+                    or (
+                        base_tokens + ContextEngine.estimate_messages(new_messages) + summary_tokens
+                        > self.ordinary_limit
+                    )
                 ):
                     return self._pause(
                         epoch_id, base, old, tool_tokens, base_tokens, "summary_space_unavailable"
@@ -250,7 +296,7 @@ class ContextBuilder:
         stale_limit = min(4_096, math.floor(self.ordinary_limit * self.stale_ratio))
         action: Literal["continue", "rebase", "compact", "pause"] = "continue"
         reason = "within_budget"
-        if candidate_tokens > self.ordinary_limit:
+        if not self._fits(candidate_messages, tools):
             if old is not None and old.message_indices:
                 action, reason = "rebase", "ordinary_input_limit_exceeded"
             elif len(base) > 2:
@@ -314,6 +360,8 @@ class ContextBuilder:
             try:
                 envelope = json.loads(message.content)
                 result = envelope.get("result", envelope)
+                if isinstance(result, dict) and isinstance(result.get("output"), dict):
+                    result = result["output"]
                 if isinstance(result, dict) and isinstance(result.get("output"), str):
                     result = json.loads(result["output"])
                 if isinstance(result, str):

@@ -25,6 +25,7 @@ from patchloop.providers.contracts import (
     ProviderError,
     ProviderErrorKind,
     ProviderProtocol,
+    termination_details,
 )
 from patchloop.providers.sse import SSEFrame
 from patchloop.providers.usage import UsageNormalizer
@@ -89,7 +90,32 @@ class ChatCompletionsAdapter(ProviderAdapter):
         )
 
     def parse_json(self, body: dict[str, Any], binding: ProviderBinding) -> ModelResponse:
+        try:
+            return self._parse_json(body, binding)
+        except ProviderError as error:
+            choices = body.get("choices")
+            if (
+                isinstance(choices, list)
+                and len(choices) == 1
+                and isinstance(choices[0], dict)
+                and choices[0].get("index", 0) == 0
+                and isinstance(choices[0].get("message"), dict)
+                and body.get("model", binding.model) == binding.model
+            ):
+                details = termination_details(finish_reason=choices[0].get("finish_reason"))
+                error.details.update(details)
+                if details.get("finish_reason") not in {None, "unknown"}:
+                    UsageNormalizer.attach_failure_usage(
+                        error, binding.protocol, body.get("usage"), binding.pricing
+                    )
+            raise
+
+    def _parse_json(self, body: dict[str, Any], binding: ProviderBinding) -> ModelResponse:
         self._validate_binding(binding)
+        if body.get("model", binding.model) != binding.model:
+            raise _provider_error(
+                ProviderErrorKind.PROTOCOL, "provider response model identity mismatch"
+            )
         if "error" in body:
             raise _provider_error(
                 ProviderErrorKind.CONNECTION,
@@ -247,6 +273,7 @@ class ChatStreamReducer(StreamReducer):
         self._finish_reason: str | None = None
         self._done = False
         self._finished = False
+        self._response_id: str | None = None
 
     def feed(self, frame: object) -> list[ProviderEvent]:
         if not isinstance(frame, SSEFrame):
@@ -258,6 +285,25 @@ class ChatStreamReducer(StreamReducer):
             return []
 
         data = _parse_json_object(frame.data, "provider stream frame")
+        identity = data.get("id")
+        if ("model" in data and data["model"] != self.binding.model) or (
+            identity is not None
+            and (
+                not isinstance(identity, str)
+                or not identity
+                or len(identity) > 256
+                or (self._response_id is not None and identity != self._response_id)
+            )
+        ):
+            raise ProviderError(
+                ProviderErrorKind.PROTOCOL,
+                "provider stream identity mismatch",
+                request_sent=True,
+                usage_unknown=True,
+                details={"usage_conflict": True},
+            )
+        if identity is not None:
+            self._response_id = identity
         if "error" in data:
             raise _provider_error(
                 ProviderErrorKind.CONNECTION,
@@ -276,6 +322,10 @@ class ChatStreamReducer(StreamReducer):
                         request_id="chat-stream",
                         sequence=0,
                         usage=self._usage,
+                        usage_final=data.get("choices") == [] and self._finish_reason is not None,
+                        finish_reason=termination_details(finish_reason=self._finish_reason).get(
+                            "finish_reason"
+                        ),
                     )
                 )
 
@@ -388,6 +438,7 @@ class ChatStreamReducer(StreamReducer):
                 request_sent=True,
                 partial_output=bool(self._content or self._reasoning or self._tool_calls),
                 usage_unknown=True,
+                details=termination_details(finish_reason=self._finish_reason),
             )
         if (
             self.dialect is ChatDialect.DEEPSEEK

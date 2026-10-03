@@ -82,6 +82,7 @@ class ToolContext:
         self.task_id: str = ""
         self.state_store: SQLiteStore | None = None
         self.layered_context = False
+        self.exploration_policy = "legacy_v1"
         self.tool_contract_version = "legacy_v1"
         self.diagnostic_read_allowed = False
         self.prepared_mutation: PreparedTaskMutation | None = None

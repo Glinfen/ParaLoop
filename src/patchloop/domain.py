@@ -125,6 +125,7 @@ class ErrorKind(StrEnum):
     EXECUTION_ERROR = "execution_error"
     BUDGET_EXCEEDED = "budget_exceeded"
     PROVIDER_ERROR = "provider_error"
+    STATE_CONSISTENCY = "state_consistency"
     PERMISSION_DENIED = "permission_denied"
     TIMEOUT = "timeout"
     NO_PROGRESS = "no_progress"
@@ -137,6 +138,10 @@ class ArgumentFailureDetails(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     kind: Literal["argument"] = "argument"
     issue: Literal["empty", "missing", "wrong_type", "invalid", "range"] = "invalid"
+    next_action: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    plan_feedback: dict[str, Any] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class PolicyFailureDetails(BaseModel):
@@ -203,6 +208,9 @@ class ToolFailureV1(BaseModel):
         expected = {
             "unknown_tool": "argument",
             "invalid_arguments": "argument",
+            "revision_conflict": "argument",
+            "unknown_todo_id": "argument",
+            "invalid_evidence_ref": "argument",
             "empty_path": "argument",
             "invalid_line_range": "argument",
             "path_outside_workspace": "policy",
@@ -252,6 +260,7 @@ class ValidationRecord(BaseModel):
 
 class TaskReport(BaseModel):
     summary: str
+    termination_kind: ErrorKind | None = Field(default=None, exclude_if=lambda value: value is None)
     changed_files: list[str] = Field(default_factory=list)
     diff: str = ""
     validations: list[ValidationRecord] = Field(default_factory=list)
@@ -327,6 +336,9 @@ class TaskBudget(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     max_steps: int = Field(default=20, ge=1, le=1_000)
+    max_logical_tool_calls: int | None = Field(
+        default=None, ge=1, exclude_if=lambda value: value is None
+    )
     max_seconds: float = Field(default=300.0, gt=0)
     max_repeated_actions: int = Field(default=3, ge=2, le=20)
     max_repeated_errors: int = Field(default=3, ge=2, le=20)
@@ -342,6 +354,15 @@ class TaskBudget(BaseModel):
 
 
 class TaskExecutionConfig(BaseModel):
+    compression_policy: Literal["legacy_v1", "summary_repair_v1"] = Field(
+        default="legacy_v1", exclude_if=lambda value: value == "legacy_v1", frozen=True
+    )
+    retrieval_profile: Literal["legacy_v1", "evidence_v1"] = Field(
+        default="legacy_v1", exclude_if=lambda value: value == "legacy_v1", frozen=True
+    )
+    exploration_policy: Literal["legacy_v1", "bounded_v1"] = Field(
+        default="legacy_v1", exclude_if=lambda value: value == "legacy_v1", frozen=True
+    )
     tool_contract_version: ToolContractVersion = Field(
         default="legacy_v1", exclude_if=lambda value: value == "legacy_v1"
     )
@@ -367,6 +388,23 @@ class TaskExecutionConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_append_only_optimization(self) -> Self:
+        if self.compression_policy == "summary_repair_v1" and (
+            self.append_only_optimization != "layered_v1"
+            or self.prompt_cache_layout is not PromptCacheLayout.APPEND_ONLY
+        ):
+            raise ValueError("summary_repair_v1 requires append_only/layered_v1")
+        if self.retrieval_profile == "evidence_v1" and self.exploration_policy != "bounded_v1":
+            raise ValueError("evidence_v1 requires bounded_v1 to preserve evidence identity")
+        if (
+            self.retrieval_profile == "evidence_v1" or self.exploration_policy == "bounded_v1"
+        ) and (
+            self.append_only_optimization != "layered_v1"
+            or self.tool_contract_version != "recovery_v1"
+            or self.prompt_cache_layout is not PromptCacheLayout.APPEND_ONLY
+        ):
+            raise ValueError("retrieval candidates require append_only/layered_v1/recovery_v1")
+        if self.exploration_policy == "bounded_v1" and set(self.allowed_permissions) != {"read"}:
+            raise ValueError("bounded_v1 is restricted to read-only exploration")
         if self.sandbox_backend == "local" and self.sandbox_workspace_limit_mb is not None:
             raise ValueError("workspace limits require the Docker sandbox")
         if (

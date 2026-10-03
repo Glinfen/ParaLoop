@@ -60,6 +60,7 @@ from patchloop.execution.policy import (
 )
 from patchloop.execution.recovery import validate_recovery_resolution
 from patchloop.providers.base import ModelResponse, ModelUsage, ProviderRequestPurpose
+from patchloop.providers.contracts import termination_details
 from patchloop.sandbox import ManagedCommandIdentity, ManagedCommandStatus
 from patchloop.security import SecretRedactor
 from patchloop.session.models import Session, SessionCheckpoint, Turn
@@ -76,6 +77,12 @@ class ContractError(RuntimeError):
     def __init__(self, message: str, **details: object) -> None:
         super().__init__(message)
         self.details = details
+
+
+class StateConsistencyError(ContractError):
+    """A local snapshot conflicts with authoritative committed task state."""
+
+    code = "state_consistency"
 
 
 class StaleVersion(ContractError):
@@ -252,6 +259,9 @@ class ProviderRequestRecord(BaseModel):
     step_index: int = Field(ge=0)
     epoch_generation: int = Field(default=0, ge=0)
     input_revision: int = Field(default=0, ge=0)
+    compression_part: str = Field(
+        default="", pattern=r"^(|segment-[0-3]|merge|repair)$", exclude_if=lambda value: value == ""
+    )
     binding_fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
     input_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
     status: ProviderRequestStatus = ProviderRequestStatus.PENDING
@@ -262,13 +272,14 @@ class ProviderRequestRecord(BaseModel):
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
     @property
-    def logical_key(self) -> tuple[str, ProviderRequestPurpose, int, int, int]:
+    def logical_key(self) -> tuple[str, ProviderRequestPurpose, int, int, int, str]:
         return (
             self.task_id,
             self.purpose,
             self.step_index,
             self.epoch_generation,
             self.input_revision,
+            self.compression_part,
         )
 
     @model_validator(mode="after")
@@ -296,6 +307,15 @@ class ProviderAttemptOutcome(BaseModel):
     usage_status: ProviderUsageStatus = ProviderUsageStatus.UNKNOWN
     usage: ModelUsage | None = None
     request_sent: bool | None = None
+    finish_reason: str | None = Field(
+        default=None, max_length=128, exclude_if=lambda value: value is None
+    )
+    response_status: str | None = Field(
+        default=None, max_length=128, exclude_if=lambda value: value is None
+    )
+    incomplete_reason: str | None = Field(
+        default=None, max_length=128, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def validate_terminal_outcome(self) -> ProviderAttemptOutcome:
@@ -325,6 +345,16 @@ class ProviderAttemptRecord(BaseModel):
     usage_status: ProviderUsageStatus = ProviderUsageStatus.UNREPORTED
     usage: ModelUsage | None = None
     request_sent: bool | None = None
+    usage_conflict: bool = Field(default=False, exclude_if=lambda value: value is False)
+    finish_reason: str | None = Field(
+        default=None, max_length=128, exclude_if=lambda value: value is None
+    )
+    response_status: str | None = Field(
+        default=None, max_length=128, exclude_if=lambda value: value is None
+    )
+    incomplete_reason: str | None = Field(
+        default=None, max_length=128, exclude_if=lambda value: value is None
+    )
     budget_reservation_usd: float = Field(default=0.0, ge=0.0)
     input_reservation_tokens: int | None = Field(
         default=None, ge=0, exclude_if=lambda value: value is None
@@ -510,6 +540,15 @@ class RuntimeStore(Protocol):
         outcome: ProviderAttemptOutcome,
         *,
         lease_guard: LeaseGuard,
+    ) -> ProviderAttemptRecord: ...
+
+    def record_provider_usage(
+        self,
+        attempt_id: str,
+        usage: ModelUsage | None,
+        *,
+        lease_guard: LeaseGuard,
+        diagnostics: dict[str, str] | None = None,
     ) -> ProviderAttemptRecord: ...
 
     def commit_provider_response(
@@ -1579,6 +1618,55 @@ class FakeStore:
         self._journal_provider_attempt(request.task_id, record, "provider.attempt.started")
         return self._copy(record)
 
+    def record_provider_usage(
+        self,
+        attempt_id: str,
+        usage: ModelUsage | None,
+        *,
+        lease_guard: LeaseGuard,
+        diagnostics: dict[str, str] | None = None,
+    ) -> ProviderAttemptRecord:
+        if usage is not None and (
+            usage.input_tokens_reported is not True
+            or usage.output_tokens_reported is not True
+            or not usage.usage_consistent
+        ):
+            raise ValueError("final usage requires complete consistent counts")
+        attempt = self.provider_attempts[attempt_id]
+        request = self.provider_requests[attempt.request_id]
+        self._assert_provider_guard(request.task_id, lease_guard)
+        if attempt.execution_id != lease_guard.execution_id:
+            raise LeaseLost(lease_guard.task_id)
+        if attempt.status is not ProviderAttemptStatus.RUNNING:
+            raise ProviderRequestConflict(attempt.request_id, "usage requires an active attempt")
+        conflict = (
+            attempt.usage_conflict
+            or usage is None
+            or (attempt.usage is not None and attempt.usage != usage)
+        )
+        if conflict:
+            usage = None
+        if attempt.usage == usage and attempt.usage_conflict == conflict:
+            return self._copy(attempt)
+        updated = attempt.model_copy(
+            update={
+                **termination_details(**(diagnostics or {})),
+                "usage": usage,
+                "usage_conflict": conflict,
+                "usage_status": ProviderUsageStatus.UNKNOWN
+                if conflict
+                else ProviderUsageStatus.REPORTED,
+                "request_sent": True,
+            }
+        )
+        self.provider_attempts[attempt_id] = self._copy(updated)
+        self._journal_provider_attempt(
+            request.task_id,
+            updated,
+            "provider.attempt.usage_conflict" if conflict else "provider.attempt.usage",
+        )
+        return self._copy(updated)
+
     def finish_provider_attempt(
         self,
         attempt_id: str,
@@ -1610,6 +1698,9 @@ class FakeStore:
                 "usage_status": outcome.usage_status,
                 "usage": outcome.usage,
                 "request_sent": outcome.request_sent,
+                "finish_reason": outcome.finish_reason or attempt.finish_reason,
+                "response_status": outcome.response_status or attempt.response_status,
+                "incomplete_reason": outcome.incomplete_reason or attempt.incomplete_reason,
             }
         )
         self.provider_attempts[attempt_id] = finished
@@ -1671,6 +1762,11 @@ class FakeStore:
         self.provider_requests[request_id] = updated
         succeeded = attempt.model_copy(
             update={
+                **termination_details(
+                    finish_reason=safe_response.finish_reason,
+                    response_status=safe_response.response_status,
+                    incomplete_reason=safe_response.incomplete_reason,
+                ),
                 "status": ProviderAttemptStatus.SUCCEEDED,
                 "finished_at": datetime.now(UTC),
                 "usage_status": _provider_usage_status(safe_response.usage),
@@ -1716,6 +1812,8 @@ class FakeStore:
     ) -> ProviderRequestRecord:
         request = self.get_provider_request(request_id)
         self._assert_provider_guard(request.task_id, lease_guard)
+        if request.status is ProviderRequestStatus.INVALIDATED:
+            return request
         if request.status is ProviderRequestStatus.COMPLETED:
             raise ProviderRequestConflict(
                 request_id, "completed provider request cannot be invalidated"
@@ -1758,7 +1856,11 @@ class FakeStore:
                 update={
                     "status": ProviderAttemptStatus.INTERRUPTED,
                     "finished_at": now,
-                    "usage_status": ProviderUsageStatus.UNKNOWN,
+                    "usage_status": (
+                        ProviderUsageStatus.REPORTED
+                        if attempt.usage is not None and not attempt.usage_conflict
+                        else ProviderUsageStatus.UNKNOWN
+                    ),
                 }
             )
             self.provider_attempts[attempt.attempt_id] = interrupted
@@ -2973,6 +3075,7 @@ def _provider_request_identity(record: ProviderRequestRecord) -> tuple[object, .
         record.step_index,
         record.epoch_generation,
         record.input_revision,
+        record.compression_part,
         record.binding_fingerprint,
         record.input_digest,
     )

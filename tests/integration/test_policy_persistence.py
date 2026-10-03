@@ -19,7 +19,7 @@ from patchloop.execution.policy import (
     ResourceSelector,
     digest,
 )
-from patchloop.persistence import SQLiteStore
+from patchloop.persistence import RUNTIME_SCHEMA_VERSION, SQLiteStore
 from patchloop.persistence_contracts import ApprovalConflict, FakeStore, LeaseLost, StaleVersion
 from patchloop.security import RiskLevel
 from patchloop.session.models import Session
@@ -235,7 +235,7 @@ def test_v5_database_upgrades_to_v10_without_changing_legacy_approval_defaults(
         )
     restored = SQLiteStore(path)
     with connect(restored.path) as connection:
-        assert runtime_schema_version(connection) == 10
+        assert runtime_schema_version(connection) == RUNTIME_SCHEMA_VERSION
     legacy = Approval(
         effect_id="effect", action_summary="write", policy_version="p1", config_version="1"
     )

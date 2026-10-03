@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import re
+
 from pydantic import BaseModel, Field
 
 from patchloop.context.history import READ_HISTORY_MAX_CHARS
@@ -26,4 +30,51 @@ class ReadHistoryTool(Tool):
         page = context.state_store.read_history(
             context.task_id, request.ref, offset=request.offset, limit=request.limit
         )
+        if context.exploration_policy == "bounded_v1":
+            value = {
+                **page.model_dump(mode="json"),
+                "offset": request.offset,
+                "page_sha256": hashlib.sha256(page.content.encode()).hexdigest(),
+            }
+            entries = context.state_store.list_task_history(context.task_id, kind="tool_result")
+            entry = next((entry for entry in entries if entry.ref == request.ref), None)
+            if entry is not None and entry.content is not None:
+                value["source_call_id"] = entry.call_id
+                value["visible_source_output"] = visible_source_output(
+                    entry.content, request.offset, page.content
+                )
+            return json.dumps(value, ensure_ascii=False)
         return page.model_dump_json()
+
+
+def visible_source_output(content: str, offset: int, page: str) -> str:
+    """Map only complete output rows actually contained in an immutable JSON page."""
+    if content[offset : offset + len(page)] != page:
+        return ""
+    try:
+        payload = json.loads(content)
+        result = payload.get("result", payload)
+        output = result.get("output", "")
+        encoded = json.dumps(output, ensure_ascii=False)
+        start = content.find(encoded)
+        if start < 0 or not isinstance(output, str):
+            return ""
+        if offset <= start and start + len(encoded) <= offset + len(page):
+            return output
+        if result.get("tool_name") not in {"read_file", "search_text"}:
+            return ""
+        cursor = start + 1
+        visible = []
+        for row in output.splitlines(keepends=True):
+            text = row.rstrip("\r\n")
+            length = len(json.dumps(text, ensure_ascii=False)) - 2
+            if (
+                offset <= cursor
+                and cursor + length <= offset + len(page)
+                and re.match(r"^(?:\d+: |[^:]+:\d+:)", text)
+            ):
+                visible.append(text)
+            cursor += len(json.dumps(row, ensure_ascii=False)) - 2
+        return "\n".join(visible)
+    except (ValueError, TypeError, AttributeError):
+        return ""

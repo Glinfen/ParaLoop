@@ -8,11 +8,22 @@ import os
 from collections.abc import Callable
 from contextlib import suppress
 from time import monotonic
-from typing import Literal, cast
+from typing import Any, Literal, cast
 from uuid import uuid4
 
 from patchloop.context import ContextBudgetError, ContextEngine, ContextWindow
 from patchloop.context.builder import ContextBuilder
+from patchloop.context.compaction import (
+    BOUNDED_HISTORY_INSTRUCTION,
+    REPAIR_INSTRUCTION,
+    SUMMARY_REPAIR_INSTRUCTION,
+    CompressionFailure,
+    SummaryMeasurement,
+    check_publication,
+    history_records,
+    measure_summary,
+    slice_history,
+)
 from patchloop.context.history import history_id
 from patchloop.context.models import (
     ContextCompactionIntent,
@@ -28,6 +39,7 @@ from patchloop.context.presentation import (
     timestamp_label,
     tool_observation_envelope,
 )
+from patchloop.context.tool_batch import bound_tool_batch
 from patchloop.domain import (
     AgentStep,
     ContextFeaturesV1,
@@ -107,6 +119,7 @@ from patchloop.persistence_contracts import (
     ProviderRequestRecord,
     ProviderRequestStatus,
     ProviderUsageStatus,
+    StateConsistencyError,
 )
 from patchloop.prompt_cache import (
     CacheEpochBoundary,
@@ -144,6 +157,7 @@ from patchloop.providers.base import (
 from patchloop.providers.base import (
     ProviderGateway as ProviderGatewayPort,
 )
+from patchloop.providers.context_budget import admit_context, context_safety_units
 from patchloop.providers.continuation import ContinuationCodec
 from patchloop.providers.contracts import (
     ChatDialect,
@@ -155,6 +169,7 @@ from patchloop.providers.contracts import (
     ProviderGeneration,
     ProviderProtocol,
     ProviderTransportConfig,
+    termination_details,
 )
 from patchloop.providers.gateway import LegacyProviderAdapter
 from patchloop.providers.transport import TransportControlError
@@ -167,6 +182,7 @@ from patchloop.sandbox import (
 )
 from patchloop.security import PolicyDecision
 from patchloop.session.models import Turn, TurnRole
+from patchloop.storage import TaskNotFoundError
 from patchloop.tools.base import PermissionLevel
 from patchloop.tools.contracts import ToolContractError, policy_failure
 from patchloop.tools.gateway import ToolGateway
@@ -241,6 +257,7 @@ class AgentRuntime:
         self._cost_status = "legacy"
         self._reserved_cost_usd = 0.0
         self._attempt_reservations: dict[str, float] = {}
+        self._attempt_usages: dict[str, ModelUsage] = {}
         self._tool_call_labels: dict[str, tuple[int, object]] = {}
         self._tool_recovery_state = ToolRecoveryStateV1()
         self._diagnostic_presentation_tokens = 0
@@ -295,6 +312,7 @@ class AgentRuntime:
         self._cost_status = "legacy"
         self._reserved_cost_usd = 0.0
         self._attempt_reservations = {}
+        self._attempt_usages = {}
         self._context_windows = 0
         self._context_compactions = 0
         self._max_context_tokens_used = 0
@@ -416,6 +434,15 @@ class AgentRuntime:
             raise ValueError(f"only a running task can resume, got {task.status}")
         if checkpoint.task_id != task.id:
             raise ValueError("checkpoint does not belong to task")
+        if task.execution.append_only_optimization == "layered_v1":
+            committed = task if self.state_store is None else self.state_store.get_task(task.id)
+            if task.plan != committed.plan or checkpoint.plan != committed.plan:
+                return self._fail_state_consistency(
+                    task,
+                    StateConsistencyError(
+                        "resume plan state consistency conflict", task_id=task.id
+                    ),
+                )
         if checkpoint.tool_contract_version != task.execution.tool_contract_version:
             raise CheckpointSchemaError("tool contract version conflicts with checkpoint")
         if task.execution.tool_contract_version == "recovery_v1" and self.state_store is None:
@@ -424,6 +451,7 @@ class AgentRuntime:
         self._tool_recovery_state = checkpoint.tool_recovery_state or ToolRecoveryStateV1()
         self._diagnostic_presentation_tokens = checkpoint.diagnostic_presentation_tokens
         self._diagnostic_presented_call_ids = set(checkpoint.diagnostic_presented_call_ids)
+        self.gateway.context.exploration_policy = task.execution.exploration_policy
         self.gateway.context.layered_context = (
             task.execution.append_only_optimization == "layered_v1"
         )
@@ -452,6 +480,7 @@ class AgentRuntime:
         self._cost_status = checkpoint.cost_status
         self._reserved_cost_usd = checkpoint.reserved_cost_usd
         self._attempt_reservations = {}
+        self._attempt_usages = {}
         self._prompt_cache = self._restore_prompt_cache(task, checkpoint)
         self._context_publication = checkpoint.context_publication_state
         self._pending_context_compaction = checkpoint.pending_context_compaction
@@ -469,7 +498,12 @@ class AgentRuntime:
                 else checkpoint.append_only_state.compression_request_id
             )
             intent = checkpoint.pending_context_compaction
-            if (intent is None) != (pending_id is None) or (
+            if intent is not None and intent.mode == "bounded_history_v1":
+                if pending_id is not None:
+                    raise CheckpointSchemaError(
+                        "bounded compression conflicts with full source request"
+                    )
+            elif (intent is None) != (pending_id is None) or (
                 intent is not None and intent.request_id != pending_id
             ):
                 raise CheckpointSchemaError("layered compression journal conflicts with checkpoint")
@@ -600,6 +634,7 @@ class AgentRuntime:
         return RuntimeDriver(boundary).run()
 
     def _advance_once(self, task: Task, state: RuntimeCheckpoint) -> Task | RuntimeAdvance:
+        self._exploration_state = dict(state.exploration_state)
         if task.execution.tool_contract_version == "recovery_v1":
             self._tool_recovery_state = state.tool_recovery_state or ToolRecoveryStateV1()
             if self._replay_recovery_results(task):
@@ -685,6 +720,166 @@ class AgentRuntime:
                     if state.tool_specifications is not None
                     else self.gateway.specifications()
                 )
+                finalizing = False
+                if task.execution.exploration_policy == "bounded_v1":
+                    assert self.state_store is not None  # Requires layered persistent execution.
+                    results = self.state_store.list_tool_results(task.id)
+                    count = len({result.call_id for result in results})
+                    limit = task.budget.max_logical_tool_calls or 40
+                    finalizing = (
+                        self._exploration_state.get("finalization_pending", False)
+                        or count >= limit
+                        or step_index == task.budget.max_steps - 1
+                    )
+                    finalizing = finalizing or (
+                        task.budget.max_output_tokens - self._output_tokens
+                        <= self._final_output_reserve(task)
+                    )
+                    if not replay_prompt and persisted_step is None:
+                        if finalizing and (
+                            self._unknown_usage_attempts or state.pending_effect_ids
+                        ):
+                            return self._fail(
+                                task,
+                                ErrorKind.BUDGET_EXCEEDED,
+                                "cannot finalize with unresolved effects or usage",
+                            )
+                        reminders = self._exploration_state.setdefault("reminders", [])
+                        read_entries = [
+                            entry
+                            for entry in self.state_store.list_task_history(
+                                task.id, kind="tool_result"
+                            )
+                            if entry.call_id
+                            in {
+                                r.call_id
+                                for r in results
+                                if r.success and r.tool_name == "read_file"
+                            }
+                        ]
+                        refs = [entry.ref for entry in read_entries[-5:]]
+                        read_paths = []
+                        if self.event_logger is not None:
+                            for event in self.event_logger.read():
+                                call = event.data.get("call", {})
+                                if (
+                                    event.task_id == task.id
+                                    and event.type == "tool.completed"
+                                    and call.get("name") == "read_file"
+                                    and event.data.get("result", {}).get("success") is True
+                                ):
+                                    path = call.get("arguments", {}).get("path")
+                                    if path is not None and path not in read_paths:
+                                        read_paths.append(path)
+                        for threshold in (30, 36):
+                            if count >= threshold and threshold not in reminders:
+                                self._append_prompt_messages(
+                                    task,
+                                    messages,
+                                    [
+                                        ModelMessage(
+                                            role="user",
+                                            content=(
+                                                f"Exploration budget reminder: {count} "
+                                                "logical calls used; "
+                                                f"{max(0, limit - count)} remain. "
+                                                f"Read paths: {json.dumps(read_paths)}. "
+                                                f"Read evidence references: {json.dumps(refs)}. "
+                                                "Use existing evidence to finish."
+                                            ),
+                                        )
+                                    ],
+                                )
+                                reminders.append(threshold)
+                        if finalizing and not self._exploration_state.get("finalization_pending"):
+                            self._append_prompt_messages(
+                                task,
+                                messages,
+                                [
+                                    ModelMessage(
+                                        role="user",
+                                        content=(
+                                            "Finalization required now. "
+                                            "Answer using existing evidence, "
+                                            "cite actual sources and state gaps. Do not call tools."
+                                        ),
+                                    )
+                                ],
+                            )
+                            self._exploration_state["finalization_pending"] = True
+                        self._exploration_state["logical_calls"] = count
+                        if self.event_logger is not None:
+                            events = [
+                                event
+                                for event in self.event_logger.read()
+                                if event.task_id == task.id and event.type == "tool.completed"
+                            ]
+                            recent_successes = events[-3:]
+                            identities = []
+                            for event in recent_successes:
+                                call = event.data.get("call", {})
+                                result = event.data.get("result", {})
+                                if not result.get("success") or call.get("name") not in {
+                                    "read_file",
+                                    "search_text",
+                                    "search_code",
+                                    "list_files",
+                                }:
+                                    continue
+                                tool = self.gateway._tools.get(call["name"])
+                                if tool is None:
+                                    continue
+                                arguments = (
+                                    tool.input_model_for(task.execution.tool_contract_version)
+                                    .model_validate(call.get("arguments", {}))
+                                    .model_dump(mode="json")
+                                )
+                                if "path" in arguments:
+                                    arguments["path"] = (
+                                        self.gateway.context.resolve_path(
+                                            arguments["path"], must_exist=False
+                                        )
+                                        .relative_to(self.gateway.context.repository)
+                                        .as_posix()
+                                    )
+                                identities.append(
+                                    json.dumps(
+                                        [
+                                            call.get("name"),
+                                            arguments,
+                                            result.get("output"),
+                                            event.data.get("diagnostics", {}).get(
+                                                "resource_version"
+                                            ),
+                                        ],
+                                        sort_keys=True,
+                                    )
+                                )
+                            if (
+                                len(identities) == 3
+                                and len(set(identities)) == 1
+                                and not self._exploration_state.get("repeat_reminded")
+                            ):
+                                self._append_prompt_messages(
+                                    task,
+                                    messages,
+                                    [
+                                        ModelMessage(
+                                            role="user",
+                                            content="Three discovery calls returned "
+                                            "the same evidence. Consider existing evidence; "
+                                            "rechecking is still allowed when necessary.",
+                                        )
+                                    ],
+                                )
+                                self._exploration_state["repeat_reminded"] = True
+                        state = state.model_copy(
+                            update={
+                                "exploration_state": dict(self._exploration_state),
+                                "messages": messages,
+                            }
+                        )
+                        self._persist_checkpoint(state)
                 layered_memory = None
                 memory_projection = None
                 if append_only:
@@ -831,6 +1026,85 @@ class AgentRuntime:
                     epoch_generation=self._provider_epoch_generation(prompt_cache),
                     input_revision=state.consumed_input_sequence,
                 )
+                preview = ProviderRequest(
+                    request_id=provider_request_id,
+                    task_id=task.id,
+                    purpose=ProviderRequestPurpose.AGENT_STEP,
+                    step_index=step_index,
+                    messages=tuple(window.messages),
+                    tools=tuple(specifications),
+                    max_output_tokens=self._ordinary_output_limit(task),
+                )
+                if (
+                    task.execution.exploration_policy == "bounded_v1"
+                    and not finalizing
+                    and not replay_prompt
+                    and persisted_step is None
+                    and not self._provider_request_exists(provider_request_id)
+                ):
+                    final_reserve = preview.model_copy(
+                        update={
+                            "max_output_tokens": self._final_output_reserve(task),
+                            "messages": (
+                                *preview.messages,
+                                ModelMessage(role="user", content="x" * 17000),
+                            ),
+                        }
+                    )
+                    required = self._provider_reservation(preview) + self._provider_reservation(
+                        final_reserve
+                    )
+                    available = task.budget.max_cost_usd - self._cost_usd - self._reserved_cost_usd
+                    if required > available:
+                        if self._unknown_usage_attempts or state.pending_effect_ids:
+                            return self._fail(
+                                task,
+                                ErrorKind.BUDGET_EXCEEDED,
+                                "cannot reserve a safe finalization request",
+                            )
+                        finalizing = True
+                        self._exploration_state["finalization_pending"] = True
+                        self._exploration_state["finalization_reason"] = "cost_reserve"
+                        self._append_prompt_messages(
+                            task,
+                            messages,
+                            [
+                                ModelMessage(
+                                    role="user",
+                                    content="Finalization required to preserve the cost budget. "
+                                    "Answer from existing evidence, state gaps, "
+                                    "and do not call tools.",
+                                )
+                            ],
+                        )
+                        window = window.model_copy(update={"messages": list(messages)})
+                        preview = preview.model_copy(
+                            update={
+                                "messages": tuple(messages),
+                                "max_output_tokens": self._ordinary_output_limit(task),
+                            }
+                        )
+                if not self._provider_request_exists(provider_request_id):
+                    admission = admit_context(
+                        preview,
+                        self.provider_binding,
+                        task_input_limit=(
+                            task.budget.max_context_tokens
+                            if task.execution.append_only_optimization == "layered_v1"
+                            else None
+                        ),
+                        safety_units=(
+                            context_safety_units(self.provider_binding)
+                            if task.execution.append_only_optimization == "layered_v1"
+                            else 0
+                        ),
+                    )
+                    if not admission.fits:
+                        raise ProviderError(
+                            ProviderErrorKind.CONTEXT_LIMIT,
+                            "ordinary request cannot fit before freezing",
+                            details=admission.model_dump(mode="json"),
+                        )
                 prepared_request = prompt_cache.prepare_request(
                     step_index,
                     window.messages,
@@ -872,6 +1146,14 @@ class AgentRuntime:
                         pending_model_request_step=step_index,
                         pending_provider_request_id=provider_request_id,
                     )
+                    if finalizing:
+                        self._exploration_state["finalization_attempted"] = True
+                        self._exploration_state["finalization_request_id"] = provider_request_id
+                        state = state.model_copy(
+                            update={
+                                "exploration_state": dict(self._exploration_state),
+                            }
+                        )
                     self._persist_checkpoint(state)
                     provider_request = ProviderRequest(
                         request_id=provider_request_id,
@@ -882,14 +1164,7 @@ class AgentRuntime:
                         input_revision=state.consumed_input_sequence,
                         messages=tuple(prepared_request.messages),
                         tools=tuple(prepared_request.tools),
-                        max_output_tokens=(
-                            min(
-                                self.provider_binding.generation.max_output_tokens,
-                                max(1, task.budget.max_output_tokens // task.budget.max_steps),
-                            )
-                            if task.execution.append_only_optimization == "layered_v1"
-                            else None
-                        ),
+                        max_output_tokens=self._ordinary_output_limit(task),
                     )
                     response = self._request_model(task, provider_request)
                     step, effects = self._prepare_model_response(task, step, response)
@@ -983,8 +1258,21 @@ class AgentRuntime:
                         "request_id": provider_request_id,
                     },
                 )
+                if task.execution.exploration_policy == "bounded_v1":
+                    assert self.state_store is not None
+                    receipt = self.state_store.get_provider_request(provider_request_id)
+                    self._emit(
+                        "retrieval.response_committed",
+                        task,
+                        {
+                            "request_id": provider_request_id,
+                            "input_fingerprint": receipt.input_digest,
+                        },
+                    )
                 budget_error = self._model_budget_error(task)
                 if budget_error is not None:
+                    if task.execution.append_only_optimization == "layered_v1":
+                        raise ProviderError(ProviderErrorKind.BUDGET_EXCEEDED, budget_error)
                     return self._fail(task, ErrorKind.BUDGET_EXCEEDED, budget_error)
                 self._emit(
                     "model.completed",
@@ -1048,6 +1336,14 @@ class AgentRuntime:
                         completion_reason="provider_final",
                     )
 
+                if finalizing:
+                    self._cancel_pending_effects(task, "finalization does not execute new tools")
+                    return self._fail(
+                        task,
+                        ErrorKind.BUDGET_EXCEEDED,
+                        "finalization failed: model requested additional tools",
+                    )
+
                 fingerprint = json.dumps(
                     [
                         {"name": call.name, "arguments": call.arguments}
@@ -1060,13 +1356,20 @@ class AgentRuntime:
                 else:
                     previous_fingerprint = fingerprint
                     repeated_actions = 1
-                if repeated_actions >= task.budget.max_repeated_actions:
+                if (
+                    repeated_actions >= task.budget.max_repeated_actions
+                    and task.execution.exploration_policy != "bounded_v1"
+                ):
                     return self._fail(
                         task,
                         ErrorKind.NO_PROGRESS,
                         f"identical action repeated {repeated_actions} times",
                     )
 
+                tool_group_start = len(messages)
+                # A completed step can outlive its final checkpoint after a crash.
+                # Reconstruct this group's presentations from committed receipts once.
+                step.tool_results = []
                 for position, call in enumerate(response.tool_calls):
                     controlled = self._apply_pending_control(task)
                     if controlled is not None:
@@ -1126,12 +1429,29 @@ class AgentRuntime:
                             raise
                         return controlled
                     step.tool_results.append(result)
+                    if "retrieval.observation" in self.gateway.context.diagnostics:
+                        self._emit(
+                            "retrieval.observation",
+                            task,
+                            {
+                                **cast(
+                                    dict[str, object],
+                                    self.gateway.context.diagnostics["retrieval.observation"],
+                                ),
+                                "call_id": call.id,
+                                "raw_chars": len(result.output),
+                                "raw_tokens": ContextEngine.estimate_message(
+                                    ModelMessage(role="tool", content=result.output)
+                                ),
+                            },
+                        )
                     observation, truncated = context_engine.compact_tool_result(result)
                     if task.execution.tool_contract_version == "recovery_v1" and result.failure:
                         observation = self._recovery_tool_observation(task, result)
                     elif task.execution.append_only_optimization == "layered_v1":
                         observation = self._layered_tool_observation(task, result, observation)
-                    self._truncated_tool_outputs += int(truncated)
+                    if task.execution.append_only_optimization != "layered_v1":
+                        self._truncated_tool_outputs += int(truncated)
                     self._append_prompt_messages(
                         task,
                         messages,
@@ -1185,6 +1505,71 @@ class AgentRuntime:
                                 ErrorKind.BUDGET_EXCEEDED,
                                 f"tool failure budget exceeded ({task.budget.max_tool_failures})",
                             )
+                if task.execution.append_only_optimization == "layered_v1":
+                    root = messages[:tool_group_start]
+                    candidate_request = ProviderRequest(
+                        request_id="tool-group-candidate",
+                        task_id=task.id,
+                        purpose=ProviderRequestPurpose.AGENT_STEP,
+                        step_index=step_index,
+                        tools=tuple(specifications),
+                        messages=(),
+                        max_output_tokens=self._ordinary_output_limit(task),
+                    )
+                    assert self.state_store is not None
+
+                    def fits_tool_group(
+                        incoming: list[ModelMessage],
+                        candidate_request: ProviderRequest = candidate_request,
+                        root: list[ModelMessage] = root,
+                    ) -> bool:
+                        return admit_context(
+                            candidate_request.model_copy(
+                                update={"messages": tuple([*root, *incoming])}
+                            ),
+                            self.provider_binding,
+                            task_input_limit=task.budget.max_context_tokens,
+                            safety_units=context_safety_units(self.provider_binding),
+                        ).fits
+
+                    bounded_messages = bound_tool_batch(
+                        task.id,
+                        step.tool_results,
+                        per_tool_chars=min(16000, task.budget.max_tool_output_chars),
+                        redactor=context_engine.redactor,
+                        exploration_policy=task.execution.exploration_policy,
+                        calls=response.tool_calls,
+                        presentations=messages[tool_group_start:],
+                        capture_missing={
+                            entry.call_id: entry.missing_bytes
+                            for entry in self.state_store.list_task_history(
+                                task.id, kind="tool_result"
+                            )
+                            if entry.capture_incomplete and entry.call_id is not None
+                        },
+                        fits=fits_tool_group,
+                    )
+                    # These complete JSON objects have already been guarded and redacted.
+                    self._truncated_tool_outputs += sum(
+                        json.loads(message.content)["output_truncated"]
+                        for message in bounded_messages
+                    )
+                    messages = [*root, *bounded_messages]
+                    context_engine._validate_tool_groups(messages)
+                    self._emit(
+                        "context.tool_batch",
+                        task,
+                        {
+                            "call_ids": [result.call_id for result in step.tool_results],
+                            "presented_chars": sum(
+                                len(message.content) for message in bounded_messages
+                            ),
+                            "presented_tokens": ContextEngine.estimate_messages(bounded_messages),
+                            "presentations": [
+                                message.model_dump(mode="json") for message in bounded_messages
+                            ],
+                        },
+                    )
                 if self.gateway.context.replan_count > task.budget.max_replans:
                     return self._fail(
                         task,
@@ -1268,7 +1653,7 @@ class AgentRuntime:
             )
             return task
         except ContextBudgetError as exc:
-            if (
+            if (task.execution.append_only_optimization == "layered_v1") or (
                 append_only
                 and prompt_cache.append_only_state is not None
                 and (prompt_cache.append_only_state.last_submitted_message_count > 0)
@@ -1300,6 +1685,11 @@ class AgentRuntime:
                 return controlled
             return self._pause_for_provider_error(task, exc)
         except ProviderError as exc:
+            if (
+                task.execution.append_only_optimization == "layered_v1"
+                and exc.kind is ProviderErrorKind.BUDGET_EXCEEDED
+            ):
+                return self._pause_for_provider_error(task, exc)
             if exc.kind in {
                 ProviderErrorKind.CONFIGURATION,
                 ProviderErrorKind.AUTHENTICATION,
@@ -1307,9 +1697,12 @@ class AgentRuntime:
                 ProviderErrorKind.CONNECTION,
                 ProviderErrorKind.TIMEOUT,
                 ProviderErrorKind.TRUNCATED,
+                ProviderErrorKind.CONTEXT_LIMIT,
             }:
                 return self._pause_for_provider_error(task, exc)
             return self._fail(task, ErrorKind.PROVIDER_ERROR, exc.safe_message)
+        except StateConsistencyError as exc:
+            return self._fail_state_consistency(task, exc)
         except (LeaseLost, SandboxCleanupError):
             raise
         except Exception as exc:
@@ -1603,6 +1996,12 @@ class AgentRuntime:
             None if self.state_store is None else self.state_store.get_tool_result(task.id, call.id)
         )
         if persisted is not None:
+            if self.gateway.context.layered_context and self.state_store is not None:
+                committed = self.state_store.get_task(task.id).plan
+                if task.plan != committed or self.gateway.context.plan != committed:
+                    raise StateConsistencyError("replay plan state consistency conflict")
+                task.plan = committed
+                self.gateway.context.plan = committed
             recovery_disposition = (
                 None
                 if effect is None or self.state_store is None
@@ -1624,6 +2023,29 @@ class AgentRuntime:
                 {"call_id": call.id, "tool_name": call.name},
             )
             return persisted
+        logical_limit = task.budget.max_logical_tool_calls
+        if logical_limit is None and task.execution.exploration_policy == "bounded_v1":
+            logical_limit = 40
+        if logical_limit is not None:
+            results = (
+                self.state_store.list_tool_results(task.id)
+                if self.state_store is not None
+                else self.gateway.history
+            )
+            if len({result.call_id for result in results}) >= logical_limit:
+                result = self.gateway.reject_prepared(
+                    task.id,
+                    call,
+                    "logical tool call budget exhausted",
+                    error_kind=ErrorKind.BUDGET_EXCEEDED,
+                )
+                if effect is not None:
+                    self._settle_unexecuted_effect(effect, call, result)
+                elif self.state_store is not None:
+                    self.state_store.commit_tool_result(
+                        task.id, call, result, lease_guard=self._lease_guard()
+                    )
+                return result
         if (
             (effect is None or effect.retry_of_effect_id is None)
             and self._episodic_memory is not None
@@ -1836,11 +2258,30 @@ class AgentRuntime:
             self.gateway.context.prepared_mutation = None
             self.gateway.context.raw_history_capture = None
             raise
-        if mutation is not None and mutation.changed and mutation.next_plan is not None:
-            if self.gateway.context.requires_replan:
+        if mutation is not None and mutation.next_plan is not None:
+            if mutation.changed and self.gateway.context.requires_replan:
                 self.gateway.context.replan_count += 1
-            self.gateway.context.plan = mutation.next_plan
+            committed = (
+                mutation.next_plan
+                if self.state_store is None
+                else self.state_store.get_task(task.id).plan
+            )
+            task.plan = committed
+            self.gateway.context.plan = committed
             self.gateway.context.requires_replan = False
+        elif result.success and call.name == "update_plan":
+            # The legacy in-memory tool has no prepared mutation transaction.
+            task.plan = self.gateway.context.plan
+        if mutation is not None:
+            self._emit(
+                "tool.completed",
+                task,
+                {
+                    "call": call.model_dump(mode="json"),
+                    "result": result.model_dump(mode="json"),
+                    "committed": True,
+                },
+            )
         self.gateway.context.prepared_mutation = None
         self.gateway.context.raw_history_capture = None
         return result
@@ -2297,6 +2738,7 @@ class AgentRuntime:
     def _fail(self, task: Task, kind: ErrorKind, message: str) -> Task:
         task.plan = self.gateway.context.plan
         task.report = self._build_report(message)
+        task.report.termination_kind = kind
         task.transition(TaskStatus.FAILED, message=message)
         self._persist_task(task)
         self._emit(
@@ -2306,6 +2748,24 @@ class AgentRuntime:
                 "error_kind": kind,
                 "message": message,
                 "report": task.report.model_dump(mode="json"),
+            },
+        )
+        return task
+
+    def _fail_state_consistency(self, task: Task, error: StateConsistencyError) -> Task:
+        if self.state_store is not None:
+            task = self.state_store.fail_state_consistency(
+                task.id, str(error), lease_guard=self._lease_guard()
+            )
+        else:
+            task.transition(TaskStatus.FAILED, message=str(error))
+        self._emit(
+            "task.failed",
+            task,
+            {
+                "error_kind": ErrorKind.STATE_CONSISTENCY.value,
+                "message": str(error),
+                "details": error.details,
             },
         )
         return task
@@ -2340,8 +2800,37 @@ class AgentRuntime:
         return task
 
     def _pause_for_provider_error(self, task: Task, error: ProviderError) -> Task:
+        checkpoint = None
+        if self.state_store is not None:
+            # Preflight failures occur before the first checkpoint exists.
+            with suppress(TaskNotFoundError):
+                checkpoint = self.state_store.get_checkpoint(task.id)
+        if checkpoint is not None:
+            self._persist_checkpoint(
+                checkpoint.model_copy(
+                    update={
+                        "input_tokens": self._input_tokens,
+                        "output_tokens": self._output_tokens,
+                        "cost_usd": self._cost_usd,
+                        "cost_status": self._cost_status,
+                        "provider_requests": self._provider_requests,
+                        "provider_attempts": self._provider_attempts,
+                        "unknown_usage_attempts": self._unknown_usage_attempts,
+                        "reserved_cost_usd": self._reserved_cost_usd,
+                        "accounted_provider_attempt_ids": list(
+                            self._accounted_provider_attempt_ids
+                        ),
+                        "unknown_model_usage_steps": list(self._unknown_model_usage_steps),
+                    }
+                )
+            )
         task.plan = self.gateway.context.plan
         task.report = self._build_report(error.safe_message)
+        task.report.termination_kind = (
+            ErrorKind.BUDGET_EXCEEDED
+            if error.kind is ProviderErrorKind.BUDGET_EXCEEDED
+            else ErrorKind.PROVIDER_ERROR
+        )
         if task.runtime_condition is TaskRuntimeCondition.RUNNING:
             task.transition_runtime(TaskRuntimeCondition.PAUSING)
         if task.runtime_condition is TaskRuntimeCondition.PAUSING:
@@ -2624,8 +3113,66 @@ class AgentRuntime:
         elif self._cost_status != "unknown" and usage.cost_status == "estimated":
             self._cost_status = "estimated"
 
+    def _final_output_reserve(self, task: Task) -> int:
+        return min(
+            8192, self.provider_binding.generation.max_output_tokens, task.budget.max_output_tokens
+        )
+
+    def _ordinary_output_limit(self, task: Task) -> int | None:
+        remaining = task.budget.max_output_tokens - self._output_tokens
+        if task.execution.exploration_policy == "bounded_v1":
+            if getattr(self, "_exploration_state", {}).get("finalization_pending"):
+                remaining = min(remaining, self._final_output_reserve(task))
+            else:
+                remaining -= self._final_output_reserve(task)
+        return (
+            min(
+                self.provider_binding.generation.max_output_tokens,
+                max(1, remaining),
+            )
+            if task.execution.append_only_optimization == "layered_v1"
+            else None
+        )
+
     def _request_model(self, task: Task, request: ProviderRequest) -> ModelResponse:
         """Run or recover one logical provider request without committing partial output."""
+
+        if not self._provider_request_exists(request.request_id):
+            admission = admit_context(
+                request,
+                self.provider_binding,
+                task_input_limit=(
+                    task.budget.max_context_tokens
+                    if task.execution.append_only_optimization == "layered_v1"
+                    else None
+                ),
+                safety_units=(
+                    context_safety_units(self.provider_binding)
+                    if task.execution.append_only_optimization == "layered_v1"
+                    else 0
+                ),
+            )
+            self._emit(
+                "context.admission",
+                task,
+                {
+                    **admission.model_dump(mode="json"),
+                    "purpose": request.purpose.value,
+                    "input_fingerprint": ContinuationCodec.input_digest(
+                        request.model_dump(
+                            mode="json", exclude={"request_id", "total_timeout_seconds"}
+                        )
+                    ),
+                    "request_sent": False,
+                    "window_source": "binding_configuration",
+                },
+            )
+            if not admission.fits:
+                raise ProviderError(
+                    ProviderErrorKind.CONTEXT_LIMIT,
+                    "request cannot fit before freezing or usage reservation",
+                    details=admission.model_dump(mode="json"),
+                )
 
         if task.execution.append_only_optimization == "layered_v1":
             deadline = self._task_deadline_monotonic
@@ -2661,12 +3208,28 @@ class AgentRuntime:
             step_index=request.step_index,
             epoch_generation=request.epoch_generation,
             input_revision=request.input_revision,
+            compression_part=request.compression_part,
             binding_fingerprint=self.provider_binding.fingerprint,
             input_digest=ContinuationCodec.input_digest(
                 request.model_dump(mode="json", exclude={"request_id", "total_timeout_seconds"})
             ),
         )
         request_existed = self._provider_request_exists(request.request_id)
+        if task.execution.exploration_policy == "bounded_v1":
+            self._emit(
+                "retrieval.request_projection",
+                task,
+                {
+                    "request_id": request.request_id,
+                    "input_fingerprint": record.input_digest,
+                    "stage": "prepared",
+                    "presentations": [
+                        message.model_dump(mode="json")
+                        for message in request.messages
+                        if message.role == "tool"
+                    ],
+                },
+            )
         if not request_existed or (
             request.request_id not in self._accounted_provider_request_ids
             and self._provider_requests <= len(self._accounted_provider_request_ids)
@@ -2699,6 +3262,32 @@ class AgentRuntime:
             guard = self._lease_guard()
             if guard is None:
                 raise LeaseLost(task.id)
+            if self._provider_request_exists(request.request_id):
+                prior = self.state_store.get_provider_request(request.request_id)
+                prior_attempts = self.state_store.list_provider_attempts(request.request_id)
+                if (
+                    prior.response is None
+                    and prior.input_digest == record.input_digest
+                    and prior.binding_fingerprint == record.binding_fingerprint
+                    and any(
+                        attempt.execution_id != guard.execution_id
+                        and attempt.request_sent is not False
+                        for attempt in prior_attempts
+                    )
+                ):
+                    self.state_store.invalidate_provider_request(
+                        request.request_id, lease_guard=guard
+                    )
+                    self._account_provider_attempts(request.request_id)
+                    raise ProviderError(
+                        ProviderErrorKind.TRUNCATED,
+                        "prior provider request has no committed response; reconciliation required",
+                        request_sent=False,
+                        usage_unknown=any(
+                            attempt.usage is None or attempt.usage.cost_status == "unknown"
+                            for attempt in prior_attempts
+                        ),
+                    )
             stored = self.state_store.begin_provider_request(record, lease_guard=guard)
             if stored.status in {
                 ProviderRequestStatus.RESPONSE_READY,
@@ -2801,7 +3390,10 @@ class AgentRuntime:
                             "attempt_id": active_attempt_id,
                             "status": "failed",
                             "request_sent": event.request_sent,
-                            "usage_unknown": event.request_sent is not False,
+                            "usage_unknown": event.usage_unknown,
+                            "finish_reason": event.finish_reason,
+                            "response_status": event.response_status,
+                            "incomplete_reason": event.incomplete_reason,
                         },
                     )
                     self._finish_provider_attempt(
@@ -2811,9 +3403,52 @@ class AgentRuntime:
                             event.safe_message or "provider attempt failed",
                             request_sent=event.request_sent is True,
                             usage_unknown=event.usage_unknown is True,
+                            details={
+                                key: value
+                                for key, value in {
+                                    "finish_reason": event.finish_reason,
+                                    "response_status": event.response_status,
+                                    "incomplete_reason": event.incomplete_reason,
+                                }.items()
+                                if value is not None
+                            },
                         ),
                     )
                     active_attempt_id = None
+            elif event.type is ProviderEventType.USAGE and event.attempt_id is not None:
+                if event.attempt_id != active_attempt_id or event.request_id != request.request_id:
+                    raise TransportControlError("lease_lost")
+                usage = event.usage
+                if event.usage_conflict:
+                    self._attempt_usages.pop(event.attempt_id, None)
+                    usage = None
+                elif not (
+                    event.usage_final
+                    and usage is not None
+                    and usage.input_tokens_reported is True
+                    and usage.output_tokens_reported is True
+                    and usage.usage_consistent
+                ):
+                    usage = None
+                else:
+                    self._attempt_usages[event.attempt_id] = usage
+                if (event.usage_conflict or usage is not None) and self.state_store is not None:
+                    guard = self._lease_guard()
+                    if guard is None:
+                        raise TransportControlError("lease_lost")
+                    try:
+                        self.state_store.record_provider_usage(
+                            event.attempt_id,
+                            usage,
+                            lease_guard=guard,
+                            diagnostics=termination_details(
+                                finish_reason=event.finish_reason,
+                                response_status=event.response_status,
+                                incomplete_reason=event.incomplete_reason,
+                            ),
+                        )
+                    except LeaseLost:
+                        raise TransportControlError("lease_lost") from None
             if self._provider_event_observer is not None:
                 self._provider_event_observer(event)
 
@@ -2832,9 +3467,21 @@ class AgentRuntime:
                     "request_id": request.request_id,
                     "attempt_id": active_attempt_id,
                     "purpose": request.purpose.value,
+                    "input_fingerprint": record.input_digest,
                     "usage": response.usage.model_dump(mode="json"),
                 },
             )
+            if task.execution.exploration_policy == "bounded_v1":
+                self._emit(
+                    "retrieval.request_sent",
+                    task,
+                    {
+                        "request_id": request.request_id,
+                        "input_fingerprint": record.input_digest,
+                        "basis": "response_received",
+                        "attempt_id": active_attempt_id,
+                    },
+                )
             if self.state_store is None and active_attempt_id is not None:
                 if response.usage.cost_status == "unknown":
                     self._unknown_usage_attempts += 1
@@ -2860,7 +3507,7 @@ class AgentRuntime:
                             "attempt_id": active_attempt_id,
                             "status": "failed",
                             "request_sent": exc.request_sent,
-                            "usage_unknown": exc.request_sent,
+                            "usage_unknown": exc.usage_unknown,
                         },
                     )
             raise
@@ -2890,6 +3537,8 @@ class AgentRuntime:
         if attempt_id is None:
             return
         reservation = self._attempt_reservations.pop(attempt_id, 0.0)
+        usage = self._attempt_usages.pop(attempt_id, None)
+        diagnostics = termination_details(**error.details)
         if self.state_store is not None and (guard := self._lease_guard()) is not None:
             status = (
                 ProviderAttemptStatus.CANCELLED
@@ -2897,7 +3546,9 @@ class AgentRuntime:
                 else ProviderAttemptStatus.FAILED
             )
             usage_status = (
-                ProviderUsageStatus.UNKNOWN
+                ProviderUsageStatus.REPORTED
+                if usage is not None
+                else ProviderUsageStatus.UNKNOWN
                 if error.request_sent
                 else ProviderUsageStatus.UNREPORTED
             )
@@ -2909,16 +3560,25 @@ class AgentRuntime:
                     safe_message=error.safe_message,
                     usage_status=usage_status,
                     request_sent=error.request_sent,
+                    usage=usage,
+                    finish_reason=diagnostics.get("finish_reason"),
+                    response_status=diagnostics.get("response_status"),
+                    incomplete_reason=diagnostics.get("incomplete_reason"),
                 ),
                 lease_guard=guard,
             )
             reservation = max(reservation, finished.budget_reservation_usd)
-        if error.request_sent:
+        if usage is not None and attempt_id not in self._accounted_provider_attempt_ids:
+            self._record_model_usage(usage)
+            self._accounted_provider_attempt_ids.append(attempt_id)
+        if error.request_sent and (usage is None or usage.cost_status == "unknown"):
             self._attempt_reservations[attempt_id] = reservation
             self._unknown_usage_attempts += 1
             self._cost_status = "unknown"
         else:
             self._reserved_cost_usd = max(0.0, self._reserved_cost_usd - reservation)
+        if attempt_id not in self._accounted_provider_attempt_ids:
+            self._accounted_provider_attempt_ids.append(attempt_id)
 
     def _provider_request_control(self) -> ControlAction | None:
         heartbeat = self._heartbeat
@@ -2941,6 +3601,30 @@ class AgentRuntime:
             ):
                 if self._provider_attempts <= len(self._accounted_provider_attempt_ids):
                     self._provider_attempts += 1
+                if (
+                    attempt.status
+                    in {
+                        ProviderAttemptStatus.FAILED,
+                        ProviderAttemptStatus.CANCELLED,
+                        ProviderAttemptStatus.INTERRUPTED,
+                    }
+                    and attempt.usage is not None
+                ):
+                    self._record_model_usage(attempt.usage)
+                if (
+                    attempt.status
+                    in {
+                        ProviderAttemptStatus.FAILED,
+                        ProviderAttemptStatus.CANCELLED,
+                        ProviderAttemptStatus.INTERRUPTED,
+                    }
+                    and attempt.request_sent is not False
+                    and (attempt.usage is None or attempt.usage.cost_status == "unknown")
+                ):
+                    self._unknown_usage_attempts += 1
+                    self._cost_status = "unknown"
+                    self._reserved_cost_usd += attempt.budget_reservation_usd
+                    self._attempt_reservations[attempt.attempt_id] = attempt.budget_reservation_usd
                 self._accounted_provider_attempt_ids.append(attempt.attempt_id)
 
     def _release_succeeded_reservations(self, request_id: str) -> None:
@@ -3224,10 +3908,15 @@ class AgentRuntime:
         if policy is None:
             raise CheckpointSchemaError("layered optimization policy is unavailable")
         budget = compute_prefix_budget(
-            task.budget, self.provider_binding, specifications, policy=policy
+            task.budget,
+            self.provider_binding,
+            specifications,
+            policy=policy,
+            max_output_tokens=self._ordinary_output_limit(task),
         )
-        pending_compression = cache.append_only_state is not None and (
-            cache.append_only_state.compression_request_id is not None
+        pending_compression = self._pending_context_compaction is not None or (
+            cache.append_only_state is not None
+            and (cache.append_only_state.compression_request_id is not None)
         )
         if replay and not pending_compression:
             return state, engine.build_append_only(
@@ -3289,7 +3978,15 @@ class AgentRuntime:
                 cwd=task.repository,
                 captured_at=task.created_at,
             ).model_dump(mode="json")
-        builder = ContextBuilder(ordinary_limit=budget.ordinary_limit)
+        builder = ContextBuilder(
+            ordinary_limit=budget.ordinary_limit,
+            summary_cap=budget.summary_limit,
+            provider_binding=self.provider_binding,
+            max_output_tokens=self._ordinary_output_limit(task),
+            reserved_guard_units=(
+                len(budget.compression_instruction.encode()) + budget.summary_limit + 512 + 4000
+            ),
+        )
         if pending_compression:
             return self._compact_layered_window(
                 task,
@@ -3302,9 +3999,7 @@ class AgentRuntime:
                 execution_state,
                 notes,
                 environment,
-                hard=ContextEngine.estimate_messages(messages)
-                + ContextEngine.estimate_tools(specifications)
-                > budget.ordinary_limit,
+                hard=not builder._fits(messages, specifications),
             )
         result = builder.build(
             epoch_id=cache.epoch_id,
@@ -3390,7 +4085,7 @@ class AgentRuntime:
                 execution_state,
                 notes,
                 environment,
-                hard=result.decision.candidate_input_tokens > budget.ordinary_limit,
+                hard=not builder._fits(candidate, specifications),
             )
         self._emit(
             "context.layered_built",
@@ -3442,15 +4137,13 @@ class AgentRuntime:
         ).hexdigest()
 
         def continue_or_pause(reason: str) -> tuple[RuntimeCheckpoint, ContextWindow]:
-            if hard:
+            if hard or not builder._fits(messages, specifications):
                 raise ContextBudgetError(reason)
             return state, engine.build_append_only(
                 messages, specifications, max_input_tokens=budget.ordinary_limit
             )
 
-        if source_id is None or prefix.last_submitted_message_count == 0:
-            return continue_or_pause("layered compaction has no submitted source")
-        if prefix.compression_request_id is None:
+        if prefix.compression_request_id is None and self._pending_context_compaction is None:
             if prefix.deferred_compression_fingerprint == source_fingerprint:
                 return continue_or_pause("layered compaction failed for this source")
             policy = cache.optimization_policy
@@ -3465,36 +4158,68 @@ class AgentRuntime:
                 return continue_or_pause("layered compaction soft backoff")
 
         instruction = prefix.compression_instruction or budget.compression_instruction
+        repair_policy = task.execution.compression_policy == "summary_repair_v1"
+        if (
+            self._pending_context_compaction is not None
+            and self._pending_context_compaction.compression_policy
+            != task.execution.compression_policy
+        ):
+            raise CheckpointSchemaError("pending compaction policy changed")
+        if repair_policy and SUMMARY_REPAIR_INSTRUCTION not in instruction:
+            instruction = instruction.replace("estimated tokens", "local estimated units")
+            instruction += SUMMARY_REPAIR_INSTRUCTION
         output_limit = prefix.compression_max_output_tokens or min(
             budget.summary_limit, self.provider_binding.generation.max_output_tokens
         )
         summary_target = prefix.compression_summary_target_tokens or min(
             1_024, budget.summary_target_tokens or budget.summary_limit, output_limit
         )
-        request_id = prefix.compression_request_id or self._provider_request_id(
-            task,
+        request_id = (
+            self._pending_context_compaction.request_id
+            if self._pending_context_compaction is not None
+            else prefix.compression_request_id
+            or self._provider_request_id(
+                task,
+                purpose=ProviderRequestPurpose.EPOCH_COMPRESSION,
+                step_index=state.next_step_index,
+                epoch_generation=self._provider_epoch_generation(cache),
+                input_revision=state.consumed_input_sequence,
+            )
+        )
+        full_request = ProviderRequest(
+            request_id=request_id,
+            task_id=task.id,
             purpose=ProviderRequestPurpose.EPOCH_COMPRESSION,
             step_index=state.next_step_index,
             epoch_generation=self._provider_epoch_generation(cache),
             input_revision=state.consumed_input_sequence,
-        )
-        request = cache.begin_layered_compression(
-            step=state.next_step_index,
-            request_id=request_id,
-            source_messages=source,
-            instruction=instruction,
-            summary_target_tokens=summary_target,
+            messages=tuple([*source, ModelMessage(role="user", content=instruction)]),
+            tools=tuple(specifications),
             max_output_tokens=output_limit,
         )
-        try:
-            engine.build_append_only(
-                request.messages,
-                request.tools,
-                max_input_tokens=budget.input_limit,
+        bounded = (
+            (
+                self._pending_context_compaction is not None
+                and self._pending_context_compaction.mode == "bounded_history_v1"
             )
-        except ContextBudgetError as exc:
-            cache.fail_layered_compression(source_fingerprint)
-            return continue_or_pause(f"layered compression input is too large: {exc}")
+            or source_id is None
+            or not admit_context(
+                full_request,
+                self.provider_binding,
+                task_input_limit=budget.input_limit,
+                safety_units=context_safety_units(self.provider_binding),
+            ).fits
+        )
+        if not bounded:
+            request = cache.begin_layered_compression(
+                step=state.next_step_index,
+                request_id=request_id,
+                source_messages=source,
+                instruction=instruction,
+                summary_target_tokens=summary_target,
+                max_output_tokens=output_limit,
+            )
+            full_request = full_request.model_copy(update={"messages": tuple(request.messages)})
         if self._pending_context_compaction is None:
             root_epoch_id = (
                 state.cache_epoch_state.root_epoch_id
@@ -3517,6 +4242,8 @@ class AgentRuntime:
                 ],
                 target_epoch_id=f"{root_epoch_id[:80]}-layered-{prefix.epoch_generation + 1}",
                 hard=hard,
+                mode="bounded_history_v1" if bounded else "full_source_v1",
+                compression_policy=task.execution.compression_policy,
             )
         elif (
             self._pending_context_compaction.request_id != request_id
@@ -3547,30 +4274,88 @@ class AgentRuntime:
                 "source_request_id": source_id,
                 "source_fingerprint": source_fingerprint,
                 "source_message_count": source_count,
+                "mode": self._pending_context_compaction.mode,
                 "candidate_input_tokens": ContextEngine.estimate_messages(messages)
                 + ContextEngine.estimate_tools(specifications),
             },
         )
-        try:
-            response = self._request_model(
-                task,
-                ProviderRequest(
-                    request_id=request_id,
-                    task_id=task.id,
-                    purpose=ProviderRequestPurpose.EPOCH_COMPRESSION,
-                    step_index=state.next_step_index,
-                    epoch_generation=self._provider_epoch_generation(cache),
-                    input_revision=state.consumed_input_sequence,
-                    messages=tuple(request.messages),
-                    tools=tuple(specifications),
-                    max_output_tokens=output_limit,
-                ),
+        old_indices = (
+            set()
+            if self._context_publication is None
+            else set(self._context_publication.message_indices)
+        )
+        root_count = prefix.root_prefix_message_count
+        user_inputs = {
+            self._present_user_content(task, entry.content, entry.created_at)
+            for entry in self.state_store.list_task_history(task.id, kind="user_input")
+            if entry.source_key != "root-goal" and entry.content is not None
+        }
+        retained_source = [
+            message
+            for index, message in enumerate(messages[root_count:], root_count)
+            if index not in old_indices
+            and message.role == "user"
+            and message.content in user_inputs
+        ]
+        publication_kwargs: dict[str, Any] = dict(
+            epoch_id=self._pending_context_compaction.target_epoch_id,
+            messages=[*messages[:root_count], *retained_source],
+            tools=specifications,
+            state=execution_state,
+            notes=notes,
+            environment=environment,
+        )
+
+        def persist_intent() -> None:
+            self._persist_checkpoint(
+                self._checkpoint(
+                    task,
+                    state.next_step_index,
+                    messages,
+                    state.previous_fingerprint,
+                    state.repeated_actions,
+                    state.repeated_errors,
+                    state.tool_failures,
+                    state.elapsed_seconds,
+                    tool_specifications=specifications,
+                    consumed_input_sequence=state.consumed_input_sequence,
+                )
             )
-            response = self._commit_provider_response(request_id, response)
-            if request_id not in self._accounted_provider_request_ids:
-                self._record_model_usage(response.usage)
-                self._accounted_provider_request_ids.append(request_id)
-                self._account_provider_attempts(request_id)
+
+        def validate_response(
+            response: ModelResponse, original_request: ProviderRequest, stage: str
+        ) -> ModelResponse:
+            return self._validate_or_repair_summary(
+                task,
+                response,
+                original_request,
+                stage,
+                builder,
+                publication_kwargs,
+                output_limit,
+                persist_intent,
+            )
+
+        try:
+            if bounded:
+                response = self._summarize_bounded_history(
+                    task,
+                    state,
+                    messages,
+                    specifications,
+                    output_limit,
+                    summary_target,
+                    instruction,
+                    validator=validate_response if repair_policy else None,
+                )
+            else:
+                response = self._request_model(task, full_request)
+                response = self._commit_provider_response(request_id, response)
+                if request_id not in self._accounted_provider_request_ids:
+                    self._record_model_usage(response.usage)
+                    self._accounted_provider_request_ids.append(request_id)
+                    self._account_provider_attempts(request_id)
+                    self._emit_compaction_usage(task, full_request, response, "full_source_v1")
             budget_error = self._model_budget_error(task)
             if budget_error is not None:
                 raise ProviderError(ProviderErrorKind.BUDGET_EXCEEDED, budget_error)
@@ -3578,32 +4363,26 @@ class AgentRuntime:
                 response.usage.input_tokens_reported is False
                 or response.usage.output_tokens_reported is False
             ):
-                raise ContextBudgetError("compression usage is unknown; continuation paused")
+                raise CompressionFailure(
+                    "compression_usage_unknown", "usage is unknown; continuation paused"
+                )
             if response.tool_calls:
-                raise ValueError("compression response contains tool calls")
-            summary = validate_compression_summary(
-                response.content, max_summary_tokens=summary_target
-            )
-            old_indices = (
-                set()
-                if self._context_publication is None
-                else set(self._context_publication.message_indices)
-            )
-            root_count = prefix.root_prefix_message_count
-            user_inputs = {
-                self._present_user_content(task, entry.content, entry.created_at)
-                for entry in self.state_store.list_task_history(task.id, kind="user_input")
-                if entry.source_key != "root-goal" and entry.content is not None
-            }
-            retained_source = [
-                message
-                for index, message in enumerate(messages[root_count:], root_count)
-                if index not in old_indices
-                and message.role == "user"
-                and message.content in user_inputs
-            ]
-            cache.fail_layered_compression(source_fingerprint)
-            next_epoch = cache.next_layered_local_epoch_id()
+                raise CompressionFailure(
+                    "summary_schema_invalid", "compression response contains tool calls"
+                )
+            # The target guides the model. A longer response may use reserved
+            # summary headroom up to both the output and publication caps;
+            # ContextBuilder still checks the next epoch's admission budget.
+            if repair_policy:
+                # Bounded final responses are checked inside send, before returning here.
+                if not bounded:
+                    response = validate_response(response, full_request, "publication_capacity")
+                summary = validate_compression_summary(response.content)
+            else:
+                summary = validate_compression_summary(
+                    response.content, max_summary_tokens=min(output_limit, budget.summary_limit)
+                )
+            next_epoch = publication_kwargs["epoch_id"]
             if (
                 self._pending_context_compaction is None
                 or next_epoch != self._pending_context_compaction.target_epoch_id
@@ -3619,8 +4398,33 @@ class AgentRuntime:
                 summary=summary,
             )
             if compacted.decision.action in {"pause", "rebase"}:
+                if repair_policy:
+                    raise CompressionFailure(
+                        "publication_admission_mismatch", compacted.decision.reason
+                    )
                 raise ValueError(f"compacted context cannot fit: {compacted.decision.reason}")
+            if not builder._fits(compacted.messages, specifications):
+                raise ContextBudgetError("compacted request exceeds shared admission")
         except (ValueError, ContextBudgetError) as exc:
+            if isinstance(exc, CheckpointSchemaError):
+                raise
+            if repair_policy:
+                reason = (
+                    exc.reason_code
+                    if isinstance(exc, CompressionFailure)
+                    else "summary_schema_invalid"
+                )
+                self._emit(
+                    "context.compression.failed",
+                    task,
+                    {
+                        "request_id": request_id,
+                        "source_fingerprint": source_fingerprint,
+                        "reason_code": reason,
+                        "hard": hard,
+                        "compression_policy": task.execution.compression_policy,
+                    },
+                )
             if isinstance(exc, ContextBudgetError) and "usage is unknown" in str(exc):
                 raise
             cache.fail_layered_compression(source_fingerprint)
@@ -3639,8 +4443,16 @@ class AgentRuntime:
             )
             self._persist_checkpoint(state)
             return continue_or_pause(f"layered compression failed: {exc}")
+        cache.fail_layered_compression(source_fingerprint)
+        if cache.next_layered_local_epoch_id() != next_epoch:
+            raise CheckpointSchemaError("layered compaction target epoch changed")
         cache.commit_layered_local_rebase()
         self._context_publication = compacted.publication
+        accepted_response_ref = (
+            self._pending_context_compaction.accepted_response_ref
+            if self._pending_context_compaction is not None
+            else None
+        )
         self._pending_context_compaction = None
         self._context_compactions += 1
         updated = self._checkpoint(
@@ -3662,6 +4474,7 @@ class AgentRuntime:
             task,
             {
                 "request_id": request_id,
+                "accepted_response_ref": accepted_response_ref,
                 "source_fingerprint": source_fingerprint,
                 "epoch_id": cache.epoch_id,
                 "selected_refs": compacted.selected_refs,
@@ -3672,6 +4485,428 @@ class AgentRuntime:
         return updated, engine.build_append_only(
             final_messages, specifications, max_input_tokens=budget.ordinary_limit
         )
+
+    def _validate_or_repair_summary(
+        self,
+        task: Task,
+        response: ModelResponse,
+        original_request: ProviderRequest,
+        stage: str,
+        builder: ContextBuilder,
+        publication_kwargs: dict[str, Any],
+        output_limit: int,
+        persist: Callable[[], None],
+    ) -> ModelResponse:
+        """One durable repair identity shared by all stages of this compaction."""
+        intent = self._pending_context_compaction
+        if intent is None:
+            raise CheckpointSchemaError("summary validation requires intent")
+
+        def measure(value: ModelResponse) -> SummaryMeasurement:
+            assert intent is not None
+            if (
+                value.usage.input_tokens_reported is not True
+                or value.usage.output_tokens_reported is not True
+            ):
+                raise CompressionFailure("compression_usage_unknown")
+            if value.tool_calls or value.finish_reason in {"length", "max_tokens"}:
+                raise CompressionFailure("summary_schema_invalid", "tools or truncated response")
+            try:
+                if stage == "segment_capacity":
+                    measured = measure_summary(
+                        value.content,
+                        epoch_id=intent.target_epoch_id,
+                        limit=builder.summary_cap,
+                        segment=True,
+                    )
+                else:
+                    measured, _ = check_publication(builder, value.content, **publication_kwargs)
+            except ValueError as exc:
+                raise CompressionFailure("summary_schema_invalid", str(exc)) from exc
+            self._emit(
+                "context.compression.validation",
+                task,
+                {
+                    **measured.model_dump(exclude={"normalized_summary"}),
+                    "stage": stage,
+                    "request_id": value.request_id or original_request.request_id,
+                    "source_fingerprint": intent.source_fingerprint,
+                    "compression_policy": intent.compression_policy,
+                    "provider_output_tokens": value.usage.output_tokens,
+                },
+            )
+            return measured
+
+        measured = measure(response)
+        if measured.reason_code == "within_budget":
+            return response.model_copy(update={"content": measured.normalized_summary})
+        if measured.reason_code == "mandatory_context_overflow":
+            raise CompressionFailure(measured.reason_code)
+        original_ref = f"provider-response:{original_request.request_id}"
+        if intent.repair_state != "unused" and intent.repair_original_ref != original_ref:
+            raise CompressionFailure("summary_repair_exhausted", stage)
+        if intent.repair_state == "failed":
+            raise CompressionFailure("summary_repair_exhausted", stage)
+        if intent.repair_request is None:
+            empty = json.dumps(
+                {
+                    **{
+                        key: []
+                        for key in (
+                            "constraints",
+                            "paths",
+                            "decisions",
+                            "failures",
+                            "tests",
+                            "unfinished",
+                        )
+                    },
+                    "next_step": "",
+                }
+            )
+            minimum = measure_summary(
+                empty,
+                epoch_id=intent.target_epoch_id,
+                limit=measured.allowed_estimated_units,
+                segment=stage == "segment_capacity",
+            )
+            target = min(512, measured.allowed_estimated_units)
+            empty_fits = (
+                stage == "segment_capacity"
+                or check_publication(builder, empty, **publication_kwargs)[0].reason_code
+                == "within_budget"
+            )
+            if minimum.reason_code != "within_budget" or not empty_fits:
+                raise CompressionFailure("repair_budget_unavailable", "no summary capacity")
+            payload = {
+                "quoted_summary": measured.normalized_summary,
+                "source_fingerprint": intent.source_fingerprint,
+                "source_refs": [original_ref, *intent.selected_refs],
+                "history_cursor": intent.history_cursor,
+                "measurement": measured.model_dump(exclude={"normalized_summary"}),
+                "target_local_units": target,
+            }
+            repair = original_request.model_copy(
+                update={
+                    "request_id": "compression-repair-"
+                    + hashlib.sha256(intent.request_id.encode()).hexdigest(),
+                    "compression_part": "repair",
+                    "tools": (),
+                    "max_output_tokens": output_limit,
+                    "messages": (
+                        ModelMessage(role="system", content=REPAIR_INSTRUCTION),
+                        ModelMessage(
+                            role="user",
+                            content=json.dumps(payload, ensure_ascii=False, sort_keys=True),
+                        ),
+                    ),
+                }
+            )
+            admission = admit_context(
+                repair,
+                self.provider_binding,
+                task_input_limit=task.budget.max_context_tokens,
+                safety_units=context_safety_units(self.provider_binding),
+            )
+            final_reserve = (
+                self._final_output_reserve(task)
+                if task.execution.exploration_policy == "bounded_v1"
+                else 0
+            )
+            if (
+                not admission.fits
+                or self._output_tokens + output_limit + final_reserve
+                > task.budget.max_output_tokens
+                or self._model_budget_error(task) is not None
+            ):
+                raise CompressionFailure("repair_budget_unavailable", "request reservation")
+            intent = intent.model_copy(
+                update={
+                    "repair_state": "prepared",
+                    "repair_request": repair,
+                    "repair_original_ref": original_ref,
+                    "repair_stage": stage,
+                    "repair_input_fingerprint": ContinuationCodec.input_digest(
+                        repair.model_dump(mode="json")
+                    ),
+                    "repair_measurement": measured.model_dump(exclude={"normalized_summary"}),
+                }
+            )
+            self._pending_context_compaction = intent
+            persist()
+            self._emit(
+                "context.compression.repair_prepared",
+                task,
+                {
+                    "request_id": repair.request_id,
+                    "source_fingerprint": intent.source_fingerprint,
+                    "compression_part": "repair",
+                    "repair_state": "prepared",
+                },
+            )
+        assert intent.repair_request is not None
+        repair = intent.repair_request
+        if (
+            ContinuationCodec.input_digest(repair.model_dump(mode="json"))
+            != intent.repair_input_fingerprint
+        ):
+            raise CheckpointSchemaError("frozen repair request changed")
+        try:
+            repaired = self._request_model(task, repair)
+        except ProviderError as exc:
+            if exc.kind == ProviderErrorKind.BUDGET_EXCEEDED and not exc.usage_unknown:
+                raise CompressionFailure("repair_budget_unavailable", str(exc)) from exc
+            raise
+        repaired = self._commit_provider_response(repair.request_id, repaired)
+        if repair.request_id not in self._accounted_provider_request_ids:
+            self._record_model_usage(repaired.usage)
+            self._accounted_provider_request_ids.append(repair.request_id)
+            self._account_provider_attempts(repair.request_id)
+            self._emit_compaction_usage(task, repair, repaired, "summary_repair_v1")
+        intent = intent.model_copy(update={"repair_state": "committed"})
+        self._pending_context_compaction = intent
+        persist()
+        if self._model_budget_error(task) is not None:
+            raise CompressionFailure(
+                "repair_budget_unavailable", "reported usage exceeds trial budget"
+            )
+        checked = measure(repaired)
+        if checked.reason_code != "within_budget":
+            self._pending_context_compaction = intent.model_copy(update={"repair_state": "failed"})
+            persist()
+            raise CompressionFailure("summary_repair_exhausted", checked.reason_code)
+        self._pending_context_compaction = intent.model_copy(
+            update={"accepted_response_ref": f"provider-response:{repair.request_id}"}
+        )
+        persist()
+        return repaired.model_copy(update={"content": checked.normalized_summary})
+
+    def _emit_compaction_usage(
+        self, task: Task, request: ProviderRequest, response: ModelResponse, mode: str
+    ) -> None:
+        self._emit(
+            "context.compression.usage",
+            task,
+            {
+                "request_id": request.request_id,
+                "mode": mode,
+                "compression_part": request.compression_part,
+                "independent_request": mode == "bounded_history_v1",
+                "usage": response.usage.model_dump(mode="json"),
+            },
+        )
+
+    def _summarize_bounded_history(
+        self,
+        task: Task,
+        state: RuntimeCheckpoint,
+        messages: list[ModelMessage],
+        specifications: list[ToolSpec],
+        output_limit: int,
+        summary_target: int,
+        instruction: str,
+        validator: Callable[[ModelResponse, ProviderRequest, str], ModelResponse] | None = None,
+    ) -> ModelResponse:
+        """Persist each independently admitted slice; replay receipts using the same ledger."""
+        intent = self._pending_context_compaction
+        if intent is None or self.state_store is None:
+            raise CheckpointSchemaError("bounded compaction needs its durable intent")
+
+        def make_request(suffix: str, text: str) -> ProviderRequest:
+            assert intent is not None
+            return ProviderRequest(
+                request_id=f"{intent.request_id}-{suffix}",
+                task_id=task.id,
+                compression_part=suffix if suffix != "slice" else "segment-0",
+                purpose=ProviderRequestPurpose.EPOCH_COMPRESSION,
+                step_index=state.next_step_index,
+                epoch_generation=state.cache_epoch_state.generation
+                if state.cache_epoch_state
+                else 0,
+                input_revision=state.consumed_input_sequence,
+                tools=(),
+                max_output_tokens=min(2048, output_limit),
+                messages=(
+                    ModelMessage(role="system", content=BOUNDED_HISTORY_INSTRUCTION + instruction),
+                    ModelMessage(role="user", content=text),
+                ),
+            )
+
+        def persist() -> None:
+            self._persist_checkpoint(
+                self._checkpoint(
+                    task,
+                    state.next_step_index,
+                    messages,
+                    state.previous_fingerprint,
+                    state.repeated_actions,
+                    state.repeated_errors,
+                    state.tool_failures,
+                    state.elapsed_seconds,
+                    tool_specifications=specifications,
+                    consumed_input_sequence=state.consumed_input_sequence,
+                )
+            )
+
+        def fits(text: str) -> bool:
+            return admit_context(
+                make_request("slice", text),
+                self.provider_binding,
+                task_input_limit=task.budget.max_context_tokens,
+                safety_units=context_safety_units(self.provider_binding),
+            ).fits
+
+        if not intent.segment_requests:
+            entries = [
+                entry
+                for entry in self.state_store.list_task_history(task.id)
+                if entry.sequence <= intent.history_cursor
+            ]
+            records = history_records(messages, entries)
+            pieces = slice_history(
+                records,
+                lambda text: fits(
+                    "Fragment 0/4; source character range " + "0" * 80 + "; quoted data:\n" + text
+                ),
+            )
+            source_ranges = []
+            cursor = 0
+            for piece in pieces:
+                source_ranges.append((cursor, cursor + len(piece)))
+                cursor += len(piece)
+            requests = [
+                make_request(
+                    f"segment-{index}",
+                    f"Fragment {index + 1}/{len(pieces)}; "
+                    f"source character range {source_ranges[index]}; quoted data:\n{piece}",
+                )
+                for index, piece in enumerate(pieces)
+            ]
+            for request in requests:
+                admission = admit_context(
+                    request,
+                    self.provider_binding,
+                    task_input_limit=task.budget.max_context_tokens,
+                    safety_units=context_safety_units(self.provider_binding),
+                )
+                if not admission.fits:
+                    raise ContextBudgetError("bounded segment cannot fit before freezing")
+            intent = intent.model_copy(
+                update={
+                    "segment_requests": requests,
+                    "segment_source_ranges": source_ranges,
+                    "segment_fingerprints": [
+                        ContinuationCodec.input_digest(request.model_dump(mode="json"))
+                        for request in requests
+                    ],
+                }
+            )
+            self._pending_context_compaction = intent
+            persist()
+            self._emit(
+                "context.bounded_history.frozen",
+                task,
+                {
+                    "source_fingerprint": intent.source_fingerprint,
+                    "history_cursor": intent.history_cursor,
+                    "source_message_count": intent.source_message_count,
+                    "source_ranges": intent.segment_source_ranges,
+                    "segment_fingerprints": intent.segment_fingerprints,
+                    "request_ids": [request.request_id for request in intent.segment_requests],
+                },
+            )
+
+        def send(request: ProviderRequest) -> ModelResponse:
+            assert intent is not None
+            response = self._request_model(task, request)
+            response = self._commit_provider_response(request.request_id, response)
+            if request.request_id not in self._accounted_provider_request_ids:
+                self._record_model_usage(response.usage)
+                self._accounted_provider_request_ids.append(request.request_id)
+                self._account_provider_attempts(request.request_id)
+                self._emit_compaction_usage(task, request, response, "bounded_history_v1")
+            if (
+                response.usage.input_tokens_reported is False
+                or response.usage.output_tokens_reported is False
+            ):
+                raise CompressionFailure(
+                    "compression_usage_unknown", "usage is unknown; continuation paused"
+                )
+            if response.tool_calls:
+                raise CompressionFailure(
+                    "summary_schema_invalid", "bounded compression response contains tool calls"
+                )
+            if validator is not None:
+                stage = (
+                    "publication_capacity"
+                    if request.compression_part == "merge" or len(intent.segment_requests) == 1
+                    else "segment_capacity"
+                )
+                response = validator(response, request, stage)
+            else:
+                validate_compression_summary(response.content, max_summary_tokens=output_limit)
+            error = self._model_budget_error(task)
+            if error is not None:
+                raise ProviderError(ProviderErrorKind.BUDGET_EXCEEDED, error)
+            return response
+
+        summaries = []
+        for index, request in enumerate(intent.segment_requests):
+            if (
+                ContinuationCodec.input_digest(request.model_dump(mode="json"))
+                != intent.segment_fingerprints[index]
+            ):
+                raise CheckpointSchemaError("bounded segment fingerprint changed")
+            response = send(request)
+            intent = self._pending_context_compaction
+            assert intent is not None
+            summaries.append(response)
+            ref = f"provider-response:{request.request_id}"
+            if ref not in intent.response_refs:
+                intent = intent.model_copy(update={"response_refs": [*intent.response_refs, ref]})
+                self._pending_context_compaction = intent
+                persist()
+            self._emit(
+                "context.bounded_segment.committed",
+                task,
+                {
+                    "request_id": request.request_id,
+                    "segment": index,
+                    "mode": intent.mode,
+                    "source_fingerprint": intent.source_fingerprint,
+                },
+            )
+        if len(summaries) == 1:
+            return summaries[0]
+        if intent.merge_request is None:
+            merge = make_request(
+                "merge",
+                "Merge all quoted segment summaries in order:\n"
+                + json.dumps([response.content for response in summaries], ensure_ascii=False),
+            )
+            admission = admit_context(
+                merge,
+                self.provider_binding,
+                task_input_limit=task.budget.max_context_tokens,
+                safety_units=context_safety_units(self.provider_binding),
+            )
+            if not admission.fits:
+                if validator is not None:
+                    raise CompressionFailure("merge_input_overflow")
+                raise ContextBudgetError("bounded history merge request cannot fit")
+            intent = intent.model_copy(update={"merge_request": merge})
+            self._pending_context_compaction = intent
+            persist()
+        assert intent.merge_request is not None
+        response = send(intent.merge_request)
+        intent = self._pending_context_compaction
+        assert intent is not None and intent.merge_request is not None
+        ref = f"provider-response:{intent.merge_request.request_id}"
+        if ref not in intent.response_refs:
+            intent = intent.model_copy(update={"response_refs": [*intent.response_refs, ref]})
+            self._pending_context_compaction = intent
+            persist()
+        return response
 
     def _prepare_append_only_window(
         self,
@@ -4275,6 +5510,7 @@ class AgentRuntime:
             raise RuntimeError("prompt-cache coordinator was not initialized")
         return RuntimeCheckpoint(
             task_id=task.id,
+            exploration_state=getattr(self, "_exploration_state", {}),
             tool_contract_version=task.execution.tool_contract_version,
             session_id=task.session_id,
             consumed_input_sequence=consumed_input_sequence,
@@ -4375,6 +5611,11 @@ class AgentRuntime:
         }
         if task.execution.tool_contract_version != "legacy_v1":
             payload["tool_contract_version"] = task.execution.tool_contract_version
+        if task.execution.retrieval_profile != "legacy_v1":
+            payload["retrieval_profile"] = task.execution.retrieval_profile
+        if task.execution.exploration_policy != "legacy_v1":
+            payload["exploration_policy"] = task.execution.exploration_policy
+            payload["max_logical_tool_calls"] = task.budget.max_logical_tool_calls
         return hashlib.sha256(
             json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
         ).hexdigest()
@@ -4383,6 +5624,7 @@ class AgentRuntime:
         switching_tasks = self._task_scope_id not in {None, task.id}
         self.gateway.context.task_id = task.id
         self._tool_call_labels = {}
+        self.gateway.context.exploration_policy = task.execution.exploration_policy
         self.gateway.context.layered_context = (
             task.execution.append_only_optimization == "layered_v1"
         )
@@ -4458,6 +5700,7 @@ class AgentRuntime:
         unknown_steps = list(checkpoint.unknown_model_usage_steps)
         durable_response = False
         request_created = checkpoint.pending_provider_request_id is None
+        usage_known = False
         if (
             self.state_store is not None
             and checkpoint.pending_provider_request_id is not None
@@ -4469,10 +5712,23 @@ class AgentRuntime:
                 ProviderRequestStatus.RESPONSE_READY,
                 ProviderRequestStatus.COMPLETED,
             }
+            attempts = self.state_store.list_provider_attempts(request.request_id)
+            usage_known = bool(attempts) and all(
+                attempt.request_sent is False
+                or (
+                    attempt.usage is not None
+                    and attempt.usage.input_tokens_reported is True
+                    and attempt.usage.output_tokens_reported is True
+                    and attempt.usage.usage_consistent
+                    and attempt.usage.cost_status != "unknown"
+                )
+                for attempt in attempts
+            )
         if (
             request_created
             and self._persisted_response_step(task.id, step_index) is None
             and not durable_response
+            and not usage_known
         ):
             if step_index not in unknown_steps:
                 unknown_steps.append(step_index)

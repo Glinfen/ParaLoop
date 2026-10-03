@@ -57,6 +57,7 @@ class EpisodeAwareProvider:
 class InterruptAfterResponses:
     def __init__(self, responses: list[ModelResponse]) -> None:
         self.responses = iter(responses)
+        self.remaining = len(responses)
 
     @property
     def name(self) -> str:
@@ -69,7 +70,9 @@ class InterruptAfterResponses:
     ) -> ModelResponse:
         del messages, tools
         try:
-            return next(self.responses)
+            response = next(self.responses)
+            self.remaining -= 1
+            return response
         except StopIteration:
             raise KeyboardInterrupt("interrupt after verified checkpoint") from None
 
@@ -275,7 +278,17 @@ def test_resume_uses_last_verified_episode_without_repeating_write(tmp_path: Pat
         goal="Repair calculator and resume only after verified work",
         repository=str(repository),
     )
-    first_runtime = AgentRuntime(provider, _gateway(repository, trace), trace, store)
+
+    class InterruptBeforeRequestRuntime(AgentRuntime):
+        def _request_model(self, task, request):
+            # Stop at a proven-unsent boundary, preserving the verified checkpoint.
+            if provider.remaining == 0:
+                raise KeyboardInterrupt("interrupt after verified checkpoint")
+            return super()._request_model(task, request)
+
+    first_runtime = InterruptBeforeRequestRuntime(
+        provider, _gateway(repository, trace), trace, store
+    )
 
     with pytest.raises(KeyboardInterrupt, match="verified checkpoint"):
         first_runtime.run(task)

@@ -40,6 +40,7 @@ from patchloop.prompt_cache.usage import (
     CacheUsageReportFields,
 )
 from patchloop.providers.base import ModelMessage, ModelUsage, ToolSpec
+from patchloop.providers.context_budget import context_safety_units
 from patchloop.providers.contracts import ProviderBinding
 from patchloop.security import SecretRedactor
 
@@ -176,6 +177,7 @@ def compute_prefix_budget(
     tools: list[ToolSpec],
     *,
     policy: AppendOnlyOptimizationPolicy | None = None,
+    max_output_tokens: int | None = None,
 ) -> PrefixBudget:
     """Calculate the append-only input, compression, summary and memory budgets."""
 
@@ -190,10 +192,18 @@ def compute_prefix_budget(
                 break
             context_window = adjusted_window
     else:
-        output_tokens = provider_binding.generation.max_output_tokens
+        output_tokens = (
+            provider_binding.generation.max_output_tokens
+            if max_output_tokens is None
+            else max_output_tokens
+        )
         context_window = provider_binding.capabilities.context_window_tokens
 
-    safety_tokens = min(2048, max(256, math.ceil(context_window * 0.01)))
+    safety_tokens = (
+        context_safety_units(provider_binding)
+        if provider_binding is not None
+        else min(2048, max(256, math.ceil(context_window * 0.01)))
+    )
     input_limit = min(
         task_budget.max_context_tokens,
         context_window - output_tokens - safety_tokens,

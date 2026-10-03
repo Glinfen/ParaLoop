@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from tokenize import open as open_python
-from typing import ClassVar, Protocol
+from typing import Any, ClassVar, Protocol
 
+from patchloop.intelligence.index import RepositoryChangedError, decode_python
 from patchloop.intelligence.models import (
     CodeSymbol,
     IndexedFile,
@@ -115,11 +116,29 @@ class RepositorySearch:
         self._files = {item.path: item for item in snapshot.files}
         self._symbols = {symbol.id: symbol for item in snapshot.files for symbol in item.symbols}
         self._source_cache: dict[str, list[str]] = {}
+        self._document_cache: dict[
+            str, tuple[set[str], Mapping[str, float], set[str], set[str]]
+        ] = {}
+        self._snippet_cache: dict[str, str] = {}
+        self._name_vectors: dict[str, Mapping[str, float]] = {}
+        self._scope_targets: dict[str, set[str]] = {}
+        self._test_source_names: dict[str, set[str]] = {}
+        self._test_source_tokens: dict[str, set[str]] = {}
         self._test_to_sources: dict[str, set[str]] = {}
         self._source_to_tests: dict[str, set[str]] = {}
         for mapping in snapshot.test_mappings:
             self._test_to_sources.setdefault(mapping.test_path, set()).add(mapping.source_path)
             self._source_to_tests.setdefault(mapping.source_path, set()).add(mapping.test_path)
+        for test_path, source_paths in self._test_to_sources.items():
+            names = {
+                symbol.name
+                for source_path in source_paths
+                for symbol in self._files[source_path].symbols
+            }
+            self._test_source_names[test_path] = names
+            self._test_source_tokens[test_path] = set().union(
+                *(set(tokenize(name)) for name in names)
+            )
 
     def search(
         self,
@@ -138,6 +157,10 @@ class RepositorySearch:
         query_tokens = set(tokenize(query))
         query_vector = self.semantic_encoder.encode(query)
         query_seed_ids = self._query_seed_ids(query_vector)
+        seed_paths = {self._symbols[seed].path for seed in query_seed_ids}
+        normalized_query = set(self.semantic_encoder.encode(" ".join(query_tokens)))
+        wants_test = "test" in normalized_query
+        wants_implementation = bool(query_tokens & IMPLEMENTATION_INTENT)
         recent = {path: 1.0 / (position + 1) for position, path in enumerate(recent_paths)}
         candidates: list[SearchHit] = []
         for item in self.snapshot.files:
@@ -147,6 +170,9 @@ class RepositorySearch:
                     query_tokens,
                     query_vector,
                     query_seed_ids,
+                    seed_paths,
+                    wants_test,
+                    wants_implementation,
                     item,
                     symbol,
                     recent.get(item.path, 0.0),
@@ -166,37 +192,267 @@ class RepositorySearch:
                 break
         return unique_paths
 
+    def evidence_search(
+        self,
+        query: str,
+        *,
+        limit: int = 10,
+        scope: str = ".",
+        query_kind: str = "auto",
+        recent_paths: Sequence[str] = (),
+        snippets: bool = True,
+        two_symbols: bool = True,
+        diagnostic: bool = False,
+    ) -> dict[str, Any]:
+        """Opt-in evidence protocol; legacy search remains reproducible."""
+        if query_kind not in {"auto", "symbol", "text"}:
+            raise ValueError("unsupported query_kind")
+        if not 1 <= limit <= 50:
+            raise ValueError("max_results must be between 1 and 50")
+        target = (self.repository / scope).resolve(strict=True)
+        target.relative_to(self.repository)
+        scope = target.relative_to(self.repository).as_posix()
+        files = [
+            item
+            for item in self.snapshot.files
+            if scope == "." or item.path == scope or item.path.startswith(scope + "/")
+        ]
+        tokens = set(tokenize(query))
+        vector = self.semantic_encoder.encode(query)
+        seeds = self._query_seed_ids(vector)
+        seed_paths = {self._symbols[key].path for key in seeds}
+        recent = {path: 1 / (i + 1) for i, path in enumerate(recent_paths)}
+        candidates = []
+        eligible = []
+        for item in files if tokens else []:
+            for symbol in item.symbols:
+                hit = self._score(
+                    query,
+                    tokens,
+                    vector,
+                    seeds,
+                    seed_paths,
+                    "test" in vector,
+                    bool(tokens & IMPLEMENTATION_INTENT),
+                    item,
+                    symbol,
+                    recent.get(item.path, 0),
+                    "hybrid",
+                )
+                candidates.append(hit)
+                relevant = any(
+                    hit.features[key] > 0
+                    for key in (
+                        "keyword",
+                        "symbol",
+                        "path",
+                        "semantic",
+                    )
+                ) or hit.features["symbol_distance"] in {0.6, 0.8, 1.0}
+                if query_kind == "symbol":
+                    relevant = query.strip() in {symbol.name, symbol.qualified_name}
+                elif query_kind == "text":
+                    relevant = query in self._symbol_text(symbol)
+                if relevant:
+                    eligible.append((hit, symbol))
+        eligible.sort(
+            key=lambda pair: (-pair[0].score, pair[0].path, pair[0].start_line, pair[1].id)
+        )
+        selected: list[tuple[SearchHit, CodeSymbol]] = []
+        counts: Counter[str] = Counter()
+        for pass_number in range(2 if two_symbols else 1):
+            for hit, symbol in eligible:
+                if counts[hit.path] != pass_number or any(s.id == symbol.id for _, s in selected):
+                    continue
+                selected.append((hit, symbol))
+                counts[hit.path] += 1
+                if len(selected) == limit:
+                    break
+            if len(selected) == limit:
+                break
+        hits = []
+        for hit, symbol in selected:
+            reasons = [
+                reason.replace("symbol-graph proximity", "name/import heuristic proximity")
+                for reason in hit.reasons
+                if not reason.startswith(
+                    (
+                        "Python source preference",
+                        "recently accessed file",
+                    )
+                )
+            ][:3]
+            if query_kind in {"symbol", "text"}:
+                reasons = [f"exact {query_kind} match", *reasons[:2]]
+            windows = (
+                self._evidence_snippets(symbol, query, query_kind)
+                if snippets
+                else [
+                    self._window(
+                        symbol,
+                        symbol.start_line,
+                        min(symbol.end_line, symbol.start_line + 11),
+                        legacy=True,
+                    )
+                ]
+            )
+            hits.append(
+                {
+                    "symbol_id": symbol.id,
+                    "path": hit.path,
+                    "symbol": hit.symbol,
+                    "symbol_kind": hit.symbol_kind.value,
+                    "symbol_range": {"start_line": symbol.start_line, "end_line": symbol.end_line},
+                    "snippets": windows,
+                    "score": hit.score,
+                    "reasons": reasons,
+                    "source_digest": self._files[hit.path].digest,
+                }
+            )
+        self.last_observation = {
+            "profile": "evidence_v1",
+            "query": query,
+            "scope": scope,
+            "candidate_count": len(candidates),
+            "eligible_count": len(eligible),
+            "returned_count": len(hits),
+            "selected_symbol_ids": [s.id for _, s in selected],
+            "filtered_reasons": {"no_query_match": len(candidates) - len(eligible)},
+        }
+        if diagnostic:
+            self.last_observation["candidates"] = [
+                {
+                    "symbol_id": symbol.id,
+                    "path": hit.path,
+                    "start_line": symbol.start_line,
+                    "end_line": symbol.end_line,
+                    "rank": rank + 1,
+                    "features": hit.features,
+                }
+                for rank, (hit, symbol) in enumerate(eligible)
+            ]
+        return {
+            "schema_version": "patchloop.search-evidence.v1",
+            "status": "unsupported_query" if not tokens else "ok" if hits else "no_match",
+            "scope": scope,
+            "snapshot_digest": self.snapshot.digest,
+            "coverage": {
+                "language": "Python",
+                "indexed_files": len(files),
+                "parse_errors": sum(item.parse_error is not None for item in files),
+                "complete_python_parse": all(item.parse_error is None for item in files),
+                "relationships": "name/import heuristics",
+            },
+            "hits": hits,
+            "omitted_hits": max(0, len(eligible) - len(hits)),
+            **({"hint": "Provide an identifier or use search_text."} if not tokens else {}),
+            **(
+                {"coverage_warning": "Some Python files could not be parsed; absence is unproven."}
+                if any(item.parse_error is not None for item in files)
+                else {}
+            ),
+        }
+
+    def _window(
+        self, symbol: CodeSymbol, start: int, end: int, *, legacy: bool = False
+    ) -> dict[str, Any]:
+        text = "\n".join(self._source_lines(symbol.path)[start - 1 : end])
+        complete = True
+        if legacy and len(text) > 2000:
+            text = text[:2000]
+            complete = False
+        return {
+            "start_line": start,
+            "end_line": start + len(text.split("\n")) - 1,
+            "text": text,
+            "content_sha256": hashlib.sha256(text.encode()).hexdigest(),
+            "last_line_complete": complete,
+        }
+
+    def _evidence_snippets(self, symbol: CodeSymbol, query: str, kind: str) -> list[dict[str, Any]]:
+        lines = self._source_lines(symbol.path)
+        tokens = set(tokenize(query))
+        ranked = []
+        for number in range(symbol.start_line, min(symbol.end_line, len(lines)) + 1):
+            line = lines[number - 1]
+            exact = bool(query.strip()) and query.strip() in line
+            overlap = len(tokens & set(tokenize(line)))
+            if exact or overlap:
+                ranked.append((-int(exact), -overlap, number))
+        ranked.sort()
+        centers = ([symbol.start_line] if kind == "symbol" else []) + [r[2] for r in ranked]
+        if not centers:
+            centers = [symbol.start_line]
+        windows: list[tuple[int, int]] = []
+        for center in centers:
+            start = max(symbol.start_line, center - 2)
+            end = min(symbol.end_line, start + 7)
+            contained = False
+            for index, (left, right) in enumerate(windows):
+                if start <= right and end >= left:
+                    if max(end, right) - min(start, left) < 8:
+                        windows[index] = (min(start, left), max(end, right))
+                        contained = True
+                    elif left <= center <= right:
+                        contained = True
+                    elif center > right:
+                        start = right + 1
+                    else:
+                        end = left - 1
+            if contained:
+                continue
+            windows.append((start, end))
+            if len(windows) == 2:
+                break
+        return [self._window(symbol, start, end) for start, end in sorted(windows)]
+
     def _score(
         self,
         query: str,
         query_tokens: set[str],
         query_vector: Mapping[str, float],
         query_seed_ids: set[str],
+        seed_paths: set[str],
+        wants_test: bool,
+        wants_implementation: bool,
         item: IndexedFile,
         symbol: CodeSymbol,
         recent_access: float,
         mode: str,
     ) -> SearchHit:
-        snippet = self._snippet(symbol)
-        searchable_text = self._symbol_text(symbol)
-        raw_document = " ".join(
-            [
-                item.path,
-                item.module,
-                symbol.name,
-                symbol.qualified_name,
-                symbol.docstring,
-                searchable_text,
-            ]
-        )
-        document_tokens = set(tokenize(raw_document))
+        snippet = self._snippet_cache.get(symbol.id)
+        if snippet is None:
+            snippet = self._snippet(symbol)
+            self._snippet_cache[symbol.id] = snippet
+        document = self._document_cache.get(symbol.id)
+        if document is None:
+            searchable_text = self._symbol_text(symbol)
+            raw_document = " ".join(
+                [
+                    item.path,
+                    item.module,
+                    symbol.name,
+                    symbol.qualified_name,
+                    symbol.docstring,
+                    searchable_text,
+                ]
+            )
+            document = (
+                set(tokenize(raw_document)),
+                self.semantic_encoder.encode(raw_document),
+                set(tokenize(f"{symbol.name} {symbol.qualified_name}")),
+                set(tokenize(item.path)),
+            )
+            self._document_cache[symbol.id] = document
+        document_tokens, document_vector, symbol_tokens, path_tokens = document
         keyword = len(query_tokens & document_tokens) / max(1, len(query_tokens))
-        symbol_tokens = set(tokenize(f"{symbol.name} {symbol.qualified_name}"))
         symbol_match = len(query_tokens & symbol_tokens) / max(1, len(query_tokens))
-        path_match = len(query_tokens & set(tokenize(item.path))) / max(1, len(query_tokens))
-        semantic = cosine(query_vector, self.semantic_encoder.encode(raw_document))
-        symbol_distance = self._symbol_proximity(symbol, query_seed_ids)
-        test_relation = self._test_relation(query_tokens, item.path, symbol)
+        path_match = len(query_tokens & path_tokens) / max(1, len(query_tokens))
+        semantic = cosine(query_vector, document_vector)
+        symbol_distance = self._symbol_proximity(symbol, query_seed_ids, seed_paths)
+        test_relation = self._test_relation(
+            query_tokens, item.path, symbol, wants_test, wants_implementation
+        )
         file_type = 1.0 if item.path.endswith(".py") else 0.0
         features = {
             "keyword": keyword,
@@ -241,23 +497,31 @@ class RepositorySearch:
     def _query_seed_ids(self, query_vector: Mapping[str, float]) -> set[str]:
         seeds: set[str] = set()
         for symbol in self._symbols.values():
-            if cosine(query_vector, self.semantic_encoder.encode(symbol.name)) > 0:
+            vector = self._name_vectors.get(symbol.id)
+            if vector is None:
+                vector = self.semantic_encoder.encode(symbol.name)
+                self._name_vectors[symbol.id] = vector
+            if cosine(query_vector, vector) > 0:
                 seeds.add(symbol.id)
         return seeds
 
-    def _symbol_proximity(self, candidate: CodeSymbol, seeds: set[str]) -> float:
+    def _symbol_proximity(
+        self, candidate: CodeSymbol, seeds: set[str], seed_paths: set[str]
+    ) -> float:
         if candidate.id in seeds:
             return 1.0
-        item = self._files[candidate.path]
-        referenced = {
-            target
-            for reference in item.references
-            if reference.scope == candidate.qualified_name
-            for target in reference.target_symbol_ids
-        }
+        referenced = self._scope_targets.get(candidate.id)
+        if referenced is None:
+            item = self._files[candidate.path]
+            referenced = {
+                target
+                for reference in item.references
+                if reference.scope == candidate.qualified_name
+                for target in reference.target_symbol_ids
+            }
+            self._scope_targets[candidate.id] = referenced
         if referenced & seeds:
             return 0.8
-        seed_paths = {self._symbols[seed].path for seed in seeds}
         if candidate.path in seed_paths:
             return 0.4
         related_paths = self._source_to_tests.get(
@@ -272,25 +536,23 @@ class RepositorySearch:
         query_tokens: set[str],
         path: str,
         symbol: CodeSymbol,
+        wants_test: bool,
+        wants_implementation: bool,
     ) -> float:
-        normalized_query = set(self.semantic_encoder.encode(" ".join(query_tokens)))
-        wants_test = bool(normalized_query & {"test"})
-        wants_implementation = bool(query_tokens & IMPLEMENTATION_INTENT)
         item = self._files[path]
         if wants_test and item.is_test:
             return 1.0
         if wants_implementation and not item.is_test:
             return 1.0
-        if item.is_test and self._test_to_sources.get(path):
-            source_names = {
-                source_symbol.name
-                for source_path in self._test_to_sources[path]
-                for source_symbol in self._files[source_path].symbols
-            }
-            if symbol.name in source_names or query_tokens & set().union(
-                *(set(tokenize(name)) for name in source_names)
-            ):
-                return 0.6
+        if (
+            item.is_test
+            and self._test_to_sources.get(path)
+            and (
+                symbol.name in self._test_source_names[path]
+                or query_tokens & self._test_source_tokens[path]
+            )
+        ):
+            return 0.6
         return 0.0
 
     def _snippet(self, symbol: CodeSymbol) -> str:
@@ -310,8 +572,13 @@ class RepositorySearch:
             return cached
         path = (self.repository / relative_path).resolve(strict=True)
         path.relative_to(self.repository)
-        with open_python(str(path)) as source:
-            lines = source.read().splitlines()
+        content = path.read_bytes()
+        if hashlib.sha256(content).hexdigest() != self._files[relative_path].digest:
+            raise RepositoryChangedError("repository_changed while reading search evidence")
+        try:
+            lines = decode_python(content).splitlines()
+        except (SyntaxError, UnicodeError, LookupError):
+            lines = []
         self._source_cache[relative_path] = lines
         return lines
 

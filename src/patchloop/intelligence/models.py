@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import sys
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
+from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
@@ -57,11 +62,22 @@ class TestMapping(BaseModel):
 
 
 class RepositorySnapshot(BaseModel):
-    version: int = 1
+    version: int = 2
+    parser_version: str = f"python-ast-{sys.version_info.major}.{sys.version_info.minor}-v2"
     repository: str
     files: list[IndexedFile]
     test_mappings: list[TestMapping] = Field(default_factory=list)
     indexed_at: datetime = Field(default_factory=utc_now)
+
+    @property
+    def digest(self) -> str:
+        identity = [
+            self.repository,
+            self.version,
+            self.parser_version,
+            sorted((item.path, item.digest) for item in self.files),
+        ]
+        return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
     @property
     def symbol_count(self) -> int:
@@ -73,12 +89,24 @@ class RepositorySnapshot(BaseModel):
 
     def save(self, path: Path) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(self.model_dump_json(indent=2), encoding="utf-8")
+        temporary = path.with_name(f"{path.name}.{os.getpid()}.{uuid4().hex}.tmp")
+        try:
+            temporary.write_text(self.model_dump_json(indent=2), encoding="utf-8")
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
         return path
 
     @classmethod
     def load(cls, path: Path) -> RepositorySnapshot:
-        return cls.model_validate_json(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if (
+            not isinstance(data, dict)
+            or data.get("version") != 2
+            or data.get("parser_version") != cls.model_fields["parser_version"].default
+        ):
+            raise ValueError("unsupported repository index schema or parser version")
+        return cls.model_validate(data)
 
 
 class SearchHit(BaseModel):

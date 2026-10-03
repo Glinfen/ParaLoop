@@ -15,6 +15,22 @@ from patchloop.providers import (
 PROFILE = Path(__file__).parents[2] / "providers.toml"
 
 
+@pytest.fixture(autouse=True)
+def isolated_local_default(tmp_path, monkeypatch):
+    """The deployment default may change; these tests target the local profile."""
+    import re
+    import sys
+
+    path = tmp_path / "providers.toml"
+    text = PROFILE.read_text(encoding="utf-8")
+    text, count = re.subn(
+        r'(?m)^default_profile\s*=\s*"[^"\n]+"', 'default_profile = "local-openai"', text, count=1
+    )
+    assert count == 1
+    path.write_text(text, encoding="utf-8")
+    monkeypatch.setattr(sys.modules[__name__], "PROFILE", path)
+
+
 def test_local_profile_resolves_env_and_encodes_high(tmp_path, monkeypatch):
     for name in ("OPENAI_BASE_URL", "OPENAI_MODEL", "OPENAI_REASONING_EFFORT"):
         monkeypatch.delenv(name, raising=False)

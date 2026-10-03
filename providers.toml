@@ -1,7 +1,49 @@
 # Deployment values and credentials live in the single root .env.
 # Select explicitly with --provider-config providers.toml --env-file .env.
 schema_version = 1
-default_profile = "local-openai"
+default_profile = "deepseek"
+
+[profiles.deepseek]
+protocol = "chat_completions"
+dialect = "deepseek"
+auth = "bearer"
+credential_env = "DEEPSEEK_API_KEY"
+base_url = "https://api.deepseek.com"
+base_url_env = "DEEPSEEK_BASE_URL"
+default_model = "deepseek-flash"
+model_env = "DEEPSEEK_MODEL"
+
+[profiles.deepseek.transport]
+streaming = false
+max_retries = 0
+idle_timeout_seconds = 120.0
+total_timeout_seconds = 180.0
+
+# Local operating caps, deliberately below the upstream advertised limits.
+[profiles.deepseek.models."deepseek-flash".capabilities]
+tools = true
+multiple_tool_calls = true
+streaming = false
+reasoning_transport = "deepseek_text"
+structured_output = false
+context_window_tokens = 128000
+max_output_tokens = 8192
+usage_supported = true
+cache_usage_supported = true
+
+[profiles.deepseek.models."deepseek-flash".generation]
+max_output_tokens = 8192
+token_limit_field = "max_tokens"
+reasoning_enabled = true
+reasoning_effort = "high"
+
+# Conservative peak USD rates, verified 2026-10-02. Off-peak bills may be lower.
+# https://api-docs.deepseek.com/quick_start/pricing/
+[profiles.deepseek.models."deepseek-flash".pricing]
+version = "deepseek-public-peak-upper-bound-2026-10-02"
+input_per_million = 0.30
+cached_input_per_million = 0.006
+output_per_million = 1.20
 
 [profiles.local-openai]
 protocol = "chat_completions"
@@ -17,6 +59,10 @@ reasoning_effort_env = "OPENAI_REASONING_EFFORT"
 [profiles.local-openai.transport]
 streaming = false
 max_retries = 0
+# High-reasoning non-streaming responses may legitimately take over 60 seconds.
+# Keep request deadlines within the existing 600-second Agent trial ceiling.
+idle_timeout_seconds = 120.0
+total_timeout_seconds = 180.0
 
 # Conservative local operating limits, not verified upstream model specifications.
 # Tools/usage support must be confirmed against this proxy before real PPS acceptance.

@@ -19,6 +19,9 @@ from patchloop.security import UnresolvedToolArgument, assert_executable_tool_ar
 ERROR_KINDS: dict[str, ErrorKind] = {
     "unknown_tool": ErrorKind.UNKNOWN_TOOL,
     "invalid_arguments": ErrorKind.INVALID_ARGUMENTS,
+    "revision_conflict": ErrorKind.INVALID_ARGUMENTS,
+    "unknown_todo_id": ErrorKind.INVALID_ARGUMENTS,
+    "invalid_evidence_ref": ErrorKind.INVALID_ARGUMENTS,
     "empty_path": ErrorKind.INVALID_ARGUMENTS,
     "invalid_line_range": ErrorKind.INVALID_ARGUMENTS,
     "path_outside_workspace": ErrorKind.PATH_DENIED,

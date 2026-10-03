@@ -127,8 +127,10 @@ def test_chat_usage_preserves_explicit_miss_even_when_it_disagrees_with_totals()
     )
     assert usage.cache_miss_tokens == 10
     assert usage.cache_miss_tokens_source == "reported"
-    # Inconsistent reported counts cannot claim a cached-input discount.
-    assert usage.cost_usd == pytest.approx((100 * 2 + 10 * 8) / 1_000_000)
+    # STAB C05: contradictory totals retain evidence but cannot settle as known usage.
+    assert usage.usage_consistent is False
+    assert usage.cost_status == "unknown"
+    assert usage.cost_usd == 0
 
 
 @pytest.mark.parametrize("protocol", list(ProviderProtocol))

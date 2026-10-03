@@ -849,28 +849,32 @@ def test_in_flight_unpersisted_response_marks_remote_usage_unknown(tmp_path: Pat
     assert len(store.list_steps(task.id)) == 1
     assert store.list_steps(task.id)[0].model_response is None
 
+    retry_provider = FakeProvider(
+        [
+            ModelResponse(
+                content="Replacement response",
+                usage=ModelUsage(input_tokens=7, output_tokens=2, cost_usd=0.02),
+            )
+        ]
+    )
     resumed = AgentRuntime(
-        FakeProvider(
-            [
-                ModelResponse(
-                    content="Replacement response",
-                    usage=ModelUsage(input_tokens=7, output_tokens=2, cost_usd=0.02),
-                )
-            ]
-        ),
+        retry_provider,
         ToolGateway(ToolContext(repository), []),
         state_store=store,
     ).resume(store.get_task(task.id), checkpoint)
 
     assert resumed.report is not None
-    assert resumed.report.input_tokens == 7
-    assert resumed.report.output_tokens == 2
-    assert resumed.report.cost_usd == pytest.approx(0.02)
+    assert resumed.runtime_condition is TaskRuntimeCondition.PAUSED
+    assert retry_provider.requests == []
+    assert resumed.report.input_tokens == 0
+    assert resumed.report.output_tokens == 0
+    assert resumed.report.cost_usd == 0
     assert not resumed.report.model_usage_exact
     assert resumed.report.unknown_model_usage_calls == 1
     recovered_checkpoint = store.get_checkpoint(task.id)
-    assert recovered_checkpoint.pending_model_request_step is None
+    assert recovered_checkpoint.pending_model_request_step == 0
     assert recovered_checkpoint.unknown_model_usage_steps == [0]
+    assert recovered_checkpoint.messages == checkpoint.messages
 
 
 class _CrashBeforeResponsePersistenceRuntime(AgentRuntime):

@@ -169,7 +169,7 @@ def test_provider_prices_all_hit_and_all_miss_cache_usage(
     assert response.usage.cost_usd == pytest.approx((expected_input_cost + 5 * 0.28) / 1_000_000)
 
 
-def test_provider_preserves_inconsistent_cache_usage_but_prices_conservatively() -> None:
+def test_provider_preserves_inconsistent_cache_usage_and_marks_cost_unknown() -> None:
     provider = make_provider(
         FakeTransport([completion_response_with_cache(cache_hit_tokens=7, cache_miss_tokens=4)])
     )
@@ -178,7 +178,9 @@ def test_provider_preserves_inconsistent_cache_usage_but_prices_conservatively()
 
     assert response.usage.cache_hit_tokens == 7
     assert response.usage.cache_miss_tokens == 4
-    assert response.usage.cost_usd == pytest.approx((12 * 0.14 + 5 * 0.28) / 1_000_000)
+    assert not response.usage.usage_consistent
+    assert response.usage.cost_status == "unknown"
+    assert response.usage.cost_usd == 0
 
 
 def test_config_loads_generic_llm_names_from_explicit_env_file(

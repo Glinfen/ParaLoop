@@ -35,12 +35,14 @@ from patchloop.providers.base import (
 from patchloop.providers.base import (
     ProviderGateway as ProviderGatewayPort,
 )
+from patchloop.providers.context_budget import admit_context, projection_units
 from patchloop.providers.contracts import (
     ProviderBinding,
     ProviderError,
     ProviderErrorKind,
     ProviderTransportConfig,
     ReasoningTransport,
+    termination_details,
 )
 from patchloop.providers.sse import SSEDecoder
 from patchloop.providers.transport import AsyncTransport, TransportControlError, TransportResponse
@@ -68,6 +70,9 @@ class _EventPublisher:
         self.observer = observer
         self._sequence = 0
         self._usage_attempt_ids: set[str] = set()
+        self._final_usages: dict[str, ModelUsage] = {}
+        self._usage_conflicts: set[str] = set()
+        self._termination: dict[str, dict[str, str]] = {}
 
     def emit(
         self,
@@ -77,18 +82,48 @@ class _EventPublisher:
         usage: ModelUsage | None = None,
         response: ModelResponse | None = None,
         error: ProviderError | None = None,
+        usage_final: bool = False,
+        usage_conflict: bool = False,
     ) -> None:
+        if (
+            usage is not None
+            and usage_final
+            and attempt_id is not None
+            and not self._remember_usage(attempt_id, usage)
+        ):
+            return
+        diagnostics = (
+            termination_details(**error.details)
+            if error is not None
+            else (
+                termination_details(
+                    finish_reason=response.finish_reason,
+                    response_status=response.response_status,
+                    incomplete_reason=response.incomplete_reason,
+                )
+                if response is not None
+                else {}
+            )
+        )
+        if attempt_id is not None:
+            diagnostics = {**self._termination.get(attempt_id, {}), **diagnostics}
+            self._termination[attempt_id] = diagnostics
         event = ProviderEvent(
             type=event_type,
             request_id=self.request_id,
             attempt_id=attempt_id,
             sequence=self._sequence,
             usage=usage,
-            response=response,
+            response=response if event_type is ProviderEventType.RESPONSE_COMPLETED else None,
             error_kind=error.kind.value if error is not None else None,
             safe_message=error.safe_message if error is not None else None,
             request_sent=error.request_sent if error is not None else None,
             usage_unknown=error.usage_unknown if error is not None else None,
+            usage_final=usage_final,
+            usage_conflict=usage_conflict,
+            finish_reason=diagnostics.get("finish_reason"),
+            response_status=diagnostics.get("response_status"),
+            incomplete_reason=diagnostics.get("incomplete_reason"),
         )
         self._publish(event)
 
@@ -98,6 +133,21 @@ class _EventPublisher:
                 ProviderErrorKind.PROTOCOL,
                 "provider stream contained an unexpected lifecycle event",
             )
+        self._termination[attempt_id] = {
+            **self._termination.get(attempt_id, {}),
+            **termination_details(
+                finish_reason=event.finish_reason,
+                response_status=event.response_status,
+                incomplete_reason=event.incomplete_reason,
+            ),
+        }
+        if (
+            event.type is ProviderEventType.USAGE
+            and event.usage_final
+            and event.usage is not None
+            and not self._remember_usage(attempt_id, event.usage)
+        ):
+            return
         self._publish(
             event.model_copy(
                 update={
@@ -112,6 +162,47 @@ class _EventPublisher:
 
     def has_usage_event(self, attempt_id: str) -> bool:
         return attempt_id in self._usage_attempt_ids
+
+    def final_usage(self, attempt_id: str) -> ModelUsage | None:
+        return self._final_usages.get(attempt_id)
+
+    def invalidate_usage(self, attempt_id: str) -> None:
+        self._final_usages.pop(attempt_id, None)
+        if attempt_id in self._usage_conflicts:
+            return
+        self._usage_conflicts.add(attempt_id)
+        self.emit(
+            ProviderEventType.USAGE,
+            attempt_id=attempt_id,
+            usage=ModelUsage(
+                input_tokens_reported=False, output_tokens_reported=False, cost_status="unknown"
+            ),
+            usage_conflict=True,
+        )
+
+    def _remember_usage(self, attempt_id: str, usage: ModelUsage) -> bool:
+        if (
+            usage.input_tokens_reported is not True
+            or usage.output_tokens_reported is not True
+            or not usage.usage_consistent
+        ):
+            if attempt_id in self._final_usages:
+                self.invalidate_usage(attempt_id)
+            return True
+        prior = self._final_usages.get(attempt_id)
+        if prior == usage and attempt_id not in self._usage_conflicts:
+            return False
+        if prior is not None or attempt_id in self._usage_conflicts:
+            self.invalidate_usage(attempt_id)
+            raise ProviderError(
+                ProviderErrorKind.PROTOCOL,
+                "conflicting final provider usage",
+                request_sent=True,
+                usage_unknown=True,
+                details={"usage_conflict": True},
+            )
+        self._final_usages[attempt_id] = usage
+        return True
 
     def _publish(self, event: ProviderEvent) -> None:
         self._sequence += 1
@@ -227,6 +318,8 @@ class ProviderGateway(ProviderGatewayPort):
                             deadline=deadline,
                         )
                     except ProviderError as error:
+                        if publisher.final_usage(attempt_id) is not None:
+                            error.usage_unknown = False
                         publisher.emit(
                             ProviderEventType.ATTEMPT_FAILED,
                             attempt_id=attempt_id,
@@ -307,13 +400,12 @@ class ProviderGateway(ProviderGatewayPort):
             )
 
         self._validate_continuations(request)
-        if (
-            _estimated_context_tokens(request, max_output_tokens)
-            > capabilities.context_window_tokens
-        ):
+        admission = admit_context(request, self.binding)
+        if not admission.fits:
             raise ProviderError(
-                ProviderErrorKind.CAPABILITY,
+                ProviderErrorKind.CONTEXT_LIMIT,
                 "request exceeds the selected model context limit",
+                details=admission.model_dump(mode="json"),
             )
 
     def _validate_continuations(self, request: ProviderRequest) -> None:
@@ -348,6 +440,7 @@ class ProviderGateway(ProviderGatewayPort):
         timeouts: ProviderTransportConfig,
         publisher: _EventPublisher,
     ) -> ModelResponse:
+        result: ModelResponse | None = None
         try:
             encoded = self.adapter.encode(request, self.binding)
             self._validate_encoded_request(encoded)
@@ -384,23 +477,38 @@ class ProviderGateway(ProviderGatewayPort):
                         http_status=response.status_code,
                     )
 
-            result = self._validate_response(result, request)
-            response_with_id = result.model_copy(update={"request_id": request.request_id})
-            if _usage_is_present(response_with_id.usage) and not publisher.has_usage_event(
-                attempt_id
+            if _usage_is_present(result.usage) and (
+                not publisher.has_usage_event(attempt_id)
+                or (
+                    result.usage.input_tokens_reported is True
+                    and result.usage.output_tokens_reported is True
+                )
             ):
                 publisher.emit(
                     ProviderEventType.USAGE,
                     attempt_id=attempt_id,
-                    usage=response_with_id.usage,
+                    usage=result.usage,
+                    usage_final=True,
+                    response=result,
                 )
+            result = self._validate_response(result, request)
+            response_with_id = result.model_copy(update={"request_id": request.request_id})
             publisher.emit(
                 ProviderEventType.RESPONSE_COMPLETED,
                 attempt_id=attempt_id,
                 response=response_with_id,
             )
             return response_with_id
-        except ProviderError:
+        except ProviderError as error:
+            if result is not None:
+                error.details.update(
+                    termination_details(
+                        finish_reason=result.finish_reason,
+                        response_status=result.response_status,
+                        incomplete_reason=result.incomplete_reason,
+                    )
+                )
+            self._publish_failure_usage(error, attempt_id, publisher)
             raise
         except Exception:
             raise ProviderError(
@@ -438,7 +546,8 @@ class ProviderGateway(ProviderGatewayPort):
                 for event in reducer.feed(frame):
                     publisher.forward_adapter_event(event, attempt_id)
             return reducer.finish()
-        except ProviderError:
+        except ProviderError as error:
+            self._publish_failure_usage(error, attempt_id, publisher)
             raise
         except Exception:
             raise ProviderError(
@@ -448,6 +557,27 @@ class ProviderGateway(ProviderGatewayPort):
                 partial_output=True,
                 usage_unknown=True,
             ) from None
+
+    @staticmethod
+    def _publish_failure_usage(
+        error: ProviderError, attempt_id: str, publisher: _EventPublisher
+    ) -> None:
+        if error.details.get("usage_conflict"):
+            publisher.invalidate_usage(attempt_id)
+            error.usage_unknown = True
+            return
+        raw_usage = error.details.pop("final_usage", None)
+        if isinstance(raw_usage, dict):
+            usage = ModelUsage.model_validate(raw_usage)
+            publisher.emit(
+                ProviderEventType.USAGE,
+                attempt_id=attempt_id,
+                usage=usage,
+                usage_final=True,
+                error=error,
+            )
+        if publisher.final_usage(attempt_id) is not None:
+            error.usage_unknown = False
 
     def _validate_response(
         self, response: ModelResponse, request: ProviderRequest
@@ -779,17 +909,7 @@ def _attempt_id() -> str:
 
 
 def _estimated_context_tokens(request: ProviderRequest, output_tokens: int) -> int:
-    projection = {
-        "messages": [message.model_dump(mode="json") for message in request.messages],
-        "tools": [tool.model_dump(mode="json") for tool in request.tools],
-        "output_schema": request.output_schema,
-    }
-    serialized = json.dumps(
-        projection,
-        ensure_ascii=False,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return len(serialized) + 64 * len(request.messages) + output_tokens
+    return projection_units(request)[1] + output_tokens
 
 
 def _media_type(headers: Mapping[str, str]) -> str:

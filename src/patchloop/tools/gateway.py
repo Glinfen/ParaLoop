@@ -691,6 +691,15 @@ class ToolGateway:
                 output=output,
                 error_kind=output_error,
             )
+        except ToolContractError as exc:
+            result = ToolResult(
+                call_id=call.id,
+                tool_name=call.name,
+                success=False,
+                error_kind=ERROR_KINDS[exc.failure.code],
+                failure=exc.failure,
+                output=json.dumps(exc.failure.model_dump(mode="json"), ensure_ascii=False),
+            )
         except ValidationError as exc:
             result = ToolResult(
                 call_id=call.id,
@@ -1065,7 +1074,11 @@ class ToolGateway:
         if self.event_logger is not None:
             self.event_logger.emit(
                 Event(
-                    type="tool.completed",
+                    type=(
+                        "tool.prepared"
+                        if self.context.prepared_mutation is not None and result.success
+                        else "tool.completed"
+                    ),
                     task_id=task_id,
                     data={
                         "call": call.model_dump(mode="json"),

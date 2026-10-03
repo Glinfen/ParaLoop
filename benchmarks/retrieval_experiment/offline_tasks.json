@@ -1,0 +1,835 @@
+[
+  {
+    "id": "exact-p01",
+    "repository_id": "patchloop",
+    "revision": "6cf045d0539e985816c66922b600c11e9fb6ef74",
+    "family_id": "exact-p01",
+    "split": "development",
+    "category": "exact_symbol",
+    "language": "zh",
+    "prompt": "定位 `patchloop.intelligence.index.RepositoryIndexer.build` 的定义，并给出位置。",
+    "queries": [
+      "patchloop.intelligence.index RepositoryIndexer build definition",
+      "class RepositoryIndexer def build"
+    ]
+  },
+  {
+    "id": "exact-p02",
+    "repository_id": "patchloop",
+    "revision": "6cf045d0539e985816c66922b600c11e9fb6ef74",
+    "family_id": "exact-p02",
+    "split": "development",
+    "category": "exact_symbol",
+    "language": "en",
+    "prompt": "Locate the definition of `patchloop.tools.gateway.ToolGateway.execute` and cite its location.",
+    "queries": [
+      "patchloop.tools.gateway ToolGateway execute definition",
+      "class ToolGateway def execute"
+    ]
+  },
+  {
+    "id": "exact-p03",
+    "repository_id": "patchloop",
+    "revision": "6cf045d0539e985816c66922b600c11e9fb6ef74",
+    "family_id": "exact-p03",
+    "split": "holdout",
+    "category": "exact_symbol",
+    "language": "zh",
+    "prompt": "定位 `patchloop.runtime.AgentRuntime.run` 的定义，并给出位置。",
+    "queries": [
+      "patchloop.runtime AgentRuntime run definition",
+      "class AgentRuntime def run"
+    ]
+  },
+  {
+    "id": "exact-p04",
+    "repository_id": "patchloop",
+    "revision": "6cf045d0539e985816c66922b600c11e9fb6ef74",
+    "family_id": "exact-p04",
+    "split": "holdout",
+    "category": "exact_symbol",
+    "language": "en",
+    "prompt": "Locate the definition of `patchloop.evaluation.swebench.EvaluationBudgetLedger.reserve` and cite its location.",
+    "queries": [
+      "patchloop.evaluation.swebench EvaluationBudgetLedger reserve definition",
+      "class EvaluationBudgetLedger def reserve"
+    ]
+  },
+  {
+    "id": "exact-r01",
+    "repository_id": "requests",
+    "revision": "0e322af87745eff34caffe4df68456ebc20d9068",
+    "family_id": "exact-r01",
+    "split": "development",
+    "category": "exact_symbol",
+    "language": "en",
+    "prompt": "Locate the definition of `requests.models.PreparedRequest.prepare_url` and cite its location.",
+    "queries": [
+      "requests.models PreparedRequest prepare_url definition",
+      "class PreparedRequest def prepare_url"
+    ]
+  },
+  {
+    "id": "exact-r02",
+    "repository_id": "requests",
+    "revision": "0e322af87745eff34caffe4df68456ebc20d9068",
+    "family_id": "exact-r02",
+    "split": "development",
+    "category": "exact_symbol",
+    "language": "zh",
+    "prompt": "定位 `requests.adapters.HTTPAdapter.send` 的定义，并给出位置。",
+    "queries": [
+      "requests.adapters HTTPAdapter send definition",
+      "class HTTPAdapter def send"
+    ]
+  },
+  {
+    "id": "exact-r03",
+    "repository_id": "requests",
+    "revision": "0e322af87745eff34caffe4df68456ebc20d9068",
+    "family_id": "exact-r03",
+    "split": "holdout",
+    "category": "exact_symbol",
+    "language": "en",
+    "prompt": "Locate the definition of `requests.cookies.RequestsCookieJar.get` and cite its location.",
+    "queries": [
+      "requests.cookies RequestsCookieJar get definition",
+      "class RequestsCookieJar def get"
+    ]
+  },
+  {
+    "id": "exact-d01",
+    "repository_id": "django",
+    "revision": "bc833e8883db4a333a6485d91637b78c85e2b13b",
+    "family_id": "exact-d01",
+    "split": "development",
+    "category": "exact_symbol",
+    "language": "zh",
+    "prompt": "定位 `django.db.models.query.QuerySet.filter` 的定义，并给出位置。",
+    "queries": [
+      "django.db.models.query QuerySet filter definition",
+      "class QuerySet def filter"
+    ]
+  },
+  {
+    "id": "exact-d02",
+    "repository_id": "django",
+    "revision": "bc833e8883db4a333a6485d91637b78c85e2b13b",
+    "family_id": "exact-d02",
+    "split": "development",
+    "category": "exact_symbol",
+    "language": "en",
+    "prompt": "Locate the definition of `django.forms.forms.BaseForm.full_clean` and cite its location.",
+    "queries": [
+      "django.forms.forms BaseForm full_clean definition",
+      "class BaseForm def full_clean"
+    ]
+  },
+  {
+    "id": "exact-d03",
+    "repository_id": "django",
+    "revision": "bc833e8883db4a333a6485d91637b78c85e2b13b",
+    "family_id": "exact-d03",
+    "split": "holdout",
+    "category": "exact_symbol",
+    "language": "zh",
+    "prompt": "定位 `django.http.response.HttpResponse.__init__` 的定义，并给出位置。",
+    "queries": [
+      "django.http.response HttpResponse __init__ definition",
+      "class HttpResponse def __init__"
+    ]
+  },
+  {
+    "id": "literal-p01",
+    "repository_id": "patchloop",
+    "revision": "6cf045d0539e985816c66922b600c11e9fb6ef74",
+    "family_id": "literal-p01",
+    "split": "development",
+    "category": "literal",
+    "language": "en",
+    "prompt": "Locate the code containing the exact text \"workspace does not match tool repository\".",
+    "queries": [
+      "\"workspace does not match tool repository\""
+    ]
+  },
+  {
+    "id": "literal-p02",
+    "repository_id": "patchloop",
+    "revision": "6cf045d0539e985816c66922b600c11e9fb6ef74",
+    "family_id": "literal-p02",
+    "split": "development",
+    "category": "literal",
+    "language": "zh",
+    "prompt": "定位出现原文“tools must execute through the policy gateway”的代码位置。",
+    "queries": [
+      "\"tools must execute through the policy gateway\""
+    ]
+  },
+  {
+    "id": "literal-p03",
+    "repository_id": "patchloop",
+    "revision": "6cf045d0539e985816c66922b600c11e9fb6ef74",
+    "family_id": "literal-p03",
+    "split": "holdout",
+    "category": "literal",
+    "language": "en",
+    "prompt": "Locate the code containing the exact text \"unsupported search mode\".",
+    "queries": [
+      "\"unsupported search mode\""
+    ]
+  },
+  {
+    "id": "literal-p04",
+    "repository_id": "patchloop",
+    "revision": "6cf045d0539e985816c66922b600c11e9fb6ef74",
+    "family_id": "literal-p04",
+    "split": "holdout",
+    "category": "literal",
+    "language": "zh",
+    "prompt": "定位出现原文“retrieval task set must not be empty”的代码位置。",
+    "queries": [
+      "\"retrieval task set must not be empty\""
+    ]
+  },
+  {
+    "id": "literal-r01",
+    "repository_id": "requests",
+    "revision": "0e322af87745eff34caffe4df68456ebc20d9068",
+    "family_id": "literal-r01",
+    "split": "development",
+    "category": "literal",
+    "language": "zh",
+    "prompt": "定位出现原文“No scheme supplied.”的代码位置。",
+    "queries": [
+      "\"No scheme supplied.\""
+    ]
+  },
+  {
+    "id": "literal-r02",
+    "repository_id": "requests",
+    "revision": "0e322af87745eff34caffe4df68456ebc20d9068",
+    "family_id": "literal-r02",
+    "split": "development",
+    "category": "literal",
+    "language": "en",
+    "prompt": "Locate the code containing the exact text \"No connection adapters were found\".",
+    "queries": [
+      "\"No connection adapters were found\""
+    ]
+  },
+  {
+    "id": "literal-r03",
+    "repository_id": "requests",
+    "revision": "0e322af87745eff34caffe4df68456ebc20d9068",
+    "family_id": "literal-r03",
+    "split": "holdout",
+    "category": "literal",
+    "language": "zh",
+    "prompt": "定位出现原文“Missing dependencies for SOCKS support.”的代码位置。",
+    "queries": [
+      "\"Missing dependencies for SOCKS support.\""
+    ]
+  },
+  {
+    "id": "literal-d01",
+    "repository_id": "django",
+    "revision": "bc833e8883db4a333a6485d91637b78c85e2b13b",
+    "family_id": "literal-d01",
+    "split": "development",
+    "category": "literal",
+    "language": "en",
+    "prompt": "Locate the code containing the exact text \"The SECRET_KEY setting must not be empty.\".",
+    "queries": [
+      "\"The SECRET_KEY setting must not be empty.\""
+    ]
+  },
+  {
+    "id": "literal-d02",
+    "repository_id": "django",
+    "revision": "bc833e8883db4a333a6485d91637b78c85e2b13b",
+    "family_id": "literal-d02",
+    "split": "development",
+    "category": "literal",
+    "language": "zh",
+    "prompt": "定位出现原文“Invalid HTTP_HOST header”的代码位置。",
+    "queries": [
+      "\"Invalid HTTP_HOST header\""
+    ]
+  },
+  {
+    "id": "literal-d03",
+    "repository_id": "django",
+    "revision": "bc833e8883db4a333a6485d91637b78c85e2b13b",
+    "family_id": "literal-d03",
+    "split": "holdout",
+    "category": "literal",
+    "language": "en",
+    "prompt": "Locate the code containing the exact text \"Cannot resolve keyword '%s' into field.\".",
+    "queries": [
+      "\"Cannot resolve keyword '%s' into field.\""
+    ]
+  },
+  {
+    "id": "natural-p01",
+    "repository_id": "patchloop",
+    "revision": "6cf045d0539e985816c66922b600c11e9fb6ef74",
+    "family_id": "natural-p01",
+    "split": "development",
+    "category": "natural_language",
+    "language": "zh",
+    "prompt": "中断后，系统如何找到仍需人工处理的恢复事项？",
+    "queries": [
+      "interrupted task recovery pending human action",
+      "resume outstanding manual intervention"
+    ]
+  },
+  {
+    "id": "natural-p02",
+    "repository_id": "patchloop",
+    "revision": "6cf045d0539e985816c66922b600c11e9fb6ef74",
+    "family_id": "natural-p02",
+    "split": "development",
+    "category": "natural_language",
+    "language": "en",
+    "prompt": "Where are provider token and cost observations accumulated into task metrics?",
+    "queries": [
+      "provider token usage cost observations task metrics",
+      "accumulate provider usage cost task metrics"
+    ]
+  },
+  {
+    "id": "natural-p03",
+    "repository_id": "patchloop",
+    "revision": "6cf045d0539e985816c66922b600c11e9fb6ef74",
+    "family_id": "natural-p03",
+    "split": "holdout",
+    "category": "natural_language",
+    "language": "zh",
+    "prompt": "分层记忆在哪里按活跃记录数量与压缩代数决定是否执行压缩？",
+    "queries": [
+      "分层记忆 活跃记录数量 压缩代数 压缩触发条件",
+      "分层记忆什么时候执行压缩？活跃记录数和压缩代数如何影响判断？"
+    ]
+  },
+  {
+    "id": "natural-r01",
+    "repository_id": "requests",
+    "revision": "0e322af87745eff34caffe4df68456ebc20d9068",
+    "family_id": "natural-r01",
+    "split": "development",
+    "category": "natural_language",
+    "language": "en",
+    "prompt": "Where are response cookies transferred into a cookie jar?",
+    "queries": [
+      "response cookies transferred into cookie jar",
+      "extract_cookies_to_jar response"
+    ]
+  },
+  {
+    "id": "natural-r02",
+    "repository_id": "requests",
+    "revision": "0e322af87745eff34caffe4df68456ebc20d9068",
+    "family_id": "natural-r02",
+    "split": "development",
+    "category": "natural_language",
+    "language": "zh",
+    "prompt": "HTTP 响应正文如何转换为可读字符串？",
+    "queries": [
+      "HTTP response body decoded readable string",
+      "Response text encoding decode content"
+    ]
+  },
+  {
+    "id": "natural-r03",
+    "repository_id": "requests",
+    "revision": "0e322af87745eff34caffe4df68456ebc20d9068",
+    "family_id": "natural-r03",
+    "split": "holdout",
+    "category": "natural_language",
+    "language": "en",
+    "prompt": "Where are proxy authentication headers assembled for an outgoing request?",
+    "queries": [
+      "proxy authentication headers outgoing request",
+      "Proxy-Authorization header proxy credentials"
+    ]
+  },
+  {
+    "id": "natural-d01",
+    "repository_id": "django",
+    "revision": "bc833e8883db4a333a6485d91637b78c85e2b13b",
+    "family_id": "natural-d01",
+    "split": "development",
+    "category": "natural_language",
+    "language": "zh",
+    "prompt": "ORM 查询集在使用切片时如何处理范围？",
+    "queries": [
+      "QuerySet slicing range limits",
+      "QuerySet __getitem__ slice set_limits"
+    ]
+  },
+  {
+    "id": "natural-d02",
+    "repository_id": "django",
+    "revision": "bc833e8883db4a333a6485d91637b78c85e2b13b",
+    "family_id": "natural-d02",
+    "split": "development",
+    "category": "natural_language",
+    "language": "en",
+    "prompt": "How does a template variable look up attributes and dictionary keys while rendering?",
+    "queries": [
+      "template variable resolve attribute dictionary key lookup",
+      "Variable _resolve_lookup rendering"
+    ]
+  },
+  {
+    "id": "natural-d03",
+    "repository_id": "django",
+    "revision": "bc833e8883db4a333a6485d91637b78c85e2b13b",
+    "family_id": "natural-d03",
+    "split": "holdout",
+    "category": "natural_language",
+    "language": "zh",
+    "prompt": "用户密码提交时，系统在哪里逐项执行密码校验规则？",
+    "queries": [
+      "password validation iterate validators",
+      "validate_password password validators loop"
+    ]
+  },
+  {
+    "id": "natural-d04",
+    "repository_id": "django",
+    "revision": "bc833e8883db4a333a6485d91637b78c85e2b13b",
+    "family_id": "natural-d04",
+    "split": "holdout",
+    "category": "natural_language",
+    "language": "en",
+    "prompt": "Where does security middleware decide whether to redirect an insecure request?",
+    "queries": [
+      "SecurityMiddleware insecure request redirect decision",
+      "process_request SECURE_SSL_REDIRECT is_secure"
+    ]
+  },
+  {
+    "id": "cross-p01",
+    "repository_id": "patchloop",
+    "revision": "6cf045d0539e985816c66922b600c11e9fb6ef74",
+    "family_id": "cross-p01",
+    "split": "development",
+    "category": "cross_file",
+    "language": "zh",
+    "prompt": "任务笔记工具如何使用笔记内容模型？请找出导入处和模型定义。",
+    "queries": [
+      "task note tool note content model import",
+      "task note content model definition"
+    ]
+  },
+  {
+    "id": "cross-p02",
+    "repository_id": "patchloop",
+    "revision": "6cf045d0539e985816c66922b600c11e9fb6ef74",
+    "family_id": "patchloop.file_change_diff",
+    "split": "holdout",
+    "category": "cross_file",
+    "language": "en",
+    "prompt": "How does the get_diff tool obtain a unified diff from tracked file changes, and where is that diff assembled?",
+    "queries": [
+      "get_diff tracked file changes unified diff",
+      "Where does get_diff assemble the unified diff for tracked file modifications?"
+    ]
+  },
+  {
+    "id": "cross-r01",
+    "repository_id": "requests",
+    "revision": "0e322af87745eff34caffe4df68456ebc20d9068",
+    "family_id": "cross-r01",
+    "split": "development",
+    "category": "cross_file",
+    "language": "en",
+    "prompt": "How does the convenience request API pass work to a session?",
+    "queries": [
+      "convenience request API session request delegation",
+      "requests api request Session request"
+    ]
+  },
+  {
+    "id": "cross-r02",
+    "repository_id": "requests",
+    "revision": "0e322af87745eff34caffe4df68456ebc20d9068",
+    "family_id": "exact-r02",
+    "split": "development",
+    "category": "cross_file",
+    "language": "zh",
+    "prompt": "会话发送请求时，如何委托 HTTP 适配器发送？",
+    "queries": [
+      "Session send HTTPAdapter send delegate",
+      "Session.send get_adapter adapter.send"
+    ]
+  },
+  {
+    "id": "cross-r03",
+    "repository_id": "requests",
+    "revision": "0e322af87745eff34caffe4df68456ebc20d9068",
+    "family_id": "natural-r01",
+    "split": "development",
+    "category": "cross_file",
+    "language": "en",
+    "prompt": "How does digest authentication carry response cookies into a retried request?",
+    "queries": [
+      "digest authentication retry response cookies cookie jar",
+      "HTTPDigestAuth handle_401 extract_cookies_to_jar"
+    ]
+  },
+  {
+    "id": "cross-r04",
+    "repository_id": "requests",
+    "revision": "0e322af87745eff34caffe4df68456ebc20d9068",
+    "family_id": "cross-r04",
+    "split": "holdout",
+    "category": "cross_file",
+    "language": "zh",
+    "prompt": "会话接收响应后，响应 hook 在哪里被分发、分发函数在哪里定义？",
+    "queries": [
+      "Session response hooks dispatch_hook",
+      "dispatch_hook function definition"
+    ]
+  },
+  {
+    "id": "cross-d01",
+    "repository_id": "django",
+    "revision": "bc833e8883db4a333a6485d91637b78c85e2b13b",
+    "family_id": "exact-d02",
+    "split": "development",
+    "category": "cross_file",
+    "language": "zh",
+    "prompt": "模型表单的清理流程如何调用模型实例的清理方法？",
+    "queries": [
+      "ModelForm clean flow model instance full_clean",
+      "ModelForm _post_clean instance.full_clean"
+    ]
+  },
+  {
+    "id": "cross-d02",
+    "repository_id": "django",
+    "revision": "bc833e8883db4a333a6485d91637b78c85e2b13b",
+    "family_id": "cross-d02",
+    "split": "development",
+    "category": "cross_file",
+    "language": "en",
+    "prompt": "How does the authentication dispatcher invoke an authentication backend?",
+    "queries": [
+      "authenticate dispatcher backend authenticate invocation",
+      "django auth authenticate backend.authenticate"
+    ]
+  },
+  {
+    "id": "cross-d03",
+    "repository_id": "django",
+    "revision": "bc833e8883db4a333a6485d91637b78c85e2b13b",
+    "family_id": "cross-d03",
+    "split": "holdout",
+    "category": "cross_file",
+    "language": "en",
+    "prompt": "How is the CSRF rejection view selected, and what is its configured default?",
+    "queries": [
+      "CSRF rejection view selection CSRF_FAILURE_VIEW default",
+      "CsrfViewMiddleware rejection view configured"
+    ]
+  },
+  {
+    "id": "cross-d04",
+    "repository_id": "django",
+    "revision": "bc833e8883db4a333a6485d91637b78c85e2b13b",
+    "family_id": "cross-d04",
+    "split": "holdout",
+    "category": "cross_file",
+    "language": "zh",
+    "prompt": "会话中间件如何创建请求的 session，默认使用哪种后端？",
+    "queries": [
+      "SessionMiddleware request.session SessionStore backend",
+      "SESSION_ENGINE default SessionMiddleware"
+    ]
+  },
+  {
+    "id": "ancillary-p01",
+    "repository_id": "patchloop",
+    "revision": "6cf045d0539e985816c66922b600c11e9fb6ef74",
+    "family_id": "ancillary-p01",
+    "split": "development",
+    "category": "test_config_docs",
+    "language": "zh",
+    "prompt": "项目配置要求的最低 Python 版本是多少？给出配置位置。",
+    "queries": [
+      "Python minimum version project configuration requires-python",
+      "pyproject.toml requires-python"
+    ]
+  },
+  {
+    "id": "ancillary-p02",
+    "repository_id": "patchloop",
+    "revision": "6cf045d0539e985816c66922b600c11e9fb6ef74",
+    "family_id": "ancillary-p02",
+    "split": "development",
+    "category": "test_config_docs",
+    "language": "en",
+    "prompt": "Which test covers whether an already visible task-note revision is republished?",
+    "queries": [
+      "test task note already visible revision republished",
+      "task note revision visible publish duplicate test"
+    ]
+  },
+  {
+    "id": "ancillary-p03",
+    "repository_id": "patchloop",
+    "revision": "6cf045d0539e985816c66922b600c11e9fb6ef74",
+    "family_id": "ancillary-p03",
+    "split": "holdout",
+    "category": "test_config_docs",
+    "language": "zh",
+    "prompt": "哪个测试覆盖嵌套仓库和符号链接被拒绝的情况？",
+    "queries": [
+      "test nested repository symlink rejected",
+      "nested repo symbolic link rejection test"
+    ]
+  },
+  {
+    "id": "ancillary-r01",
+    "repository_id": "requests",
+    "revision": "0e322af87745eff34caffe4df68456ebc20d9068",
+    "family_id": "ancillary-r01",
+    "split": "development",
+    "category": "test_config_docs",
+    "language": "en",
+    "prompt": "According to the quickstart, does a timeout limit the total response download time?",
+    "queries": [
+      "quickstart timeout total response download time",
+      "requests quickstart timeout download entire response"
+    ]
+  },
+  {
+    "id": "ancillary-r02",
+    "repository_id": "requests",
+    "revision": "0e322af87745eff34caffe4df68456ebc20d9068",
+    "family_id": "ancillary-r02",
+    "split": "development",
+    "category": "test_config_docs",
+    "language": "zh",
+    "prompt": "哪个测试检查 URI 中未转义百分号的重新引用？",
+    "queries": [
+      "test requote URI unescaped percent sign",
+      "requote_uri percent test"
+    ]
+  },
+  {
+    "id": "ancillary-r03",
+    "repository_id": "requests",
+    "revision": "0e322af87745eff34caffe4df68456ebc20d9068",
+    "family_id": "cross-r04",
+    "split": "holdout",
+    "category": "test_config_docs",
+    "language": "en",
+    "prompt": "Where does the user guide introduce the available response hooks?",
+    "queries": [
+      "user guide response hooks available",
+      "requests advanced event hooks response documentation"
+    ]
+  },
+  {
+    "id": "ancillary-r04",
+    "repository_id": "requests",
+    "revision": "0e322af87745eff34caffe4df68456ebc20d9068",
+    "family_id": "ancillary-r04",
+    "split": "holdout",
+    "category": "test_config_docs",
+    "language": "zh",
+    "prompt": "哪个测试检查适配器请求 URL 的路径前导分隔符？",
+    "queries": [
+      "adapter request URL path leading slash test",
+      "HTTPAdapter request_url leading slash"
+    ]
+  },
+  {
+    "id": "ancillary-d01",
+    "repository_id": "django",
+    "revision": "bc833e8883db4a333a6485d91637b78c85e2b13b",
+    "family_id": "ancillary-d01",
+    "split": "development",
+    "category": "test_config_docs",
+    "language": "en",
+    "prompt": "Where do the docs explain why middleware ordering matters?",
+    "queries": [
+      "middleware ordering matters docs Django",
+      "middleware order request response documentation"
+    ]
+  },
+  {
+    "id": "ancillary-d02",
+    "repository_id": "django",
+    "revision": "bc833e8883db4a333a6485d91637b78c85e2b13b",
+    "family_id": "ancillary-d02",
+    "split": "development",
+    "category": "test_config_docs",
+    "language": "zh",
+    "prompt": "事务文档中，`atomic` 上下文管理器的函数签名在哪里？",
+    "queries": [
+      "transaction atomic context manager function signature docs",
+      "atomic using savepoint durable documentation"
+    ]
+  },
+  {
+    "id": "ancillary-d03",
+    "repository_id": "django",
+    "revision": "bc833e8883db4a333a6485d91637b78c85e2b13b",
+    "family_id": "natural-d03",
+    "split": "holdout",
+    "category": "test_config_docs",
+    "language": "en",
+    "prompt": "Which test exercises the password validation entry point?",
+    "queries": [
+      "test validate_password entry point",
+      "password validation validate_password test"
+    ]
+  },
+  {
+    "id": "special-p01",
+    "repository_id": "patchloop",
+    "revision": "6cf045d0539e985816c66922b600c11e9fb6ef74",
+    "family_id": "special-p01",
+    "split": "development",
+    "category": "no_result_or_ambiguity",
+    "language": "zh",
+    "prompt": "定位仓库内用于解析 Python 的 Tree-sitter 原生 Rust 实现；若没有，请明确说明。",
+    "queries": [
+      "tree-sitter Python Rust parser native implementation",
+      "tree_sitter_python Rust src lib.rs"
+    ]
+  },
+  {
+    "id": "special-p02",
+    "repository_id": "patchloop",
+    "revision": "6cf045d0539e985816c66922b600c11e9fb6ef74",
+    "family_id": "special-p02",
+    "split": "holdout",
+    "category": "no_result_or_ambiguity",
+    "language": "en",
+    "prompt": "Locate the CUDA implementation of the repository index, or state that it is absent.",
+    "queries": [
+      "repository index CUDA implementation",
+      "RepositoryIndexer CUDA kernel"
+    ]
+  },
+  {
+    "id": "special-r01",
+    "repository_id": "requests",
+    "revision": "0e322af87745eff34caffe4df68456ebc20d9068",
+    "family_id": "special-r01",
+    "split": "development",
+    "category": "no_result_or_ambiguity",
+    "language": "en",
+    "prompt": "Locate a built-in HTTP/3 QUIC transport implementation, or report that none exists.",
+    "queries": [
+      "HTTP/3 QUIC transport implementation requests",
+      "h3 quic adapter transport"
+    ]
+  },
+  {
+    "id": "special-r02",
+    "repository_id": "requests",
+    "revision": "0e322af87745eff34caffe4df68456ebc20d9068",
+    "family_id": "special-r02",
+    "split": "holdout",
+    "category": "no_result_or_ambiguity",
+    "language": "zh",
+    "prompt": "定位内置 WebSocket 握手实现；如果仓库里没有，请说明。",
+    "queries": [
+      "WebSocket handshake built-in implementation",
+      "Sec-WebSocket-Key Upgrade websocket"
+    ]
+  },
+  {
+    "id": "special-d01",
+    "repository_id": "django",
+    "revision": "bc833e8883db4a333a6485d91637b78c85e2b13b",
+    "family_id": "special-d01",
+    "split": "development",
+    "category": "no_result_or_ambiguity",
+    "language": "zh",
+    "prompt": "定位 Django 仓库自带的 MongoDB 数据库后端；若不存在，请说明。",
+    "queries": [
+      "Django MongoDB database backend",
+      "django.db.backends mongodb DatabaseWrapper"
+    ]
+  },
+  {
+    "id": "special-p03",
+    "repository_id": "patchloop",
+    "revision": "6cf045d0539e985816c66922b600c11e9fb6ef74",
+    "family_id": "special-p03",
+    "split": "development",
+    "category": "no_result_or_ambiguity",
+    "language": "en",
+    "prompt": "Two provider components expose a `resolve` method. Distinguish profile resolution from credential resolution and locate both.",
+    "queries": [
+      "provider profile resolve method",
+      "provider credential resolve method",
+      "profile resolver credential resolver resolve"
+    ]
+  },
+  {
+    "id": "special-p04",
+    "repository_id": "patchloop",
+    "revision": "6cf045d0539e985816c66922b600c11e9fb6ef74",
+    "family_id": "exact-p03",
+    "split": "holdout",
+    "category": "no_result_or_ambiguity",
+    "language": "zh",
+    "prompt": "仓库中 `run` 既用于 Agent Runtime，也用于 Runtime Driver。请分别定位并说明区分依据。",
+    "queries": [
+      "AgentRuntime run definition",
+      "RuntimeDriver run definition",
+      "Agent Runtime Driver run implementations"
+    ]
+  },
+  {
+    "id": "special-r03",
+    "repository_id": "requests",
+    "revision": "0e322af87745eff34caffe4df68456ebc20d9068",
+    "family_id": "exact-r02",
+    "split": "development",
+    "category": "no_result_or_ambiguity",
+    "language": "en",
+    "prompt": "A request can be sent by a Session or an HTTP adapter. Locate both `send` implementations and distinguish their roles.",
+    "queries": [
+      "Session send implementation",
+      "HTTPAdapter send implementation",
+      "Session.send adapter.send roles"
+    ]
+  },
+  {
+    "id": "special-d02",
+    "repository_id": "django",
+    "revision": "bc833e8883db4a333a6485d91637b78c85e2b13b",
+    "family_id": "special-d02",
+    "split": "development",
+    "category": "no_result_or_ambiguity",
+    "language": "zh",
+    "prompt": "`get_queryset` 在模型 Manager 与模型 FormSet 中各有什么实现位置？分别定位。",
+    "queries": [
+      "Manager get_queryset implementation",
+      "BaseModelFormSet get_queryset implementation"
+    ]
+  },
+  {
+    "id": "special-d03",
+    "repository_id": "django",
+    "revision": "bc833e8883db4a333a6485d91637b78c85e2b13b",
+    "family_id": "special-d03",
+    "split": "holdout",
+    "category": "no_result_or_ambiguity",
+    "language": "en",
+    "prompt": "Distinguish the `render` shortcut from the Django template backend's `render` method and locate both.",
+    "queries": [
+      "django.shortcuts render function",
+      "DjangoTemplates render method template backend"
+    ]
+  }
+]

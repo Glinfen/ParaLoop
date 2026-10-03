@@ -1,0 +1,12 @@
+{
+  "request_id": "provider-request-871cd5edc6cc293374f863d7d68504941b2d52be501a94eae0c52dca38f1d176",
+  "original_response_sha256": "4727e4067cf033e6531ef660555f92ddbe7d59fd42fbb0bbef84b8fe20c71b76",
+  "original_content_sha256": "cc640623cad89da39e4aa17703e79b1fb156680663f945f6c344a54ac3ff1b4c",
+  "fixture_sha256": "fe7bb22121b0ce15a322bb2864372566ed45af7a1a734b94b1e97a368bb6d926",
+  "original_local_units": 2167,
+  "summary_limit": 2048,
+  "output_limit": 2048,
+  "target_epoch_id": "initial-layered-1",
+  "source_fingerprint": "189ba5330bcba5d8072d799c9ab2f56f618dc58d467fa81fae538849dc192a8e",
+  "redaction": "Removed continuation and metadata only; summary content unchanged"
+}

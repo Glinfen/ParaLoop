@@ -8,7 +8,7 @@ import sqlite3
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Self
+from typing import Any, Self
 
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
@@ -33,6 +33,7 @@ from patchloop.domain import (
     SessionStatus,
     Task,
     TaskOutcome,
+    TaskReport,
     TaskRuntimeCondition,
     TaskStatus,
     ToolCall,
@@ -106,6 +107,7 @@ from patchloop.persistence_contracts import (
     ProviderUsageStatus,
     RecoveryRequired,
     StaleVersion,
+    StateConsistencyError,
     SubmissionConflict,
     WorkspaceLeaseGuard,
 )
@@ -120,6 +122,7 @@ from patchloop.providers.continuation import (
     ContinuationCodec,
     ContinuationUnavailable,
 )
+from patchloop.providers.contracts import termination_details
 from patchloop.sandbox import ManagedCommandIdentity, ManagedCommandStatus
 from patchloop.security import SecretRedactor, persist_tool_arguments
 from patchloop.session.models import Session, SessionCheckpoint, Turn
@@ -136,7 +139,7 @@ from patchloop.storage import TaskNotFoundError, decode_task_payload
 from patchloop.tools.diagnostics import suggestions_for
 from patchloop.workspace.store import WORKSPACE_MIGRATION, SQLiteWorkspaceMixin
 
-RUNTIME_SCHEMA_VERSION = 10
+RUNTIME_SCHEMA_VERSION = 11
 _RUNTIME_TABLES = {
     "tasks",
     "agent_steps",
@@ -653,6 +656,44 @@ def initialize_runtime_schema(connection: sqlite3.Connection) -> None:
                 "WHERE component = 'runtime'",
                 (10, datetime.now(UTC).isoformat()),
             )
+        if version < 11:
+            # Rebuild the existing ledger atomically; retain attempts and receipts.
+            requests_sql = (
+                _RUNTIME_MIGRATION_V5[0]
+                .replace("CREATE TABLE provider_requests", "CREATE TABLE provider_requests_v11")
+                .replace(
+                    "UNIQUE (task_id, purpose, step_index, epoch_generation, input_revision)",
+                    "compression_part TEXT NOT NULL DEFAULT '', "
+                    "UNIQUE (task_id, purpose, step_index, epoch_generation, input_revision, "
+                    "compression_part)",
+                )
+            )
+            attempts_sql = (
+                _RUNTIME_MIGRATION_V5[1]
+                .replace("CREATE TABLE provider_attempts", "CREATE TABLE provider_attempts_v11")
+                .replace("REFERENCES provider_requests(id)", "REFERENCES provider_requests_v11(id)")
+            )
+            connection.execute(requests_sql)
+            connection.execute(attempts_sql)
+            columns = ",".join(
+                str(row[1]) for row in connection.execute("PRAGMA table_info(provider_requests)")
+            )
+            connection.execute(
+                f"INSERT INTO provider_requests_v11 ({columns}) "
+                f"SELECT {columns} FROM provider_requests"
+            )
+            connection.execute("INSERT INTO provider_attempts_v11 SELECT * FROM provider_attempts")
+            connection.execute("DROP TABLE provider_attempts")
+            connection.execute("DROP TABLE provider_requests")
+            connection.execute("ALTER TABLE provider_requests_v11 RENAME TO provider_requests")
+            connection.execute("ALTER TABLE provider_attempts_v11 RENAME TO provider_attempts")
+            for statement in _RUNTIME_MIGRATION_V5[2:]:
+                connection.execute(statement)
+            connection.execute(
+                "UPDATE patchloop_schema_migrations SET version = ?, updated_at = ? "
+                "WHERE component = 'runtime'",
+                (11, datetime.now(UTC).isoformat()),
+            )
         tables = {
             str(table[0])
             for table in connection.execute(
@@ -901,6 +942,9 @@ def _adapt_legacy_checkpoint(
 
 
 class RuntimeCheckpoint(BaseModel):
+    exploration_state: dict[str, Any] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
     schema_version: str = Field(default="1.0", pattern=r"^1\.0$")
     task_id: str
     session_id: str | None = None
@@ -1018,6 +1062,7 @@ def _provider_request_identity(record: ProviderRequestRecord) -> tuple[object, .
         record.step_index,
         record.epoch_generation,
         record.input_revision,
+        record.compression_part,
         record.binding_fingerprint,
         record.input_digest,
     )
@@ -1186,16 +1231,29 @@ class SQLiteStore(SQLiteWorkspaceMixin):
         call: ToolCall,
         mutation: PreparedTaskMutation | None,
     ) -> None:
-        if mutation is None or not mutation.changed:
+        if mutation is None:
             return
         if mutation.kind == "note":
+            if not mutation.changed:
+                return
             self._apply_note_mutation_tx(connection, task, call, mutation)
             return
         if mutation.kind != "plan" or mutation.next_plan is None:
             raise ValueError("unsupported task mutation")
         actual = 0 if task.plan is None else task.plan.revision
         if actual != mutation.expected_revision:
-            raise ValueError(f"plan revision conflict: current={actual}, ref=plan:{actual}")
+            raise StateConsistencyError(
+                f"plan state consistency conflict: current={actual}, ref=plan:{actual}",
+                task_id=task.id,
+                current_revision=actual,
+                expected_revision=mutation.expected_revision,
+            )
+        if not mutation.changed:
+            if mutation.next_plan != task.plan:
+                raise StateConsistencyError("no-op plan state consistency conflict")
+            return
+        if mutation.next_plan.revision != actual + 1:
+            raise StateConsistencyError("plan state consistency: invalid next revision")
         self._append_history_tx(
             connection,
             task.id,
@@ -1660,6 +1718,7 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                     _decode_task_payload(existing["payload_json"]),
                     task,
                 )
+                self._validate_plan_snapshot(_decode_task_payload(existing["payload_json"]), task)
             connection.execute(
                 """
                 INSERT INTO tasks (
@@ -1816,6 +1875,14 @@ class SQLiteStore(SQLiteWorkspaceMixin):
     ) -> None:
         with connect_write(self.path) as connection:
             self._assert_legacy_write_guard(connection, checkpoint.task_id, lease_guard)
+            current = self._require_task(connection, checkpoint.task_id)
+            if (
+                current.execution.append_only_optimization == "layered_v1"
+                and checkpoint.plan != current.plan
+            ):
+                raise StateConsistencyError(
+                    "checkpoint plan state consistency conflict", task_id=current.id
+                )
             connection.execute(
                 """
                 INSERT INTO checkpoints (task_id, payload_json, updated_at)
@@ -3041,7 +3108,7 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                 """
                 SELECT payload_json FROM provider_requests
                 WHERE task_id = ? AND purpose = ? AND step_index = ?
-                    AND epoch_generation = ? AND input_revision = ?
+                    AND epoch_generation = ? AND input_revision = ? AND compression_part = ?
                 """,
                 (
                     record.task_id,
@@ -3049,6 +3116,7 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                     record.step_index,
                     record.epoch_generation,
                     record.input_revision,
+                    record.compression_part,
                 ),
             ).fetchone()
             if logical is not None:
@@ -3128,7 +3196,11 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                         update={
                             "status": ProviderAttemptStatus.INTERRUPTED,
                             "finished_at": now,
-                            "usage_status": ProviderUsageStatus.UNKNOWN,
+                            "usage_status": (
+                                ProviderUsageStatus.REPORTED
+                                if prior.usage is not None and not prior.usage_conflict
+                                else ProviderUsageStatus.UNKNOWN
+                            ),
                         }
                     )
                     self._write_provider_attempt(connection, interrupted)
@@ -3143,6 +3215,66 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                 connection, request.task_id, record, "provider.attempt.started"
             )
             return record
+
+    def record_provider_usage(
+        self,
+        attempt_id: str,
+        usage: ModelUsage | None,
+        *,
+        lease_guard: LeaseGuard,
+        diagnostics: dict[str, str] | None = None,
+    ) -> ProviderAttemptRecord:
+        """Persist a final usage candidate before its response is accepted or failed."""
+        if usage is not None and (
+            usage.input_tokens_reported is not True
+            or usage.output_tokens_reported is not True
+            or not usage.usage_consistent
+        ):
+            raise ValueError("final usage requires complete consistent counts")
+        with connect_write(self.path) as connection:
+            execution = self._assert_guard(connection, lease_guard)
+            attempt = self._provider_attempt_row(connection, attempt_id)
+            if attempt is None:
+                raise KeyError(attempt_id)
+            request = self._provider_request_row(connection, attempt.request_id)
+            if (
+                request is None
+                or request.task_id != execution.task_id
+                or attempt.execution_id != execution.id
+            ):
+                raise LeaseLost(lease_guard.task_id)
+            if attempt.status is not ProviderAttemptStatus.RUNNING:
+                raise ProviderRequestConflict(
+                    attempt.request_id, "usage requires an active attempt"
+                )
+            conflict = (
+                attempt.usage_conflict
+                or usage is None
+                or (attempt.usage is not None and attempt.usage != usage)
+            )
+            if conflict:
+                usage = None
+            if attempt.usage == usage and attempt.usage_conflict == conflict:
+                return attempt
+            updated = attempt.model_copy(
+                update={
+                    **termination_details(**(diagnostics or {})),
+                    "usage": usage,
+                    "usage_conflict": conflict,
+                    "usage_status": ProviderUsageStatus.UNKNOWN
+                    if conflict
+                    else ProviderUsageStatus.REPORTED,
+                    "request_sent": True,
+                }
+            )
+            self._write_provider_attempt(connection, updated)
+            self._journal_provider_attempt(
+                connection,
+                request.task_id,
+                updated,
+                "provider.attempt.usage_conflict" if conflict else "provider.attempt.usage",
+            )
+            return updated
 
     def finish_provider_attempt(
         self,
@@ -3176,6 +3308,9 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                     "usage_status": outcome.usage_status,
                     "usage": outcome.usage,
                     "request_sent": outcome.request_sent,
+                    "finish_reason": outcome.finish_reason or attempt.finish_reason,
+                    "response_status": outcome.response_status or attempt.response_status,
+                    "incomplete_reason": outcome.incomplete_reason or attempt.incomplete_reason,
                 }
             )
             self._write_provider_attempt(connection, finished)
@@ -3233,6 +3368,11 @@ class SQLiteStore(SQLiteWorkspaceMixin):
             )
             succeeded = attempt.model_copy(
                 update={
+                    **termination_details(
+                        finish_reason=safe_response.finish_reason,
+                        response_status=safe_response.response_status,
+                        incomplete_reason=safe_response.incomplete_reason,
+                    ),
                     "status": ProviderAttemptStatus.SUCCEEDED,
                     "finished_at": updated.updated_at,
                     "usage_status": _provider_usage_status(safe_response.usage),
@@ -3311,6 +3451,8 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                 raise KeyError(f"provider request not found: {request_id}")
             if request.task_id != execution.task_id:
                 raise LeaseLost(lease_guard.task_id)
+            if request.status is ProviderRequestStatus.INVALIDATED:
+                return request
             if request.status is ProviderRequestStatus.COMPLETED:
                 raise ProviderRequestConflict(
                     request_id, "completed provider request cannot be invalidated"
@@ -3322,7 +3464,11 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                         update={
                             "status": ProviderAttemptStatus.INTERRUPTED,
                             "finished_at": now,
-                            "usage_status": ProviderUsageStatus.UNKNOWN,
+                            "usage_status": (
+                                ProviderUsageStatus.REPORTED
+                                if attempt.usage is not None and not attempt.usage_conflict
+                                else ProviderUsageStatus.UNKNOWN
+                            ),
                         }
                     )
                     self._write_provider_attempt(connection, interrupted)
@@ -5017,6 +5163,7 @@ class SQLiteStore(SQLiteWorkspaceMixin):
     @staticmethod
     def _validate_task_update(current: Task, requested: Task) -> None:
         SQLiteStore._validate_task_optimization(current, requested)
+        SQLiteStore._validate_plan_snapshot(current, requested)
         if current.session_id != requested.session_id:
             raise ValueError("task session binding is immutable")
         if current.outcome is not TaskOutcome.ACTIVE and requested.outcome is not current.outcome:
@@ -5026,6 +5173,44 @@ class SQLiteStore(SQLiteWorkspaceMixin):
             and requested.runtime_condition is not TaskRuntimeCondition.RECOVERY_REQUIRED
         ):
             raise RecoveryRequired(current.id)
+
+    @staticmethod
+    def _validate_plan_snapshot(current: Task, requested: Task) -> None:
+        if (
+            current.execution.append_only_optimization == "layered_v1"
+            and current.plan != requested.plan
+        ):
+            raise StateConsistencyError(
+                "task plan state consistency conflict",
+                task_id=current.id,
+                current_revision=0 if current.plan is None else current.plan.revision,
+                requested_revision=0 if requested.plan is None else requested.plan.revision,
+            )
+
+    def fail_state_consistency(
+        self, task_id: str, message: str, *, lease_guard: LeaseGuard | None = None
+    ) -> Task:
+        """Fail under ownership without importing a stale plan or checkpoint."""
+        with connect_write(self.path) as connection:
+            self._assert_legacy_write_guard(connection, task_id, lease_guard)
+            task = self._require_task(connection, task_id)
+            task.transition(TaskStatus.FAILED, message=message)
+            task.report = TaskReport(summary=message, termination_kind=ErrorKind.STATE_CONSISTENCY)
+            task.version += 1
+            connection.execute(
+                "UPDATE tasks SET status = ?, outcome = ?, runtime_condition = ?, "
+                "payload_json = ?, version = ?, updated_at = ? WHERE id = ?",
+                (
+                    task.status.value,
+                    task.outcome.value,
+                    task.runtime_condition.value,
+                    self._redacted_json(task),
+                    task.version,
+                    task.updated_at.isoformat(),
+                    task_id,
+                ),
+            )
+            return task
 
     @staticmethod
     def _validate_task_optimization(current: Task, requested: Task) -> None:
@@ -5164,7 +5349,8 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                 id, task_id, purpose, step_index, epoch_generation, input_revision,
                 binding_fingerprint, input_digest, status, response_json, response_sha256,
                 usage_json, created_at, updated_at, payload_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                , compression_part
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 status = excluded.status,
                 response_json = excluded.response_json,
@@ -5191,6 +5377,7 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                 safe.created_at.isoformat(),
                 safe.updated_at.isoformat(),
                 self._redacted_json(safe),
+                safe.compression_part,
             ),
         )
 

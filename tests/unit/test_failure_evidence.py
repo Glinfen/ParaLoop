@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -18,7 +19,6 @@ from patchloop.domain import (
 )
 from patchloop.evaluation.evidence import summarize_failure_evidence, write_failure_evidence
 from patchloop.events import Event, EventLogger
-from patchloop.intelligence import RepositoryIndexer
 from patchloop.prompt_cache.coordinator import (
     AppendOnlyOptimizationPolicy,
     PrefixBudget,
@@ -174,8 +174,7 @@ def test_search_observes_cold_warm_and_stale_without_changing_output(tmp_path):
     assert observation["index_reason"] == "missing"
     assert all(observation[key] >= 0 for key in ("build_ms", "search_ms", "load_and_validate_ms"))
     index_path = tmp_path / ".patchloop/repository-index.json"
-    assert not index_path.exists()  # P3-01 measures the defect; P3-04 repairs it.
-    RepositoryIndexer(tmp_path).build().save(index_path)
+    assert index_path.is_file()
     assert search(gateway, "second").success
     assert trace.read()[-1].data["diagnostics"]["repository_search"]["index_action"] == "reused"
     (tmp_path / "sample.py").write_text("def sample():\n    return 2\n", encoding="utf-8")
@@ -187,12 +186,124 @@ def test_search_observes_cold_warm_and_stale_without_changing_output(tmp_path):
     assert gateway.context.diagnostics == {}
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="P3-04: new index is not reused")
 def test_unchanged_repository_reuses_new_index(tmp_path):
     gateway, trace = search_gateway(tmp_path)
     assert search(gateway, "first").success
     assert search(gateway, "second").success
     assert trace.read()[-1].data["diagnostics"]["repository_search"]["index_action"] == "reused"
+
+
+def test_interrupted_index_cache_write_keeps_search_usable(tmp_path, monkeypatch):
+    gateway, trace = search_gateway(tmp_path)
+
+    def interrupted_replace(_source, _destination):
+        raise OSError("simulated cache replace failure")
+
+    monkeypatch.setattr("patchloop.intelligence.models.os.replace", interrupted_replace)
+    result = search(gateway, "first")
+    assert result.success
+    assert "sample.py" in result.output
+    cache = tmp_path / ".patchloop/repository-index.json"
+    assert not cache.exists()
+    assert not list(cache.parent.glob("*.tmp"))
+    diagnostics = trace.read()[-1].data["diagnostics"]["repository_search"]
+    assert diagnostics["cache_write_error"] == "OSError"
+
+
+def test_same_size_same_mtime_change_invalidates_search_index(tmp_path):
+    gateway, trace = search_gateway(tmp_path)
+    assert search(gateway, "first").success
+    source = tmp_path / "sample.py"
+    stat = source.stat()
+    source.write_text("def sample():\n    return 2\n", encoding="utf-8")
+    os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert search(gateway, "second").success
+    diagnostics = trace.read()[-1].data["diagnostics"]["repository_search"]
+    assert diagnostics["index_reason"] == "stale"
+    assert diagnostics["index_action"] == "built"
+
+
+def test_corrupt_search_cache_rebuilds_from_current_source(tmp_path):
+    gateway, trace = search_gateway(tmp_path)
+    assert search(gateway, "first").success
+    cache = tmp_path / ".patchloop/repository-index.json"
+    cache.write_text("{corrupt", encoding="utf-8")
+    # A new tool instance exercises persisted cache loading; a warm instance
+    # safely retains its content-validated in-memory snapshot.
+    gateway, trace = search_gateway(tmp_path)
+    assert search(gateway, "second").success
+    diagnostics = trace.read()[-1].data["diagnostics"]["repository_search"]
+    assert diagnostics["index_reason"] == "unreadable"
+    assert diagnostics["index_action"] == "built"
+
+
+def test_search_cache_add_delete_rename_parse_repair_and_restore(tmp_path):
+    gateway, trace = search_gateway(tmp_path)
+    original = tmp_path / "sample.py"
+    assert search(gateway, "base").success
+
+    added = tmp_path / "added.py"
+    added.write_text("def added_feature():\n    return 1\n", encoding="utf-8")
+    result = gateway.execute(
+        "fixture", ToolCall(id="added", name="search_code", arguments={"query": "added_feature"})
+    )
+    assert result.success and any(hit["path"] == "added.py" for hit in json.loads(result.output))
+    assert trace.read()[-1].data["diagnostics"]["repository_search"]["index_reason"] == "stale"
+
+    renamed = tmp_path / "renamed.py"
+    added.rename(renamed)
+    result = gateway.execute(
+        "fixture", ToolCall(id="renamed", name="search_code", arguments={"query": "added_feature"})
+    )
+    assert result.success
+    paths = {hit["path"] for hit in json.loads(result.output)}
+    assert "renamed.py" in paths and "added.py" not in paths
+
+    renamed.write_text("def broken(:\n", encoding="utf-8")
+    assert search(gateway, "broken").success
+    cache = tmp_path / ".patchloop/repository-index.json"
+    broken = next(
+        item for item in json.loads(cache.read_text())["files"] if item["path"] == "renamed.py"
+    )
+    assert broken["parse_error"]
+    renamed.write_text("def repaired():\n    return 2\n", encoding="utf-8")
+    result = gateway.execute(
+        "fixture", ToolCall(id="repaired", name="search_code", arguments={"query": "repaired"})
+    )
+    assert result.success and any(hit["path"] == "renamed.py" for hit in json.loads(result.output))
+    repaired = next(
+        item for item in json.loads(cache.read_text())["files"] if item["path"] == "renamed.py"
+    )
+    assert repaired["parse_error"] is None
+
+    renamed.unlink()
+    assert search(gateway, "deleted").success
+    assert "renamed.py" not in {item["path"] for item in json.loads(cache.read_text())["files"]}
+    original.write_text("def sample():\n    return 2\n", encoding="utf-8")
+    assert search(gateway, "modified").success
+    original.write_text("def sample():\n    return 1\n", encoding="utf-8")
+    assert search(gateway, "restored").success
+    assert trace.read()[-1].data["diagnostics"]["repository_search"]["index_reason"] == "stale"
+
+
+def test_search_cache_rejects_other_workspace_with_same_relative_paths(tmp_path):
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    (first / "sample.py").write_text("def sample():\n    return 1\n", encoding="utf-8")
+    (second / "sample.py").write_text("def sample():\n    return 2\n", encoding="utf-8")
+    first_gateway, _ = search_gateway(first)
+    assert search(first_gateway, "first").success
+    first_cache = first / ".patchloop/repository-index.json"
+    second_cache = second / ".patchloop/repository-index.json"
+    second_cache.parent.mkdir()
+    second_cache.write_bytes(first_cache.read_bytes())
+    second_gateway, trace = search_gateway(second)
+    assert search(second_gateway, "second").success
+    diagnostics = trace.read()[-1].data["diagnostics"]["repository_search"]
+    assert diagnostics["index_reason"] == "stale"
+    assert diagnostics["index_action"] == "built"
 
 
 def test_empty_path_has_a_consistent_contract(tmp_path):

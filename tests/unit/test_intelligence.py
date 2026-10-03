@@ -1,4 +1,6 @@
+import hashlib
 import json
+import tarfile
 from pathlib import Path
 
 from patchloop.intelligence import (
@@ -137,14 +139,31 @@ def test_retrieval_evaluation_compares_text_and_hybrid(tmp_path: Path) -> None:
     assert report.hybrid_recall_at_k > report.baseline_recall_at_k
 
 
-def test_committed_retrieval_report_is_reproducible() -> None:
+def test_committed_retrieval_report_is_reproducible(tmp_path: Path) -> None:
     root = Path(__file__).parents[2]
+    fixture = root / "tests/fixtures/retrieval/week05"
+    manifest = json.loads((fixture / "manifest.json").read_text(encoding="utf-8"))
+    archive = fixture / "source.tar.gz"
+    assert hashlib.sha256(archive.read_bytes()).hexdigest() == manifest["archive_sha256"]
+    report_path = root / manifest["report_path"]
+    assert (
+        hashlib.sha256(report_path.read_text(encoding="utf-8").encode()).hexdigest()
+        == manifest["report_sha256"]
+    )
+    corpus = tmp_path / "week05"
+    with tarfile.open(archive) as bundle:
+        bundle.extractall(corpus, filter="data")
+    assert {
+        path.relative_to(corpus).as_posix() for path in corpus.rglob("*") if path.is_file()
+    } == set(manifest["files"])
+    for name, digest in manifest["files"].items():
+        assert hashlib.sha256((corpus / name).read_bytes()).hexdigest() == digest
     actual = evaluate_retrieval(
-        load_retrieval_tasks(root / "benchmarks" / "retrieval_tasks.json"),
-        root,
+        load_retrieval_tasks(corpus / "benchmarks" / "retrieval_tasks.json"),
+        corpus,
     )
     committed = RetrievalEvaluationReport.model_validate_json(
-        (root / "benchmarks" / "results" / "week05_retrieval.json").read_text(encoding="utf-8")
+        report_path.read_text(encoding="utf-8")
     )
 
     assert actual.model_dump(exclude={"generated_at"}) == committed.model_dump(

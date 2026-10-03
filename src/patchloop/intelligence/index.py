@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import io
 from pathlib import Path
-from tokenize import open as open_python
+from tokenize import detect_encoding
 
 from patchloop.intelligence.models import (
     CodeReference,
@@ -27,6 +28,15 @@ IGNORED_DIRECTORIES = {
     "build",
     "dist",
 }
+
+
+class RepositoryChangedError(ValueError):
+    """The indexed bytes no longer describe a consistent working tree."""
+
+
+def decode_python(content: bytes) -> str:
+    encoding, _ = detect_encoding(io.BytesIO(content).readline)
+    return content.decode(encoding)
 
 
 def python_files(repository: Path) -> list[Path]:
@@ -169,11 +179,14 @@ class RepositoryIndexer:
         indexed_files = [self._index_file(path) for path in python_files(self.repository)]
         self._resolve_references(indexed_files)
         mappings = self._map_tests(indexed_files)
-        return RepositorySnapshot(
+        snapshot = RepositorySnapshot(
             repository=str(self.repository),
             files=indexed_files,
             test_mappings=mappings,
         )
+        if not self.is_current(snapshot):
+            raise RepositoryChangedError("repository_changed during index construction")
+        return snapshot
 
     def is_current(self, snapshot: RepositorySnapshot) -> bool:
         if Path(snapshot.repository) != self.repository:
@@ -187,8 +200,19 @@ class RepositoryIndexer:
 
     def _index_file(self, path: Path) -> IndexedFile:
         relative = path.relative_to(self.repository).as_posix()
-        with open_python(str(path)) as source:
-            text = source.read()
+        content = path.read_bytes()
+        digest = hashlib.sha256(content).hexdigest()
+        try:
+            text = decode_python(content)
+        except (SyntaxError, UnicodeError, LookupError) as exc:
+            return IndexedFile(
+                path=relative,
+                module=module_name(relative),
+                digest=digest,
+                line_count=len(content.splitlines()),
+                parse_error=str(exc),
+                is_test=is_test_path(relative),
+            )
         lines = text.splitlines()
         module = module_name(relative)
         try:
@@ -197,7 +221,7 @@ class RepositoryIndexer:
             return IndexedFile(
                 path=relative,
                 module=module,
-                digest=self._digest(path),
+                digest=digest,
                 line_count=len(lines),
                 is_test=is_test_path(relative),
                 symbols=[_module_symbol(relative, module, len(lines))],
@@ -208,7 +232,7 @@ class RepositoryIndexer:
         return IndexedFile(
             path=relative,
             module=module,
-            digest=self._digest(path),
+            digest=digest,
             line_count=len(lines),
             is_test=is_test_path(relative),
             imports=sorted(visitor.imports),

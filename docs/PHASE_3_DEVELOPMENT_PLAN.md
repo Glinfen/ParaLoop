@@ -1,6 +1,8 @@
 # PatchLoop 第三阶段模块开发计划
 
-更新日期：2026-09-27。
+更新日期：2026-10-03。
+
+当前前置工作：执行[跨模块集成稳定性检查](PHASE_3_INTEGRATION_STABILITY_PLAN.md)，集中验证 layered 上下文、状态／笔记与 Provider、恢复、预算和实验门槛的组合行为。E1a-v2 未通过；恢复付费评测前按专项完成离线检查与必要的真实 Provider 诊断。此安排不将 P3-04 检索收益或 P3-05／P3-06 预先标为完成。
 
 ## 1. 计划目的与范围
 
@@ -25,7 +27,7 @@
 | P3-01 失败证据与回归基础 | G1～G5 | 可复现缺陷样本、原因分类及必要观测 | 已完成，见[专项方案及交付记录](PHASE_3_FAILURE_EVIDENCE_PLAN.md)；未来功能指标随所属模块接入 |
 | P3-02 执行状态、任务笔记与 Context Builder | G1 | 五层职责落地、状态与 TODO、笔记和历史回读、上下文整理与恢复 | CTX-01～08 本地实现与离线验收完成；Linux Docker 专项验收和真实收益评测待执行，见[交付记录](PHASE_3_CONTEXT_BUILDER_DELIVERY.md) |
 | P3-03 工具契约与错误恢复 | G2 | 一致的参数语义、有界错误详情和完整诊断引用、有效恢复 | TR-01～07 本地实现及离线验收完成，见[交付记录](PHASE_3_TOOL_RECOVERY_DELIVERY.md)；真实收益留待 P3-06 |
-| P3-04 索引复用与检索效率 | G3 | 可复用且保持时效性的索引、性能证据 | 已发现新建索引未复用的问题 |
+| P3-04 索引复用与检索效率 | G3 | 可复用且保持时效性的索引、性能证据 | 共享索引生命周期、候选呈现与有界探索的本地实现及离线验收完成，见[交付记录](PHASE_3_RETRIEVAL_IMPROVEMENT_DELIVERY.md)；旧服务器证据待补齐，真实增强检索收益尚未确立 |
 | P3-05 测试环境与验证结论 | G4 | 公开验证预检、验证状态与补丁一致性 | 已观察到历史依赖与共享 fixture 问题 |
 | P3-06 对照评测与阶段验收 | G5 | 可比复测、受控保留集入口、完整报告 | smoke/diagnostic 入口已有，保留集入口待补齐 |
 
@@ -186,6 +188,10 @@ Context Builder 统一校验工具声明、消息封装、关键约束、当前�
 ### P3-04：索引复用与检索效率
 
 **目标：** 消除未变化仓库的重复索引工作，保证复用后的结果仍对应当前工作区。
+
+**专项进展：** 已按[索引生产化、证据检索改进与后续实验方案](PHASE_3_RETRIEVAL_IMPROVEMENT_PLAN.md)完成不依赖服务器的实现、212 项回归、三仓库性能测量和离线消融，候选离线门槛通过，数值及资源限制见[交付记录](PHASE_3_RETRIEVAL_IMPROVEMENT_DELIVERY.md)。2026-10-02 已执行 DeepSeek E1a 九次，七次正常结束、两次压缩超限暂停；最低可评分数量达标，但整体可靠性门槛尚未收口，详见[实验结果](PHASE_3_RETRIEVAL_DEEPSEEK_E1A_RESULT.md)。基础索引生命周期与候选实际收益分别验收：旧服务器轨迹及冻结请求回执仍待补齐，E1b/E2 未执行，增强检索真实收益尚未确立，默认策略保持不变。旧实验题仅用于诊断，新确认性比较另建保留题；不把本地工程交付视为 P3-04 整体效果验收。
+
+压缩可靠性前置优化已完成 CPR-01～CPR-06 和 E0，本地／远程各 200 项回归通过，见[压缩可靠性交付](PHASE_3_COMPRESSION_RELIABILITY_DELIVERY.md)。后续明确授权的 E1a-v2 已执行：六例完成、三例 Provider 截断暂停，阶段未通过；停止分类缺陷导致后三例在门槛后执行。事后本地修复与 61 项针对性回归通过，未付费重跑。详见[实验结果与费用](PHASE_3_COMPRESSION_RELIABILITY_E1A_V2_RESULT.md)；原始证据保留，E1b/E2 不推进。
 
 主要入口：`tools/intelligence.py` 的 `SearchCodeTool.run`、`intelligence/index.py` 的 `RepositoryIndexer`、`intelligence/search.py` 及现有索引快照模型。
 
