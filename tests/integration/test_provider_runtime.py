@@ -55,7 +55,7 @@ def _binding(protocol: ProviderProtocol) -> ProviderBinding:
                 if protocol is ProviderProtocol.RESPONSES
                 else ReasoningTransport.NONE
             ),
-            context_window_tokens=32_000,
+            context_window_tokens=128_000,
             max_output_tokens=4_096,
             usage_supported=True,
         ),

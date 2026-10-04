@@ -21,7 +21,7 @@ SUMMARY = (
 
 
 def reliability_gateway(
-    agent_responses, *, window=16000, compression_summary=SUMMARY, generation_output_limit=512
+    agent_responses, *, window=32000, compression_summary=SUMMARY, generation_output_limit=512
 ):
     from patchloop.providers.base import EncodedRequest, ModelUsage
     from patchloop.providers.contracts import (
@@ -101,7 +101,7 @@ def reliability_gateway(
         capabilities=ProviderCapabilities(
             tools=True,
             multiple_tool_calls=True,
-            context_window_tokens=window,
+            context_window_tokens=window + 32768,
             max_output_tokens=2048,
             usage_supported=True,
         ),
@@ -433,7 +433,7 @@ def test_layered_compression_accepts_summary_above_target_when_epoch_fits(tmp_pa
         )
     provider, transport, binding = reliability_gateway(
         [
-            ModelResponse(content="evidence " * 900, tool_calls=calls),
+            ModelResponse(content="evidence " * 3000, tool_calls=calls),
             ModelResponse(content="Done."),
         ],
         window=24000,
@@ -542,13 +542,12 @@ def test_large_backend_failure_preserves_readable_diagnostic_and_valid_batch(tmp
     assert store.read_history(task.id, diagnostic["diagnostic_ref"]).content
 
 
-def test_r3_engine_accepts_but_gateway_projection_requires_controlled_pause(tmp_path):
+def test_r3_shared_token_units_and_invalid_configuration_reject_before_transport(tmp_path):
     from patchloop.context.engine import ContextEngine
-    from patchloop.domain import TaskRuntimeCondition
     from patchloop.providers.base import ModelMessage, ProviderRequest, ProviderRequestPurpose
     from patchloop.providers.context_budget import admit_context
 
-    provider, transport, binding = reliability_gateway([], window=8000)
+    _provider, transport, binding = reliability_gateway([], window=8000)
     goal = '中文路径 /very/long/path/ \\" ' * 230
     request = ProviderRequest(
         request_id="r3",
@@ -558,21 +557,15 @@ def test_r3_engine_accepts_but_gateway_projection_requires_controlled_pause(tmp_
         messages=(ModelMessage(role="user", content=goal),),
     )
     assert ContextEngine.estimate_messages(list(request.messages)) < 10000
-    assert not admit_context(request, binding, task_input_limit=10000).fits
-    task = Task(
-        goal=goal,
-        repository=str(tmp_path),
-        budget=TaskBudget(max_context_tokens=10000),
-        execution=TaskExecutionConfig(append_only_optimization="layered_v1", provider=binding),
-    )
-    result = AgentRuntime(
-        provider,
-        ToolGateway(ToolContext(tmp_path), []),
-        state_store=SQLiteStore(tmp_path / "state.sqlite"),
-    ).run(task)
+    assert admit_context(request, binding, task_input_limit=10000).fits
+    with pytest.raises(ValueError, match="unreasonable max_context_tokens=10000"):
+        Task(
+            goal=goal,
+            repository=str(tmp_path),
+            budget=TaskBudget(max_context_tokens=10000),
+            execution=TaskExecutionConfig(append_only_optimization="layered_v1", provider=binding),
+        )
     assert transport.open_count == 0
-    assert result.runtime_condition is TaskRuntimeCondition.PAUSED, result.report
-    assert result.report.reserved_cost_usd == 0
 
 
 def test_v10_provider_receipts_and_attempts_survive_compression_identity_migration(tmp_path):
@@ -586,6 +579,7 @@ def test_v10_provider_receipts_and_attempts_survive_compression_identity_migrati
     path = tmp_path / "state.sqlite"
     store = SQLiteStore(path)
     task = Task(
+        budget=TaskBudget(max_context_tokens=10000),
         goal="Inspect",
         repository=str(tmp_path),
         execution=TaskExecutionConfig(append_only_optimization="layered_v1", provider=binding),
@@ -1050,7 +1044,12 @@ def test_bounded_segments_share_one_repair_allowance(tmp_path, merge_overflow):
     task = Task(
         goal="Inspect",
         repository=str(tmp_path),
-        budget=TaskBudget(max_steps=4, max_context_tokens=10000, max_output_tokens=32000),
+        budget=TaskBudget(
+            max_steps=4,
+            max_context_tokens=10000,
+            max_output_tokens=32000,
+            max_tool_output_chars=60000,
+        ),
         execution=TaskExecutionConfig(
             append_only_optimization="layered_v1",
             compression_policy="summary_repair_v1",

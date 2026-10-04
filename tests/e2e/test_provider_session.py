@@ -75,7 +75,7 @@ def _binding(protocol: ProviderProtocol, *, base_url: str | None = None) -> Prov
             tools=True,
             multiple_tool_calls=True,
             streaming=False,
-            context_window_tokens=32_000,
+            context_window_tokens=128_000,
             max_output_tokens=4_096,
             usage_supported=True,
             reasoning_transport=(
@@ -351,7 +351,7 @@ def _real_provider_configuration() -> tuple[ProviderBinding, SecretStr | None]:
                 if protocol is ProviderProtocol.RESPONSES
                 else ReasoningTransport.NONE
             ),
-            context_window_tokens=32_000,
+            context_window_tokens=128_000,
             max_output_tokens=4_096,
             usage_supported=True,
         ),

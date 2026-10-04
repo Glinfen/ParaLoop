@@ -1,4 +1,4 @@
-"""Run only the nine explicitly authorized E1a trials, with a durable CNY ceiling."""
+"""Run explicitly authorized retrieval trials, with revision gates and a durable CNY ceiling."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from time import perf_counter
 
 from pydantic import SecretStr
 
+from benchmarks.post_stability_common import TIERED_REVISIONS
 from benchmarks.run_retrieval_agent import _result_row
 from benchmarks.run_retrieval_improvement import identity_errors
 from patchloop.domain import TaskBudget
@@ -36,7 +37,9 @@ from patchloop.providers.factory import ProviderFactory
 from patchloop.providers.transport import HttpxTransport
 
 
-def trial_identity(item, *, v2=False):
+def trial_identity(item, *, v2=False, v3=False):
+    if v3:
+        return f"ds3-{item['stage']}-{item['task_id']}-{item['arm']}"
     return (
         f"ds2-{item['stage']}-{item['task_id']}-{item['arm']}"
         if v2
@@ -44,7 +47,20 @@ def trial_identity(item, *, v2=False):
     )
 
 
-def compression_protocol():
+def compression_protocol(*, revision=None, profile=None):
+    if revision in TIERED_REVISIONS:
+        from patchloop.compaction_config import tiered_experiment_profile
+        from patchloop.context.tiered import SYSTEM_TEMPLATE, template_hash
+
+        config = tiered_experiment_profile(profile)
+        return {
+            "policy": "tiered_summary_v1",
+            "config": config.model_dump(mode="json"),
+            "system_template": SYSTEM_TEMPLATE,
+            "template_hash": template_hash(config),
+            "maximum_selection_requests": 1,
+            "maximum_summary_requests": 3,
+        }
     from patchloop.context.compaction import REPAIR_INSTRUCTION, SUMMARY_REPAIR_INSTRUCTION
     from patchloop.context.models import ContextCompactionIntent
 
@@ -154,14 +170,50 @@ def compression_diagnostics(path):
 
 
 def verify(root: Path, authorization: dict, *, check_only=False) -> tuple:
+    if authorization.get("revision") in TIERED_REVISIONS:
+        from benchmarks.tiered_compaction_experiment import verify as verify_tiered
+
+        return verify_tiered(root, authorization, check_only=check_only)
     if authorization.get("revision") not in {
         "retrieval-improvement-deepseek-cny-v1",
         "retrieval-improvement-deepseek-cny-v2",
+        "retrieval-improvement-deepseek-cny-v3",
     }:
         raise ValueError("unknown protocol revision")
-    v2 = authorization.get("revision") == "retrieval-improvement-deepseek-cny-v2"
+    v3 = authorization.get("revision") == "retrieval-improvement-deepseek-cny-v3"
+    v2 = v3 or authorization.get("revision") == "retrieval-improvement-deepseek-cny-v2"
     stage = authorization.get("stage")
     approved = authorization.get("authorization") == "approved"
+    if v3:
+        from benchmarks.post_stability_common import read, verified_ref, verify_lock, verify_review
+
+        lock = verify_lock(root, authorization)
+        if stage == "E1a":
+            previous = verified_ref(root, authorization["D0_summary"])
+            diagnostic = read(previous)
+            if (
+                diagnostic.get("protocol_lock_sha256") != authorization["protocol_lock"]["sha256"]
+                or not diagnostic.get("capacity_gate")
+                or not diagnostic.get("schedule_complete")
+                or diagnostic.get("api_requests") != 3
+                or diagnostic.get("unknown_cases")
+            ):
+                raise ValueError("D0 gate not passed")
+            verify_review(
+                root,
+                authorization["D0_review"],
+                lock_sha256=authorization["protocol_lock"]["sha256"],
+                summary_sha256=authorization["D0_summary"]["sha256"],
+            )
+        elif stage == "E1b":
+            previous = root / ".patchloop" / authorization["revision"] / "E1a/summary.json"
+            previous_summary = read(previous)
+            if previous_summary.get("protocol_lock_sha256") != authorization["protocol_lock"][
+                "sha256"
+            ] or not previous_summary.get("real_compaction_publication_coverage"):
+                raise ValueError("E1a actual publication gate not passed")
+        if authorization.get("parent_ledger") != lock["parent_ledger"]:
+            raise ValueError("v3 parent differs from protocol lock")
     if v2:
         if authorization.get("compression_policy") != "summary_repair_v1":
             raise ValueError("v2 requires the frozen repair policy")
@@ -178,7 +230,7 @@ def verify(root: Path, authorization: dict, *, check_only=False) -> tuple:
             e["state"] == "reserved" for e in account["entries"].values()
         ):
             raise ValueError("parent budget unresolved")
-        shared = root / ".patchloop/retrieval-improvement-deepseek-cny-v2/ledger-cny.json"
+        shared = root / ".patchloop" / authorization["revision"] / "ledger-cny.json"
         current = json.loads(shared.read_text("utf-8")) if shared.exists() else account
         if shared.exists() and (
             current.get("imported_parent") != parent
@@ -210,7 +262,7 @@ def verify(root: Path, authorization: dict, *, check_only=False) -> tuple:
         if not authorization.get("authorization_basis") and approved:
             raise ValueError("v2 requires its own execution authorization")
         if stage == "E1b":
-            previous = root / ".patchloop/retrieval-improvement-deepseek-cny-v2/E1a/summary.json"
+            previous = root / ".patchloop" / authorization["revision"] / "E1a/summary.json"
             if hashlib.sha256(previous.read_bytes()).hexdigest() != authorization.get(
                 "E1a_summary_sha256"
             ):
@@ -269,7 +321,11 @@ def verify(root: Path, authorization: dict, *, check_only=False) -> tuple:
         or authorization.get("concurrency") != 1
     ):
         raise ValueError("authorization does not match the CNY E1a protocol")
-    if source_digest(root) != authorization["source_sha256"]:
+    if v3:
+        from benchmarks.post_stability_common import source_digest as execution_source_digest
+    else:
+        execution_source_digest = source_digest
+    if execution_source_digest(root) != authorization["source_sha256"]:
         raise ValueError("source changed after authorization freeze")
     public = root / "benchmarks/retrieval_experiment"
     for name, digest in authorization["input_sha256"].items():
@@ -298,6 +354,10 @@ def verify(root: Path, authorization: dict, *, check_only=False) -> tuple:
         or any(t["repeat"] != 1 or t["stage"] != stage for t in trials)
     ):
         raise ValueError("schedule differs from the approved nine trials")
+    if v3 and trials != [
+        t for t in draft_schedule(list(tasks.values()))["schedule"] if t["stage"] == stage
+    ]:
+        raise ValueError("ordered v3 schedule differs")
     binding = ProfileResolver().resolve("deepseek", config_path=root / "providers.toml")
     if (
         binding.model_dump(mode="json") != authorization["binding"]
@@ -334,6 +394,13 @@ def verify(root: Path, authorization: dict, *, check_only=False) -> tuple:
 
 
 def run(root: Path, authorization_path: Path, *, check_only=False) -> dict:
+    if (
+        json.loads(authorization_path.read_text(encoding="utf-8")).get("revision")
+        in TIERED_REVISIONS
+    ):
+        from benchmarks.tiered_compaction_experiment import run as run_tiered
+
+        return run_tiered(root, authorization_path, check_only=check_only)
     authorization = json.loads(authorization_path.read_text("utf-8"))
     binding, budget, tasks, records = (
         verify(root, authorization, check_only=True) if check_only else verify(root, authorization)
@@ -350,6 +417,8 @@ def run(root: Path, authorization_path: Path, *, check_only=False) -> dict:
     process_lock = output.parent / "batch.lock"
     process_lock.open("x").close()
     try:
+        if revision == "retrieval-improvement-deepseek-cny-v3":
+            verify(root, authorization)
         return _run_locked(root, output, authorization, binding, budget, tasks, records)
     finally:
         process_lock.unlink()
@@ -374,7 +443,8 @@ def evidence_identity_errors(corpus: Path, state: Path) -> int:
 
 
 def _run_locked(root, output, authorization, binding, budget, tasks, records):
-    v2 = authorization.get("revision") == "retrieval-improvement-deepseek-cny-v2"
+    v3 = authorization.get("revision") == "retrieval-improvement-deepseek-cny-v3"
+    v2 = v3 or authorization.get("revision") == "retrieval-improvement-deepseek-cny-v2"
     stage = authorization.get("stage", "E1a")
     ledger_path = output.parent / "ledger-cny.json" if v2 else output / "ledger-cny.json"
     ledger = EvaluationBudgetLedger(ledger_path, 25, currency="CNY", allow_unknown=True)
@@ -400,7 +470,11 @@ def _run_locked(root, output, authorization, binding, budget, tasks, records):
     rows = json.loads(rows_path.read_text("utf-8")) if rows_path.exists() else []
     completed = {row["identity"] for row in rows}
     stage_entries = (
-        {identity for identity in old["entries"] if identity.startswith(f"ds2-{stage}-")}
+        {
+            identity
+            for identity in old["entries"]
+            if identity.startswith(f"{'ds3' if v3 else 'ds2'}-{stage}-")
+        }
         if v2
         else set(old["entries"]) - {"service-preflight"}
     )
@@ -418,10 +492,17 @@ def _run_locked(root, output, authorization, binding, budget, tasks, records):
     )
     stop = None
     for item in authorization["trials"]:
-        identity = trial_identity(item, v2=v2)
+        identity = trial_identity(item, v2=v2, v3=v3)
         if identity in completed:
             continue
-        attempts = [{"failure": row.get("batch_failure")} for row in rows]
+        history = rows
+        if v3 and stage == "E1b":
+            history = [*json.loads((output.parent / "E1a/results.json").read_text("utf-8")), *rows]
+        attempts = [{"failure": row.get("batch_failure")} for row in history]
+        if v3 and any(
+            r["task_id"] == item["task_id"] and not r.get("usage_known") for r in history
+        ):
+            continue  # Never send another arm of a task with unknown usage.
         account = json.loads(ledger.path.read_text("utf-8"))
         occupied = sum(
             (
@@ -577,7 +658,7 @@ def _run_locked(root, output, authorization, binding, budget, tasks, records):
     }
     if v2:
         assessed_rows = rows
-        expected_ids = [trial_identity(t, v2=True) for t in authorization["trials"]]
+        expected_ids = [trial_identity(t, v2=True, v3=v3) for t in authorization["trials"]]
         if stage == "E1b":
             previous_rows = json.loads((output.parent / "E1a/results.json").read_text("utf-8"))
             assessed_rows = [*previous_rows, *rows]
@@ -604,6 +685,17 @@ def _run_locked(root, output, authorization, binding, budget, tasks, records):
         )
         if summary["real_repair_coverage"]:
             summary["stage_gate"] = False  # Explicit review record is required before E1b.
+        if v3:
+            summary["protocol_lock_sha256"] = authorization["protocol_lock"]["sha256"]
+            summary["real_compaction_publication_coverage"] = any(
+                any(
+                    e.type == "context.layered_compression.completed"
+                    for e in EventLogger(Path(r["state_directory"]) / "trace.jsonl").read()
+                )
+                for r in rows
+            )
+            if not summary["real_compaction_publication_coverage"]:
+                summary["stage_gate"] = False
     write_json(output / "summary.json", summary)
     return summary
 

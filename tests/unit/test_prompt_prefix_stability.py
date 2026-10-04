@@ -1,6 +1,5 @@
 import pytest
 
-from patchloop.context import ContextBudgetError
 from patchloop.domain import PromptCacheLayout, TaskBudget, ToolCall
 from patchloop.prompt_cache import (
     AppendOnlyOptimizationPolicy,
@@ -208,9 +207,9 @@ def test_compute_prefix_budget_uses_declared_window_and_never_returns_negative_l
     task_budget = TaskBudget(max_context_tokens=8_000, max_output_tokens=1_500)
     tools = _tools()
 
-    budget = compute_prefix_budget(task_budget, _binding(context_window=8_192), tools)
+    budget = compute_prefix_budget(task_budget, _binding(context_window=48_000), tools)
 
-    assert budget.input_limit == 8_192 - 1_024 - 256
+    assert budget.input_limit == 8_000
     assert budget.ordinary_limit < budget.input_limit
     assert budget.soft_limit == int(budget.ordinary_limit * 0.8)
     assert budget.memory_message_limit >= 64
@@ -221,7 +220,7 @@ def test_compute_prefix_budget_uses_declared_window_and_never_returns_negative_l
 
     balanced = compute_prefix_budget(
         task_budget,
-        _binding(context_window=8_192),
+        _binding(context_window=48_000),
         tools,
         policy=AppendOnlyOptimizationPolicy.for_version("balanced_v1"),
     )
@@ -244,9 +243,9 @@ def test_compute_prefix_budget_rejects_small_windows_as_configuration_errors(
     context_tokens: int,
     output_tokens: int,
 ) -> None:
-    with pytest.raises(ContextBudgetError):
+    with pytest.raises(ValueError, match="unreasonable max_context_tokens"):
         compute_prefix_budget(
             TaskBudget(max_context_tokens=context_tokens, max_output_tokens=output_tokens),
-            None,
+            _binding(context_window=8192),
             [],
         )

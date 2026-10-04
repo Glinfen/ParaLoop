@@ -85,6 +85,12 @@ class StateConsistencyError(ContractError):
     code = "state_consistency"
 
 
+class TieredPublicationConflict(StateConsistencyError):
+    def __init__(self, reason_code: str, task_id: str) -> None:
+        self.reason_code = reason_code
+        super().__init__(reason_code, task_id=task_id)
+
+
 class StaleVersion(ContractError):
     code = "stale_version"
 
@@ -260,7 +266,9 @@ class ProviderRequestRecord(BaseModel):
     epoch_generation: int = Field(default=0, ge=0)
     input_revision: int = Field(default=0, ge=0)
     compression_part: str = Field(
-        default="", pattern=r"^(|segment-[0-3]|merge|repair)$", exclude_if=lambda value: value == ""
+        default="",
+        pattern=r"^(|segment-[0-3]|merge|repair|tier-select|summary-[1-3])$",
+        exclude_if=lambda value: value == "",
     )
     binding_fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
     input_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
@@ -284,6 +292,10 @@ class ProviderRequestRecord(BaseModel):
 
     @model_validator(mode="after")
     def validate_response_state(self) -> ProviderRequestRecord:
+        if self.compression_part in {"tier-select", "summary-1", "summary-2", "summary-3"} and (
+            self.purpose is not ProviderRequestPurpose.EPOCH_COMPRESSION
+        ):
+            raise ValueError("tiered parts require epoch compression purpose")
         if self.response is None and self.response_sha256 is not None:
             raise ValueError("provider response digest requires a stored response")
         if self.response is not None and self.response_sha256 is None:
@@ -344,6 +356,8 @@ class ProviderAttemptRecord(BaseModel):
     safe_message: str | None = Field(default=None, max_length=2_000)
     usage_status: ProviderUsageStatus = ProviderUsageStatus.UNREPORTED
     usage: ModelUsage | None = None
+    failed_response: ModelResponse | None = Field(default=None, exclude_if=lambda v: v is None)
+    failed_response_sha256: str | None = Field(default=None, exclude_if=lambda v: v is None)
     request_sent: bool | None = None
     usage_conflict: bool = Field(default=False, exclude_if=lambda value: value is False)
     finish_reason: str | None = Field(

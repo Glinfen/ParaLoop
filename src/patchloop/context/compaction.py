@@ -112,7 +112,12 @@ BOUNDED_HISTORY_INSTRUCTION = (
 )
 
 
-def history_records(messages: Sequence[ModelMessage], entries: Sequence[HistoryEntry]) -> list[str]:
+def history_records(
+    messages: Sequence[ModelMessage],
+    entries: Sequence[HistoryEntry],
+    *,
+    include_publications: bool = False,
+) -> list[str]:
     by_call: dict[str, list[str]] = {}
     for entry in entries:
         if entry.call_id is not None:
@@ -136,7 +141,11 @@ def history_records(messages: Sequence[ModelMessage], entries: Sequence[HistoryE
             refs = [
                 entry.ref
                 for entry in entries
-                if entry.kind == "user_input" and entry.content == message.content
+                if (
+                    entry.kind == "user_input"
+                    or (include_publications and entry.kind == "program_publication")
+                )
+                and entry.content == message.content
             ]
         record = {
             "source_index": index,

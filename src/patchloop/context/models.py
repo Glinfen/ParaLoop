@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from patchloop.compaction_config import Tier, TieredCompactionConfig
 from patchloop.providers.base import ModelMessage, ProviderRequest
 
 
@@ -49,6 +50,9 @@ class ContextPublicationSnapshot(BaseModel):
     layer_revisions: dict[str, int] = Field(default_factory=dict)
     exposed_note_revisions: dict[str, int] = Field(default_factory=dict)
     compaction_cursor: int = Field(default=0, ge=0)
+    selected_tier: Tier | None = Field(default=None, exclude_if=lambda v: v is None)
+    summary_limit_local_units: int | None = Field(default=None, exclude_if=lambda v: v is None)
+    accepted_response_ref: str | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class ContextCompactionIntent(BaseModel):
@@ -62,13 +66,13 @@ class ContextCompactionIntent(BaseModel):
     selected_refs: list[str] = Field(default_factory=list)
     target_epoch_id: str
     hard: bool
-    mode: Literal["full_source_v1", "bounded_history_v1"] = "full_source_v1"
+    mode: Literal["full_source_v1", "bounded_history_v1", "tiered_dialogue_v1"] = "full_source_v1"
     segment_requests: list[ProviderRequest] = Field(default_factory=list, max_length=4)
     segment_fingerprints: list[str] = Field(default_factory=list)
     segment_source_ranges: list[tuple[int, int]] = Field(default_factory=list)
     response_refs: list[str] = Field(default_factory=list)
     merge_request: ProviderRequest | None = None
-    compression_policy: Literal["legacy_v1", "summary_repair_v1"] = Field(
+    compression_policy: Literal["legacy_v1", "summary_repair_v1", "tiered_summary_v1"] = Field(
         default="legacy_v1", exclude_if=lambda value: value == "legacy_v1"
     )
     repair_state: Literal["unused", "prepared", "committed", "failed"] = Field(
@@ -80,6 +84,17 @@ class ContextCompactionIntent(BaseModel):
     repair_measurement: dict[str, Any] | None = Field(default=None, exclude_if=lambda v: v is None)
     repair_stage: str | None = Field(default=None, exclude_if=lambda v: v is None)
     accepted_response_ref: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    tiered_state: TieredCompactionState | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    @model_validator(mode="after")
+    def validate_tiered(self) -> ContextCompactionIntent:
+        if (self.compression_policy == "tiered_summary_v1") != (self.tiered_state is not None):
+            raise ValueError("tiered intent requires its independent state")
+        if self.tiered_state is not None and (
+            self.mode != "tiered_dialogue_v1" or self.repair_request or self.segment_requests
+        ):
+            raise ValueError("tiered intent cannot contain legacy repair/segment state")
+        return self
 
 
 class LayerTokenBill(BaseModel):
@@ -113,6 +128,48 @@ class ContextBuildResult(BaseModel):
     selected_refs: list[str] = Field(default_factory=list)
     omitted_refs: list[str] = Field(default_factory=list)
     decision: LayeredBudgetDecision
+
+
+class TieredRequestState(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    request: ProviderRequest
+    input_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    response_ref: str | None = None
+    failure_receipt_refs: list[str] = Field(default_factory=list)
+    settled: bool = False
+    finish_reason: str | None = None
+    usage_trusted: bool = False
+    observation: dict[str, Any] = Field(default_factory=dict)
+
+
+class TieredCompactionState(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    config: TieredCompactionConfig
+    config_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    template_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    layout_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    capacity_hash: str | None = None
+    binding_fingerprint: str | None = None
+    snapshot_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    notes_snapshot_hash: str | None = None
+    layout: ContextBuildResult
+    available_tiers: list[Tier]
+    capacity: dict[str, Any]
+    selected_tier: Tier | None = None
+    phase: Literal["select", "summary", "accepted", "terminal"] = "select"
+    requests: list[TieredRequestState] = Field(default_factory=list, max_length=4)
+    dialogue: tuple[ModelMessage, ...] = ()
+    attempts_used: int = Field(default=0, ge=0, le=3)
+    selection_response_ref: str | None = None
+    accepted_response_ref: str | None = None
+    accepted_summary: str | None = None
+    terminal_reason: str | None = None
+    last_failure: dict[str, Any] = Field(default_factory=dict)
+
+
+ContextCompactionIntent.model_rebuild()
 
 
 class MemoryEvidence(BaseModel):

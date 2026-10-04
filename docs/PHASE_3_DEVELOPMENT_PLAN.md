@@ -1,8 +1,8 @@
 # PatchLoop 第三阶段模块开发计划
 
-更新日期：2026-10-03。
+更新日期：2026-10-04。
 
-当前前置工作：执行[跨模块集成稳定性检查](PHASE_3_INTEGRATION_STABILITY_PLAN.md)，集中验证 layered 上下文、状态／笔记与 Provider、恢复、预算和实验门槛的组合行为。E1a-v2 未通过；恢复付费评测前按专项完成离线检查与必要的真实 Provider 诊断。此安排不将 P3-04 检索收益或 P3-05／P3-06 预先标为完成。
+当前前置工作：[跨模块集成稳定性检查](PHASE_3_INTEGRATION_STABILITY_PLAN.md)的本地、Linux、Docker／Sandbox 及静态检查已通过，证据见[最新验收报告](../.patchloop/integration-stability-v1/quality-fix-20261003/acceptance-report.json)。随后按[修复后的真实诊断与检索复验方案](PHASE_3_POST_STABILITY_EXPERIMENT_PLAN.md)执行 v3：两次诊断中普通请求通过，压缩请求耗尽 2,048 API output tokens 并以 `length` 结束，D0-03 和 E1a/E1b 未启动，详见[v3 实验报告](../.patchloop/retrieval-improvement-deepseek-cny-v3/experiment-report.json)。下一步按[三档上下文压缩与有界修复方案](PHASE_3_TIERED_COMPACTION_PLAN.md)开发、离线验证并准备少量真实探索；三档数值仍待实验，不将 P3-04 检索收益或 P3-05／P3-06 预先标为完成。
 
 ## 1. 计划目的与范围
 

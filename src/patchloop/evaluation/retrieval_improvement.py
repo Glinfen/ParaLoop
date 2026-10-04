@@ -56,6 +56,8 @@ def batch_gate(
 ) -> str:
     """Pure preflight gate for a future authorized batch, exercised without transport."""
     fatal = {"state_consistency", "identity_corruption", "corpus_drift", "scoring_leak", "internal"}
+    if any(str(row.get("failure", "")).startswith("tiered_") for row in attempts):
+        return "stop_tiered_compaction_failure"
     if any(row.get("failure") in fatal for row in attempts):
         return "stop_internal_failure"
     infrastructure = [

@@ -9,7 +9,12 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
-from patchloop.providers.contracts import ProviderBinding
+from patchloop.compaction_config import TieredCompactionConfig
+from patchloop.providers.contracts import (
+    ProviderBinding,
+    single_window_tokens,
+    validate_context_window,
+)
 
 type AppendOnlyOptimizationVersion = Literal["baseline_v1", "balanced_v1", "layered_v1"]
 type ToolContractVersion = Literal["legacy_v1", "recovery_v1"]
@@ -352,10 +357,18 @@ class TaskBudget(BaseModel):
     max_tool_output_chars: int = Field(default=8_000, ge=128, le=1_000_000)
     context_recent_steps: int = Field(default=4, ge=1, le=100)
 
+    @property
+    def single_window_tokens(self) -> int:
+        """Derived per-request total; not an independently configurable field."""
+        return single_window_tokens(self.max_context_tokens)
+
 
 class TaskExecutionConfig(BaseModel):
-    compression_policy: Literal["legacy_v1", "summary_repair_v1"] = Field(
+    compression_policy: Literal["legacy_v1", "summary_repair_v1", "tiered_summary_v1"] = Field(
         default="legacy_v1", exclude_if=lambda value: value == "legacy_v1", frozen=True
+    )
+    tiered_compaction: TieredCompactionConfig | None = Field(
+        default=None, exclude_if=lambda value: value is None, frozen=True
     )
     retrieval_profile: Literal["legacy_v1", "evidence_v1"] = Field(
         default="legacy_v1", exclude_if=lambda value: value == "legacy_v1", frozen=True
@@ -388,11 +401,25 @@ class TaskExecutionConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_append_only_optimization(self) -> Self:
-        if self.compression_policy == "summary_repair_v1" and (
+        if self.compression_policy in {"summary_repair_v1", "tiered_summary_v1"} and (
             self.append_only_optimization != "layered_v1"
             or self.prompt_cache_layout is not PromptCacheLayout.APPEND_ONLY
         ):
-            raise ValueError("summary_repair_v1 requires append_only/layered_v1")
+            raise ValueError(f"{self.compression_policy} requires append_only/layered_v1")
+        if (self.compression_policy == "tiered_summary_v1") != (self.tiered_compaction is not None):
+            raise ValueError("tiered_compaction is required only for tiered_summary_v1")
+        if self.tiered_compaction is not None and self.provider is not None:
+            if self.provider.transport.max_retries != 0:
+                raise ValueError("tiered_summary_v1 requires zero transport retries")
+            limits = (
+                self.tiered_compaction.selection_max_output_tokens,
+                *self.tiered_compaction.summary_output_token_limits,
+            )
+            if max(limits) > min(
+                self.provider.capabilities.max_output_tokens,
+                self.provider.generation.max_output_tokens,
+            ):
+                raise ValueError("tiered output token limits exceed frozen provider binding")
         if self.retrieval_profile == "evidence_v1" and self.exploration_policy != "bounded_v1":
             raise ValueError("evidence_v1 requires bounded_v1 to preserve evidence identity")
         if (
@@ -472,6 +499,8 @@ class Task(BaseModel):
 
     @model_validator(mode="after")
     def validate_state_dimensions(self) -> Self:
+        if self.execution.provider is not None:
+            validate_context_window(self.budget.max_context_tokens, self.execution.provider)
         projected_status = {
             TaskOutcome.ACTIVE: {TaskStatus.CREATED, TaskStatus.RUNNING},
             TaskOutcome.COMPLETED: {TaskStatus.COMPLETED},

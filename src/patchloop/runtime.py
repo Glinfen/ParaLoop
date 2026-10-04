@@ -11,7 +11,7 @@ from time import monotonic
 from typing import Any, Literal, cast
 from uuid import uuid4
 
-from patchloop.context import ContextBudgetError, ContextEngine, ContextWindow
+from patchloop.context import ContextBudgetError, ContextEngine, ContextWindow, tiered
 from patchloop.context.builder import ContextBuilder
 from patchloop.context.compaction import (
     BOUNDED_HISTORY_INSTRUCTION,
@@ -24,11 +24,12 @@ from patchloop.context.compaction import (
     measure_summary,
     slice_history,
 )
-from patchloop.context.history import history_id
+from patchloop.context.history import HistoryEntry, history_id
 from patchloop.context.models import (
     ContextCompactionIntent,
     ContextPublicationSnapshot,
     ExecutionStateV1,
+    TieredCompactionState,
 )
 from patchloop.context.mutations import PreparedTaskMutation
 from patchloop.context.presentation import (
@@ -36,6 +37,7 @@ from patchloop.context.presentation import (
     VerificationEvidenceV1,
     project_execution_state,
     recovery_tool_observation,
+    semantic_hash,
     timestamp_label,
     tool_observation_envelope,
 )
@@ -120,6 +122,7 @@ from patchloop.persistence_contracts import (
     ProviderRequestStatus,
     ProviderUsageStatus,
     StateConsistencyError,
+    TieredPublicationConflict,
 )
 from patchloop.prompt_cache import (
     CacheEpochBoundary,
@@ -170,6 +173,7 @@ from patchloop.providers.contracts import (
     ProviderProtocol,
     ProviderTransportConfig,
     termination_details,
+    validate_context_window,
 )
 from patchloop.providers.gateway import LegacyProviderAdapter
 from patchloop.providers.transport import TransportControlError
@@ -264,6 +268,7 @@ class AgentRuntime:
         self._diagnostic_presented_call_ids: set[str] = set()
         self._context_publication: ContextPublicationSnapshot | None = None
         self._pending_context_compaction: ContextCompactionIntent | None = None
+        self._last_tiered_compaction: ContextCompactionIntent | None = None
         self._task_deadline_monotonic: float | None = None
         self._context_windows = 0
         self._context_compactions = 0
@@ -289,6 +294,7 @@ class AgentRuntime:
         return self._with_execution_ownership(task, self._run_owned)
 
     def _run_owned(self, task: Task) -> Task:
+        validate_context_window(task.budget.max_context_tokens, self.provider_binding)
         if task.execution.append_only_optimization == "layered_v1" and self.state_store is None:
             raise ValueError("layered_v1 requires a persistent SQLiteStore")
         if task.execution.tool_contract_version == "recovery_v1" and self.state_store is None:
@@ -331,7 +337,18 @@ class AgentRuntime:
         self._memory_manager = None
         self._context_publication = None
         self._pending_context_compaction = None
+        self._last_tiered_compaction = None
         self._task_deadline_monotonic = None
+        if task.execution.tiered_compaction is not None:
+            # Task binding may have been installed by the ownership wrapper via model_copy.
+            task.execution = type(task.execution).model_validate(task.execution.model_dump())
+            compute_prefix_budget(
+                task.budget,
+                self.provider_binding,
+                self.gateway.specifications(),
+                max_output_tokens=self._ordinary_output_limit(task),
+                tiered_compaction=task.execution.tiered_compaction,
+            )
         self._prompt_cache = None
         if task.execution.append_only_optimization != "layered_v1":
             try:
@@ -430,6 +447,7 @@ class AgentRuntime:
         )
 
     def _resume_owned(self, task: Task, checkpoint: RuntimeCheckpoint) -> Task:
+        validate_context_window(task.budget.max_context_tokens, self.provider_binding)
         if task.status is not TaskStatus.RUNNING:
             raise ValueError(f"only a running task can resume, got {task.status}")
         if checkpoint.task_id != task.id:
@@ -484,6 +502,7 @@ class AgentRuntime:
         self._prompt_cache = self._restore_prompt_cache(task, checkpoint)
         self._context_publication = checkpoint.context_publication_state
         self._pending_context_compaction = checkpoint.pending_context_compaction
+        self._last_tiered_compaction = checkpoint.last_tiered_compaction
         if task.execution.append_only_optimization == "layered_v1" and (
             checkpoint.context_config_hash
             != self._context_identity(
@@ -498,7 +517,7 @@ class AgentRuntime:
                 else checkpoint.append_only_state.compression_request_id
             )
             intent = checkpoint.pending_context_compaction
-            if intent is not None and intent.mode == "bounded_history_v1":
+            if intent is not None and intent.mode in {"bounded_history_v1", "tiered_dialogue_v1"}:
                 if pending_id is not None:
                     raise CheckpointSchemaError(
                         "bounded compression conflicts with full source request"
@@ -660,6 +679,13 @@ class AgentRuntime:
         started = monotonic()
         self._task_deadline_monotonic = started + max(0.0, task.budget.max_seconds - elapsed_before)
         try:
+            pending = self._pending_context_compaction
+            if (
+                pending is not None
+                and pending.tiered_state is not None
+                and pending.tiered_state.phase == "terminal"
+            ):
+                raise CompressionFailure(pending.tiered_state.terminal_reason or "tiered_stopped")
             for step_index in range(
                 state.next_step_index,
                 min(state.next_step_index + 1, task.budget.max_steps),
@@ -697,7 +723,11 @@ class AgentRuntime:
                         )
                     )
                 )
-                if persisted_step is None and not replay_prompt:
+                if (
+                    persisted_step is None
+                    and not replay_prompt
+                    and self._pending_context_compaction is None
+                ):
                     state, messages = self._consume_pending_inputs(task, state, messages)
                 step = persisted_step or AgentStep(
                     task_id=task.id,
@@ -3125,13 +3155,12 @@ class AgentRuntime:
                 remaining = min(remaining, self._final_output_reserve(task))
             else:
                 remaining -= self._final_output_reserve(task)
-        return (
-            min(
-                self.provider_binding.generation.max_output_tokens,
-                max(1, remaining),
-            )
-            if task.execution.append_only_optimization == "layered_v1"
-            else None
+        return min(
+            self.provider_binding.generation.max_output_tokens,
+            max(1, remaining),
+            task.budget.single_window_tokens
+            - task.budget.max_context_tokens
+            - context_safety_units(self.provider_binding),
         )
 
     def _request_model(self, task: Task, request: ProviderRequest) -> ModelResponse:
@@ -3142,10 +3171,13 @@ class AgentRuntime:
                 request,
                 self.provider_binding,
                 task_input_limit=(
-                    task.budget.max_context_tokens
+                    task.budget.single_window_tokens
+                    if request.purpose is ProviderRequestPurpose.EPOCH_COMPRESSION
+                    else task.budget.max_context_tokens
                     if task.execution.append_only_optimization == "layered_v1"
                     else None
                 ),
+                single_window_limit=task.budget.single_window_tokens,
                 safety_units=(
                     context_safety_units(self.provider_binding)
                     if task.execution.append_only_optimization == "layered_v1"
@@ -3164,7 +3196,7 @@ class AgentRuntime:
                         )
                     ),
                     "request_sent": False,
-                    "window_source": "binding_configuration",
+                    "window_source": "task_context_plus_fixed_reserve",
                 },
             )
             if not admission.fits:
@@ -3382,6 +3414,13 @@ class AgentRuntime:
                         raise TransportControlError("lease_lost") from None
             elif event.type is ProviderEventType.ATTEMPT_FAILED:
                 if active_attempt_id is not None:
+                    if event.failed_response is not None and self.state_store is not None:
+                        failed_guard = self._lease_guard()
+                        if failed_guard is None:
+                            raise TransportControlError("lease_lost")
+                        self.state_store.record_provider_failed_response(
+                            active_attempt_id, event.failed_response, lease_guard=failed_guard
+                        )
                     self._emit(
                         "provider.attempt.finished",
                         task,
@@ -3913,6 +3952,7 @@ class AgentRuntime:
             specifications,
             policy=policy,
             max_output_tokens=self._ordinary_output_limit(task),
+            tiered_compaction=task.execution.tiered_compaction,
         )
         pending_compression = self._pending_context_compaction is not None or (
             cache.append_only_state is not None
@@ -3984,7 +4024,12 @@ class AgentRuntime:
             provider_binding=self.provider_binding,
             max_output_tokens=self._ordinary_output_limit(task),
             reserved_guard_units=(
-                len(budget.compression_instruction.encode()) + budget.summary_limit + 512 + 4000
+                0
+                if task.execution.tiered_compaction is not None
+                else len(budget.compression_instruction.encode())
+                + budget.summary_limit
+                + 512
+                + 4000
             ),
         )
         if pending_compression:
@@ -4013,6 +4058,10 @@ class AgentRuntime:
         if result.decision.action == "pause":
             raise ContextBudgetError(result.decision.reason)
         need_compaction = result.decision.action == "compact"
+        if task.execution.tiered_compaction is not None:
+            need_compaction = need_compaction or (
+                result.decision.candidate_input_tokens >= budget.soft_limit
+            )
         if result.decision.action == "rebase":
             if state.pending_effect_ids or state.pending_provider_request_id is not None:
                 raise ContextBudgetError("layered rebase requires a complete tool boundary")
@@ -4025,6 +4074,14 @@ class AgentRuntime:
                 message for index, message in enumerate(messages) if index not in old_indices
             ]
             new_epoch = cache.next_layered_local_epoch_id()
+            retained_summary = None
+            if (
+                task.execution.tiered_compaction is not None
+                and self._last_tiered_compaction is not None
+            ):
+                previous_tiered = self._last_tiered_compaction.tiered_state
+                if previous_tiered is not None:
+                    retained_summary = previous_tiered.accepted_summary
             result = builder.build(
                 epoch_id=new_epoch,
                 messages=retained,
@@ -4032,6 +4089,7 @@ class AgentRuntime:
                 state=execution_state,
                 notes=notes,
                 environment=environment,
+                summary=retained_summary,
             )
             if result.decision.action in {"pause", "rebase", "compact"}:
                 need_compaction = True
@@ -4045,6 +4103,24 @@ class AgentRuntime:
                     environment=environment,
                 )
             else:
+                if retained_summary is not None and self._context_publication is not None:
+                    previous_publication = self._context_publication
+                    result = result.model_copy(
+                        update={
+                            "publication": result.publication.model_copy(
+                                update={
+                                    "compaction_cursor": previous_publication.compaction_cursor,
+                                    "selected_tier": previous_publication.selected_tier,
+                                    "summary_limit_local_units": (
+                                        previous_publication.summary_limit_local_units
+                                    ),
+                                    "accepted_response_ref": (
+                                        previous_publication.accepted_response_ref
+                                    ),
+                                }
+                            )
+                        }
+                    )
                 cache.commit_layered_local_rebase()
                 self._context_compactions += 1
                 need_compaction = result.decision.action == "compact"
@@ -4116,6 +4192,20 @@ class AgentRuntime:
         *,
         hard: bool,
     ) -> tuple[RuntimeCheckpoint, ContextWindow]:
+        if task.execution.compression_policy == "tiered_summary_v1":
+            return self._compact_tiered_window(
+                task,
+                state,
+                messages,
+                specifications,
+                engine,
+                budget,
+                builder,
+                execution_state,
+                notes,
+                environment,
+                hard=hard,
+            )
         cache = self._prompt_cache
         if cache is None or cache.append_only_state is None or self.state_store is None:
             raise CheckpointSchemaError("layered compression needs durable prompt state")
@@ -4485,6 +4575,547 @@ class AgentRuntime:
         return updated, engine.build_append_only(
             final_messages, specifications, max_input_tokens=budget.ordinary_limit
         )
+
+    def _compact_tiered_window(
+        self,
+        task: Task,
+        state: RuntimeCheckpoint,
+        messages: list[ModelMessage],
+        specifications: list[ToolSpec],
+        engine: ContextEngine,
+        budget: PrefixBudget,
+        builder: ContextBuilder,
+        execution_state: ExecutionStateV1,
+        notes: list[TaskNoteContentV1],
+        environment: dict[str, object] | None,
+        *,
+        hard: bool,
+    ) -> tuple[RuntimeCheckpoint, ContextWindow]:
+        """Durable, bounded independent dialogue; every call uses the existing receipt ledger."""
+        cache, store = self._prompt_cache, self.state_store
+        config = task.execution.tiered_compaction
+        if cache is None or cache.append_only_state is None or store is None or config is None:
+            raise CheckpointSchemaError("tiered compaction requires durable layered state")
+        if state.pending_effect_ids or state.pending_provider_request_id is not None:
+            raise CheckpointSchemaError("tiered compaction requires a complete tool boundary")
+        source_hash = semantic_hash(
+            {
+                "epoch": cache.epoch_id,
+                "messages": [m.model_dump(mode="json") for m in messages],
+                "tools": [t.model_dump(mode="json") for t in specifications],
+            }
+        )
+        snapshot_hash = semantic_hash(
+            {
+                "state": execution_state.model_dump(mode="json"),
+                "notes": [n.model_dump(mode="json") for n in notes],
+                "environment": environment,
+            }
+        )
+        intent = self._pending_context_compaction
+        if intent is None:
+            target = cache.next_layered_local_epoch_id()
+            prefix = cache.append_only_state
+            old_indices = set(
+                []
+                if self._context_publication is None
+                else self._context_publication.message_indices
+            )
+            source_history = self._tiered_source_history(task)
+            user_inputs = {
+                self._present_user_content(task, e.content, e.created_at)
+                for e in source_history
+                if e.kind == "user_input" and e.source_key != "root-goal" and e.content is not None
+            }
+            root_count = prefix.root_prefix_message_count
+            retained = [
+                m
+                for i, m in enumerate(messages[root_count:], root_count)
+                if i not in old_indices and m.role == "user" and m.content in user_inputs
+            ]
+            layout = builder.build(
+                epoch_id=target,
+                messages=[*messages[:root_count], *retained],
+                tools=specifications,
+                state=execution_state,
+                notes=notes,
+                environment=environment,
+            )
+            capacity = tiered.publication_capacity(
+                builder, layout, specifications, config, self.provider_binding
+            )
+            cursor = max((e.sequence for e in source_history), default=0)
+            old_cursor = (
+                0
+                if self._context_publication is None
+                else self._context_publication.compaction_cursor
+            )
+            entries = [e for e in source_history if old_cursor < e.sequence <= cursor]
+            records = history_records(messages, entries, include_publications=True)
+            dialogue = (
+                ModelMessage(role="system", content=tiered.system_instruction(config)),
+                ModelMessage(
+                    role="user",
+                    content=tiered.SOURCE_PREFIX
+                    + "\n".join(records)
+                    + tiered.SOURCE_SUFFIX
+                    + json.dumps(
+                        {
+                            "history_cursor": cursor,
+                            "source_fingerprint": source_hash,
+                            "independent_state": execution_state.model_dump(mode="json"),
+                            "independent_notes": [n.model_dump(mode="json") for n in notes],
+                        },
+                        ensure_ascii=False,
+                        sort_keys=True,
+                    ),
+                ),
+            )
+            tier_state = TieredCompactionState(
+                config=config,
+                config_hash=semantic_hash(config.model_dump(mode="json")),
+                template_hash=tiered.template_hash(config),
+                snapshot_hash=snapshot_hash,
+                notes_snapshot_hash=semantic_hash(
+                    {
+                        "notes": [
+                            n.model_dump(mode="json")
+                            for n in store.list_task_notes(task.id, include_archived=True)
+                        ]
+                    }
+                ),
+                layout_hash=semantic_hash(layout.model_dump(mode="json")),
+                capacity_hash=semantic_hash(capacity),
+                binding_fingerprint=self.provider_binding.fingerprint,
+                layout=layout,
+                capacity=capacity,
+                available_tiers=capacity["available_tiers"],
+                dialogue=dialogue,
+            )
+            intent = ContextCompactionIntent(
+                request_id=self._provider_request_id(
+                    task,
+                    purpose=ProviderRequestPurpose.EPOCH_COMPRESSION,
+                    step_index=state.next_step_index,
+                    epoch_generation=self._provider_epoch_generation(cache),
+                    input_revision=state.consumed_input_sequence,
+                ),
+                source_epoch_id=cache.epoch_id,
+                source_fingerprint=source_hash,
+                source_message_count=len(messages),
+                history_cursor=cursor,
+                selected_refs=[e.ref for e in entries],
+                target_epoch_id=target,
+                hard=hard,
+                compression_policy="tiered_summary_v1",
+                mode="tiered_dialogue_v1",
+                tiered_state=tier_state,
+            )
+            self._pending_context_compaction = intent
+        if intent.compression_policy != "tiered_summary_v1" or intent.tiered_state is None:
+            raise CheckpointSchemaError("pending compaction policy changed")
+        tier_state = intent.tiered_state
+
+        def elapsed_now() -> float:
+            elapsed = state.elapsed_seconds
+            if self._task_deadline_monotonic is not None:
+                elapsed = max(
+                    elapsed, task.budget.max_seconds - (self._task_deadline_monotonic - monotonic())
+                )
+            return elapsed
+
+        def persist(value: TieredCompactionState) -> None:
+            nonlocal intent, tier_state
+            assert intent is not None
+            tier_state = value
+            intent = intent.model_copy(
+                update={"tiered_state": value, "accepted_response_ref": value.accepted_response_ref}
+            )
+            self._pending_context_compaction = intent
+            self._persist_checkpoint(
+                self._checkpoint(
+                    task,
+                    state.next_step_index,
+                    messages,
+                    state.previous_fingerprint,
+                    state.repeated_actions,
+                    state.repeated_errors,
+                    state.tool_failures,
+                    elapsed_now(),
+                    tool_specifications=specifications,
+                    consumed_input_sequence=state.consumed_input_sequence,
+                )
+            )
+
+        def stop(reason: str, **detail: Any) -> None:
+            persist(tiered.terminal(tier_state, reason, **detail))
+            self._emit(
+                "context.compression.failed",
+                task,
+                {
+                    "request_id": intent.request_id,
+                    "source_fingerprint": source_hash,
+                    "reason_code": reason,
+                    "compression_policy": "tiered_summary_v1",
+                    "attempts_used": tier_state.attempts_used,
+                    "last_failure": tier_state.last_failure,
+                },
+            )
+            raise CompressionFailure(reason, str(tier_state.last_failure))
+
+        if tier_state.phase == "terminal":
+            raise CompressionFailure(tier_state.terminal_reason or "tiered_stopped")
+        if (
+            intent.source_fingerprint != source_hash
+            or intent.source_epoch_id != cache.epoch_id
+            or intent.source_message_count != len(messages)
+            or tier_state.config_hash != semantic_hash(config.model_dump(mode="json"))
+            or tier_state.template_hash != tiered.template_hash(config)
+            or tier_state.snapshot_hash != snapshot_hash
+            or tier_state.layout_hash != semantic_hash(tier_state.layout.model_dump(mode="json"))
+            or tier_state.capacity_hash != semantic_hash(tier_state.capacity)
+            or tier_state.binding_fingerprint != self.provider_binding.fingerprint
+        ):
+            stop(
+                "state_consistency", detail="frozen compaction source/configuration/layout changed"
+            )
+        # Recovery uses the frozen output reserve and layout.
+        builder = ContextBuilder(
+            ordinary_limit=tier_state.capacity["ordinary_limit"],
+            summary_cap=config.tier_limits_local_units["large"],
+            provider_binding=self.provider_binding,
+            max_output_tokens=tier_state.capacity["ordinary_output_tokens"],
+            reserved_guard_units=tier_state.capacity["safety_units"]
+            - context_safety_units(self.provider_binding),
+        )
+        persist(tier_state)
+        if not tier_state.available_tiers:
+            stop("tiered_no_available_tier")
+        base = ProviderRequest(
+            request_id=intent.request_id,
+            task_id=task.id,
+            step_index=state.next_step_index,
+            purpose=ProviderRequestPurpose.EPOCH_COMPRESSION,
+            epoch_generation=self._provider_epoch_generation(cache),
+            input_revision=state.consumed_input_sequence,
+            messages=(),
+        )
+        while tier_state.phase in {"select", "summary"}:
+            persist(tiered.prepare_request(tier_state, base))
+            record = tier_state.requests[-1]
+            request = record.request
+            if record.input_fingerprint != tiered.request_fingerprint(request):
+                stop("state_consistency", detail="frozen tiered request changed")
+            try:
+                tiered.verify_prefix(tier_state, self.provider_binding)
+            except (ValueError, ProviderError) as exc:
+                stop("continuation_unavailable", detail=str(exc))
+            admission = admit_context(
+                request,
+                self.provider_binding,
+                single_window_limit=task.budget.single_window_tokens,
+                safety_units=context_safety_units(self.provider_binding),
+            )
+            if not admission.fits:
+                stop("tiered_dialogue_overflow", admission=admission.model_dump(mode="json"))
+            # Saved failures can be advanced after a crash without resending the request.
+            prior = (
+                store.list_provider_attempts(request.request_id)
+                if self._provider_request_exists(request.request_id)
+                else []
+            )
+            failures = [a for a in prior if a.status is ProviderAttemptStatus.FAILED]
+            failure = failures[-1] if failures else None
+            start = monotonic()
+            try:
+                if failure is not None:
+                    raise ProviderError(
+                        failure.error_kind or "protocol",
+                        failure.safe_message or "saved failure",
+                        request_sent=failure.request_sent is True,
+                        usage_unknown=failure.usage_status is not ProviderUsageStatus.REPORTED,
+                        details={"finish_reason": failure.finish_reason},
+                    )
+                response = self._request_model(task, request)
+                response = self._commit_provider_response(request.request_id, response)
+                if request.request_id not in self._accounted_provider_request_ids:
+                    self._record_model_usage(response.usage)
+                    self._accounted_provider_request_ids.append(request.request_id)
+                    self._account_provider_attempts(request.request_id)
+                    self._emit_compaction_usage(task, request, response, "tiered_summary_v1")
+                if not response.tool_calls and response.finish_reason not in {
+                    "length",
+                    "max_tokens",
+                }:
+                    try:
+                        ContinuationCodec().validate_for_replay(
+                            response,
+                            binding=self.provider_binding,
+                            binding_fingerprint=self.provider_binding.fingerprint,
+                        )
+                        tiered.encoded_prefix(
+                            request.model_copy(
+                                update={
+                                    "messages": (
+                                        *request.messages,
+                                        ModelMessage(
+                                            role="assistant",
+                                            content=response.content,
+                                            continuation=response.continuation,
+                                        ),
+                                    )
+                                }
+                            ),
+                            self.provider_binding,
+                        )
+                    except (ValueError, ProviderError) as exc:
+                        if tier_state.phase == "summary":
+                            tier_state = tier_state.model_copy(
+                                update={"attempts_used": tier_state.attempts_used + 1}
+                            )
+                        stop("continuation_unavailable", detail=str(exc))
+                value = tiered.accept_response(
+                    tier_state, response, epoch_id=intent.target_epoch_id
+                )
+                updated_record = value.requests[-1]
+                value = value.model_copy(
+                    update={
+                        "requests": [
+                            *value.requests[:-1],
+                            updated_record.model_copy(
+                                update={
+                                    "observation": {
+                                        **updated_record.observation,
+                                        "elapsed_seconds": monotonic() - start,
+                                        "admission": admission.model_dump(mode="json"),
+                                    }
+                                }
+                            ),
+                        ]
+                    }
+                )
+                persist(value)
+            except ProviderError as exc:
+                self._account_provider_attempts(request.request_id)
+                attempts = (
+                    store.list_provider_attempts(request.request_id)
+                    if self._provider_request_exists(request.request_id)
+                    else []
+                )
+                trusted = [
+                    a
+                    for a in attempts
+                    if a.status is ProviderAttemptStatus.FAILED
+                    and a.request_sent is True
+                    and a.finish_reason in {"length", "max_tokens"}
+                    and a.usage_status is ProviderUsageStatus.REPORTED
+                    and a.usage is not None
+                    and a.usage.input_tokens_reported is True
+                    and a.usage.output_tokens_reported is True
+                    and a.usage.usage_consistent
+                    and a.usage.cost_status != "unknown"
+                ]
+                if (
+                    exc.kind is ProviderErrorKind.TRUNCATED
+                    and exc.request_sent
+                    and not exc.usage_unknown
+                    and exc.details.get("finish_reason") in {"length", "max_tokens"}
+                    and len(trusted) == 1
+                ):
+                    attempt = trusted[0]
+                    record = record.model_copy(
+                        update={
+                            "settled": True,
+                            "usage_trusted": True,
+                            "finish_reason": attempt.finish_reason,
+                            "failure_receipt_refs": [f"provider-attempt:{attempt.attempt_id}"],
+                            "observation": {
+                                "usage": attempt.usage.model_dump(mode="json")
+                                if attempt.usage
+                                else {},
+                                "admission": admission.model_dump(mode="json"),
+                            },
+                        }
+                    )
+                    value = tier_state.model_copy(
+                        update={"requests": [*tier_state.requests[:-1], record]}
+                    )
+                    persist(
+                        tiered.accept_truncation(
+                            value, finish_reason=attempt.finish_reason or "length"
+                        )
+                    )
+                else:
+                    actual = attempts[-1] if attempts else None
+                    observed_sent = exc.request_sent or bool(
+                        actual and actual.request_sent is not False
+                    )
+                    record = record.model_copy(
+                        update={
+                            "failure_receipt_refs": [
+                                f"provider-attempt:{a.attempt_id}" for a in attempts
+                            ],
+                            "finish_reason": actual.finish_reason
+                            if actual
+                            else exc.details.get("finish_reason"),
+                            "usage_trusted": bool(
+                                actual and actual.usage_status is ProviderUsageStatus.REPORTED
+                            ),
+                            "settled": bool(
+                                actual and actual.usage_status is ProviderUsageStatus.REPORTED
+                            ),
+                            "observation": {
+                                "admission": admission.model_dump(mode="json"),
+                                "elapsed_seconds": monotonic() - start,
+                                "usage": actual.usage.model_dump(mode="json")
+                                if actual and actual.usage
+                                else None,
+                                "provider_error_kind": exc.kind.value,
+                            },
+                        }
+                    )
+                    tier_state = tier_state.model_copy(
+                        update={"requests": [*tier_state.requests[:-1], record]}
+                    )
+                    if observed_sent and tier_state.phase == "summary":
+                        tier_state = tier_state.model_copy(
+                            update={"attempts_used": tier_state.attempts_used + 1}
+                        )
+                    self._emit(
+                        "context.compression.tiered_attempt",
+                        task,
+                        {
+                            "request_id": request.request_id,
+                            "compression_part": request.compression_part,
+                            "response_ref": None,
+                            "failure_receipt_refs": record.failure_receipt_refs,
+                            "finish_reason": record.finish_reason,
+                            "usage_trusted": record.usage_trusted,
+                            "max_output_tokens": request.max_output_tokens,
+                            **record.observation,
+                        },
+                    )
+                    reason = (
+                        "tiered_budget_unavailable"
+                        if exc.kind is ProviderErrorKind.BUDGET_EXCEEDED
+                        else exc.kind.value
+                    )
+                    stop(reason, provider_error=exc.to_dict())
+            self._emit(
+                "context.compression.tiered_attempt",
+                task,
+                {
+                    "request_id": request.request_id,
+                    "compression_part": request.compression_part,
+                    "response_ref": tier_state.requests[-1].response_ref,
+                    "failure_receipt_refs": tier_state.requests[-1].failure_receipt_refs,
+                    "selected_tier": tier_state.selected_tier,
+                    "available_tiers": tier_state.available_tiers,
+                    "attempts_used": tier_state.attempts_used,
+                    "phase": tier_state.phase,
+                    "finish_reason": tier_state.requests[-1].finish_reason,
+                    "usage_trusted": tier_state.requests[-1].usage_trusted,
+                    "max_output_tokens": request.max_output_tokens,
+                    **tier_state.requests[-1].observation,
+                },
+            )
+            if self._pending_context_compaction is not None and (
+                self._pending_context_compaction.tiered_state is not None
+                and self._pending_context_compaction.tiered_state.phase == "terminal"
+            ):
+                stop(tier_state.terminal_reason or "tiered_stopped")
+            if self._model_budget_error(task) is not None:
+                stop("tiered_budget_unavailable", detail=self._model_budget_error(task))
+        if self._pending_input_turns(task, state.consumed_input_sequence):
+            stop("tiered_input_changed")
+        # Check the current authoritative projections again immediately before committing.
+        current_snapshot = self._tiered_current_snapshot(task, environment)
+        if current_snapshot != tier_state.snapshot_hash:
+            stop("state_consistency", detail="state/notes changed before publication")
+        try:
+            compacted = tiered.publish_candidate(
+                tier_state, builder, specifications, self.provider_binding
+            )
+        except ValueError as exc:
+            stop("tiered_publication_mismatch", detail=str(exc))
+            raise AssertionError("unreachable") from exc
+        if cache.next_layered_local_epoch_id() != intent.target_epoch_id:
+            stop("state_consistency", detail="target epoch changed")
+        compacted = compacted.model_copy(
+            update={
+                "publication": compacted.publication.model_copy(
+                    update={"compaction_cursor": intent.history_cursor}
+                )
+            }
+        )
+        cache.commit_layered_local_rebase()
+        self._context_publication = compacted.publication
+        self._last_tiered_compaction = intent
+        self._pending_context_compaction = None
+        self._context_compactions += 1
+        updated = self._checkpoint(
+            task,
+            state.next_step_index,
+            compacted.messages,
+            state.previous_fingerprint,
+            state.repeated_actions,
+            state.repeated_errors,
+            state.tool_failures,
+            elapsed_now(),
+            tool_specifications=specifications,
+            consumed_input_sequence=state.consumed_input_sequence,
+        )
+        try:
+            self._persist_checkpoint(updated)
+        except TieredPublicationConflict as exc:
+            saved = store.get_checkpoint(task.id)
+            self._prompt_cache = self._restore_prompt_cache(task, saved)
+            self._context_publication = saved.context_publication_state
+            self._last_tiered_compaction = saved.last_tiered_compaction
+            self._context_compactions = saved.context_compactions
+            stop(exc.reason_code)
+        self._emit(
+            "context.layered_compression.completed",
+            task,
+            {
+                "request_id": intent.request_id,
+                "accepted_response_ref": tier_state.accepted_response_ref,
+                "source_fingerprint": source_hash,
+                "epoch_id": cache.epoch_id,
+                "compression_policy": "tiered_summary_v1",
+                "selected_tier": tier_state.selected_tier,
+                "attempts_used": tier_state.attempts_used,
+                "capacity": tier_state.capacity,
+            },
+        )
+        return updated, engine.build_append_only(
+            compacted.messages, specifications, max_input_tokens=budget.ordinary_limit
+        )
+
+    def _tiered_current_snapshot(self, task: Task, environment: dict[str, object] | None) -> str:
+        assert self.state_store is not None
+        current_state = project_execution_state(
+            task.model_copy(update={"plan": self.gateway.context.plan}),
+            tool_results=self.gateway.history,
+            requires_replan=self.gateway.context.requires_replan,
+            include_todos=bool(
+                task.execution.context_features and task.execution.context_features.todo_reminders
+            ),
+        )
+        return semantic_hash(
+            {
+                "state": current_state.model_dump(mode="json"),
+                "notes": [
+                    n.model_dump(mode="json")
+                    for n in self.state_store.list_task_notes(task.id, include_archived=True)
+                ],
+                "environment": environment,
+            }
+        )
+
+    def _tiered_source_history(self, task: Task) -> list[HistoryEntry]:
+        assert self.state_store is not None
+        return self.state_store.list_task_history(task.id)
 
     def _validate_or_repair_summary(
         self,
@@ -5411,6 +6042,7 @@ class AgentRuntime:
                     input_revision=input_revision,
                     messages=tuple(request.messages),
                     tools=tuple(request.tools),
+                    max_output_tokens=self._ordinary_output_limit(task),
                 ),
             )
             if self.state_store is not None:
@@ -5534,6 +6166,7 @@ class AgentRuntime:
             ),
             context_publication_state=self._context_publication,
             pending_context_compaction=self._pending_context_compaction,
+            last_tiered_compaction=self._last_tiered_compaction,
             context_history_cursor=(
                 self.state_store.get_history_cursor(task.id)
                 if task.execution.append_only_optimization == "layered_v1"
@@ -5616,6 +6249,10 @@ class AgentRuntime:
         if task.execution.exploration_policy != "legacy_v1":
             payload["exploration_policy"] = task.execution.exploration_policy
             payload["max_logical_tool_calls"] = task.budget.max_logical_tool_calls
+        if task.execution.tiered_compaction is not None:
+            payload["compression_policy"] = task.execution.compression_policy
+            payload["tiered_compaction"] = task.execution.tiered_compaction.model_dump(mode="json")
+            payload["tiered_template_hash"] = tiered.template_hash(task.execution.tiered_compaction)
         return hashlib.sha256(
             json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
         ).hexdigest()

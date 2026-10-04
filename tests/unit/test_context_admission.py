@@ -18,7 +18,7 @@ from patchloop.providers.contracts import (
 @pytest.mark.parametrize(
     "content", ["plain ASCII " * 70, "中文路径 " * 70, '\\"quoted JSON\\"' * 70]
 )
-def test_projection_keeps_input_bill_and_guard_distinct_with_continuation_and_schemas(content):
+def test_projection_uses_same_token_unit_with_continuation_and_schemas(content):
     binding = ProviderBinding(
         profile_id="fixture",
         model="fixture",
@@ -51,6 +51,7 @@ def test_projection_keeps_input_bill_and_guard_distinct_with_continuation_and_sc
     )
     admission = admit_context(request, binding)
     assert admission.requested_output_tokens == 128
+    assert admission.guard_input_units == admission.estimated_input_tokens
     assert admission.estimated_input_tokens == (
         ContextEngine.estimate_messages([message]) + ContextEngine.estimate_tools(list(tools))
     )

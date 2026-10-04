@@ -25,7 +25,7 @@ from patchloop.context.history import (
 )
 from patchloop.context.models import ContextCompactionIntent, ContextPublicationSnapshot
 from patchloop.context.mutations import PreparedTaskMutation
-from patchloop.context.presentation import ToolDiagnosticV1
+from patchloop.context.presentation import ToolDiagnosticV1, semantic_hash
 from patchloop.domain import (
     AgentStep,
     ErrorKind,
@@ -982,6 +982,9 @@ class RuntimeCheckpoint(BaseModel):
     pending_context_compaction: ContextCompactionIntent | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    last_tiered_compaction: ContextCompactionIntent | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     context_config_hash: str | None = Field(
         default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None
     )
@@ -1876,6 +1879,52 @@ class SQLiteStore(SQLiteWorkspaceMixin):
         with connect_write(self.path) as connection:
             self._assert_legacy_write_guard(connection, checkpoint.task_id, lease_guard)
             current = self._require_task(connection, checkpoint.task_id)
+            completed = checkpoint.last_tiered_compaction
+            if completed is not None:
+                from patchloop.persistence_contracts import TieredPublicationConflict
+
+                old_row = connection.execute(
+                    "SELECT payload_json FROM checkpoints WHERE task_id=?", (checkpoint.task_id,)
+                ).fetchone()
+                old = RuntimeCheckpoint.model_validate_json(old_row[0]) if old_row else None
+                if old is None or old.last_tiered_compaction != completed:
+                    frozen = completed.tiered_state
+                    if (
+                        old is None
+                        or frozen is None
+                        or frozen.phase != "accepted"
+                        or old.pending_context_compaction != completed
+                    ):
+                        raise TieredPublicationConflict("state_consistency", checkpoint.task_id)
+                    if current.session_id is not None:
+                        pending = connection.execute(
+                            "SELECT 1 FROM turns WHERE session_id=? "
+                            "AND json_extract(payload_json,'$.role')='user' "
+                            "AND sequence>? LIMIT 1",
+                            (current.session_id, checkpoint.consumed_input_sequence),
+                        ).fetchone()
+                        if pending:
+                            raise TieredPublicationConflict(
+                                "tiered_input_changed", checkpoint.task_id
+                            )
+                    note_rows = connection.execute(
+                        "SELECT n.payload_json FROM task_note_revisions n JOIN "
+                        "(SELECT note_id,MAX(revision) revision FROM task_note_revisions "
+                        "WHERE task_id=? GROUP BY note_id) l "
+                        "ON n.note_id=l.note_id AND n.revision=l.revision "
+                        "WHERE n.task_id=? ORDER BY n.note_id",
+                        (current.id, current.id),
+                    ).fetchall()
+                    note_hash = semantic_hash(
+                        {
+                            "notes": [
+                                TaskNoteContentV1.model_validate_json(r[0]).model_dump(mode="json")
+                                for r in note_rows
+                            ]
+                        }
+                    )
+                    if frozen.notes_snapshot_hash != note_hash:
+                        raise TieredPublicationConflict("state_consistency", checkpoint.task_id)
             if (
                 current.execution.append_only_optimization == "layered_v1"
                 and checkpoint.plan != current.plan
@@ -3422,6 +3471,30 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                     },
                 )
             return updated
+
+    def record_provider_failed_response(
+        self, attempt_id: str, response: ModelResponse, *, lease_guard: LeaseGuard
+    ) -> None:
+        """Failure evidence is stored separately and can never become a committed assistant."""
+        safe = self.continuation_codec.to_storage(response)
+        with connect_write(self.path) as connection:
+            attempt = self._provider_attempt_row(connection, attempt_id)
+            if attempt is None:
+                raise KeyError(attempt_id)
+            request = self._provider_request_row(connection, attempt.request_id)
+            if request is None:
+                raise KeyError(attempt.request_id)
+            self._assert_legacy_write_guard(connection, request.task_id, lease_guard)
+            digest = ContinuationCodec.response_digest(safe)
+            if attempt.failed_response_sha256 not in {None, digest}:
+                raise ValueError("failed response evidence changed")
+            updated = attempt.model_copy(
+                update={"failed_response": safe, "failed_response_sha256": digest}
+            )
+            connection.execute(
+                "UPDATE provider_attempts SET payload_json=? WHERE id=?",
+                (self._redacted_json(updated), attempt_id),
+            )
 
     def get_provider_request(self, request_id: str) -> ProviderRequestRecord:
         with connect(self.path) as connection:

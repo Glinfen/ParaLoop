@@ -7,6 +7,7 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any, Literal, cast
 
+from patchloop.compaction_config import TieredCompactionConfig
 from patchloop.context.engine import ContextEngine
 from patchloop.domain import (
     ContextFeaturesV1,
@@ -297,7 +298,10 @@ def run_agent_trial(
     binding: ProviderBinding | None = None,
     budget: TaskBudget | None = None,
     exploration_policy: Literal["legacy_v1", "bounded_v1"] = "legacy_v1",
-    compression_policy: Literal["legacy_v1", "summary_repair_v1"] = "legacy_v1",
+    compression_policy: Literal[
+        "legacy_v1", "summary_repair_v1", "tiered_summary_v1"
+    ] = "legacy_v1",
+    tiered_compaction: TieredCompactionConfig | None = None,
 ) -> Task:
     """Run one isolated read-only trial through the production Runtime and Gateway."""
     corpus = corpus.resolve(strict=True)
@@ -324,6 +328,7 @@ def run_agent_trial(
     execution = TaskExecutionConfig(
         exploration_policy=exploration_policy,
         compression_policy=compression_policy,
+        tiered_compaction=tiered_compaction,
         retrieval_profile="evidence_v1" if arm == "B1" else "legacy_v1",
         prompt_cache_layout=PromptCacheLayout.APPEND_ONLY,
         append_only_optimization="layered_v1",

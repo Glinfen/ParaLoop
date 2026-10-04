@@ -29,6 +29,26 @@ class ProviderProtocol(StrEnum):
     RESPONSES = "responses"
 
 
+CONTEXT_WINDOW_RESERVE_TOKENS = 32_768
+
+
+def single_window_tokens(context_tokens: int) -> int:
+    """Reserve 22,528 output tokens plus 10,240 instruction/safety tokens."""
+    return context_tokens + CONTEXT_WINDOW_RESERVE_TOKENS
+
+
+def validate_context_window(context_tokens: int, binding: ProviderBinding) -> int:
+    window = single_window_tokens(context_tokens)
+    capacity = binding.capabilities.context_window_tokens
+    if window > capacity:
+        raise ValueError(
+            f"unreasonable max_context_tokens={context_tokens}: derived single window "
+            f"{window} tokens (context + {CONTEXT_WINDOW_RESERVE_TOKENS}) exceeds "
+            f"provider {binding.profile_id} model capacity {capacity} tokens"
+        )
+    return window
+
+
 class ChatDialect(StrEnum):
     STANDARD = "standard"
     DEEPSEEK = "deepseek"

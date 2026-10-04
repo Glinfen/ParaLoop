@@ -131,11 +131,23 @@ class ProviderRequest(BaseModel):
     output_schema: dict[str, Any] | None = None
     max_output_tokens: int | None = Field(default=None, gt=0)
     compression_part: str = Field(
-        default="", pattern=r"^(|segment-[0-3]|merge|repair)$", exclude_if=lambda value: value == ""
+        default="",
+        pattern=r"^(|segment-[0-3]|merge|repair|tier-select|summary-[1-3])$",
+        exclude_if=lambda value: value == "",
     )
     total_timeout_seconds: float | None = Field(
         default=None, gt=0, exclude_if=lambda value: value is None
     )
+
+    @model_validator(mode="after")
+    def validate_tiered_part(self) -> ProviderRequest:
+        if self.compression_part in {"tier-select", "summary-1", "summary-2", "summary-3"} and (
+            self.purpose is not ProviderRequestPurpose.EPOCH_COMPRESSION
+            or self.tools
+            or self.output_schema is not None
+        ):
+            raise ValueError("tiered parts require an independent tool-free compression request")
+        return self
 
 
 class ProviderEventType(StrEnum):
@@ -162,6 +174,7 @@ class ProviderEvent(BaseModel):
     tool_call_index: int | None = Field(default=None, ge=0)
     usage: ModelUsage | None = None
     response: ModelResponse | None = None
+    failed_response: ModelResponse | None = Field(default=None, exclude_if=lambda v: v is None)
     error_kind: str | None = None
     safe_message: str | None = None
     request_sent: bool | None = None
@@ -193,6 +206,8 @@ class ProviderEvent(BaseModel):
             raise ValueError("response_completed event requires response")
         if self.type is not ProviderEventType.RESPONSE_COMPLETED and self.response is not None:
             raise ValueError("only response_completed may carry a response")
+        if self.failed_response is not None and self.type is not ProviderEventType.ATTEMPT_FAILED:
+            raise ValueError("only attempt_failed may carry failed output evidence")
         if (
             self.type
             in {

@@ -73,6 +73,7 @@ class _EventPublisher:
         self._final_usages: dict[str, ModelUsage] = {}
         self._usage_conflicts: set[str] = set()
         self._termination: dict[str, dict[str, str]] = {}
+        self.failed_responses: dict[str, ModelResponse] = {}
 
     def emit(
         self,
@@ -115,6 +116,11 @@ class _EventPublisher:
             sequence=self._sequence,
             usage=usage,
             response=response if event_type is ProviderEventType.RESPONSE_COMPLETED else None,
+            failed_response=(
+                self.failed_responses.pop(attempt_id, None)
+                if event_type is ProviderEventType.ATTEMPT_FAILED and attempt_id
+                else None
+            ),
             error_kind=error.kind.value if error is not None else None,
             safe_message=error.safe_message if error is not None else None,
             request_sent=error.request_sent if error is not None else None,
@@ -501,6 +507,13 @@ class ProviderGateway(ProviderGatewayPort):
             return response_with_id
         except ProviderError as error:
             if result is not None:
+                if request.compression_part in {
+                    "tier-select",
+                    "summary-1",
+                    "summary-2",
+                    "summary-3",
+                }:
+                    publisher.failed_responses[attempt_id] = result
                 error.details.update(
                     termination_details(
                         finish_reason=result.finish_reason,

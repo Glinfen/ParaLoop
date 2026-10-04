@@ -35,7 +35,7 @@ def binding(server, protocol="chat_completions", streaming=False):
             "tools": True,
             "multiple_tool_calls": True,
             "structured_output": True,
-            "context_window_tokens": 32000,
+            "context_window_tokens": 128000,
             "max_output_tokens": 1024,
             "streaming": True,
             "usage_supported": True,

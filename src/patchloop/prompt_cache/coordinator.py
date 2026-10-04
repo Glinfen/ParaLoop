@@ -11,6 +11,7 @@ from typing import Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from patchloop.compaction_config import TieredCompactionConfig
 from patchloop.context.engine import ContextBudgetError, ContextEngine
 from patchloop.domain import AppendOnlyOptimizationVersion, PromptCacheLayout, TaskBudget
 from patchloop.prompt_cache.diagnostics import (
@@ -41,7 +42,7 @@ from patchloop.prompt_cache.usage import (
 )
 from patchloop.providers.base import ModelMessage, ModelUsage, ToolSpec
 from patchloop.providers.context_budget import context_safety_units
-from patchloop.providers.contracts import ProviderBinding
+from patchloop.providers.contracts import ProviderBinding, validate_context_window
 from patchloop.security import SecretRedactor
 
 _SHA256_FINGERPRINT = re.compile(r"^[0-9a-f]{64}$")
@@ -178,31 +179,29 @@ def compute_prefix_budget(
     *,
     policy: AppendOnlyOptimizationPolicy | None = None,
     max_output_tokens: int | None = None,
+    tiered_compaction: TieredCompactionConfig | None = None,
 ) -> PrefixBudget:
     """Calculate the append-only input, compression, summary and memory budgets."""
 
     tool_tokens = ContextEngine.estimate_tools(tools)
+    context_window = task_budget.single_window_tokens
     if provider_binding is None:
         output_tokens = task_budget.max_output_tokens
-        context_window = task_budget.max_context_tokens + output_tokens + 256
-        for _ in range(8):
-            safety_tokens = min(2048, max(256, math.ceil(context_window * 0.01)))
-            adjusted_window = task_budget.max_context_tokens + output_tokens + safety_tokens
-            if adjusted_window == context_window:
-                break
-            context_window = adjusted_window
     else:
+        validate_context_window(task_budget.max_context_tokens, provider_binding)
         output_tokens = (
             provider_binding.generation.max_output_tokens
             if max_output_tokens is None
             else max_output_tokens
         )
-        context_window = provider_binding.capabilities.context_window_tokens
 
     safety_tokens = (
         context_safety_units(provider_binding)
         if provider_binding is not None
         else min(2048, max(256, math.ceil(context_window * 0.01)))
+    )
+    output_tokens = min(
+        output_tokens, context_window - task_budget.max_context_tokens - safety_tokens
     )
     input_limit = min(
         task_budget.max_context_tokens,
@@ -214,6 +213,22 @@ def compute_prefix_budget(
         )
 
     active_policy = policy or AppendOnlyOptimizationPolicy.for_version("baseline_v1")
+    if tiered_compaction is not None:
+        output_total = tiered_compaction.selection_max_output_tokens + sum(
+            tiered_compaction.summary_output_token_limits
+        )
+        if output_total + 8192 + safety_tokens > context_window - input_limit:
+            raise ValueError("tiered dialogue output and instruction reserves exceed single window")
+        reserve = tiered_compaction.dialogue_reserve_local_units
+        if reserve >= input_limit:
+            raise ValueError("tiered dialogue reserve must be smaller than ordinary limit")
+        return PrefixBudget(
+            input_limit=input_limit,
+            ordinary_limit=input_limit,
+            soft_limit=min(math.floor(input_limit * 0.95), input_limit - reserve),
+            memory_message_limit=max(64, min(2048, math.floor(input_limit * 0.10))),
+            summary_limit=tiered_compaction.tier_limits_local_units["large"],
+        )
     final_instruction = COMPRESSION_INSTRUCTION
     summary_target: int | None = None
     for _ in range(8):

@@ -83,6 +83,11 @@ def runtime_failure_attribution(result: Task, trace_path: Path) -> str:
     if report is None or report.cost_status == "unknown" or report.unknown_usage_attempts:
         return "unknown_usage"
     for event in events:
+        if event.type == "context.compression.failed" and (
+            event.data.get("compression_policy") == "tiered_summary_v1"
+        ):
+            return str(event.data.get("reason_code", "tiered_stopped"))
+    for event in events:
         if event.type != "provider.paused":
             continue
         kind = event.data.get("error_kind")
@@ -150,6 +155,12 @@ def assess_trial(
     if report is not None and report.termination_kind is ErrorKind.STATE_CONSISTENCY:
         return assessment("internal", False, "state_consistency", True)
     if report is not None and (report.cost_status == "unknown" or report.unknown_usage_attempts):
+        if trace_path.is_file() and any(
+            e.type == "context.compression.failed"
+            and e.data.get("compression_policy") == "tiered_summary_v1"
+            for e in EventLogger(trace_path).read()
+        ):
+            return assessment("unknown_usage", False, "compression_usage_unknown", True)
         return assessment("unknown_usage", None, "unknown_usage")
     if trace_path.is_file():
         pauses = [
@@ -175,6 +186,8 @@ def assess_trial(
             reason = data.get("reason_code", "unknown")
             if data.get("source_fingerprint") in published:
                 continue
+            if data.get("compression_policy") == "tiered_summary_v1":
+                return assessment("tiered_compaction", False, reason, True)
             if reason == "repair_budget_unavailable":
                 return assessment("resource", True, reason)
             if reason == "compression_usage_unknown":

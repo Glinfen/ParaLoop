@@ -1,4 +1,4 @@
-"""Shared admission; guard units are neither tokenizer measurements nor proven bounds."""
+"""Shared admission in estimated tokens; estimates are not tokenizer measurements."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from patchloop.providers.base import ProviderRequest
 from patchloop.providers.continuation import estimate_continuation_tokens
 from patchloop.providers.contracts import ProviderBinding
 
-ESTIMATOR_VERSION = "request_projection_v1"
+ESTIMATOR_VERSION = "request_projection_v2"
 
 
 class ContextAdmission(BaseModel):
@@ -22,6 +22,7 @@ class ContextAdmission(BaseModel):
     requested_output_tokens: int
     task_input_limit: int | None
     model_window_limit: int
+    single_window_limit: int | None = None
     safety_units: int = 0
     fits: bool
     limiting_constraint: str | None
@@ -33,8 +34,6 @@ def projection_units(request: ProviderRequest) -> tuple[int, int]:
         "tools": [tool.model_dump(mode="json") for tool in request.tools],
         "output_schema": request.output_schema,
     }
-    serialized = json.dumps(projection, ensure_ascii=False, separators=(",", ":")).encode()
-    overhead = 64 * len(request.messages)
     estimated = 0
     for message in request.messages:
         bill = {
@@ -54,7 +53,8 @@ def projection_units(request: ProviderRequest) -> tuple[int, int]:
         estimated += math.ceil(
             len(json.dumps(request.output_schema, ensure_ascii=False).encode()) / 3
         )
-    return estimated, len(serialized) + overhead
+    # Compatibility field: guard_input_units now uses the same token estimate.
+    return estimated, estimated
 
 
 def admit_context(
@@ -63,8 +63,9 @@ def admit_context(
     *,
     task_input_limit: int | None = None,
     safety_units: int = 0,
+    single_window_limit: int | None = None,
 ) -> ContextAdmission:
-    """Keep Gateway's conservative full UTF-8 projection, separately from input estimates."""
+    """Compare input, output and safety in a single estimated-token unit."""
     estimated, guard = projection_units(request)
     output = (
         binding.generation.max_output_tokens
@@ -74,6 +75,10 @@ def admit_context(
     limiting = None
     if task_input_limit is not None and estimated > task_input_limit:
         limiting = "task_input_limit"
+    elif (
+        single_window_limit is not None and estimated + output + safety_units > single_window_limit
+    ):
+        limiting = "single_window_limit"
     elif guard + output + safety_units > binding.capabilities.context_window_tokens:
         limiting = "model_window_limit"
     return ContextAdmission(
@@ -82,6 +87,7 @@ def admit_context(
         requested_output_tokens=output,
         task_input_limit=task_input_limit,
         model_window_limit=binding.capabilities.context_window_tokens,
+        single_window_limit=single_window_limit,
         safety_units=safety_units,
         fits=limiting is None,
         limiting_constraint=limiting,

@@ -111,6 +111,24 @@
       "critical": true
     },
     {
+      "scenario_id": "M03-tiered",
+      "chain": "M03",
+      "contract_ids": ["C03", "C05", "C10"],
+      "nodeids": [
+        "tests/integration/test_tiered_compaction_recovery.py::test_success_publishes_once_and_continues_agent",
+        "tests/integration/test_tiered_compaction_recovery.py::test_crash_recovery_keeps_identities_accounting_and_single_epoch",
+        "tests/integration/test_tiered_compaction_recovery.py::test_pending_input_is_not_consumed_or_published",
+        "tests/integration/test_tiered_compaction_diagnostics.py::test_real_adapter_receipts_and_append_prefix",
+        "tests/integration/test_tiered_compaction_diagnostics.py::test_diagnostic_revision_reuses_runtime_and_one_case_cap"
+      ],
+      "configuration": {"optimization": "layered_v1", "compression": "tiered_summary_v1"},
+      "fault_point": "receipt/measurement/prepare/publication and concurrent input",
+      "invariants": ["at most four logical compression requests", "settle once and publish one epoch", "terminal resume sends zero calls"],
+      "requires": [],
+      "coverage": "cross_module",
+      "critical": true
+    },
+    {
       "scenario_id": "M03-repair",
       "chain": "M03",
       "contract_ids": [
