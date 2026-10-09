@@ -749,7 +749,7 @@ def _task_presentation(
     approvals: list[Approval],
     recoveries: list[Effect],
 ) -> dict[str, object]:
-    payload = task.model_dump(mode="json")
+    payload = {**task.model_dump(mode="json"), **_task_budget_status(task)}
     activity = _activity_projection(services, task)
     current_plan = task.plan
     if current_plan is None:
@@ -797,6 +797,17 @@ def _task_presentation(
         }
     )
     return payload
+
+
+def _task_budget_status(task: Task) -> dict[str, object]:
+    if task.execution.context_budget_policy != "separated_v2" or task.execution.provider is None:
+        return {}
+    from patchloop.providers.context_budget import window_budget
+
+    budget = window_budget(
+        task.budget.max_context_tokens, task.execution.provider, task.execution.tiered_compaction
+    )
+    return {"context_budget": budget.model_dump(mode="json")}
 
 
 def _effective_task_status(task: Task) -> str:
@@ -1899,7 +1910,7 @@ def show_task(
     except TaskNotFoundError:
         typer.echo(f"task not found: {task_id}", err=True)
         raise typer.Exit(code=1) from None
-    typer.echo(task.model_dump_json(indent=2))
+    typer.echo(json.dumps({**task.model_dump(mode="json"), **_task_budget_status(task)}, indent=2))
 
 
 @app.command("tools")

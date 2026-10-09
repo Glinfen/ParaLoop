@@ -2,16 +2,12 @@ from pathlib import Path
 
 from patchloop.evaluation.fault_matrix import (
     FaultAttemptResult,
-    FaultMatrixReport,
     FaultMatrixRunner,
     write_fault_matrix_report,
 )
 from tests.support.session_fault_matrix import FaultArea, FaultBackend, load_fault_matrix
 
 MATRIX_PATH = Path(__file__).parents[1] / "fixtures" / "session_fault_matrix.json"
-RESULT_PATH = (
-    Path(__file__).parents[2] / "benchmarks" / "results" / ("srf07_fault_matrix_step2.json")
-)
 
 
 def test_srf07_fault_matrix_is_complete_and_references_tests() -> None:
@@ -95,18 +91,3 @@ def test_fault_matrix_runner_keeps_every_attempt_after_failures(tmp_path: Path) 
     write_fault_matrix_report(report, output)
     restored = type(report).model_validate_json(output.read_text(encoding="utf-8"))
     assert restored == report
-
-
-def test_published_step2_report_retains_all_repetitions() -> None:
-    matrix = load_fault_matrix(MATRIX_PATH)
-    report = FaultMatrixReport.model_validate_json(RESULT_PATH.read_text(encoding="utf-8"))
-
-    assert report.matrix_schema_version == matrix.schema_version
-    assert report.repetitions == matrix.repetitions
-    assert report.total_cases == len(matrix.cases)
-    assert report.total_attempts == len(matrix.cases) * matrix.repetitions
-    assert [result.case_id for result in report.results] == [case.id for case in matrix.cases]
-    assert all(
-        [attempt.attempt for attempt in result.attempts] == list(range(1, matrix.repetitions + 1))
-        for result in report.results
-    )

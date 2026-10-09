@@ -33,9 +33,12 @@ patchloop = "patchloop.cli:app"
 where = ["src"]
 
 [tool.pytest.ini_options]
-addopts = "-ra --strict-config --strict-markers"
+addopts = "-ra --strict-config --strict-markers -m 'not full_evaluation'"
 pythonpath = ["src"]
 testpaths = ["tests"]
+markers = [
+    "full_evaluation: complete benchmark or reproducibility evaluation; opt in with -m full_evaluation",
+]
 
 [tool.ruff]
 line-length = 100

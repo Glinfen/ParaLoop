@@ -224,3 +224,40 @@ def test_bound_provider_limits_cannot_be_clamped(change):
             tiered_compaction=config(),
             provider=ProviderBinding.model_validate(data),
         )
+
+
+@pytest.mark.parametrize("text", ["中文" * 100, '\\"\n' * 100])
+def test_v2_publication_guard_covers_wrapping_and_full_target(text):
+    from patchloop.context.compaction import measure_summary
+    from patchloop.providers.context_budget import projection_units, window_budget
+    from tests.support.tiered_fixtures import SUMMARY
+    from tests.unit.test_context_window_policy import v2_config, wide_binding
+
+    value = {**SUMMARY, "unfinished": [text]}
+    measured = measure_summary(json.dumps(value, ensure_ascii=False), epoch_id="target", limit=4096)
+    block = context_block("summary", "target", 1, {"text": measured.normalized_summary})
+    request = ProviderRequest(
+        request_id="measure", task_id="task", step_index=0, purpose="agent_step", messages=(block,)
+    )
+    assert projection_units(request, version="request_projection_v3")[
+        0
+    ] <= tiered.summary_guard_increment(measured.published_estimated_units)
+    state, _base, builder, binding = make_state(binding=wide_binding())
+    window = window_budget(32000, binding, v2_config())
+    builder.window_budget = window.model_copy(update={"L": 1})
+    assert (
+        tiered.publication_capacity(builder, state.layout, [], v2_config(), binding)[
+            "available_tiers"
+        ]
+        == []
+    )
+    accepted = state.model_copy(
+        update={
+            "phase": "accepted",
+            "accepted_summary": measured.normalized_summary,
+            "selected_tier": "large",
+            "window_budget": builder.window_budget,
+        }
+    )
+    with pytest.raises(ValueError):
+        tiered.publish_candidate(accepted, builder, [], binding)

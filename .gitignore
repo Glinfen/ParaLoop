@@ -20,3 +20,5 @@ dist/
 docs/PROJECT_GOALS.md
 Agents.md
 docs/PLANNING_GUIDE.md
+# Keep the decision log local until it is ready to publish.
+docs/ENGINEERING_DECISION_LOG.md

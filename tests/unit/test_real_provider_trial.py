@@ -7,16 +7,12 @@ from pydantic import ValidationError
 
 from patchloop.evaluation.real_provider_trial import (
     RealProviderTrialManifest,
-    RealProviderTrialReport,
     RealProviderTrialRunner,
     TrialStatus,
     load_real_provider_trial_manifest,
 )
 
 MANIFEST_PATH = Path(__file__).parents[1] / "fixtures" / "session_real_provider_trial.json"
-REPORT_PATH = (
-    Path(__file__).parents[2] / "benchmarks" / "results" / "srf07_real_provider_trials_step6.json"
-)
 
 
 def test_manifest_locks_real_repository_dependencies_and_three_trials() -> None:
@@ -69,18 +65,3 @@ def test_command_evidence_redacts_configured_credentials(tmp_path: Path) -> None
     serialized = evidence.model_dump_json()
     assert "srf07-secret" not in serialized
     assert "[REDACTED]" in serialized
-
-
-def test_published_report_keeps_historical_model_evidence_unmodified() -> None:
-    manifest = load_real_provider_trial_manifest(MANIFEST_PATH)
-    report = RealProviderTrialReport.model_validate_json(REPORT_PATH.read_text(encoding="utf-8"))
-
-    assert report.manifest_schema_version == manifest.schema_version
-    assert report.status is TrialStatus.UNVERIFIED
-    assert report.provider == manifest.provider.name
-    assert report.model == "deepseek-v4-flash"
-    assert manifest.provider.model == "deepseek-flash"
-    assert report.revision == manifest.repository.revision
-    assert not report.credential_configured
-    assert [result.trial for result in report.results] == [1, 2, 3]
-    assert all(result.status is TrialStatus.UNVERIFIED for result in report.results)

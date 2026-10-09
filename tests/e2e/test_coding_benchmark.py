@@ -1,6 +1,8 @@
 import hashlib
 from pathlib import Path
 
+import pytest
+
 from patchloop.domain import TaskStatus, ToolCall
 from patchloop.evaluation import (
     CodingBenchmarkRunner,
@@ -12,6 +14,7 @@ from patchloop.providers import FakeProvider, ModelResponse
 from patchloop.sandbox import LocalProcessSandbox
 
 
+@pytest.mark.full_evaluation
 def test_published_coding_tasks_are_locked_and_start_with_failing_tests() -> None:
     root = Path(__file__).parents[2]
     sandbox = LocalProcessSandbox()

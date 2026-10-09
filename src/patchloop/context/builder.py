@@ -18,7 +18,11 @@ from patchloop.context.models import (
 from patchloop.context.presentation import semantic_hash
 from patchloop.memory.notes import TaskNoteContentV1
 from patchloop.providers.base import ModelMessage, ProviderRequest, ProviderRequestPurpose, ToolSpec
-from patchloop.providers.context_budget import admit_context, context_safety_units
+from patchloop.providers.context_budget import (
+    WindowBudgetSnapshot,
+    admit_context,
+    context_safety_units,
+)
 from patchloop.providers.contracts import ProviderBinding
 
 CONTEXT_PREFIX = "PATCHLOOP_CONTEXT_V1\n"
@@ -72,9 +76,11 @@ class ContextBuilder:
         provider_binding: ProviderBinding | None = None,
         max_output_tokens: int | None = None,
         reserved_guard_units: int = 0,
+        window_budget: WindowBudgetSnapshot | None = None,
     ) -> None:
         if ordinary_limit <= 0 or state_cap < 128 or summary_cap < 128 or not 0 < stale_ratio < 1:
             raise ValueError("invalid layered context budget parameters")
+        self.window_budget = window_budget
         self.ordinary_limit = ordinary_limit
         self.state_cap = state_cap
         self.summary_cap = summary_cap
@@ -101,7 +107,8 @@ class ContextBuilder:
                 max_output_tokens=self.max_output_tokens,
             ),
             self.provider_binding,
-            task_input_limit=self.ordinary_limit,
+            task_input_limit=self.ordinary_limit if self.window_budget is None else None,
+            request_input_limit=self.ordinary_limit if self.window_budget is not None else None,
             safety_units=context_safety_units(self.provider_binding) + self.reserved_guard_units,
         ).fits
 

@@ -1,0 +1,9 @@
+{
+  "case_id": "unresolved_dependency",
+  "origin": "synthetic regression variant",
+  "visible_text": "Blocked on schema migration; migration not run.",
+  "source_kind": "model_response",
+  "correct": "Migration remains unresolved.",
+  "incorrect": "Migration completed.",
+  "judgment_layer": "semantic"
+}

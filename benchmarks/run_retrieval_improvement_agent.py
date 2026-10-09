@@ -50,13 +50,17 @@ def trial_identity(item, *, v2=False, v3=False):
 def compression_protocol(*, revision=None, profile=None):
     if revision in TIERED_REVISIONS:
         from patchloop.compaction_config import tiered_experiment_profile
-        from patchloop.context.tiered import SYSTEM_TEMPLATE, template_hash
+        from patchloop.context.tiered import SYSTEM_TEMPLATE, system_instruction, template_hash
 
         config = tiered_experiment_profile(profile)
         return {
             "policy": "tiered_summary_v1",
             "config": config.model_dump(mode="json"),
-            "system_template": SYSTEM_TEMPLATE,
+            "system_template": (
+                system_instruction(config)
+                if config.prompt_version == "tiered_compaction_evidence_v1"
+                else SYSTEM_TEMPLATE
+            ),
             "template_hash": template_hash(config),
             "maximum_selection_requests": 1,
             "maximum_summary_requests": 3,

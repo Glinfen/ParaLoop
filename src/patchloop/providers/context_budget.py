@@ -2,16 +2,82 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 
 from pydantic import BaseModel, ConfigDict
 
+from patchloop.compaction_config import TieredCompactionConfig
 from patchloop.providers.base import ProviderRequest
 from patchloop.providers.continuation import estimate_continuation_tokens
 from patchloop.providers.contracts import ProviderBinding
 
 ESTIMATOR_VERSION = "request_projection_v2"
+SEPARATED_ESTIMATOR_VERSION = "request_projection_v3"
+
+
+class WindowBudgetSnapshot(BaseModel):
+    """Frozen v2 planning units; output allowance is independent of input ceilings."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    policy: str = "separated_v2"
+    estimator_version: str = SEPARATED_ESTIMATOR_VERSION
+    M: int
+    G: int
+    C: int
+    H: int
+    B: int
+    D: int
+    P: int
+    W: int
+    S: int
+    L: int
+    binding_fingerprint: str
+    tier_config_hash: str
+
+
+def window_budget(
+    context_tokens: int, binding: ProviderBinding, config: TieredCompactionConfig | None
+) -> WindowBudgetSnapshot:
+    if config is None or config.compression_instruction_reserve_units is None:
+        raise ValueError("context_budget_configuration_invalid: separated configuration required")
+    c, g, d, p = (
+        context_tokens,
+        binding.generation.max_output_tokens,
+        config.dialogue_reserve_local_units,
+        config.compression_instruction_reserve_units,
+    )
+    if any(type(v) is not int or v <= 0 for v in (c, g, d, p)):
+        raise ValueError("context_budget_configuration_invalid: positive integer budgets required")
+    h = math.ceil(c / 4)
+    b, w, target = c + h, c + h + d + p, c - h
+    m, s = binding.capabilities.context_window_tokens, context_safety_units(binding)
+    if target <= 0 or g > binding.capabilities.max_output_tokens or w + g + s > m:
+        raise ValueError(
+            f"context_budget_configuration_invalid: W={w}, G={g}, S={s}, M={m}, L={target}"
+        )
+    return WindowBudgetSnapshot(
+        M=m,
+        G=g,
+        C=c,
+        H=h,
+        B=b,
+        D=d,
+        P=p,
+        W=w,
+        S=s,
+        L=target,
+        binding_fingerprint=binding.fingerprint,
+        tier_config_hash=hashlib.sha256(
+            json.dumps(
+                config.model_dump(mode="json"),
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode()
+        ).hexdigest(),
+    )
 
 
 class ContextAdmission(BaseModel):
@@ -23,12 +89,17 @@ class ContextAdmission(BaseModel):
     task_input_limit: int | None
     model_window_limit: int
     single_window_limit: int | None = None
+    request_input_limit: int | None = None
+    failed_constraints: tuple[str, ...] = ()
     safety_units: int = 0
+    continuation_estimated_units: int = 0
+    continuation_increment_units: int = 0
     fits: bool
     limiting_constraint: str | None
 
 
-def projection_units(request: ProviderRequest) -> tuple[int, int]:
+def projection_units(request: ProviderRequest, *, version: str | None = None) -> tuple[int, int]:
+    version = version or request.input_estimator_version
     projection = {
         "messages": [message.model_dump(mode="json") for message in request.messages],
         "tools": [tool.model_dump(mode="json") for tool in request.tools],
@@ -36,6 +107,14 @@ def projection_units(request: ProviderRequest) -> tuple[int, int]:
     }
     estimated = 0
     for message in request.messages:
+        # Responses replays native items instead of visible content/tool_calls.
+        if (
+            version == SEPARATED_ESTIMATOR_VERSION
+            and message.continuation is not None
+            and message.continuation.responses_items
+        ):
+            estimated += 4 + estimate_continuation_tokens(message)
+            continue
         bill = {
             "role": message.role,
             "content": message.content,
@@ -64,30 +143,54 @@ def admit_context(
     task_input_limit: int | None = None,
     safety_units: int = 0,
     single_window_limit: int | None = None,
+    request_input_limit: int | None = None,
 ) -> ContextAdmission:
     """Compare input, output and safety in a single estimated-token unit."""
-    estimated, guard = projection_units(request)
+    if request_input_limit is not None and single_window_limit is not None:
+        raise ValueError("request_input_limit and single_window_limit are mutually exclusive")
+    version = (
+        SEPARATED_ESTIMATOR_VERSION
+        if request_input_limit is not None
+        else request.input_estimator_version
+    )
+    estimated, guard = projection_units(request, version=version)
     output = (
         binding.generation.max_output_tokens
         if request.max_output_tokens is None
         else request.max_output_tokens
     )
-    limiting = None
+    failures = []
     if task_input_limit is not None and estimated > task_input_limit:
-        limiting = "task_input_limit"
-    elif (
-        single_window_limit is not None and estimated + output + safety_units > single_window_limit
-    ):
-        limiting = "single_window_limit"
-    elif guard + output + safety_units > binding.capabilities.context_window_tokens:
-        limiting = "model_window_limit"
+        failures.append("task_input_limit")
+    if request_input_limit is not None and estimated > request_input_limit:
+        failures.append("request_input_limit")
+    if single_window_limit is not None and estimated + output + safety_units > single_window_limit:
+        failures.append("single_window_limit")
+    if guard + output + safety_units > binding.capabilities.context_window_tokens:
+        failures.append("model_window_limit")
+    limiting = failures[0] if failures else None
     return ContextAdmission(
+        estimator_version=version,
+        continuation_estimated_units=sum(estimate_continuation_tokens(m) for m in request.messages),
+        continuation_increment_units=estimated
+        - projection_units(
+            request.model_copy(
+                update={
+                    "messages": tuple(
+                        m.model_copy(update={"continuation": None}) for m in request.messages
+                    )
+                }
+            ),
+            version=version,
+        )[0],
         estimated_input_tokens=estimated,
         guard_input_units=guard,
         requested_output_tokens=output,
         task_input_limit=task_input_limit,
         model_window_limit=binding.capabilities.context_window_tokens,
         single_window_limit=single_window_limit,
+        request_input_limit=request_input_limit,
+        failed_constraints=tuple(failures),
         safety_units=safety_units,
         fits=limiting is None,
         limiting_constraint=limiting,
@@ -96,3 +199,20 @@ def admit_context(
 
 def context_safety_units(binding: ProviderBinding) -> int:
     return min(2048, max(256, math.ceil(binding.capabilities.context_window_tokens * 0.01)))
+
+
+def input_fingerprint(request: ProviderRequest) -> str:
+    """Identity shared by trigger and send checks, independent of receipt metadata."""
+    return hashlib.sha256(
+        json.dumps(
+            {
+                "messages": [m.model_dump(mode="json") for m in request.messages],
+                "tools": [t.model_dump(mode="json") for t in request.tools],
+                "output_schema": request.output_schema,
+                "max_output_tokens": request.max_output_tokens,
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()

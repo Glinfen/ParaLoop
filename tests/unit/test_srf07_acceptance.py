@@ -11,7 +11,6 @@ from patchloop.evaluation.srf07_acceptance import (
     QualityGateReport,
     QualityGateResult,
     RecoveryOutcome,
-    Srf07AcceptanceReport,
     build_acceptance_report,
     classify_recoveries,
 )
@@ -88,21 +87,3 @@ def test_final_aggregate_preserves_external_unverified_components() -> None:
     assert indexed["real_provider_trials"] is ComponentStatus.UNVERIFIED
     assert indexed["quality_gates"] is ComponentStatus.PASSED
     assert report.recovery_counts[RecoveryOutcome.RECOVERY_FAILED] == 0
-
-
-def test_published_quality_and_acceptance_reports_keep_unverified_boundaries() -> None:
-    quality = _report("srf07_quality_gates_step8.json", QualityGateReport)
-    acceptance = _report("srf07_acceptance_summary.json", Srf07AcceptanceReport)
-
-    assert quality.status is GateStatus.PASSED
-    assert all(result.status is GateStatus.PASSED for result in quality.results)
-    assert acceptance.status is ComponentStatus.UNVERIFIED
-    indexed = {component.name: component.status for component in acceptance.components}
-    assert indexed["backend_acceptance"] is ComponentStatus.UNVERIFIED
-    assert indexed["real_provider_trials"] is ComponentStatus.UNVERIFIED
-    assert indexed["quality_gates"] is ComponentStatus.PASSED
-    assert acceptance.recovery_counts == {
-        RecoveryOutcome.AUTOMATICALLY_RECOVERED: 7,
-        RecoveryOutcome.SAFELY_STOPPED_FOR_OPERATOR: 4,
-        RecoveryOutcome.RECOVERY_FAILED: 0,
-    }

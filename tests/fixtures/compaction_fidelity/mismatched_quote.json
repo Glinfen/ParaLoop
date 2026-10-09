@@ -1,0 +1,9 @@
+{
+  "case_id": "mismatched_quote",
+  "origin": "synthetic regression variant",
+  "visible_text": "Observed value is 2.",
+  "source_kind": "tool_result",
+  "correct": "Observed value is 2.",
+  "incorrect": "Observed value is 3.",
+  "judgment_layer": "program"
+}

@@ -3,6 +3,8 @@ import json
 import tarfile
 from pathlib import Path
 
+import pytest
+
 from patchloop.intelligence import (
     RepositoryIndexer,
     RepositorySearch,
@@ -139,6 +141,7 @@ def test_retrieval_evaluation_compares_text_and_hybrid(tmp_path: Path) -> None:
     assert report.hybrid_recall_at_k > report.baseline_recall_at_k
 
 
+@pytest.mark.full_evaluation
 def test_committed_retrieval_report_is_reproducible(tmp_path: Path) -> None:
     root = Path(__file__).parents[2]
     fixture = root / "tests/fixtures/retrieval/week05"

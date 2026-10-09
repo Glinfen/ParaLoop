@@ -3,9 +3,12 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from benchmarks.report_layered_context import build_report
 
 
+@pytest.mark.full_evaluation
 def test_offline_context_evidence_is_reproducible() -> None:
     expected = json.loads(
         Path("tests/fixtures/context_builder/offline_acceptance.json").read_text(encoding="utf-8")

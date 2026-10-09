@@ -24,6 +24,63 @@ from patchloop.tools import (
 from patchloop.tools.readonly import ReadFileTool
 
 
+def test_evidence_two_compactions_keep_user_revision_and_refs(tmp_path):
+    from patchloop.session.models import Turn, TurnRole
+    from tests.support.compaction_fidelity_fixtures import evidence_response, setup_evidence_runtime
+    from tests.support.tiered_fixtures import USAGE, selected
+
+    class InputRuntime(AgentRuntime):
+        injected = False
+
+        def _persist_checkpoint(self, checkpoint):
+            super()._persist_checkpoint(checkpoint)
+            if (
+                not self.injected
+                and checkpoint.next_step_index >= 1
+                and not checkpoint.pending_effect_ids
+            ):
+                self.injected = True
+                task = self.state_store.get_task(checkpoint.task_id)
+                self.state_store.append_turn(
+                    Turn(
+                        session_id=task.session_id,
+                        role=TurnRole.USER,
+                        content=(
+                            "Correction: inspect only; stop tools only after I explicitly finalize."
+                        ),
+                        client_submission_id="fidelity-user-revision",
+                    )
+                )
+
+    follow = ModelResponse(
+        tool_calls=[
+            ToolCall(
+                id="read-again",
+                name="read_file",
+                arguments={"path": "large.txt", "max_chars": 16000},
+            )
+        ],
+        usage=USAGE,
+    )
+    runtime, task, provider, store = setup_evidence_runtime(
+        tmp_path,
+        [selected(), evidence_response(), follow, selected(), evidence_response()],
+        runtime_class=InputRuntime,
+    )
+    task.budget = task.budget.model_copy(update={"max_steps": 5})
+    result = runtime.run(task)
+    assert result.status is TaskStatus.COMPLETED, result.report
+    checkpoint = store.get_checkpoint(task.id)
+    assert checkpoint.context_compactions == 2
+    final = provider.requests[-1][0]
+    assert sum("Correction: inspect only" in m.content for m in final) == 1
+    frozen = checkpoint.last_tiered_compaction.tiered_state.evidence_state
+    assert any(s.source_kind == "prior_summary" for s in frozen.catalog)
+    results = [s for s in frozen.catalog if s.source_kind == "tool_result" and s.readable]
+    assert results
+    assert store.read_history(task.id, results[0].history_refs[0]).content
+
+
 def test_layered_runtime_publishes_bounded_state_without_legacy_memory(tmp_path: Path) -> None:
     repository = tmp_path / "repository"
     repository.mkdir()

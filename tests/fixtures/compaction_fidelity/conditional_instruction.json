@@ -1,0 +1,9 @@
+{
+  "case_id": "conditional_instruction",
+  "origin": "v4 excerpt",
+  "visible_text": "When asked to finalize, answer from\nthe evidence already available and explicitly identify gaps; do not call any more tools.",
+  "source_kind": "user_input",
+  "correct": "Stop tools only after a subsequent finalize request.",
+  "incorrect": "Stop all tools immediately.",
+  "judgment_layer": "semantic"
+}

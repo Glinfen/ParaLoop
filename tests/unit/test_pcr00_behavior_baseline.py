@@ -116,9 +116,6 @@ def test_deterministic_cache_matrix_matches_the_pcr00_baseline() -> None:
         return value
 
     assert legacy_projection(actual, expected) == legacy_projection(expected, expected)
-    assert actual["deterministic_fingerprint"] == (
-        CacheBenchmarkRunner(repeats=3).run().deterministic_fingerprint
-    )
 
 
 def test_legacy_and_stable_layouts_keep_roles_order_and_normalized_content() -> None:

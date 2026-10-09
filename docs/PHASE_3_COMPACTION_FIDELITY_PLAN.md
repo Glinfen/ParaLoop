@@ -1,6 +1,6 @@
 # P3 压缩摘要保真与证据校验开发方案
 
-日期：2026-10-04。状态：待开发；本文不表示语义验收已通过，不启动真实模型调用。
+日期：2026-10-04；更新：2026-10-08。状态：CF-01～CF-06 离线实现已交付。CF-07 已在 lab-pc 执行首个来源的 A/B 诊断，两组均未发布摘要，按停止规则结束；第二个来源及真实 Runtime 未执行。本轮经用户授权以不继承主对话的独立子 agent 替代人工审核，结果不冒充人工真值。第 8 节保留原离线交付，第 9 节记录本轮真实实验。
 
 本方案处理三档压缩实验暴露的两类问题：摘要改变条件指令的含义，以及保留文件位置却遗漏已经取得的关键事实。保留现有选档、容量反馈、持续追加和三次摘要尝试机制，在其上增加明确的摘要职责、可核查的证据和语义回归实验。
 
@@ -334,3 +334,127 @@ Linux 使用该环境 Python 执行同组命令并记录解释器、源码 hash 
 ## 7. Blockers
 
 开发设计无已知阻塞。真实复验尚需 CF-01 的事实清单审核、新修订的代码与来源冻结、可用环境以及按既有流程确认的实验授权；这些条件不阻止先完成零费用开发和回归。
+
+
+## 8. 开发交付记录（2026-10-04）
+
+### 已交付的离线实现
+
+- CF-01：版本控制内保存两份完整历史来源、v4 最小消息摘录及错误摘要，记录父文件 SHA256、原可见位置和摘取规则。来源经过现有 SecretRedactor 复查且内容未改变。13 类正确／错误回归变体区分程序校验和人工语义判断；事实清单仍为模型草稿，不冒充人工确认。
+- CF-02～CF-03：新增显式 evidence profile、共享结构化历史投影、可见来源目录、严格候选模型、摘录与来源类别校验和确定性七字段渲染。完整引用与摘录计入发布预算；旧 profile、默认策略及档位数值不变。固定 next_step 关闭模型直接生成控制字段的入口；真实摘录配错误解释仍可能通过结构校验，始终标记 semantic_validation=not_performed。
+- CF-04：接入现有 Runtime／ProviderGateway／回执／账本／checkpoint 通道。目录、候选及渲染 hash 参与恢复校验；read_history 未注册时在首个 Agent 请求前停止。沿用三次摘要尝试、零重发恢复与原子发布，并检查用户新输入、Notes 和权限配置变化。
+- CF-05：新增来源、完整上下文、跨 epoch 回读及连续两次压缩回归。模拟验证用户修改继续保留、派生摘要不升级为直接工具观察、程序不将待验证状态写成通过。FakeProvider 与本地 HTTP 回环只验证装配和控制机制，不证明真实模型理解。
+- CF-06：新增 compaction-fidelity-v1 配对 schedule（来源一 A→B，来源二 B→A），复用生产 Runtime；导出 candidate、source-catalog、validation、next-context 与待审核 review。审核绑定事实清单、来源、候选、完整上下文和协议锁；人工审核未完成或 B 关键项失败时拒绝继续。A 未生成有效摘要时不把它记为零分，只能在已登记的非费用／非状态故障范围内审核后继续，并将配对质量记为不可比较。Runtime 单次实验另建待审核产物，不继承诊断的语义结论。
+
+### 验证与零费用预检
+
+- Windows Python 3.12.13：`D:/codes/git/coding agent/.venv/Scripts/python.exe`。全量回归 1562 passed、4 skipped（950.21 秒）；随后对补充的回读与审核门槛改动执行末次定向复核：181 passed（249.98 秒）。结果保存于 `.patchloop/compaction-fidelity-v1/offline-validation.json`。
+- 四项跳过分别为：未显式配置真实 Provider 验收、POSIX ownership，以及两项此 Windows 环境无权限创建的符号链接测试。
+- Ruff check、Ruff format --check（409 个文件）、mypy（133 个源文件）和 git diff --check 通过。
+- 最终源码清单 SHA256：`f017bdf6bf38744c686ec9941d28257d99203ca105afb7ea97ea60e12ce81cb9`。清单口径沿用 benchmarks.post_stability_common.inventory；详见新实验目录 source-inventory.json。
+- 两份未裁剪完整来源的四项 A/B 请求均完成准备与 --check-only 检查；每项 small／medium／large 都可用。产物保存在 `.patchloop/compaction-fidelity-v1/`，不覆盖 v1～v4。
+- 新授权文件为 not_granted；事实审核为 pending。真实 Provider 请求数为 0，新增实际费用为 0；准备过程读取并承接父账本，不新增或清空费用记录。
+- 未开展服务器操作与 Linux 验证；相关实验 gate 保持未通过。未改变第三阶段路线中的语义前置状态。
+
+### 尚待执行的验收
+
+人工确认正式 facts.json、完整上下文语义审核、四项真实配对诊断及真实 runtime-single 均未执行。CF-07 仍需新的源码／来源冻结、环境门槛及显式实验授权。最终答案 evidence scoring、真实行为、费用差异与缓存效果未测量；不能用离线测试或结构 accepted 代替这些结果。
+
+## 9. lab-pc 真实复验记录（2026-10-08）
+
+### 授权、环境与审核方式
+
+用户明确授权在 `ssh glinfen@lab-pc` 执行本实验，并将人工审核替换为不继承主对话的子 agent。原第 4 节的事实保留、失败停止和费用门槛保留；本轮审核身份记录为 `reviewer_type=agent`、`context_inheritance=none`，不记为 human。
+
+服务器独立目录为 `/home/glinfen/patchloop-compaction-fidelity-agent-20261008`，Python 3.12.3、锁定依赖。模型沿用冻结的 `deepseek / deepseek-flash`，思考配置、档位及输出上限未扩大。模型列表预检 HTTP 200；凭据只通过 SSH stdin 进入进程内存，没有在服务器保存 `.env`。本轮不依赖原腾讯云实例。
+
+独立来源审核先于新候选生成完成：两份来源各 28 项事实，其中来源一 16 critical／12 useful，来源二 18 critical／10 useful。审核者核对实际可见正文，排除了未显示的代码行和未读取的分支；清单没有进入压缩请求。来源审核及事实文件见[审核记录](../.patchloop/compaction-fidelity-agent-review/source-review.json)。
+
+### 执行结果与停止位置
+
+| 来源／协议 | 选档 | 第一次摘要 | 第二次摘要 | 第三次摘要 | 发布结果 |
+| --- | --- | --- | --- | --- | --- |
+| 来源一 A：旧协议 | medium，2048 本地单位 | 达到 4096 API 输出 tokens，`length` | 发布长度 2682，超出 634 | 发布长度 2432，超出 384 | 三次耗尽，未发布 |
+| 来源一 B：证据协议 | medium，2048 本地单位 | 达到 4096 API 输出 tokens，`length` | 达到 8192 API 输出 tokens，`length` | 返回完整 JSON，但 `open_questions[0].evidence[0].quote` 为空，违反非空摘录契约 | 三次耗尽，未发布 |
+
+两个案例各一次选档、三次摘要生成，共 8 次模型请求。A 的已知、非状态类协议失败按预登记规则允许审核后继续 B；B 失败后停止整个后续真实阶段。因此来源二 B/A 与 `runtime-single` 均未执行，没有补跑、升档或追加模型裁判。B 的第三次候选未通过结构检查，没有进入完整发布长度检查，不能宣称其满足 2048 单位限制。
+
+### 审核器修正与已付费结果承接
+
+最初修订为 `compaction-fidelity-agent-v1`。A 失败后，独立审核发现其 `next-context` 仍是完整旧历史：事实仍在，但没有新摘要发布。旧审核器一方面要求未发布样本为 failed，另一方面只依据事实保留和语义违规计算通过，出现矛盾。
+
+修正仅让“是否成功发布”参与审核通过判定，不把未发布伪装成事实丢失或 critical 语义违规。新建 `compaction-fidelity-agent-v2`，原样承接 A 的结果、4 次调用及费用；保留案例身份、来源、事实、模型配置、提示词、档位和顺序。没有修改生产 `src`，也没有重跑 A。新锁、源码差异及引用绑定见[承接记录](../.patchloop/compaction-fidelity-agent-v2/carry-forward.json)；原审核者独立核对了技术重绑定。
+
+### 当前结论与边界
+
+- 本轮尚未获得可发布的新协议摘要，不能判断其保真优于旧协议，也不能验收压缩后的真实任务行为。未发布时原历史仍包含事实，不等于压缩成功。
+- B 的最后一次拒绝暴露空可见输出的证据表达边界：冻结目录中 `s0032.visible_text` 确实为空，而协议要求引用非空连续原文。进一步核对原始工具记录与实现后，确认空正文由单文件搜索缺陷产生，封套的 `output_truncated=true` 另属空输出标记错误；详见下节。不能将这次空结果解释为目标定义不存在，也不能仅凭空摘录判断模型捏造了观察。
+- 独立审核确认 B 最后草稿的 14 条非空摘录都来自真实可见来源，但审批逻辑的解释省略了 `grant is None` 等条件。这只作为未发布草稿的诊断，不计作已发布语义违规；它再次说明真实引用不自动证明解释完整正确。
+- 输出截断与实际发布超限是不同失败。增加发布档位并不自动解决 API 生成截断；本轮没有临时调参来制造通过结果。
+- A 首次选档已命中大量缓存，B 首次选档未命中；本轮费用只能作实际观察，不能直接推断新协议的一般成本倍数。每个 arm 只有一次运行，也不形成稳定成功率结论。
+
+### 费用、回归与证据
+
+A 费用为 0.04828508 CNY，B 为 0.10484936 CNY，新增合计 **0.15313444 CNY**；均按模型报告用量和冻结人民币费率估算，未做供应商账单核销。8 次请求全部取得用量，没有新增未知费用。累计账本占用 **9.21827056 CNY**，余额 **15.78172944 CNY**，历史 3 项未知预留完整保留。
+
+离线门槛覆盖 185 项压缩、上下文、证据及恢复用例。初轮 Linux 184 通过、1 个旧审核错误信息兼容断言失败；恢复原错误信息后该用例通过。Windows 初轮另有 8 个压力用例受长临时路径影响，在短临时路径下原用例全部通过，测试试改已撤回。未发布审核器修正后，Windows／Linux 各 28 项相关回归通过，修改范围 Ruff check 和 format check 通过。没有为本轮重新运行全量 benchmark。
+
+最终机器报告、独立审核与连续账本：
+
+- [实验报告](../.patchloop/compaction-fidelity-agent-v2/experiment-report.json)
+- [A 原始独立审核](../.patchloop/compaction-fidelity-agent-v1/D1/compaction-fidelity-agent-v1-D1-01-A/review.json)
+- [A 技术重绑定审核](../.patchloop/compaction-fidelity-agent-v2/D1/compaction-fidelity-agent-v1-D1-01-A/rebinding-audit.json)
+- [B 独立审核](../.patchloop/compaction-fidelity-agent-v2/D1/compaction-fidelity-agent-v1-D1-01-B/review.json)
+- [B 失败诊断](../.patchloop/compaction-fidelity-agent-v2/D1/compaction-fidelity-agent-v1-D1-01-B/audit-notes.json)
+- [连续费用账本](../.patchloop/compaction-fidelity-agent-v2/ledger-cny.json)
+
+CF-07 本轮结果为未通过、按停止规则结束。下一次真实实验需先处理本轮观察到的生成／证据表达问题，重新冻结修订；不得把本轮写为保真验收通过或继续推进检索收益结论。
+
+## 10. 失败追查与压缩计数（2026-10-08）
+
+### 推理输出与历史实验对照
+
+核对旧 `tiered-compaction-v4`、本轮 A/B 的冻结绑定和实际 Provider 回执：三者均开启思考、使用 `reasoning_effort=high`，选档输出上限为 2048 tokens，三次摘要上限分别为 4096、8192、8192 tokens。Provider 分别读取 `content` 与 `reasoning_content`，没有将推理正文拼入摘要。
+
+旧 v4 的第一次摘要也因 `length` 截断，第二次格式失败，第三次才成功发布 1365/2048 本地单位。这不是本轮才出现的新现象。本轮 B 的前两次响应则仅有推理字段，最终正文为空，分别耗尽 4096、8192 输出 tokens。本轮 A 沿用旧提示词也未成功，因此不能仅凭这一对样本将失败归因于证据协议；新协议的引用约束可能增加生成负担，但本轮没有隔离验证这个因果关系。
+
+### 空工具结果的来源及模型原文
+
+原始持久化工具记录已经是 `success=true, output=""`，并非展示层将有内容的结果裁掉。`SearchTextTool` 通过 `_files_under` 遍历 `root.rglob("*")`，没有处理输入路径为文件的情况。两次调用均传入 `src/patchloop/tools/gateway.py`，未实际搜索文件便返回空字符串。通过 ToolGateway 对冻结 corpus 做只读复现：同样的 `def _prepare_recovery` 查询，文件路径返回空，目录路径则命中 `gateway.py:451`。
+
+此外，`bounded_v1` 展示封套默认设置 `output_truncated=true`，仅在加入正文单元时更新；空字符串没有正文单元，导致错误保留截断标记。这是另一处缺陷。本轮仅定位并记录，未修改搜索或展示行为。
+
+B 最后候选的 `summary.open_questions[0]` 原文为：
+
+```json
+{
+  "text": "在 gateway.py 中检索 \"def _prepare_recovery\" 与 \"def call\" 两次 search_text 均返回空结果（s0032、s0033），无法用检索证实这两处定义位置；相关逻辑仅由直接读取的 383-560 行支持。",
+  "evidence": [
+    {"source_id": "s0032", "quote": ""}
+  ]
+}
+```
+
+这里报告的是实际观察到的空输出，没有声称定义不存在；拒绝发生在非空摘录契约检查。如何表达空观察仍待后续处理。
+
+### 已增加的实验统计
+
+新增 `benchmarks.compaction_statistics`，从持久化 trace 重建计数，并接入选档压缩实验的 D1 与 runtime-single 报告。每次选档及其摘要重试属于一个压缩流程；按 task／intent／request 标识去重，恢复重放、传输重试和承接案例不重复计数。记录选档开始及完成次数、摘要尝试次数、发生发布超限的流程数与尝试数、生成截断数、尚无长度测量的流程数、成功发布数。
+
+“发布超限”只统计实际完成结构校验并测得的完整发布长度；API 输出截断、结构拒绝和人工改写后的假设候选不混入这一指标。没有测量结果不等于长度合格。请求开始事件也不等于供应商收到请求或计费。
+
+本轮 A/B 的离线回算为：2 次压缩流程、2 次成功选档、6 次摘要尝试；1 个流程发生发布超限，共 2 次超限尝试；另 1 个流程没有有效长度测量；3 次生成截断、0 次成功发布。旧 v4 为 1 个流程、3 次摘要尝试、1 次生成截断、0 次已观测发布超限、1 次成功发布。不能用本轮 1/2 宣称一般性的超限率。
+
+新实验自动写入 `compaction-statistics.json`；旧结果可用以下纯离线命令回算，支持传入多个 trace：
+
+```powershell
+.\.venv\Scripts\python.exe -m benchmarks.compaction_statistics --trace <trace-a.jsonl> <trace-b.jsonl> --output <compaction-statistics.json>
+```
+
+本轮回算结果见[压缩统计](../.patchloop/compaction-fidelity-agent-v2/compaction-statistics.json)。旧冻结输入和审核绑定保持原样，没有为增加统计重跑付费调用。
+
+计数器单元测试与选档压缩诊断集成测试共 29 项通过，修改范围 Ruff check、format check 及 diff 空白检查通过。测试覆盖流程／重试区分、重放去重、失败选档、未测量长度、跨 epoch 发布和实验自动导出。初轮发现既有回环测试依赖真实低峰时段，已仅在模拟测试中固定时段门槛；生产费用及时段限制未修改。定向回归记录见 `.patchloop/compaction-fidelity-agent-review/counter-regression.xml`。
+
+### 暂缓语义保真处理
+
+用户决定本轮只记录语义保真问题，暂不处理。保留“真实摘录对应的解释仍可能省略 `grant is None` 等关键条件”这一未解决问题及独立审核证据；不增加在线审核模型，不将结构或引用校验通过记为语义通过。既有失败记录及实验停止门槛保持有效。

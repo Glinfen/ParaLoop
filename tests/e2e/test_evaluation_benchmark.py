@@ -1,11 +1,13 @@
 import json
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from patchloop.cli import app
 
 
+@pytest.mark.full_evaluation
 def test_one_command_runs_fixed_evaluation_suite(tmp_path: Path) -> None:
     root = Path(__file__).parents[2]
     output = tmp_path / "evaluation.json"
@@ -48,6 +50,7 @@ def test_one_command_runs_fixed_evaluation_suite(tmp_path: Path) -> None:
     assert json.loads(result.output)["suite_revision"] == "week08-v1"
 
 
+@pytest.mark.full_evaluation
 def test_one_command_runs_ablation_optimization_and_stability_experiments(
     tmp_path: Path,
 ) -> None:

@@ -94,3 +94,59 @@ def test_history_slicing_prefers_whole_tool_groups_and_covers_oversized_text():
     pieces = slice_history(source, lambda text: len(text) <= 200)
     assert len(pieces) <= 4
     assert "".join(pieces) == source[0] + "\n"
+
+
+def test_separated_responses_native_items_are_measured_once():
+    from patchloop.providers.base import ModelMessage, ProviderRequest
+    from patchloop.providers.context_budget import input_fingerprint, projection_units
+    from patchloop.providers.contracts import ProviderContinuation, ValidatedResponseItem
+
+    text = "visible " * 2000
+    native = ValidatedResponseItem(
+        type="message",
+        item={
+            "id": "message-1",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": text}],
+        },
+    )
+    continuation = ProviderContinuation(responses_items=(native,))
+    request = ProviderRequest(
+        request_id="native",
+        task_id="task",
+        step_index=0,
+        purpose="agent_step",
+        messages=(ModelMessage(role="assistant", content=text, continuation=continuation),),
+    )
+    replaced = request.model_copy(
+        update={"messages": (request.messages[0].model_copy(update={"content": ""}),)}
+    )
+    assert projection_units(request, version="request_projection_v3") == projection_units(
+        replaced, version="request_projection_v3"
+    )
+    assert projection_units(request)[0] > projection_units(replaced)[0]
+    changed = request.model_copy(update={"output_schema": {"description": "schema" * 1000}})
+    assert (
+        projection_units(changed, version="request_projection_v3")[0]
+        > projection_units(request, version="request_projection_v3")[0]
+    )
+    assert input_fingerprint(changed) != input_fingerprint(request)
+
+
+def test_request_freezes_estimator_without_changing_legacy_serialization():
+    from patchloop.providers.base import ModelMessage, ProviderRequest
+    from patchloop.providers.context_budget import admit_context
+    from tests.unit.test_context_window_policy import wide_binding
+
+    request = ProviderRequest(
+        request_id="frozen",
+        task_id="task",
+        step_index=0,
+        purpose="agent_step",
+        messages=(ModelMessage(role="user", content="test"),),
+    )
+    assert "input_estimator_version" not in request.model_dump()
+    marked = request.model_copy(update={"input_estimator_version": "request_projection_v3"})
+    restored = ProviderRequest.model_validate_json(marked.model_dump_json())
+    assert admit_context(restored, wide_binding()).estimator_version == "request_projection_v3"

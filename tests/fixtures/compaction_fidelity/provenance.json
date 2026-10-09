@@ -1,0 +1,22 @@
+{
+  "sources": [
+    {
+      "path": ".patchloop/tiered-compaction-v4/D1/tiered-compaction-v4-D1-01/source.json",
+      "sha256": "30b0a0d3147078a0adae739ca55747c8ad55306896c29089a1258af6e1f0a2d6",
+      "frozen_file": "full-source-1.json",
+      "redaction": "Existing redacted capture; SecretRedactor rescan unchanged; no credentials copied"
+    },
+    {
+      "path": ".patchloop/tiered-compaction-v4/D1/tiered-compaction-v4-D1-02/source.json",
+      "sha256": "3a73ec04885fbe4d28dda8c224e517ec968a6045ab20378de20a7ff08543798f",
+      "frozen_file": "full-source-2.json",
+      "redaction": "Existing redacted capture; SecretRedactor rescan unchanged; no credentials copied"
+    }
+  ],
+  "summary_parent": {
+    "path": ".patchloop/tiered-compaction-v4/D1/tiered-compaction-v4-D1-01/accepted-summary.json",
+    "sha256": "5808110d3421e21040c31b707c5a68c240bea2f76e4624b680808b4c343ee44d"
+  },
+  "semantic_review": "not_performed",
+  "note": "Frozen full sources are quality inputs; minimal fixture only locates regressions."
+}

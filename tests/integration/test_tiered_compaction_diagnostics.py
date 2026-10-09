@@ -252,6 +252,8 @@ def setup_tiered_batch(root, binding, monkeypatch, *, revision="tiered-compactio
     cfg = tiered_experiment_profile("tiers-1024-2048-4096-v1")
     monkeypatch.setattr(experiment, "inventory", lambda _root: {"source_sha256": "frozen"})
     monkeypatch.setattr(ProfileResolver, "resolve", lambda *args, **kwargs: binding)
+    # Loopback diagnostics must not depend on the wall-clock paid-service window.
+    monkeypatch.setattr("patchloop.evaluation.retrieval_cny.offpeak_window", lambda *args: True)
     out = output_root(root, revision)
     out.mkdir(parents=True)
     parent = root / "parent.json"
@@ -407,6 +409,12 @@ def test_diagnostic_revision_reuses_runtime_and_one_case_cap(
         provider = ProviderFactory().create(binding, HttpxTransport(server.base_url))
         result = run(tmp_path, auth_path, provider=provider)
         assert len(server.requests) == count
+        stats = result["compaction_statistics"]
+        assert stats == read(out / "compaction-statistics.json")["totals"]
+        assert stats["compaction_cycles_started"] == stats["selections_completed"] == 1
+        assert stats["summary_requests_started"] == count - 1
+        assert stats["cycles_with_publication_overflow"] == int(scenario != "success")
+        assert stats["compactions_published"] == int(scenario != "exhausted")
         ledger = read(out / "ledger-cny.json")
         identity = "tiered-D1-01" if revision == "tiered-compaction-v1" else f"{revision}-D1-01"
         expected = {"old-known", "old-unknown", identity}
@@ -472,3 +480,123 @@ def test_production_compaction_uses_derived_window_above_context_limit(
                 assert record["admission"]["estimated_input_tokens"] > 64000
         else:
             assert result["stop_reason"] == "tiered_dialogue_overflow"
+
+
+def test_fidelity_paired_diagnostic_exports_and_human_gates(tmp_path, monkeypatch):
+    from benchmarks import compaction_fidelity_review as fidelity
+    from benchmarks import tiered_compaction_experiment as experiment
+    from benchmarks.post_stability_common import read, ref
+    from patchloop.compaction_config import tiered_experiment_profile
+    from patchloop.context.tiered import template_hash
+    from patchloop.evaluation.swebench import write_json
+    from tests.support.compaction_fidelity_fixtures import evidence_response, fixture
+
+    with ProviderHTTPServer() as server:
+        binding = binding_for(server)
+        out, auth_path = setup_tiered_batch(
+            tmp_path, binding, monkeypatch, revision=fidelity.REVISION
+        )
+        lock = read(out / "protocol-lock.json")
+        source = fixture("full-source-1")
+        cases = []
+        for number, arm in fidelity.SCHEDULE:
+            identity = f"fidelity-{number}-{arm}"
+            directory = out / "D1" / identity
+            profile = fidelity.PROFILES[arm]
+            cfg = tiered_experiment_profile(profile)
+            write_json(directory / "source.json", source)
+            write_json(
+                directory / "preflight.json",
+                experiment.capture_source(source, binding, cfg, identity, tmp_path),
+            )
+            fact = fixture("expected_facts")["items"][2]
+            write_json(
+                directory / "facts.json",
+                {
+                    "status": "ready",
+                    "reviewer_type": "human",
+                    "reviewer": "synthetic test only",
+                    "reviewed_at": "synthetic",
+                    "source_sha256": ref(tmp_path, directory / "source.json")["sha256"],
+                    "items": [fact],
+                },
+            )
+            cases.append(
+                {
+                    "identity": identity,
+                    "source_number": number,
+                    "arm": arm,
+                    "profile": profile,
+                    **{
+                        name: ref(tmp_path, directory / f"{name}.json")
+                        for name in ("source", "preflight", "facts")
+                    },
+                }
+            )
+        cfg = tiered_experiment_profile(fidelity.PROFILES["B"])
+        lock.update(
+            profile=fidelity.PROFILES["B"],
+            config=cfg.model_dump(mode="json"),
+            template_hash=template_hash(cfg),
+            cases=cases,
+            schedule=[c["identity"] for c in cases],
+            maximum_stage_requests=16,
+            control_failure_policy=fidelity.CONTROL_FAILURE_POLICY,
+            allowed_control_protocol_failures=fidelity.CONTROL_PROTOCOL_FAILURES,
+        )
+        write_json(out / "protocol-lock.json", lock)
+        auth = read(auth_path)
+        auth.update({k: lock[k] for k in ("profile", "config", "cases")})
+        auth["protocol_lock"] = ref(tmp_path, out / "protocol-lock.json")
+        write_json(auth_path, auth)
+        assert experiment.run(tmp_path, auth_path, check_only=True)["paid_calls"] == 0
+        provider = ProviderFactory().create(binding, HttpxTransport(server.base_url))
+        for index, candidate_response in enumerate((summary(), evidence_response())):
+            server.enqueue_json("/chat/completions", body(selected().content))
+            server.enqueue_json("/chat/completions", body(candidate_response.content))
+            result = experiment.run(tmp_path, auth_path, provider=provider)
+            row = result["results"][-1]
+            assert row["protocol_passed"] and not row["agent_continued"]
+            assert row["task_result"] == "not_performed"
+            directory = out / "D1" / cases[index]["identity"]
+            artifact = read(directory / "review.json")
+            assert artifact["reviewer"] is None and artifact["status"] == "pending"
+            assert set(row["artifacts"]) == {
+                "candidate",
+                "source-catalog",
+                "validation",
+                "next-context",
+            }
+            if cases[index]["arm"] == "B":
+                from patchloop.persistence import SQLiteStore
+
+                store = SQLiteStore(directory / "state.sqlite")
+                catalog = read(directory / "source-catalog.json")["catalog"]
+                for item in catalog:
+                    if item["readable"]:
+                        assert any(
+                            store.read_history(row["identity"], r).content
+                            for r in item["history_refs"]
+                        )
+            with pytest.raises(ValueError, match="human semantic review"):
+                experiment.run(tmp_path, auth_path, provider=provider)
+            artifact.update(
+                status="failed",
+                reviewer="synthetic test only",
+                reviewer_type="human",
+                reviewed_at="synthetic",
+                items=[
+                    {
+                        "fact_id": fact["fact_id"],
+                        "retention": "missing",
+                        "locations": [],
+                        "support": "uncertain",
+                        "source_refs": fact["source_refs"],
+                        "notes": "omitted",
+                    }
+                ],
+            )
+            write_json(directory / "review.json", artifact)
+        with pytest.raises(ValueError, match="critical semantic gate"):
+            experiment.run(tmp_path, auth_path, provider=provider)
+        assert len(server.requests) == 4

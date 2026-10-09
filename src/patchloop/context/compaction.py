@@ -12,8 +12,9 @@ from patchloop.context.builder import ContextBuilder, context_block
 from patchloop.context.engine import ContextBudgetError, ContextEngine
 from patchloop.context.history import HistoryEntry
 from patchloop.context.models import ContextBuildResult
+from patchloop.context.presentation import semantic_hash
 from patchloop.prompt_cache.epoch import validate_compression_summary
-from patchloop.providers.base import ModelMessage
+from patchloop.providers.base import ModelMessage, ProviderRequestPurpose
 
 REPAIR_INSTRUCTION = (
     "PATCHLOOP_SUMMARY_REPAIR_V1\n"
@@ -112,12 +113,12 @@ BOUNDED_HISTORY_INSTRUCTION = (
 )
 
 
-def history_records(
+def project_history_records(
     messages: Sequence[ModelMessage],
     entries: Sequence[HistoryEntry],
     *,
     include_publications: bool = False,
-) -> list[str]:
+) -> list[dict[str, Any]]:
     by_call: dict[str, list[str]] = {}
     for entry in entries:
         if entry.call_id is not None:
@@ -129,8 +130,7 @@ def history_records(
         value = json.loads(entry.content)
         key = (value.get("content", ""), tuple(call["id"] for call in value.get("tool_calls", [])))
         model_refs[key] = entry.ref
-    result: list[str] = []
-    group: list[str] = []
+    result: list[dict[str, Any]] = []
     for index, message in enumerate(messages):
         if message.role == "tool":
             refs = by_call.get(message.tool_call_id or "", [])
@@ -156,8 +156,104 @@ def history_records(
             "history_refs": refs,
             "opaque_continuation": "receipt_only" if message.continuation is not None else None,
         }
+        result.append(record)
+    return result
+
+
+def partition_history(
+    messages: Sequence[ModelMessage],
+    *,
+    root_count: int,
+    required_indices: set[int],
+    target: int,
+    tail_group_limit: int | None = None,
+) -> dict[str, Any]:
+    """Partition stable message indices without splitting a parallel tool interaction."""
+    from patchloop.context.builder import parse_context_block
+    from patchloop.providers.base import ProviderRequest
+    from patchloop.providers.context_budget import projection_units
+
+    independent = set()
+    groups = []
+    i = root_count
+    while i < len(messages):
+        block = parse_context_block(messages[i])
+        if block and block["kind"] != "summary":
+            independent.add(i)
+            i += 1
+            continue
+        group = [i]
+        calls = {c.id for c in messages[i].tool_calls}
+        i += 1
+        if calls:
+            seen = set()
+            while i < len(messages) and messages[i].role == "tool":
+                call = messages[i].tool_call_id
+                if call not in calls or call in seen:
+                    raise ValueError("invalid tool interaction boundary")
+                seen.add(call)
+                group.append(i)
+                i += 1
+            if calls != seen:
+                raise ValueError("incomplete tool interaction boundary")
+        elif messages[group[0]].role == "tool":
+            raise ValueError("orphan tool result")
+        groups.append(group)
+
+    def units(indices: list[int]) -> int:
+        request = ProviderRequest(
+            request_id="partition",
+            task_id="partition",
+            step_index=0,
+            purpose=ProviderRequestPurpose.AGENT_STEP,
+            messages=tuple(messages[j] for j in indices),
+        )
+        return (
+            projection_units(request, version="request_projection_v3")[0]
+            - projection_units(
+                request.model_copy(update={"messages": ()}), version="request_projection_v3"
+            )[0]
+        )
+
+    tail: list[list[int]] = []
+    for group in reversed(groups):
+        if tail and (
+            units([j for g in tail for j in g]) >= min(8192, target // 5)
+            or (tail_group_limit is not None and len(tail) >= tail_group_limit)
+        ):
+            break
+        tail.insert(0, group)
+    retained = sorted(required_indices | {j for g in tail for j in g})
+    root = list(range(root_count))
+    old = sorted(set(range(len(messages))) - set(root) - set(retained) - independent)
+    return {
+        "version": "complete_tail_v1",
+        "root": root,
+        "summarized": old,
+        "retained_verbatim": retained,
+        "independent_layer": sorted(independent),
+        "tail_groups": tail,
+        "summary_slot": root_count,
+        "replaced_input_units": units(old),
+        "tail_input_units": units(retained),
+        "message_digests": [semantic_hash(m.model_dump(mode="json")) for m in messages],
+    }
+
+
+def history_records(
+    messages: Sequence[ModelMessage],
+    entries: Sequence[HistoryEntry],
+    *,
+    include_publications: bool = False,
+) -> list[str]:
+    """Keep the legacy wire projection and tool grouping byte-for-byte unchanged."""
+    result: list[str] = []
+    group: list[str] = []
+    for record in project_history_records(
+        messages, entries, include_publications=include_publications
+    ):
         rendered = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
-        if message.role != "tool" and group:
+        if record["role"] != "tool" and group:
             result.append("\n".join(group))
             group = []
         group.append(rendered)

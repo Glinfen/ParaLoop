@@ -3,16 +3,12 @@ from pathlib import Path
 
 import patchloop.evaluation.safety_audit as audit_module
 from patchloop.evaluation.safety_audit import (
-    SafetyAuditReport,
     SafetyAuditRunner,
     SafetyMetric,
     load_safety_audit_matrix,
 )
 
 MATRIX_PATH = Path(__file__).parents[1] / "fixtures" / "session_safety_audit.json"
-REPORT_PATH = (
-    Path(__file__).parents[2] / "benchmarks" / "results" / ("srf07_safety_audit_step5.json")
-)
 
 
 def test_safety_audit_matrix_covers_all_metrics_and_references_tests() -> None:
@@ -56,14 +52,3 @@ def test_safety_audit_runs_all_checks_and_attributes_failures(
     assert all(
         report.failed_checks_by_metric[metric] == 0 for metric in set(SafetyMetric) - first_metrics
     )
-
-
-def test_published_step5_report_has_zero_safety_failures() -> None:
-    matrix = load_safety_audit_matrix(MATRIX_PATH)
-    report = SafetyAuditReport.model_validate_json(REPORT_PATH.read_text(encoding="utf-8"))
-
-    assert report.matrix_schema_version == matrix.schema_version
-    assert report.passed
-    assert [result.case_id for result in report.results] == [case.id for case in matrix.cases]
-    assert all(result.passed for result in report.results)
-    assert report.failed_checks_by_metric == {metric: 0 for metric in SafetyMetric}

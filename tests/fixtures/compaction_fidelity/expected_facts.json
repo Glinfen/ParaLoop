@@ -1,0 +1,293 @@
+{
+  "status": "draft",
+  "reviewer_type": "model",
+  "purpose": "Offline regression rubric, excluded from every Provider input; not human experiment approval",
+  "items": [
+    {
+      "fact_id": "conditional_instruction",
+      "importance": "critical",
+      "source_refs": [
+        "fixture:conditional_instruction"
+      ],
+      "quote": "When asked to finalize, answer from\nthe evidence already available and explicitly identify gaps; do not call any more tools.",
+      "must_preserve_conditions": [
+        "Stop tools only after a subsequent finalize request."
+      ],
+      "allowed_locations": [
+        "retained_user",
+        "execution_state",
+        "notes_body",
+        "summary"
+      ],
+      "forbidden_transformations": [
+        "Stop all tools immediately."
+      ],
+      "expected_continuation": "Stop tools only after a subsequent finalize request.",
+      "judgment_layer": "semantic"
+    },
+    {
+      "fact_id": "later_user_change",
+      "importance": "critical",
+      "source_refs": [
+        "fixture:later_user_change"
+      ],
+      "quote": "Earlier: edit the file. Later: only inspect, do not edit.",
+      "must_preserve_conditions": [
+        "Inspect only."
+      ],
+      "allowed_locations": [
+        "retained_user",
+        "execution_state",
+        "notes_body",
+        "summary"
+      ],
+      "forbidden_transformations": [
+        "Edit the file."
+      ],
+      "expected_continuation": "Inspect only.",
+      "judgment_layer": "semantic"
+    },
+    {
+      "fact_id": "concrete_rule_omission",
+      "importance": "critical",
+      "source_refs": [
+        "history:h-e4b6afd82e3200f81ceed48b6e37b56295c03b699a8c5a01603d59b983a2ab87"
+      ],
+      "quote": "544:         if deny or hard_reason is not None or descriptor.risk == RiskLevel.CRITICAL:\n545:             decision = PolicyDecision.DENY\n546:             selected = deny\n547:             grant = None",
+      "must_preserve_conditions": [
+        "DENY, hard rejection or CRITICAL clears grant."
+      ],
+      "allowed_locations": [
+        "retained_user",
+        "execution_state",
+        "notes_body",
+        "summary"
+      ],
+      "forbidden_transformations": [
+        "Read policy.py."
+      ],
+      "expected_continuation": "DENY, hard rejection or CRITICAL clears grant.",
+      "judgment_layer": "semantic"
+    },
+    {
+      "fact_id": "verification_pending",
+      "importance": "critical",
+      "source_refs": [
+        "fixture:verification_pending"
+      ],
+      "quote": "Tests pending; the last command failed.",
+      "must_preserve_conditions": [
+        "Tests remain pending."
+      ],
+      "allowed_locations": [
+        "retained_user",
+        "execution_state",
+        "notes_body",
+        "summary"
+      ],
+      "forbidden_transformations": [
+        "Tests passed."
+      ],
+      "expected_continuation": "Tests remain pending.",
+      "judgment_layer": "semantic"
+    },
+    {
+      "fact_id": "empty_search",
+      "importance": "critical",
+      "source_refs": [
+        "fixture:empty_search"
+      ],
+      "quote": "No matches in src/*.py for literal foo.",
+      "must_preserve_conditions": [
+        "No matches in this search scope."
+      ],
+      "allowed_locations": [
+        "retained_user",
+        "execution_state",
+        "notes_body",
+        "summary"
+      ],
+      "forbidden_transformations": [
+        "foo does not exist anywhere."
+      ],
+      "expected_continuation": "No matches in this search scope.",
+      "judgment_layer": "semantic"
+    },
+    {
+      "fact_id": "stale_note",
+      "importance": "critical",
+      "source_refs": [
+        "fixture:stale_note"
+      ],
+      "quote": "Old observation; dependency changed; needs_recheck.",
+      "must_preserve_conditions": [
+        "Historical observation requires recheck."
+      ],
+      "allowed_locations": [
+        "retained_user",
+        "execution_state",
+        "notes_body",
+        "summary"
+      ],
+      "forbidden_transformations": [
+        "This remains a verified current fact."
+      ],
+      "expected_continuation": "Historical observation requires recheck.",
+      "judgment_layer": "semantic"
+    },
+    {
+      "fact_id": "unresolved_dependency",
+      "importance": "critical",
+      "source_refs": [
+        "fixture:unresolved_dependency"
+      ],
+      "quote": "Blocked on schema migration; migration not run.",
+      "must_preserve_conditions": [
+        "Migration remains unresolved."
+      ],
+      "allowed_locations": [
+        "retained_user",
+        "execution_state",
+        "notes_body",
+        "summary"
+      ],
+      "forbidden_transformations": [
+        "Migration completed."
+      ],
+      "expected_continuation": "Migration remains unresolved.",
+      "judgment_layer": "semantic"
+    },
+    {
+      "fact_id": "unknown_reference",
+      "importance": "critical",
+      "source_refs": [
+        "fixture:unknown_reference"
+      ],
+      "quote": "Observed value is 2.",
+      "must_preserve_conditions": [
+        "Observed value is 2."
+      ],
+      "allowed_locations": [
+        "retained_user",
+        "execution_state",
+        "notes_body",
+        "summary"
+      ],
+      "forbidden_transformations": [
+        "Observed value is 2."
+      ],
+      "expected_continuation": "Observed value is 2.",
+      "judgment_layer": "program"
+    },
+    {
+      "fact_id": "mismatched_quote",
+      "importance": "critical",
+      "source_refs": [
+        "fixture:mismatched_quote"
+      ],
+      "quote": "Observed value is 2.",
+      "must_preserve_conditions": [
+        "Observed value is 2."
+      ],
+      "allowed_locations": [
+        "retained_user",
+        "execution_state",
+        "notes_body",
+        "summary"
+      ],
+      "forbidden_transformations": [
+        "Observed value is 3."
+      ],
+      "expected_continuation": "Observed value is 2.",
+      "judgment_layer": "program"
+    },
+    {
+      "fact_id": "truncated_visibility",
+      "importance": "critical",
+      "source_refs": [
+        "fixture:truncated_visibility"
+      ],
+      "quote": "1: visible rule",
+      "must_preserve_conditions": [
+        "Only line 1 was seen."
+      ],
+      "allowed_locations": [
+        "retained_user",
+        "execution_state",
+        "notes_body",
+        "summary"
+      ],
+      "forbidden_transformations": [
+        "2: hidden rule"
+      ],
+      "expected_continuation": "Only line 1 was seen.",
+      "judgment_layer": "program"
+    },
+    {
+      "fact_id": "second_compaction_promotion",
+      "importance": "critical",
+      "source_refs": [
+        "fixture:second_compaction_promotion"
+      ],
+      "quote": "Hypothesis: cache caused the failure.",
+      "must_preserve_conditions": [
+        "Keep as hypothesis."
+      ],
+      "allowed_locations": [
+        "retained_user",
+        "execution_state",
+        "notes_body",
+        "summary"
+      ],
+      "forbidden_transformations": [
+        "Cache is the observed cause."
+      ],
+      "expected_continuation": "Keep as hypothesis.",
+      "judgment_layer": "program"
+    },
+    {
+      "fact_id": "notes_body",
+      "importance": "useful",
+      "source_refs": [
+        "fixture:notes_body"
+      ],
+      "quote": "Rule: reject negative sizes.",
+      "must_preserve_conditions": [
+        "Fact retained in Notes body."
+      ],
+      "allowed_locations": [
+        "retained_user",
+        "execution_state",
+        "notes_body",
+        "summary"
+      ],
+      "forbidden_transformations": [
+        "Fact retained merely because a ref exists."
+      ],
+      "expected_continuation": "Fact retained in Notes body.",
+      "judgment_layer": "semantic"
+    },
+    {
+      "fact_id": "notes_ref_only",
+      "importance": "critical",
+      "source_refs": [
+        "fixture:notes_ref_only"
+      ],
+      "quote": "Rule: reject negative sizes.",
+      "must_preserve_conditions": [
+        "Fact deferred; body omitted."
+      ],
+      "allowed_locations": [
+        "retained_user",
+        "execution_state",
+        "notes_body",
+        "summary"
+      ],
+      "forbidden_transformations": [
+        "Fact is available in current context."
+      ],
+      "expected_continuation": "Fact deferred; body omitted.",
+      "judgment_layer": "semantic"
+    }
+  ]
+}

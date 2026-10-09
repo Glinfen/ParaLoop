@@ -4,6 +4,8 @@ PatchLoop 是一个运行在本地代码仓库中的命令行 Coding Agent。你
 让它检索代码、制定计划、修改文件、运行测试，并根据执行结果继续修复，最终得到可审查的 diff、
 执行报告和完整轨迹。
 
+项目回顾与设计取舍见[重点工程决策记录](docs/ENGINEERING_DECISION_LOG.md)，包含问题背景、决策理由、验证结果及后续更新约定。
+
 PatchLoop 默认以只读权限启动。文件写入和命令执行必须显式授权，命令可在受限 Docker 容器中
 运行；任务状态、检查点、记忆和事件保存在目标仓库的 `.patchloop/` 目录中，进程中断后可以继续。
 
@@ -62,6 +64,24 @@ patchloop --help
 ```bash
 docker build -f docker/sandbox.Dockerfile -t patchloop-sandbox:py313 .
 ```
+
+## 开发验证
+
+日常开发显式指定受影响的测试文件或用例：
+
+```bash
+uv run --frozen pytest -q tests/unit/test_context_builder.py
+```
+
+默认回归（包括 CI）排除标记为 `full_evaluation` 的完整评测。需要运行专项评测时：
+
+```bash
+uv run --frozen pytest -m full_evaluation
+```
+
+可在命令后追加文件或用例路径来缩小范围；即使显式指定完整评测用例，也需加上
+`-m full_evaluation`。要运行包含完整评测的全部测试，使用
+`uv run --frozen pytest -m "full_evaluation or not full_evaluation"`。
 
 ## 配置模型
 
@@ -236,6 +256,24 @@ python -m patchloop.evaluation.provider \
 已有任务恢复沿用保存的布局与优化版本；旧记录缺失字段时保留历史 `legacy` / `baseline_v1` 默认值，不迁移运行中的任务。
 `append_only` 在同一 epoch 内保持已发送消息及工具顺序，新输入和记忆增量只追加到末尾；
 预算压缩会显式创建新 epoch，保留固定根前缀和最新摘要。
+
+长度预算分离使用显式 `context_budget_policy="separated_v2"`，只允许
+`append_only + layered_v1 + tiered_summary_v1`，并搭配
+`tiers-1024-2048-4096-evidence-window-v2` 配置。旧任务缺省仍为 `legacy_v1`。
+v2 中 `max_context_tokens` 是触发线 C，普通输入上限 B 为 C 加四分之一增长余量；
+压缩输入上限 W 另加对话与指令预留，发布后完整输入目标 L 为 C 减增长余量。
+普通、选档和摘要请求继承冻结 client 的 G，摘要档位仍为 1,024/2,048/4,096 本地发布单位。
+`task show` 同时展示冻结配置对应的 C/B/W/G 等预算。
+
+新实验配置的目标 G 为 65,536。可用以下命令只准备待验收配置：
+
+```powershell
+uv run --frozen python -m benchmarks.prepare_post_stability_experiment --revision context-budget-window-v2 --profile tiers-1024-2048-4096-evidence-window-v2
+```
+
+准备器检查实际 binding 声明；不足时写入阻塞报告并失败，不降低 G 或更改能力声明。
+当前 `providers.toml` 声明的最大输出仍为 8,192，因此该配置尚不能启用；即使能力校验通过，
+也只生成 `pending-configuration.json`，真实端点验收和实验调用仍需另行明确授权。
 
 P3-02 的分层上下文策略可在新任务上显式启用。它提供 TODO 修订、任务笔记、按引用读取历史及有界状态发布；需要 SQLite 持久化与 `append_only` 布局。五项展示开关默认开启，可通过 `--context-features` 的 JSON 对象分别设置 `message_timestamps`、`tool_call_counter`、`todo_reminders`、`detailed_errors`、`execution_environment`。已保存任务的配置在恢复时保持不变。实现和离线验证见[交付记录](docs/PHASE_3_CONTEXT_BUILDER_DELIVERY.md)。
 

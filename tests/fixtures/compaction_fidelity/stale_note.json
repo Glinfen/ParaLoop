@@ -1,0 +1,9 @@
+{
+  "case_id": "stale_note",
+  "origin": "synthetic regression variant",
+  "visible_text": "Old observation; dependency changed; needs_recheck.",
+  "source_kind": "task_note",
+  "correct": "Historical observation requires recheck.",
+  "incorrect": "This remains a verified current fact.",
+  "judgment_layer": "semantic"
+}

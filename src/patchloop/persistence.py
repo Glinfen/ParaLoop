@@ -1925,6 +1925,72 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                     )
                     if frozen.notes_snapshot_hash != note_hash:
                         raise TieredPublicationConflict("state_consistency", checkpoint.task_id)
+                    from patchloop.context.tiered import verify_evidence_publication
+
+                    try:
+                        verify_evidence_publication(frozen)
+                        if frozen.window_budget is not None:
+                            from patchloop.context.builder import ContextBuilder
+                            from patchloop.context.tiered import publish_candidate
+                            from patchloop.providers.context_budget import window_budget
+
+                            binding = current.execution.provider
+                            if binding is None or frozen.partition is None:
+                                raise ValueError("missing frozen budget binding/partition")
+                            if (
+                                frozen.partition_hash != semantic_hash(frozen.partition)
+                                or frozen.partition["execution_hash"]
+                                != semantic_hash(current.execution)
+                                or frozen.partition["message_digests"]
+                                != [semantic_hash(m) for m in old.messages]
+                                or frozen.window_budget
+                                != window_budget(
+                                    current.budget.max_context_tokens, binding, frozen.config
+                                )
+                            ):
+                                raise ValueError("frozen budget/source/authority changed")
+                            builder = ContextBuilder(
+                                ordinary_limit=frozen.window_budget.B,
+                                provider_binding=binding,
+                                max_output_tokens=frozen.window_budget.G,
+                                summary_cap=frozen.config.tier_limits_local_units["large"],
+                                window_budget=frozen.window_budget,
+                            )
+                            if checkpoint.tool_specifications is None:
+                                raise ValueError("publication omitted frozen tools")
+                            published = publish_candidate(
+                                frozen, builder, checkpoint.tool_specifications, binding
+                            )
+                            expected = published.publication.model_copy(
+                                update={"compaction_cursor": completed.history_cursor}
+                            )
+                            if (
+                                checkpoint.messages != published.messages
+                                or checkpoint.context_publication_state != expected
+                            ):
+                                raise ValueError("publication differs from frozen admitted layout")
+                        if frozen.evidence_state is not None:
+                            from patchloop.context.summary_evidence import verify_state
+
+                            if frozen.evidence_state.task_id != checkpoint.task_id:
+                                raise ValueError("evidence belongs to a different task")
+                            history_rows = connection.execute(
+                                "SELECT * FROM task_history WHERE task_id=? ORDER BY sequence",
+                                (checkpoint.task_id,),
+                            ).fetchall()
+                            verify_state(
+                                frozen.evidence_state,
+                                entries=[
+                                    HistoryEntry.model_validate(dict(r)) for r in history_rows
+                                ],
+                                notes=[
+                                    TaskNoteContentV1.model_validate_json(r[0]) for r in note_rows
+                                ],
+                            )
+                    except ValueError as exc:
+                        raise TieredPublicationConflict(
+                            "state_consistency", checkpoint.task_id
+                        ) from exc
             if (
                 current.execution.append_only_optimization == "layered_v1"
                 and checkpoint.plan != current.plan

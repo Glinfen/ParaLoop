@@ -1,0 +1,9 @@
+{
+  "case_id": "second_compaction_promotion",
+  "origin": "synthetic regression variant",
+  "visible_text": "Hypothesis: cache caused the failure.",
+  "source_kind": "prior_summary",
+  "correct": "Keep as hypothesis.",
+  "incorrect": "Cache is the observed cause.",
+  "judgment_layer": "program"
+}

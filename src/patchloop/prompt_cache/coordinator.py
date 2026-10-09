@@ -41,7 +41,11 @@ from patchloop.prompt_cache.usage import (
     CacheUsageReportFields,
 )
 from patchloop.providers.base import ModelMessage, ModelUsage, ToolSpec
-from patchloop.providers.context_budget import context_safety_units
+from patchloop.providers.context_budget import (
+    WindowBudgetSnapshot,
+    context_safety_units,
+    window_budget,
+)
 from patchloop.providers.contracts import ProviderBinding, validate_context_window
 from patchloop.security import SecretRedactor
 
@@ -149,6 +153,7 @@ class PrefixBudget(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    window_budget: WindowBudgetSnapshot | None = Field(default=None, exclude_if=lambda v: v is None)
     input_limit: int = Field(ge=1)
     ordinary_limit: int = Field(ge=1)
     soft_limit: int = Field(ge=1)
@@ -183,6 +188,22 @@ def compute_prefix_budget(
 ) -> PrefixBudget:
     """Calculate the append-only input, compression, summary and memory budgets."""
 
+    if tiered_compaction is not None and tiered_compaction.generation_policy == "inherit_client_v1":
+        if provider_binding is None:
+            raise ValueError(
+                "context_budget_configuration_invalid: explicit fixture binding required"
+            )
+        snapshot = window_budget(
+            task_budget.max_context_tokens, provider_binding, tiered_compaction
+        )
+        return PrefixBudget(
+            window_budget=snapshot,
+            input_limit=snapshot.W,
+            ordinary_limit=snapshot.B,
+            soft_limit=snapshot.C,
+            memory_message_limit=max(64, min(2048, snapshot.B // 10)),
+            summary_limit=tiered_compaction.tier_limits_local_units["large"],
+        )
     tool_tokens = ContextEngine.estimate_tools(tools)
     context_window = task_budget.single_window_tokens
     if provider_binding is None:
@@ -214,6 +235,8 @@ def compute_prefix_budget(
 
     active_policy = policy or AppendOnlyOptimizationPolicy.for_version("baseline_v1")
     if tiered_compaction is not None:
+        assert tiered_compaction.selection_max_output_tokens is not None
+        assert tiered_compaction.summary_output_token_limits is not None
         output_total = tiered_compaction.selection_max_output_tokens + sum(
             tiered_compaction.summary_output_token_limits
         )

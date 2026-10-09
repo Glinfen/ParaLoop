@@ -1,0 +1,2 @@
+# Preserve byte-identical historical captures and their parent SHA256 across platforms.
+full-source-*.json -text

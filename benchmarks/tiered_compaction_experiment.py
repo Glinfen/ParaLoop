@@ -10,6 +10,8 @@ from contextlib import suppress
 from pathlib import Path
 from time import monotonic
 
+from benchmarks import compaction_fidelity_review as fidelity
+from benchmarks.compaction_statistics import write_experiment_statistics
 from benchmarks.post_stability_common import (
     REVISION,
     TIERED_ADMISSION_REVISION,
@@ -70,7 +72,18 @@ class DiagnosticRuntime(AgentRuntime):
         self.capture = capture
 
     def _tiered_source_history(self, task):
+        if task.execution.tiered_compaction.prompt_version == "tiered_compaction_evidence_v1":
+            return [
+                e
+                for e in self.state_store.list_task_history(task.id)
+                if e.source_key.startswith("diagnostic-source:")
+            ]
         return [HistoryEntry.model_validate(e) for e in self.source["history"]]
+
+    def _tiered_history_task_id(self, task):
+        if task.execution.tiered_compaction.prompt_version == "tiered_compaction_evidence_v1":
+            return task.id
+        return self.source["task"]["id"]
 
     def _tiered_current_snapshot(self, task, environment):
         return semantic_hash(
@@ -97,6 +110,8 @@ class DiagnosticRuntime(AgentRuntime):
         )
         if state.last_tiered_compaction is not None:
             return task
+        if task.execution.tiered_compaction.prompt_version == "tiered_compaction_evidence_v1":
+            install_diagnostic_evidence(self.state_store, task, self.source)
         messages = [ModelMessage.model_validate(m) for m in self.source["messages"]]
         tools = [ToolSpec.model_validate(t) for t in self.source["tools"]]
         self._prompt_cache = PromptCacheCoordinator.bootstrap(
@@ -130,6 +145,7 @@ class DiagnosticRuntime(AgentRuntime):
             tiered_compaction=task.execution.tiered_compaction,
         )
         builder = ContextBuilder(
+            window_budget=budget.window_budget,
             ordinary_limit=budget.ordinary_limit,
             summary_cap=budget.summary_limit,
             provider_binding=self.provider_binding,
@@ -169,6 +185,11 @@ def diagnostic_task(source, binding, config, identity, repository):
             "provider": binding.model_dump(mode="json"),
             "compression_policy": "tiered_summary_v1",
             "tiered_compaction": config.model_dump(mode="json"),
+            **(
+                {"context_budget_policy": "separated_v2"}
+                if config.generation_policy == "inherit_client_v1"
+                else {}
+            ),
             "sandbox_backend": "local",
             "sandbox_workspace_limit_mb": None,
         }
@@ -190,7 +211,7 @@ def capture_source(source, binding, config, identity, repository):
         store = SQLiteStore(Path(tmp) / "state.sqlite")
         runtime = DiagnosticRuntime(
             RecordingProvider(binding),
-            ToolGateway(ToolContext(repository), []),
+            diagnostic_gateway(repository, config),
             state_store=store,
             source=source,
             capture=True,
@@ -295,14 +316,173 @@ def historical_source(
     }
 
 
+def diagnostic_gateway(repository, config):
+    from patchloop.tools.history import ReadHistoryTool
+
+    return ToolGateway(
+        ToolContext(repository),
+        [ReadHistoryTool()] if config.prompt_version == "tiered_compaction_evidence_v1" else [],
+    )
+
+
+def install_diagnostic_evidence(store, task, source):
+    """Copy a frozen capture into the private diagnostic task, retaining opaque refs.
+
+    The historical database is never opened for writing. No source is fetched or expanded;
+    this only makes the diagnostic's selected refs readable in its own task scope.
+    """
+    from patchloop.memory.models import (
+        MemoryKind,
+        MemoryRecord,
+        MemoryScope,
+        MemorySource,
+        MemorySourceKind,
+    )
+    from patchloop.persistence import connect_write
+
+    with connect_write(store.path) as connection:
+        offset = connection.execute(
+            "SELECT COALESCE(MAX(sequence),0) FROM task_history WHERE task_id=?",
+            (task.id,),
+        ).fetchone()[0]
+        for entry_data in source["history"]:
+            entry = HistoryEntry.model_validate(entry_data)
+            if entry.task_id != source["task"]["id"]:
+                raise ValueError("frozen diagnostic history contains a different task")
+            key = "diagnostic-source:" + entry.source_key
+            existing = connection.execute(
+                "SELECT content_sha256,content FROM task_history WHERE task_id=? AND history_id=?",
+                (task.id, entry.history_id),
+            ).fetchone()
+            if existing:
+                if tuple(existing) != (entry.content_sha256, entry.content):
+                    raise ValueError("diagnostic source changed after import")
+                continue
+            connection.execute(
+                "INSERT INTO task_history (task_id,history_id,sequence,source_key,kind,created_at,"
+                "content_sha256,content,readable,capture_incomplete,missing_bytes,"
+                "request_id,call_id,event_id) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    task.id,
+                    entry.history_id,
+                    offset + entry.sequence,
+                    key,
+                    entry.kind,
+                    entry.created_at.isoformat(),
+                    entry.content_sha256,
+                    entry.content,
+                    entry.readable,
+                    entry.capture_incomplete,
+                    entry.missing_bytes,
+                    entry.request_id,
+                    entry.call_id,
+                    entry.event_id,
+                ),
+            )
+        for data in source["notes"]:
+            note = TaskNoteContentV1.model_validate(data)
+            existing = connection.execute(
+                "SELECT payload_json FROM task_note_revisions "
+                "WHERE task_id=? AND note_id=? AND revision=?",
+                (task.id, note.note_id, note.revision),
+            ).fetchone()
+            if existing:
+                if TaskNoteContentV1.model_validate_json(existing[0]) != note:
+                    raise ValueError("diagnostic note changed after import")
+                continue
+            origin = MemorySource(
+                id="diagnostic-source-" + digest({"task": task.id, "ref": note.ref}),
+                task_id=task.id,
+                kind=MemorySourceKind.EVENT,
+                evidence_hash=digest(note.model_dump(mode="json")),
+                event_id="frozen-note-import",
+            )
+            record = MemoryRecord(
+                id="diagnostic-" + digest({"task": task.id, "ref": note.ref}),
+                task_id=task.id,
+                kind=MemoryKind.TASK_NOTE,
+                scope=MemoryScope.TASK,
+                scope_id=task.id,
+                content=note.model_dump(mode="json"),
+                retrieval_text=note.text,
+                source_ids=[origin.id],
+            )
+            store.memory.save_batch_in_transaction(connection, sources=[origin], records=[record])
+            connection.execute(
+                "INSERT INTO task_note_revisions "
+                "(task_id,note_id,revision,record_id,payload_json,archived) "
+                "VALUES (?,?,?,?,?,?)",
+                (
+                    task.id,
+                    note.note_id,
+                    note.revision,
+                    record.id,
+                    note.model_dump_json(),
+                    note.archived,
+                ),
+            )
+
+
+def prepare_window_configuration(binding, *, context_tokens=32000):
+    """Prepare an explicit pending configuration; never infer endpoint capability."""
+    from patchloop.providers.context_budget import window_budget
+
+    config = tiered_experiment_profile("tiers-1024-2048-4096-evidence-window-v2")
+    if binding.capabilities.max_output_tokens < 65536:
+        raise ValueError(
+            "context_budget_configuration_invalid: endpoint capability below requested G=65536"
+        )
+    data = binding.model_dump(mode="json")
+    data["generation"]["max_output_tokens"] = 65536
+    data["fingerprint"] = ""
+    target = ProviderBinding.model_validate(data)
+    snapshot = window_budget(context_tokens, target, config)
+    return {
+        "status": "pending_endpoint_acceptance",
+        "enabled": False,
+        "context_budget_policy": "separated_v2",
+        "binding": target.model_dump(mode="json"),
+        "window_budget": snapshot.model_dump(mode="json"),
+        "requested_G": 65536,
+        "tiered_compaction": config.model_dump(mode="json"),
+        "retention_version": "complete_tail_v1",
+        "template_hash": tiered.template_hash(config),
+        "estimator_hash": sha(
+            Path(__file__).parents[1] / "src/patchloop/providers/context_budget.py"
+        ),
+        "summary_guard_version": "publication_q_plus_128_v1",
+    }
+
+
 def prepare(root, *, profile, revision=TIERED_REVISION):
     from patchloop.providers.config import ProfileResolver
 
     if profile is None:
         raise ValueError("tiered revision requires an explicit --profile")
     cfg = tiered_experiment_profile(profile)
+    from benchmarks.post_stability_common import SEPARATED_WINDOW_REVISION
+
+    if cfg.generation_policy == "inherit_client_v1" or revision == SEPARATED_WINDOW_REVISION:
+        if cfg.generation_policy != "inherit_client_v1" or revision != SEPARATED_WINDOW_REVISION:
+            raise ValueError("window v2 requires its own explicit revision and profile")
+        binding = ProfileResolver().resolve("deepseek", config_path=root / "providers.toml")
+        out = output_root(root, revision)
+        try:
+            report = prepare_window_configuration(binding)
+        except ValueError as exc:
+            write_json(
+                out / "preparation-report.json",
+                {"status": "blocked", "enabled": False, "requested_G": 65536, "reason": str(exc)},
+            )
+            raise
+        write_json(out / "pending-configuration.json", report)
+        write_json(out / "preparation-report.json", report)
+        return report
     if revision not in TIERED_REVISIONS:
         raise ValueError("unsupported tiered revision")
+    if revision in fidelity.REVISIONS and profile != fidelity.PROFILES["B"]:
+        raise ValueError("fidelity revision requires explicit evidence profile")
     out = output_root(root, revision)
     if (out / "ledger-cny.json").exists():
         raise ValueError("execution has started; create a new revision for configuration changes")
@@ -311,30 +491,48 @@ def prepare(root, *, profile, revision=TIERED_REVISION):
     binding = ProviderBinding.model_validate(old_lock["binding"])
     if ProfileResolver().resolve("deepseek", config_path=root / "providers.toml") != binding:
         raise ValueError("current binding differs from frozen v3 binding")
-    fixture = read(v3 / "D0/fixture.json")
-    db_path = verified_ref(root, fixture["source"]["database"])
-    sources = [
-        historical_source(
-            db_path,
-            full_request=fixture["full_request"],
-            state=fixture["publication"]["state"],
-            notes=fixture["publication"]["notes"],
-            environment=fixture["publication"]["environment"],
+    if revision in fidelity.REVISIONS:
+        # Exact complete sources from the prior diagnostics, never trimmed fixtures.
+        sources = [
+            read(
+                output_root(root, TIERED_ADMISSION_REVISION)
+                / "D1"
+                / f"{TIERED_ADMISSION_REVISION}-D1-{number:02}"
+                / "source.json"
+            )
+            for number in (1, 2)
+        ]
+    else:
+        fixture = read(v3 / "D0/fixture.json")
+        db_path = verified_ref(root, fixture["source"]["database"])
+        sources = [
+            historical_source(
+                db_path,
+                full_request=fixture["full_request"],
+                state=fixture["publication"]["state"],
+                notes=fixture["publication"]["notes"],
+                environment=fixture["publication"]["environment"],
+            )
+        ]
+        b0 = (
+            root
+            / ".patchloop/retrieval-improvement-deepseek-cny-v1/E1a"
+            / "ds-cny-agent-p01-B0/state.sqlite"
         )
-    ]
-    b0 = (
-        root
-        / ".patchloop/retrieval-improvement-deepseek-cny-v1/E1a/ds-cny-agent-p01-B0/state.sqlite"
-    )
-    sources.append(historical_source(b0))
+        sources.append(historical_source(b0))
     cases = []
-    for number, source in enumerate(sources, 1):
+    schedule = fidelity.SCHEDULE if revision in fidelity.REVISIONS else [(1, None), (2, None)]
+    for number, arm in schedule:
+        source = sources[number - 1]
         identity = (
             f"tiered-D1-{number:02}"
             if revision == TIERED_REVISION
             else f"{revision}-D1-{number:02}"
         )
-        captured = capture_source(source, binding, cfg, identity, root)
+        if arm:
+            identity += f"-{arm}"
+        case_cfg = tiered_experiment_profile(fidelity.PROFILES[arm]) if arm else cfg
+        captured = capture_source(source, binding, case_cfg, identity, root)
         source_path = out / "D1" / identity / "source.json"
         write_json(source_path, source)
         write_json(source_path.with_name("preflight.json"), captured)
@@ -360,6 +558,11 @@ def prepare(root, *, profile, revision=TIERED_REVISION):
                 "source": ref(root, source_path),
                 "preflight": ref(root, source_path.with_name("preflight.json")),
                 "facts": ref(root, source_path.with_name("facts.json")),
+                **(
+                    {"arm": arm, "source_number": number, "profile": fidelity.PROFILES[arm]}
+                    if arm
+                    else {}
+                ),
             }
         )
     diff = subprocess.run(
@@ -387,7 +590,11 @@ def prepare(root, *, profile, revision=TIERED_REVISION):
                 if revision == TIERED_REVISION
                 else output_root(
                     root,
-                    TIERED_WINDOW_REVISION
+                    fidelity.AGENT_REVISION
+                    if revision == fidelity.AGENT_REVIEW_FIX_REVISION
+                    else TIERED_ADMISSION_REVISION
+                    if revision in fidelity.REVISIONS
+                    else TIERED_WINDOW_REVISION
                     if revision == TIERED_ADMISSION_REVISION
                     else TIERED_SELECTION_REVISION
                     if revision == TIERED_WINDOW_REVISION
@@ -402,10 +609,16 @@ def prepare(root, *, profile, revision=TIERED_REVISION):
         "price_hash": digest(old_lock.get("rates_per_million")),
         "pricing_verified_utc": None,
         "verification": {"p0_gate": False, "linux_gate": False},
-        "maximum_stage_requests": 8,
+        "maximum_stage_requests": 16 if revision in fidelity.REVISIONS else 8,
         "per_case_cap_cny": "2.75",
         "batch_cap_cny": "25",
     }
+    if revision in fidelity.REVISIONS:
+        lock.update(
+            schedule=[c["identity"] for c in cases],
+            control_failure_policy=fidelity.CONTROL_FAILURE_POLICY,
+            allowed_control_protocol_failures=fidelity.CONTROL_PROTOCOL_FAILURES,
+        )
     write_json(out / "protocol-lock.json", lock)
     auth = {
         "revision": revision,
@@ -476,12 +689,17 @@ def verify(root, authorization, *, check_only):
     binding = ProviderBinding.model_validate(lock["binding"])
     if ProfileResolver().resolve("deepseek", config_path=root / "providers.toml") != binding:
         raise ValueError("frozen tiered binding changed")
-    if len(lock["cases"]) != 2 or len({c["identity"] for c in lock["cases"]}) != 2:
+    if revision in fidelity.REVISIONS:
+        fidelity.verify_schedule(lock)
+    elif len(lock["cases"]) != 2 or len({c["identity"] for c in lock["cases"]}) != 2:
         raise ValueError("two explicitly frozen D1 cases required")
     for case in lock["cases"]:
         source = read(verified_ref(root, case["source"]))
         frozen = read(verified_ref(root, case["preflight"]))
-        current = capture_source(source, binding, config, case["identity"], root)
+        case_config = (
+            tiered_experiment_profile(case["profile"]) if revision in fidelity.REVISIONS else config
+        )
+        current = capture_source(source, binding, case_config, case["identity"], root)
         if current != frozen:
             raise ValueError("production frozen request or admission changed")
     _, remaining = account(root, lock["parent_ledger"], revision)
@@ -498,6 +716,9 @@ def verify(root, authorization, *, check_only):
         if lock.get("prices") != CNY_RATES or not lock.get("pricing_verified_utc"):
             raise ValueError("current pricing has not been verified and frozen")
         for case in lock["cases"]:
+            if revision in fidelity.REVISIONS:
+                fidelity.verify_facts(root, case, reviewer_type=fidelity.review_type(lock))
+                continue
             facts = read(verified_ref(root, case["facts"]))
             if (
                 facts.get("status") != "ready"
@@ -578,13 +799,22 @@ def run(root, authorization_path, *, check_only=False, provider=None):
         case_ids = {c["identity"] for c in lock["cases"]}
         if set(entries["entries"]) & case_ids != {r["identity"] for r in results}:
             raise ValueError("unfinished case requires zero-call receipt audit")
-        if any(not r["passed"] for r in results) or len(results) == 2:
+        failed = (
+            any(
+                not fidelity.diagnostic_can_continue(r, c)
+                for r, c in zip(results, lock["cases"], strict=False)
+            )
+            if auth["revision"] in fidelity.REVISIONS
+            else any(not r["passed"] or not r["usage_known"] for r in results)
+        )
+        if failed or len(results) == len(lock["cases"]):
             return {
                 "results": results,
                 "paid_calls_added": 0,
                 "stage_gate": False,
+                "compaction_statistics": write_experiment_statistics(root, out, results),
                 "stop_reason": "terminal_failure"
-                if len(results) < 2
+                if len(results) < len(lock["cases"])
                 else "semantic_review_required",
             }
         number = len(results)
@@ -593,8 +823,21 @@ def run(root, authorization_path, *, check_only=False, provider=None):
             review_path = out / "D1" / previous["identity"] / "review.json"
             if not review_path.exists():
                 raise ValueError("previous source semantic review required before next case")
-            verify_source_review(review_path, previous)
+            if auth["revision"] in fidelity.REVISIONS:
+                prior_case = lock["cases"][number - 1]
+                fidelity.verify_review(
+                    root,
+                    review_path,
+                    previous,
+                    prior_case,
+                    auth["protocol_lock"],
+                    allow_failed=prior_case["arm"] == "A",
+                )
+            else:
+                verify_source_review(review_path, previous)
         case = lock["cases"][number]
+        if auth["revision"] in fidelity.REVISIONS:
+            cfg = tiered_experiment_profile(case["profile"])
         preflight = read(verified_ref(root, case["preflight"]))
         if not preflight["passed"]:
             return {
@@ -621,7 +864,7 @@ def run(root, authorization_path, *, check_only=False, provider=None):
         store = SQLiteStore(directory / "state.sqlite")
         runtime = DiagnosticRuntime(
             metered,
-            ToolGateway(ToolContext(root), []),
+            diagnostic_gateway(root, cfg),
             event_logger=EventLogger(directory / "trace.jsonl"),
             state_store=store,
             source=source,
@@ -672,6 +915,20 @@ def run(root, authorization_path, *, check_only=False, provider=None):
             "task_ref": ref(root, directory / "state.sqlite"),
             "scope": "independent Runtime compression diagnostic",
         }
+        if auth["revision"] in fidelity.REVISIONS:
+            row.update(
+                arm=case["arm"],
+                protocol_passed=accepted,
+                evidence_validation=(
+                    tier_state.evidence_state.validation
+                    if tier_state and tier_state.evidence_state
+                    else "not_applicable"
+                ),
+                task_result="not_performed",
+                artifacts=fidelity.export_artifacts(
+                    root, directory, case, auth["protocol_lock"], checkpoint, tier_state
+                ),
+            )
         write_json(directory / "result.json", row)
         write_json(directory / "task-result.json", result.model_dump(mode="json"))
         results.append(row)
@@ -680,6 +937,7 @@ def run(root, authorization_path, *, check_only=False, provider=None):
             "results": results,
             "paid_calls_added": len(metered.requests),
             "stage_gate": False,
+            "compaction_statistics": write_experiment_statistics(root, out, results),
             "stop_reason": "semantic_review_required" if accepted else row["reason_code"],
         }
     finally:
@@ -687,7 +945,7 @@ def run(root, authorization_path, *, check_only=False, provider=None):
 
 
 def run_runtime_single(root, auth, lock, binding, cfg, provider):
-    """Only one explicitly authorized agent-p01/A after both human source reviews."""
+    """Only one explicitly authorized agent-p01/A after the frozen review gates."""
     from decimal import Decimal
 
     from patchloop.evaluation.manifest import repository_tree_sha256
@@ -698,10 +956,16 @@ def run_runtime_single(root, auth, lock, binding, cfg, provider):
 
     out = output_root(root, auth["revision"])
     results = read(out / "D1/results.json")
-    if len(results) != 2 or any(not r["passed"] for r in results):
+    diagnostic_review = None
+    if auth["revision"] in fidelity.REVISIONS:
+        diagnostic_review = fidelity.verify_runtime_reviews(
+            root, out, results, lock, auth["protocol_lock"]
+        )
+    elif len(results) != 2 or any(not r["passed"] for r in results):
         raise ValueError("both D1 cases must pass before the single Runtime trial")
-    for row in results:
-        verify_source_review(out / "D1" / row["identity"] / "review.json", row)
+    if auth["revision"] not in fidelity.REVISIONS:
+        for row in results:
+            verify_source_review(out / "D1" / row["identity"] / "review.json", row)
     identity = (
         "tiered-runtime-agent-p01-A"
         if auth["revision"] == TIERED_REVISION
@@ -777,7 +1041,31 @@ def run_runtime_single(root, auth, lock, binding, cfg, provider):
             "usage_known": not metered.unknown,
             "cost_cny": str(metered.spent),
             "api_requests": len(metered.requests),
+            **(
+                {
+                    "protocol_passed": bool(accepted),
+                    "semantic_review": "not_performed",
+                    "evidence_validation": (
+                        accepted.tiered_state.evidence_state.validation
+                        if accepted and accepted.tiered_state.evidence_state
+                        else "not_performed"
+                    ),
+                    "task_result": "requires_evidence_scoring_and_human_review",
+                    "diagnostic_review": diagnostic_review,
+                }
+                if auth["revision"] in fidelity.REVISIONS
+                else {}
+            ),
         }
+        if auth["revision"] in fidelity.REVISIONS:
+            report["artifacts"] = fidelity.export_runtime_artifacts(
+                root,
+                out / "runtime-single",
+                auth["protocol_lock"],
+                checkpoint,
+                result,
+            )
+        report["compaction_statistics"] = write_experiment_statistics(root, out, results)
         write_json(result_path, report)
         return report
     finally:

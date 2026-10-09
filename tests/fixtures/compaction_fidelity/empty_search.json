@@ -1,0 +1,9 @@
+{
+  "case_id": "empty_search",
+  "origin": "synthetic regression variant",
+  "visible_text": "No matches in src/*.py for literal foo.",
+  "source_kind": "tool_result",
+  "correct": "No matches in this search scope.",
+  "incorrect": "foo does not exist anywhere.",
+  "judgment_layer": "semantic"
+}

@@ -7,7 +7,9 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from patchloop.compaction_config import Tier, TieredCompactionConfig
+from patchloop.context.summary_evidence import EvidenceState
 from patchloop.providers.base import ModelMessage, ProviderRequest
+from patchloop.providers.context_budget import WindowBudgetSnapshot
 
 
 class ExecutionTodoV1(BaseModel):
@@ -146,6 +148,9 @@ class TieredRequestState(BaseModel):
 class TieredCompactionState(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    window_budget: WindowBudgetSnapshot | None = Field(default=None, exclude_if=lambda v: v is None)
+    partition: dict[str, Any] | None = Field(default=None, exclude_if=lambda v: v is None)
+    partition_hash: str | None = Field(default=None, exclude_if=lambda v: v is None)
     config: TieredCompactionConfig
     config_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     template_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -167,6 +172,7 @@ class TieredCompactionState(BaseModel):
     accepted_summary: str | None = None
     terminal_reason: str | None = None
     last_failure: dict[str, Any] = Field(default_factory=dict)
+    evidence_state: EvidenceState | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 ContextCompactionIntent.model_rebuild()

@@ -120,6 +120,10 @@ class ProviderRequestPurpose(StrEnum):
 class ProviderRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
+    input_estimator_version: Literal["request_projection_v2", "request_projection_v3"] = Field(
+        default="request_projection_v2", exclude_if=lambda v: v == "request_projection_v2"
+    )
+
     request_id: str = Field(min_length=1, max_length=256)
     task_id: str = Field(min_length=1, max_length=64)
     step_index: int = Field(ge=0)

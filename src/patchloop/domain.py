@@ -364,6 +364,9 @@ class TaskBudget(BaseModel):
 
 
 class TaskExecutionConfig(BaseModel):
+    context_budget_policy: Literal["legacy_v1", "separated_v2"] = Field(
+        default="legacy_v1", exclude_if=lambda v: v == "legacy_v1", frozen=True
+    )
     compression_policy: Literal["legacy_v1", "summary_repair_v1", "tiered_summary_v1"] = Field(
         default="legacy_v1", exclude_if=lambda value: value == "legacy_v1", frozen=True
     )
@@ -408,13 +411,25 @@ class TaskExecutionConfig(BaseModel):
             raise ValueError(f"{self.compression_policy} requires append_only/layered_v1")
         if (self.compression_policy == "tiered_summary_v1") != (self.tiered_compaction is not None):
             raise ValueError("tiered_compaction is required only for tiered_summary_v1")
+        inherited = (
+            self.tiered_compaction is not None
+            and self.tiered_compaction.generation_policy == "inherit_client_v1"
+        )
+        if (self.context_budget_policy == "separated_v2") != inherited:
+            raise ValueError("separated_v2 requires tiered_summary_v1 with inherit_client_v1")
         if self.tiered_compaction is not None and self.provider is not None:
             if self.provider.transport.max_retries != 0:
                 raise ValueError("tiered_summary_v1 requires zero transport retries")
-            limits = (
-                self.tiered_compaction.selection_max_output_tokens,
-                *self.tiered_compaction.summary_output_token_limits,
-            )
+            limits: tuple[int, ...]
+            if inherited:
+                limits = (self.provider.generation.max_output_tokens,)
+            else:
+                assert self.tiered_compaction.selection_max_output_tokens is not None
+                assert self.tiered_compaction.summary_output_token_limits is not None
+                limits = (
+                    self.tiered_compaction.selection_max_output_tokens,
+                    *self.tiered_compaction.summary_output_token_limits,
+                )
             if max(limits) > min(
                 self.provider.capabilities.max_output_tokens,
                 self.provider.generation.max_output_tokens,
@@ -500,7 +515,16 @@ class Task(BaseModel):
     @model_validator(mode="after")
     def validate_state_dimensions(self) -> Self:
         if self.execution.provider is not None:
-            validate_context_window(self.budget.max_context_tokens, self.execution.provider)
+            if self.execution.context_budget_policy == "separated_v2":
+                from patchloop.providers.context_budget import window_budget
+
+                window_budget(
+                    self.budget.max_context_tokens,
+                    self.execution.provider,
+                    self.execution.tiered_compaction,
+                )
+            else:
+                validate_context_window(self.budget.max_context_tokens, self.execution.provider)
         projected_status = {
             TaskOutcome.ACTIVE: {TaskStatus.CREATED, TaskStatus.RUNNING},
             TaskOutcome.COMPLETED: {TaskStatus.COMPLETED},

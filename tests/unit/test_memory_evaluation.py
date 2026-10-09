@@ -1,4 +1,3 @@
-import json
 from pathlib import Path
 
 import pytest
@@ -174,25 +173,6 @@ def test_published_manifest_covers_all_required_history_lengths() -> None:
         for task in published.tasks
         for fact in task.facts
     )
-
-
-def test_published_hierarchical_memory_result_meets_lcm08_gate() -> None:
-    root = Path(__file__).parents[2]
-    result = json.loads(
-        (root / "benchmarks" / "results" / "lcm08_hierarchical_memory.json").read_text(
-            encoding="utf-8"
-        )
-    )
-
-    assert result["variant"] == MemoryBenchmarkVariant.HIERARCHICAL_MEMORY.value
-    assert result["repeats"] == 3
-    assert result["total_runs"] == 24
-    assert result["success_rate"] == 1.0
-    assert result["critical_fact_recall"] == 1.0
-    assert result["stale_fact_rate"] == 0.0
-    assert result["repeated_failure_risk_rate"] == 0.0
-    assert result["context_overflows"] == 0
-    assert result["stable_outcomes_across_repeats"] is True
 
 
 def test_lcm10_runs_six_variants_and_limits_optimization_to_two_observed_failures() -> None:

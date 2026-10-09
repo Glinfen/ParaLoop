@@ -344,6 +344,13 @@ if __name__ == "__main__":
     parser.add_argument(
         "--revision", choices=(REVISION, *sorted(TIERED_REVISIONS)), default=REVISION
     )
-    parser.add_argument("--profile", choices=("tiers-1024-2048-4096-v1",))
+    parser.add_argument(
+        "--profile",
+        choices=(
+            "tiers-1024-2048-4096-v1",
+            "tiers-1024-2048-4096-evidence-v1",
+            "tiers-1024-2048-4096-evidence-window-v2",
+        ),
+    )
     args = parser.parse_args()
     print(json.dumps(prepare(args.root.resolve(), revision=args.revision, profile=args.profile)))

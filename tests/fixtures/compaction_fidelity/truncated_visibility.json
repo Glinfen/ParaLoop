@@ -1,0 +1,9 @@
+{
+  "case_id": "truncated_visibility",
+  "origin": "synthetic regression variant",
+  "visible_text": "1: visible rule",
+  "source_kind": "tool_result",
+  "correct": "Only line 1 was seen.",
+  "incorrect": "2: hidden rule",
+  "judgment_layer": "program"
+}

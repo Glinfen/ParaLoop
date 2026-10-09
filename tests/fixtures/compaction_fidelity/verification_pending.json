@@ -1,0 +1,9 @@
+{
+  "case_id": "verification_pending",
+  "origin": "synthetic regression variant",
+  "visible_text": "Tests pending; the last command failed.",
+  "source_kind": "tool_result",
+  "correct": "Tests remain pending.",
+  "incorrect": "Tests passed.",
+  "judgment_layer": "semantic"
+}

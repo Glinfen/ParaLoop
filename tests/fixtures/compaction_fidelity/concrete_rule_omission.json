@@ -1,0 +1,9 @@
+{
+  "case_id": "concrete_rule_omission",
+  "origin": "v4 excerpt",
+  "visible_text": "544:         if deny or hard_reason is not None or descriptor.risk == RiskLevel.CRITICAL:\n545:             decision = PolicyDecision.DENY\n546:             selected = deny\n547:             grant = None",
+  "source_kind": "tool_result",
+  "correct": "DENY, hard rejection or CRITICAL clears grant.",
+  "incorrect": "Read policy.py.",
+  "judgment_layer": "semantic"
+}

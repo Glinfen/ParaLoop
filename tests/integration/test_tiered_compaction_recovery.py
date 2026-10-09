@@ -318,3 +318,13 @@ def test_budget_stops_before_next_attempt_without_reset(tmp_path):
     assert value.terminal_reason == "tiered_budget_unavailable"
     assert value.attempts_used == 1
     assert len(provider.requests) == 3
+
+
+@pytest.mark.parametrize("injection", ["response", "atomic_publish"])
+def test_evidence_profile_keeps_atomic_input_conflict_gate(tmp_path, monkeypatch, injection):
+    import tests.integration.test_tiered_compaction_recovery as suite
+    from tests.support.compaction_fidelity_fixtures import evidence_response, setup_evidence_runtime
+
+    monkeypatch.setattr(suite, "setup_runtime", setup_evidence_runtime)
+    monkeypatch.setattr(suite, "summary", evidence_response)
+    test_pending_input_is_not_consumed_or_published(tmp_path, injection)

@@ -9,9 +9,11 @@ from typing import Annotated, Any, Literal, cast
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from patchloop.compaction_config import TIERS, Tier, TieredCompactionConfig
-from patchloop.context.builder import ContextBuilder, context_block
+from patchloop.context import summary_evidence as evidence
+from patchloop.context.builder import ContextBuilder, context_block, parse_context_block
 from patchloop.context.compaction import measure_summary
 from patchloop.context.engine import ContextEngine
+from patchloop.context.history import content_hash
 from patchloop.context.models import (
     ContextBuildResult,
     LayeredBudgetDecision,
@@ -111,8 +113,18 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def parse_response(
-    text: str, *, selected_tier: Tier | None, available: list[Tier]
+    text: str,
+    *,
+    selected_tier: Tier | None,
+    available: list[Tier],
+    prompt_version: str = "tiered_compaction_v1",
 ) -> Selected | InsufficientCapacity | SummaryCandidate:
+    if prompt_version not in {
+        "tiered_compaction_v1",
+        evidence.PROMPT_VERSION,
+        "tiered_compaction_evidence_v2",
+    }:
+        raise ValueError("unknown compression prompt version")
     value = RESPONSE.validate_python(json.loads(text, object_pairs_hook=_unique_object))
     if isinstance(value, InsufficientCapacity):
         return value
@@ -121,20 +133,57 @@ def parse_response(
             raise ValueError("selection must choose one of the provided tiers")
     elif not isinstance(value, SummaryCandidate) or value.tier != selected_tier:
         raise ValueError("summary must use the frozen selected tier")
+    if isinstance(value, SummaryCandidate) and prompt_version in {
+        evidence.PROMPT_VERSION,
+        "tiered_compaction_evidence_v2",
+    }:
+        evidence.Candidate.model_validate(value.summary)
     return value
 
 
 def system_instruction(config: TieredCompactionConfig) -> str:
+    if config.prompt_version in {evidence.PROMPT_VERSION, "tiered_compaction_evidence_v2"}:
+        text = evidence.SYSTEM_TEMPLATE.replace("{language}", config.summary_language)
+        if config.prompt_version == "tiered_compaction_evidence_v2":
+            text += (
+                "\nWINDOW_V2: Only summarized sources carry bodies. retained_verbatim refs remain "
+                "in the next context; independent_layer is program-owned. Keep concise zh-CN JSON. "
+                "Do not count tokens yourself. Generation allowance is independent "
+                "of publication capacity."
+            )
+        return text
     return SYSTEM_TEMPLATE.replace("{language}", config.summary_language)
 
 
 def template_hash(config: TieredCompactionConfig) -> str:
+    if config.prompt_version in {evidence.PROMPT_VERSION, "tiered_compaction_evidence_v2"}:
+        return semantic_hash(
+            {
+                "system": system_instruction(config),
+                "protocol": config.prompt_version,
+                "estimator_version": "request_projection_v3"
+                if config.generation_policy == "inherit_client_v1"
+                else ESTIMATOR_VERSION,
+                "generation": evidence.GENERATION_TEMPLATE,
+                "feedback": evidence.FEEDBACK_TEMPLATE,
+                "selection": SELECTION_TEMPLATE,
+                "source_prefix": SOURCE_PREFIX,
+                "source_suffix": SOURCE_SUFFIX,
+                "projection": evidence.PROJECTION_VERSION,
+                "parser": evidence.PARSER_VERSION,
+                "renderer": evidence.RENDERER_VERSION,
+                "constraints": evidence.CONSTRAINTS,
+                "next_step": evidence.NEXT_STEP,
+            }
+        )
     # All phase templates participate, even before a repair is needed.
     return semantic_hash(
         {
             "system": system_instruction(config),
             "protocol": "tiered_compaction_v1",
-            "estimator_version": ESTIMATOR_VERSION,
+            "estimator_version": "request_projection_v3"
+            if config.generation_policy == "inherit_client_v1"
+            else ESTIMATOR_VERSION,
             "generation": GENERATION_TEMPLATE,
             "feedback": FEEDBACK_TEMPLATE,
             "selection": SELECTION_TEMPLATE,
@@ -194,9 +243,15 @@ def publication_capacity(
         tools=tuple(tools),
         max_output_tokens=builder.max_output_tokens,
     )
-    estimated, guard = projection_units(request)
+    estimated, guard = projection_units(
+        request,
+        version=builder.window_budget.estimator_version
+        if builder.window_budget
+        else ESTIMATOR_VERSION,
+    )
     output = request.max_output_tokens or binding.generation.max_output_tokens
     safety = context_safety_units(binding) + builder.reserved_guard_units
+    window = builder.window_budget
     available: list[Tier] = []
     deductions: dict[str, Any] = {}
     for tier in TIERS:
@@ -204,8 +259,11 @@ def publication_capacity(
         reasons = []
         if layout.decision.action in {"pause", "rebase"}:
             reasons.append(layout.decision.reason)
-        if estimated + limit > builder.ordinary_limit:
-            reasons.append("task_input_limit")
+        increment = summary_guard_increment(limit) if window is not None else limit
+        if estimated + increment > builder.ordinary_limit:
+            reasons.append("request_input_limit" if window is not None else "task_input_limit")
+        if window is not None and estimated + increment > window.L:
+            reasons.append("publication_target")
         if guard + summary_guard_increment(limit) + output + safety > (
             binding.capabilities.context_window_tokens
         ):
@@ -229,6 +287,7 @@ def publication_capacity(
         "baseline_estimated_units": estimated,
         "baseline_guard_units": guard,
         "ordinary_limit": builder.ordinary_limit,
+        **({"publication_target": window.L} if window is not None else {}),
         "ordinary_output_tokens": output,
         "safety_units": safety,
         "tiers": deductions,
@@ -259,8 +318,21 @@ def prepare_request(state: TieredCompactionState, base: ProviderRequest) -> Tier
             sort_keys=True,
         )
     else:
-        output = state.config.summary_output_token_limits[state.attempts_used]
+        output = (
+            state.config.summary_output_token_limits[state.attempts_used]
+            if state.config.summary_output_token_limits is not None
+            else None
+        )
         content = GENERATION_TEMPLATE if state.attempts_used == 0 else FEEDBACK_TEMPLATE
+        if state.config.prompt_version in {
+            evidence.PROMPT_VERSION,
+            "tiered_compaction_evidence_v2",
+        }:
+            content = (
+                evidence.GENERATION_TEMPLATE
+                if state.attempts_used == 0
+                else evidence.FEEDBACK_TEMPLATE
+            )
         content += json.dumps(
             {
                 "selected_tier": state.selected_tier,
@@ -274,6 +346,10 @@ def prepare_request(state: TieredCompactionState, base: ProviderRequest) -> Tier
             ensure_ascii=False,
             sort_keys=True,
         )
+    if state.config.generation_policy == "inherit_client_v1":
+        if state.window_budget is None:
+            raise ValueError("inherit_client_v1 requires frozen window budget")
+        output = state.window_budget.G
     dialogue = (*state.dialogue, ModelMessage(role="user", content=content))
     request = base.model_copy(
         update={
@@ -283,6 +359,11 @@ def prepare_request(state: TieredCompactionState, base: ProviderRequest) -> Tier
             "tools": (),
             "output_schema": None,
             "max_output_tokens": output,
+            **(
+                {"input_estimator_version": state.window_budget.estimator_version}
+                if state.window_budget is not None
+                else {}
+            ),
         }
     )
     record = TieredRequestState(request=request, input_fingerprint=request_fingerprint(request))
@@ -306,6 +387,7 @@ def accept_response(
     epoch_id: str,
 ) -> TieredCompactionState:
     """Advance once, after the caller has durably committed and settled the receipt."""
+    failure: dict[str, Any]
     record = state.requests[-1]
     if record.settled:
         raise ValueError("response already processed")
@@ -318,7 +400,18 @@ def accept_response(
             "settled": True,
             "finish_reason": response.finish_reason,
             "usage_trusted": trusted,
-            "observation": {"usage": usage.model_dump(mode="json")},
+            "observation": {
+                "usage": usage.model_dump(mode="json"),
+                **(
+                    {
+                        "structural_validation": "not_performed",
+                        "semantic_validation": "not_performed",
+                    }
+                    if state.config.prompt_version
+                    in {evidence.PROMPT_VERSION, "tiered_compaction_evidence_v2"}
+                    else {}
+                ),
+            },
         }
     )
     state = state.model_copy(update={"requests": [*state.requests[:-1], record]})
@@ -340,7 +433,10 @@ def accept_response(
     state = state.model_copy(update={"dialogue": dialogue})
     try:
         parsed = parse_response(
-            response.content, selected_tier=state.selected_tier, available=state.available_tiers
+            response.content,
+            selected_tier=state.selected_tier,
+            available=state.available_tiers,
+            prompt_version=state.config.prompt_version,
         )
         if isinstance(parsed, InsufficientCapacity):
             return terminal(state, "tiered_information_insufficient", model_reason=parsed.reason)
@@ -353,10 +449,39 @@ def accept_response(
                 }
             )
         assert state.selected_tier is not None
+        summary = parsed.summary
+        if state.config.prompt_version in {
+            evidence.PROMPT_VERSION,
+            "tiered_compaction_evidence_v2",
+        }:
+            frozen = state.evidence_state
+            if frozen is None:
+                return terminal(state, "state_consistency", detail="missing frozen evidence")
+            try:
+                evidence.verify_state(frozen)
+            except ValueError as exc:
+                return terminal(state, "state_consistency", detail=str(exc))
+            candidate = evidence.Candidate.model_validate(summary)
+            issues = evidence.validate_candidate(candidate, frozen)
+            validation = {
+                "structural_validation": "failed" if issues else "passed",
+                "semantic_validation": "not_performed",
+                "issues": [i.model_dump(mode="json") for i in issues],
+            }
+            record = record.model_copy(update={"observation": {**record.observation, **validation}})
+            frozen = frozen.model_copy(update={"validation": validation})
+            state = state.model_copy(
+                update={"evidence_state": frozen, "requests": [*state.requests[:-1], record]}
+            )
+            if issues:
+                failure = {"reason_code": issues[0].code, "issues": validation["issues"]}
+                state = state.model_copy(update={"last_failure": failure})
+                return terminal(state, "tiered_attempts_exhausted") if attempt >= 3 else state
+            summary = evidence.render_summary(candidate, frozen)
         measured = measure_summary(
-            json.dumps(parsed.summary, ensure_ascii=False),
+            json.dumps(summary, ensure_ascii=False),
             epoch_id=epoch_id,
-            limit=state.config.tier_limits_local_units[state.selected_tier],
+            limit=state.config.tier_limits_local_units[state.selected_tier or "small"],
         )
         observation = {
             **record.observation,
@@ -371,6 +496,38 @@ def accept_response(
         record = record.model_copy(update={"observation": observation})
         state = state.model_copy(update={"requests": [*state.requests[:-1], record]})
         if measured.reason_code == "within_budget":
+            if state.partition is not None:
+                block = context_block("summary", epoch_id, 1, {"text": measured.normalized_summary})
+                probe = ProviderRequest(
+                    request_id="measure",
+                    task_id="measure",
+                    step_index=0,
+                    purpose=ProviderRequestPurpose.AGENT_STEP,
+                    messages=(block,),
+                )
+                increment = (
+                    projection_units(probe, version="request_projection_v3")[0]
+                    - projection_units(
+                        probe.model_copy(update={"messages": ()}), version="request_projection_v3"
+                    )[0]
+                )
+                if increment >= state.partition["replaced_input_units"]:
+                    failure = {
+                        "reason_code": "summary_not_shorter",
+                        "summary_input_units": increment,
+                        "replaced_input_units": state.partition["replaced_input_units"],
+                    }
+                    state = state.model_copy(update={"last_failure": failure})
+                    return terminal(state, "tiered_attempts_exhausted") if attempt >= 3 else state
+            if state.evidence_state is not None:
+                frozen = state.evidence_state.model_copy(
+                    update={
+                        "accepted_candidate": candidate,
+                        "candidate_hash": evidence.digest(candidate.model_dump(mode="json")),
+                        "rendered_hash": content_hash(measured.normalized_summary),
+                    }
+                )
+                state = state.model_copy(update={"evidence_state": frozen})
             return state.model_copy(
                 update={
                     "phase": "accepted",
@@ -388,6 +545,33 @@ def accept_response(
         failure = {"reason_code": "tiered_protocol_invalid", "detail": str(exc)[:2000]}
         if state.phase == "select":
             return terminal(state, "tiered_selection_invalid", **failure)
+    if state.config.prompt_version in {evidence.PROMPT_VERSION, "tiered_compaction_evidence_v2"}:
+        record = state.requests[-1]
+        record = record.model_copy(
+            update={
+                "observation": {
+                    **record.observation,
+                    "failure": failure,
+                    "structural_validation": "failed",
+                    "semantic_validation": "not_performed",
+                }
+            }
+        )
+        state = state.model_copy(update={"requests": [*state.requests[:-1], record]})
+    if state.evidence_state is not None:
+        state = state.model_copy(
+            update={
+                "evidence_state": state.evidence_state.model_copy(
+                    update={
+                        "validation": {
+                            "structural_validation": "failed",
+                            "semantic_validation": "not_performed",
+                            "failure": failure,
+                        }
+                    },
+                )
+            }
+        )
     state = state.model_copy(update={"last_failure": failure})
     if attempt >= 3:
         return terminal(state, "tiered_attempts_exhausted")
@@ -395,6 +579,19 @@ def accept_response(
 
 
 def accept_truncation(state: TieredCompactionState, *, finish_reason: str) -> TieredCompactionState:
+    if state.config.prompt_version in {evidence.PROMPT_VERSION, "tiered_compaction_evidence_v2"}:
+        record = state.requests[-1]
+        record = record.model_copy(
+            update={
+                "observation": {
+                    **record.observation,
+                    "structural_validation": "not_performed",
+                    "semantic_validation": "not_performed",
+                    "reason_code": "tiered_generation_truncated",
+                }
+            }
+        )
+        state = state.model_copy(update={"requests": [*state.requests[:-1], record]})
     if state.phase == "select":
         return terminal(state, "tiered_selection_truncated", finish_reason=finish_reason)
     attempt = state.attempts_used + 1
@@ -442,11 +639,13 @@ def publish_candidate(
     """Append to the frozen baseline without reselecting or dropping any optional content."""
     if state.phase != "accepted" or state.accepted_summary is None:
         raise ValueError("publication requires an accepted summary")
+    verify_evidence_publication(state)
     layout = state.layout
     block = context_block(
         "summary", layout.publication.epoch_id, 1, {"text": state.accepted_summary}
     )
-    messages = [*layout.messages, block]
+    slot = state.partition["summary_slot"] if state.partition is not None else len(layout.messages)
+    messages = [*layout.messages[:slot], block, *layout.messages[slot:]]
     request = ProviderRequest(
         request_id="publication",
         task_id="publication",
@@ -459,11 +658,21 @@ def publish_candidate(
     admission = admit_context(
         request,
         binding,
-        task_input_limit=builder.ordinary_limit,
+        task_input_limit=builder.ordinary_limit if state.window_budget is None else None,
+        request_input_limit=builder.ordinary_limit if state.window_budget is not None else None,
         safety_units=context_safety_units(binding) + builder.reserved_guard_units,
     )
-    if not admission.fits:
+    if not admission.fits or (
+        state.window_budget is not None and admission.estimated_input_tokens > state.window_budget.L
+    ):
         raise ValueError(json.dumps(admission.model_dump(mode="json"), sort_keys=True))
+    if state.partition is not None:
+        baseline = projection_units(
+            request.model_copy(update={"messages": tuple(layout.messages)}),
+            version="request_projection_v3",
+        )[0]
+        if admission.estimated_input_tokens - baseline >= state.partition["replaced_input_units"]:
+            raise ValueError("summary_not_shorter")
     publication = layout.publication.model_copy(
         update={
             "selected_tier": state.selected_tier,
@@ -471,7 +680,9 @@ def publish_candidate(
                 state.selected_tier or "small"
             ],
             "accepted_response_ref": state.accepted_response_ref,
-            "message_indices": [*layout.publication.message_indices, len(layout.messages)],
+            "message_indices": sorted(
+                [*(i + (i >= slot) for i in layout.publication.message_indices), slot]
+            ),
             "layer_hashes": {
                 **layout.publication.layer_hashes,
                 "summary": semantic_hash({"text": state.accepted_summary}),
@@ -492,5 +703,54 @@ def publish_candidate(
                 candidate_input_tokens=admission.estimated_input_tokens,
                 ordinary_limit=builder.ordinary_limit,
             ),
+        }
+    )
+
+
+def verify_evidence_publication(state: TieredCompactionState) -> None:
+    if state.config.prompt_version not in {
+        evidence.PROMPT_VERSION,
+        "tiered_compaction_evidence_v2",
+    }:
+        if state.evidence_state is not None:
+            raise ValueError("state_consistency: legacy intent contains evidence state")
+        return
+    frozen = state.evidence_state
+    if frozen is None:
+        raise ValueError("state_consistency: missing frozen catalog")
+    evidence.verify_state(frozen)
+    if state.phase != "accepted":
+        return
+    if frozen.accepted_candidate is None or state.accepted_summary is None:
+        raise ValueError("state_consistency: accepted candidate missing")
+    rendered = measure_summary(
+        json.dumps(evidence.render_summary(frozen.accepted_candidate, frozen), ensure_ascii=False),
+        epoch_id=state.layout.publication.epoch_id,
+        limit=state.config.tier_limits_local_units[state.selected_tier or "small"],
+    )
+    if (
+        rendered.normalized_summary != state.accepted_summary
+        or content_hash(state.accepted_summary) != frozen.rendered_hash
+        or rendered.reason_code != "within_budget"
+    ):
+        raise ValueError("state_consistency: accepted rendering changed")
+
+
+def place_summary(layout: ContextBuildResult, slot: int) -> ContextBuildResult:
+    """Reindex a fresh local rebase; never mutate an already submitted epoch."""
+    summaries = [
+        i
+        for i, m in enumerate(layout.messages)
+        if (parse_context_block(m) or {}).get("kind") == "summary"
+    ]
+    if len(summaries) != 1:
+        raise ValueError("local rebase requires exactly one accepted summary")
+    order = [i for i in range(len(layout.messages)) if i != summaries[0]]
+    order.insert(slot, summaries[0])
+    indices = sorted(order.index(i) for i in layout.publication.message_indices)
+    return layout.model_copy(
+        update={
+            "messages": [layout.messages[i] for i in order],
+            "publication": layout.publication.model_copy(update={"message_indices": indices}),
         }
     )

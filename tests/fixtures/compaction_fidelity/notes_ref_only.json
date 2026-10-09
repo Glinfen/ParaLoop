@@ -1,0 +1,9 @@
+{
+  "case_id": "notes_ref_only",
+  "origin": "synthetic regression variant",
+  "visible_text": "Rule: reject negative sizes.",
+  "source_kind": "task_note",
+  "correct": "Fact deferred; body omitted.",
+  "incorrect": "Fact is available in current context.",
+  "judgment_layer": "semantic"
+}
