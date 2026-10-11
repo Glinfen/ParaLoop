@@ -42,6 +42,24 @@ def test_secret_redactor_covers_api_keys_bearer_tokens_and_named_fields() -> Non
     assert result.count("[REDACTED]") == 4
 
 
+def test_nested_json_redaction_preserves_structure_and_is_idempotent() -> None:
+    redactor = SecretRedactor()
+    snippet = 'secret = "sk-abcdefghijklmnopqrstuvwxyz123456"\nprint("done")'
+    search = json.dumps([{"path": "test_security.py", "snippet": snippet}], indent=2)
+    envelope = json.dumps({"tool_name": "search_code", "output": search})
+    safe = redactor.redact_text(envelope)
+    output = json.loads(safe)["output"]
+    assert json.loads(output)[0]["snippet"] == 'secret = "[REDACTED]"\nprint("done")'
+    assert "abcdefghijklmnopqrstuvwxyz" not in safe
+    assert redactor.redact_text(safe) == safe
+    assert redactor.redact_text(output) == output
+    unchanged = '{ "output": "ordinary text", "offset": 0 }\n'
+    assert redactor.redact_text(unchanged) == unchanged
+    duplicate = '{"output":"sk-abcdefghijklmnopqrstuvwxyz123456","output":"safe"}'
+    assert json.loads(redactor.redact_text(duplicate)) == {"output": "safe"}
+    assert "abcdefghijklmnopqrstuvwxyz" not in redactor.redact_text(duplicate)
+
+
 def test_persisted_tool_arguments_resolve_only_declared_credential_references() -> None:
     persisted = persist_tool_arguments(
         {"username": "agent", "password": "do-not-store"},

@@ -5094,7 +5094,10 @@ class AgentRuntime:
                 }
                 allowed = set(reduction_plan.kept_ids) & readable_ids & summarized_ids
                 fragment_state = fragment_evidence.FragmentEvidenceState(
-                    render_version=fragment_evidence.SUMMARY_RENDER_VERSION,
+                    render_version=(
+                        "compact_links_v4" if config.publication_policy == "task_digest_v2"
+                        else fragment_evidence.SUMMARY_RENDER_VERSION
+                    ),
                     catalog=catalog,
                     fragments=fragments,
                     sources=sources,
@@ -5301,6 +5304,10 @@ class AgentRuntime:
                             "history_cursor": cursor,
                             "source_fingerprint": source_hash,
                             "independent_state": execution_state.model_dump(mode="json"),
+                            **(
+                                {"task_goal": task.goal}
+                                if config.publication_policy == "task_digest_v2" else {}
+                            ),
                             "independent_notes": (
                                 [{"ref": n.ref} for n in notes]
                                 if evidence_state is not None or fragment_state is not None

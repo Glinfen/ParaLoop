@@ -41,6 +41,9 @@ class TieredCompactionConfig(BaseModel):
     generation_mode: Literal["select_then_generate", "direct"] = Field(
         default="select_then_generate", exclude_if=lambda v: v == "select_then_generate"
     )
+    publication_policy: Literal["strict_v1", "task_digest_v2"] = Field(
+        default="strict_v1", exclude_if=lambda v: v == "strict_v1"
+    )
     recovery_ratio: Literal[0.75] = Field(default=0.75, exclude_if=lambda v: v == 0.75)
     reduction_body_ratio: Literal[0.50] = Field(default=0.50, exclude_if=lambda v: v == 0.50)
     direct_max_publication_units: Literal[12288] = Field(
@@ -56,6 +59,8 @@ class TieredCompactionConfig(BaseModel):
     @model_validator(mode="after")
     def validate_limits(self) -> Self:
         framework = self.prompt_version == "fragment_compaction_v1"
+        if self.publication_policy != "strict_v1" and not framework:
+            raise ValueError("task digest publication requires fragment framework")
         if not framework and (
             self.history_reduction != "none"
             or self.after_reduction != "always_summarize"
@@ -100,6 +105,10 @@ class TieredCompactionConfig(BaseModel):
 
 
 def tiered_experiment_profile(name: str) -> TieredCompactionConfig:
+    if name == "fragment-framework-practical-v2":
+        return tiered_experiment_profile("fragment-framework-v1").model_copy(
+            update={"publication_policy": "task_digest_v2"}
+        )
     if name == "fragment-framework-v1":
         return TieredCompactionConfig(
             tier_limits_local_units={"small": 4096, "medium": 8192, "large": 12288},

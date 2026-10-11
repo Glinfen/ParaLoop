@@ -41,6 +41,25 @@ def test_strategy_config_and_legacy_serialization():
     assert profile.summary_output_token_limits == (4096, 8192, 8192)
 
 
+def test_practical_policy_relaxes_reference_count_without_relaxing_legacy_parser():
+    strict = tiered_experiment_profile("fragment-framework-v1")
+    practical = tiered_experiment_profile("fragment-framework-practical-v2")
+    assert "publication_policy" not in strict.model_dump(mode="json")
+    assert practical.publication_policy == "task_digest_v2"
+    assert tiered.template_hash(strict) != tiered.template_hash(practical)
+    candidate = json.dumps({"status": "summary", "items": [{
+        "kind": "finding", "text": "one rule spans four fragments",
+        "evidence_ids": [f"E{n:06}" for n in range(1, 5)],
+    }], "open_questions": []})
+    kwargs = {"selected_tier": None, "available": ["large"],
+              "prompt_version": "fragment_compaction_v1", "phase": "summary"}
+    with pytest.raises(ValueError, match="at most 3"):
+        tiered.parse_response(candidate, **kwargs)
+    parsed = tiered.parse_response(candidate, **kwargs, publication_policy="task_digest_v2")
+    assert len(parsed.items[0].evidence_ids) == 4
+    assert "1..16 IDs" in tiered.system_instruction(practical)
+
+
 def test_potential_prefix_stops_at_first_changed_message():
     before = [
         ModelMessage(role="user", content="中文 root"),

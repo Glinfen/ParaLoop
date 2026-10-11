@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from copy import deepcopy
 from enum import StrEnum
@@ -99,6 +100,31 @@ class SecretRedactor:
     )
 
     def redact_text(self, value: str) -> str:
+        # Tool output may itself be JSON inside a serialized history envelope.
+        # Redact decoded values so a source-code assignment cannot consume JSON
+        # escape characters. Preserve unchanged text byte-for-byte for hashes.
+        if value.lstrip().startswith(("{", "[", '"')):
+            duplicate_keys = False
+
+            def object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+                nonlocal duplicate_keys
+                result: dict[str, Any] = {}
+                for key, item in pairs:
+                    if key in result:
+                        duplicate_keys = True
+                    result[key] = item
+                return result
+
+            try:
+                decoded = json.loads(value, object_pairs_hook=object_pairs)
+            except (ValueError, RecursionError):
+                pass
+            else:
+                safe = self.redact(decoded)
+                # Do not preserve an overwritten duplicate value containing a secret.
+                if safe == decoded and not duplicate_keys:
+                    return value
+                return json.dumps(safe, ensure_ascii=False, separators=(",", ":"))
         value = re.sub(
             r"(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@",
             lambda match: match.group(1) + self.replacement + "@",

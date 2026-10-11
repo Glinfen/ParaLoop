@@ -349,7 +349,8 @@ def test_folded_logs_keep_original_refs_and_are_derived_on_next_cycle(tmp_path):
         freeze_fragment_sources(tampered, store.list_task_history(task.id), task_id=task.id)
 
 
-def test_prior_summary_preserves_reference_chain_without_expanding_source_bodies(tmp_path):
+@pytest.mark.parametrize("shared", [False, True])
+def test_prior_summary_preserves_reference_chain_without_expanding_source_bodies(tmp_path, shared):
     from patchloop.context.builder import context_block
     from patchloop.context.fragments import freeze_fragment_sources
     from patchloop.domain import Task
@@ -378,6 +379,12 @@ def test_prior_summary_preserves_reference_chain_without_expanding_source_bodies
             ),
         ]
     }
+    if shared:
+        table = {"E000001": {"history_ref": reference, "prior_evidence_group": "P000001"}}
+        summary["decisions"][-1] = "evidence_references=" + json.dumps(table)
+        summary["decisions"].insert(
+            0, "evidence_reference_groups=" + json.dumps({"P000001": [original.ref]})
+        )
     message = context_block("summary", "epoch-1", 1, {"text": json.dumps(summary)})
     store.append_history(
         task.id, source_key="summary", kind="program_publication", content=message.content
@@ -397,6 +404,68 @@ def test_prior_summary_preserves_reference_chain_without_expanding_source_bodies
     )
     with pytest.raises(ValueError, match="reference unreadable"):
         freeze_fragment_sources([missing], store.list_task_history(task.id), task_id=task.id)
+    if shared:
+        bad_table = {"E000001": {"history_ref": reference, "prior_evidence_group": "missing"}}
+        summary["decisions"][-1] = "evidence_references=" + json.dumps(bad_table)
+        missing_group = context_block("summary", "epoch-1", 1, {"text": json.dumps(summary)})
+        with pytest.raises(ValueError, match="group unreadable"):
+            freeze_fragment_sources(
+                [missing_group], store.list_task_history(task.id), task_id=task.id
+            )
+
+
+def test_shared_reference_groups_preserve_expanded_mapping_without_repeated_chains():
+    from patchloop.context.compaction import measure_summary
+    from patchloop.context.fragments import FragmentEvidenceState, render_fragment_summary
+    from patchloop.context.summary_evidence import FragmentCandidate
+
+    chain = ["history:h-" + str(index).zfill(64) for index in range(30)]
+    observed = source("observed line\n" * 200).model_copy(
+        update={"source_kind": "prior_summary", "origin": {"prior_evidence_refs": chain}}
+    )
+    catalog, fragments = build_catalog("task", [observed])
+    aliases = [entry.alias for entry in catalog.entries[:3]]
+    assert len(aliases) == 3
+    state = FragmentEvidenceState(
+        render_version="shared_provenance_v3", catalog=catalog, fragments=fragments,
+        sources=[observed], allowed_evidence_ids=aliases,
+    )
+    candidate = FragmentCandidate.model_validate({
+        "status": "summary", "items": [
+            {"kind": "finding", "text": "observed fact", "evidence_ids": [alias]}
+            for alias in aliases
+        ], "open_questions": [],
+    })
+    shared = render_fragment_summary(candidate, state)
+    sparse = render_fragment_summary(
+        candidate, state.model_copy(update={"render_version": "sparse_metadata_v2"})
+    )
+    groups = json.loads(shared["decisions"][-2].split("=", 1)[1])
+    assert groups == {"P000001": chain}
+    expanded = json.loads(shared["decisions"][-1].split("=", 1)[1])
+    for metadata in expanded.values():
+        metadata["prior_evidence_refs"] = groups[metadata.pop("prior_evidence_group")]
+    assert expanded == json.loads(sparse["decisions"][-1].split("=", 1)[1])
+    assert shared["decisions"][:-2] == sparse["decisions"][:-1]
+    assert all(f.prior_evidence_refs == chain for f in fragments)
+    compact = render_fragment_summary(
+        candidate, state.model_copy(update={"render_version": "compact_links_v4"})
+    )
+    lookup = json.loads(compact["decisions"][-1].split("=", 1)[1])
+    for alias, metadata in lookup.items():
+        assert metadata["history_ref"] == expanded[alias]["history_ref"]
+        assert metadata["source_kind"] == "prior_summary"
+        assert "prior_evidence_refs" not in metadata
+    assert compact["decisions"][:-1] == sparse["decisions"][:-1]
+    shared_units = measure_summary(
+        json.dumps(shared), epoch_id="epoch", limit=12288
+    ).published_estimated_units
+    assert shared_units < (
+        measure_summary(json.dumps(sparse), epoch_id="epoch", limit=12288).published_estimated_units
+    )
+    assert measure_summary(
+        json.dumps(compact), epoch_id="epoch", limit=12288
+    ).published_estimated_units < shared_units
 
 
 def test_store_rejects_tampered_source_before_writing(tmp_path):

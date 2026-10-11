@@ -120,6 +120,7 @@ def parse_response(
     available: list[Tier],
     prompt_version: str = "tiered_compaction_v1",
     phase: str | None = None,
+    publication_policy: str = "strict_v1",
 ) -> Selected | InsufficientCapacity | SummaryCandidate | evidence.FragmentCandidate:
     if prompt_version == "fragment_compaction_v1":
         raw = json.loads(text, object_pairs_hook=_unique_object)
@@ -130,7 +131,12 @@ def parse_response(
             if selected.tier not in available:
                 raise ValueError("selection must choose one of the provided tiers")
             return selected
-        return evidence.FragmentCandidate.model_validate(raw)
+        candidate = evidence.FragmentCandidate.model_validate(raw)
+        if publication_policy == "strict_v1" and any(
+            len(item.evidence_ids) > 3 for item in [*candidate.items, *candidate.open_questions]
+        ):
+            raise ValueError("strict fragment policy permits at most 3 evidence IDs per item")
+        return candidate
     if prompt_version not in {
         "tiered_compaction_v1",
         evidence.PROMPT_VERSION,
@@ -155,7 +161,21 @@ def parse_response(
 
 def system_instruction(config: TieredCompactionConfig) -> str:
     if config.prompt_version == "fragment_compaction_v1":
-        return evidence.FRAGMENT_SYSTEM_TEMPLATE.replace("{language}", config.summary_language)
+        text = evidence.FRAGMENT_SYSTEM_TEMPLATE.replace("{language}", config.summary_language)
+        if config.publication_policy == "task_digest_v2":
+            text = text.replace("1..3 IDs each", "1..16 IDs each")
+            text += (
+                "\nTASK_DIGEST_V2: Preserve a concise working digest for the current user goal. "
+                "Prioritize concrete task-relevant rules, interfaces, relationships, decisions "
+                "and remaining gaps. Usually 12-24 findings and at most 4 open questions suffice; "
+                "these are targets, not reasons to omit a necessary condition or negation. "
+                "Keep useful paths and line ranges in fact text. Omit directory inventories, "
+                "imports, narration of completed reads, unrelated questions and duplicated facts. "
+                "A conditional error in code is a finding, not an observed execution failure. "
+                "Use the original goal in independent state for relevance, not to execute tools. "
+                "Full observations and reference metadata remain externally readable."
+            )
+        return text
     if config.prompt_version in {evidence.PROMPT_VERSION, "tiered_compaction_evidence_v2"}:
         text = evidence.SYSTEM_TEMPLATE.replace("{language}", config.summary_language)
         if config.prompt_version == "tiered_compaction_evidence_v2":
@@ -178,6 +198,8 @@ def template_hash(config: TieredCompactionConfig) -> str:
                 "selection": FRAGMENT_SELECTION_TEMPLATE,
                 "generation": FRAGMENT_GENERATION_TEMPLATE,
                 "feedback": FRAGMENT_FEEDBACK_TEMPLATE,
+                **({"task_goal_projection": "task_goal_v1", "soft_target_ratios": [0.55, 0.45]}
+                   if config.publication_policy == "task_digest_v2" else {}),
                 "estimator_version": "request_projection_v3",
                 "segmenter_version": fragment_evidence.SEGMENTER_VERSION,
                 "source_prefix": SOURCE_PREFIX,
@@ -491,6 +513,23 @@ def prepare_request(state: TieredCompactionState, base: ProviderRequest) -> Tier
                 ensure_ascii=False,
                 sort_keys=True,
             )
+            if state.config.publication_policy == "task_digest_v2":
+                limit = publication_limit(state)
+                target = int(limit * (0.55 if state.attempts_used == 0 else 0.45))
+                actual = state.last_failure.get("published_estimated_units", 0)
+                content += "\nTASK_DIGEST_TARGET_V2\n" + json.dumps({
+                    "soft_publication_target_units": target,
+                    "hard_publication_limit_units": limit,
+                    "measured_previous_publication_units": actual,
+                    "reduction_to_soft_target_units": max(0, actual - target),
+                    "reduction_to_soft_target_percent": (
+                        round(max(0, actual - target) / actual * 100, 1) if actual else 0
+                    ),
+                    "guidance": "Aim well below the hard limit. Merge repetitive facts; omit "
+                    "exploration narration and irrelevant inventories. Keep necessary conditions, "
+                    "unresolved task gaps and useful source locations. "
+                    "Do not count units yourself.",
+                }, ensure_ascii=False, sort_keys=True)
     if state.config.generation_policy == "inherit_client_v1":
         if state.window_budget is None:
             raise ValueError("inherit_client_v1 requires frozen window budget")
@@ -587,6 +626,7 @@ def accept_response(
             available=state.available_tiers,
             prompt_version=state.config.prompt_version,
             phase=state.phase,
+            publication_policy=state.config.publication_policy,
         )
         if isinstance(parsed, InsufficientCapacity):
             return terminal(state, "tiered_information_insufficient", model_reason=parsed.reason)

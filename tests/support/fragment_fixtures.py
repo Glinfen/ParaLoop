@@ -31,6 +31,7 @@ def setup_fragment_runtime(
     after_reduction="always_summarize",
     cycles=1,
     deepseek=False,
+    publication_policy="strict_v1",
 ):
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -41,6 +42,7 @@ def setup_fragment_runtime(
         update={
             "generation_mode": mode,
             "after_reduction": after_reduction,
+            "publication_policy": publication_policy,
         }
     )
     task = Task(

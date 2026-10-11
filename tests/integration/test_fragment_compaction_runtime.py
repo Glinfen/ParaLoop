@@ -9,6 +9,22 @@ class Crash(BaseException):
     pass
 
 
+def test_practical_digest_completes_three_cycles_and_keeps_history_readable(tmp_path):
+    runtime, task, _provider, store, counts = setup_fragment_runtime(
+        tmp_path, cycles=3, publication_policy="task_digest_v2"
+    )
+    result = runtime.run(task)
+    assert result.status is TaskStatus.COMPLETED, result.report
+    checkpoint = store.get_checkpoint(task.id)
+    assert checkpoint.context_compactions == 3
+    assert counts["summaries"] == 3 and counts["history_reads"] == 1
+    frozen = checkpoint.last_tiered_compaction.tiered_state
+    assert frozen.fragment_state.render_version == "compact_links_v4"
+    assert "TASK_DIGEST_TARGET_V2" in frozen.requests[0].request.messages[-1].content
+    assert task.goal in frozen.requests[0].request.messages[1].content
+    assert frozen.config.publication_policy == "task_digest_v2"
+
+
 @pytest.mark.parametrize("gate", ["below_trigger", "always_summarize"])
 def test_deepseek_runtime_reduces_tool_bodies_and_continues(tmp_path, gate):
     runtime, task, _provider, store, counts = setup_fragment_runtime(
@@ -341,7 +357,11 @@ def test_fragment_production_dialogue_publish_read_and_continue(tmp_path, mode, 
 
 
 @pytest.mark.parametrize("point", ["catalog", "receipt", "accepted", "published"])
-@pytest.mark.parametrize("render_version", ["full_metadata_v1", "sparse_metadata_v2"])
+@pytest.mark.parametrize(
+    "render_version", [
+        "full_metadata_v1", "sparse_metadata_v2", "shared_provenance_v3", "compact_links_v4"
+    ]
+)
 def test_fragment_resume_reuses_frozen_catalog_and_paid_response(
     tmp_path, point, monkeypatch, render_version
 ):
@@ -381,7 +401,7 @@ def test_fragment_resume_reuses_frozen_catalog_and_paid_response(
     if point == "catalog":
         monkeypatch.setattr(store, "store_evidence_catalog", original)
     # Upgrade the active renderer before restoring a checkpoint created by either version.
-    monkeypatch.setattr(fragments, "SUMMARY_RENDER_VERSION", "sparse_metadata_v2")
+    monkeypatch.setattr(fragments, "SUMMARY_RENDER_VERSION", "shared_provenance_v3")
     before = store.get_checkpoint(task.id)
     entries = {
         e.ref: e.content_sha256

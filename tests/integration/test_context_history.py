@@ -6,6 +6,38 @@ from patchloop.domain import Task, TaskExecutionConfig
 from patchloop.persistence import SQLiteStore
 
 
+def test_search_json_redaction_preserves_history_reference_validation(tmp_path):
+    import json
+
+    from patchloop.context.summary_evidence import freeze_sources
+    from patchloop.domain import ToolCall, ToolResult
+    from patchloop.providers.base import ModelMessage
+
+    store = SQLiteStore(tmp_path / "state.db")
+    task = store.create_task(_task(tmp_path))
+    call = ToolCall(id="search", name="search_code", arguments={"query": "secret"})
+    output = json.dumps([{
+        "path": "test_security.py",
+        "snippet": 'secret = "sk-abcdefghijklmnopqrstuvwxyz123456"\nprint("done")',
+    }], indent=2)
+    result = store.commit_tool_result(task.id, call, ToolResult(
+        call_id=call.id, tool_name=call.name, success=True, output=output,
+    ))
+    history = store.list_task_history(task.id)
+    entry = next(e for e in history if e.source_key == "tool-result:search")
+    assert json.loads(entry.content)["output"] == result.output
+    assert "abcdefghijklmnopqrstuvwxyz" not in entry.content
+    payload = {"tool_name": call.name, "history_ref": entry.ref, "output": result.output}
+    message = ModelMessage(role="tool", tool_call_id=call.id, content=json.dumps(payload))
+    sources = freeze_sources([message], history, task_id=task.id, next_messages=[])
+    assert sources.catalog[0].readable
+    assert sources.catalog[0].history_refs == [entry.ref]
+    payload["output"] = "a different observation"
+    with pytest.raises(ValueError, match="ref points to different output"):
+        freeze_sources([message.model_copy(update={"content": json.dumps(payload)})],
+                       history, task_id=task.id, next_messages=[])
+
+
 def test_framework_file_capture_survives_file_change_and_bounded_batch(tmp_path):
     import json
 

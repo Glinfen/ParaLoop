@@ -127,6 +127,17 @@ def execute(root: Path, plan: Path, *, limit: int | None):
         authorization = read(verified_ref(root, cell["authorization"]))
         total += Decimal(manifest["total_cap_cny"])
         cells.append((cell, manifest, authorization))
+    settled = Decimal(0)
+    for reference in protocol.get("settled_results", []):
+        previous = read(verified_ref(root, reference))
+        if previous["stop_reason"] or not previous["results"]:
+            raise ValueError("previous phase has unsettled results")
+        for result in previous["results"]:
+            if not result["usage_known"] or result["cost_cny"] is None:
+                raise ValueError("previous phase has unknown usage")
+            settled += Decimal(result["cost_cny"])
+    if settled != Decimal(protocol.get("settled_cost_cny", "0")) or settled + total > 100:
+        raise ValueError("settled fees plus new allocation exceed total authorization")
     if total > Decimal(protocol["allocation_cny"]) or total > 100:
         raise ValueError("cell caps exceed frozen allocation")
     with exclusive_process_lock(plan.with_suffix(".guard"), legacy_path=plan.with_suffix(".lock")):
@@ -249,23 +260,47 @@ def prepare_runtime(root: Path):
     write_json(plan_path, {"allocation_cny": "36", "cells": cells})
 
 
-def prepare_repair(root: Path):
+def prepare_repair(root: Path, *, provenance: bool = False):
+    from decimal import Decimal
+
     from patchloop.context.fragments import SUMMARY_RENDER_VERSION
 
-    if SUMMARY_RENDER_VERSION != "sparse_metadata_v2":
+    expected = "shared_provenance_v3" if provenance else "sparse_metadata_v2"
+    if expected != SUMMARY_RENDER_VERSION:
         raise ValueError("repair renderer is not deployed")
     out = root / DIRECTORY
-    plan_path = out / "repair-plan.json"
+    plan_path = out / ("provenance-plan.json" if provenance else "repair-plan.json")
     if plan_path.exists():
         raise ValueError("repair plan already exists")
     cells = []
-    for index, baseline in enumerate(("d09-s1", "d12-s1", "r03-agent-p01", "r04-agent-p02"), 1):
+    baselines = (
+        ("x03-r03-agent-p01", "x04-r04-agent-p02") if provenance
+        else ("d09-s1", "d12-s1", "r03-agent-p01", "r04-agent-p02")
+    )
+    settled_results = []
+    settled_cost = Decimal(0)
+    if provenance:
+        summaries = sorted((out / "results").glob("*/summary.json"))
+        if len(summaries) != 44:
+            raise ValueError("all 44 prior cells must be terminal before releasing unused caps")
+        for path in summaries:
+            previous = read(path)
+            if previous["stop_reason"] or len(previous["results"]) != 1:
+                raise ValueError("previous phase is not settled")
+            result = previous["results"][0]
+            if not result["usage_known"] or result["cost_cny"] is None:
+                raise ValueError("cannot release allocation with unknown fees")
+            settled_cost += Decimal(result["cost_cny"])
+            settled_results.append(ref(root, path))
+        if settled_cost + 4 > 100:
+            raise ValueError("supplemental phase exceeds remaining authorization")
+    for index, baseline in enumerate(baselines, 1):
         manifest = read(out / "protocol" / baseline / "manifest.json")
         binding = ProviderBinding.model_validate(manifest["binding"])
         trial = manifest["trials"][0]
         source = read(root / trial["source"]["path"])
         lock = prepare_framework(source, binding, root, configuration=trial["configuration"])
-        name = f"x{index:02}-{baseline}"
+        name = f"y{index:02}-{baseline}" if provenance else f"x{index:02}-{baseline}"
         directory = out / "protocol" / name
         directory.mkdir(parents=True)
         write_json(directory / "preflight.json", lock)
@@ -304,7 +339,11 @@ def prepare_repair(root: Path):
         )
         print(f"prepared {name}", flush=True)
     write_json(
-        plan_path, {"allocation_cny": "8", "render_version": SUMMARY_RENDER_VERSION, "cells": cells}
+        plan_path, {
+            "allocation_cny": "4" if provenance else "8",
+            "render_version": SUMMARY_RENDER_VERSION, "cells": cells,
+            "settled_results": settled_results, "settled_cost_cny": str(settled_cost),
+        }
     )
 
 
@@ -395,7 +434,9 @@ def summarize(root: Path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "action", choices=("prepare", "prepare-runtime", "prepare-repair", "run", "report")
+        "action", choices=(
+            "prepare", "prepare-runtime", "prepare-repair", "prepare-provenance", "run", "report"
+        )
     )
     parser.add_argument("--root", type=Path, default=Path.cwd())
     parser.add_argument("--plan", type=Path, default=DIRECTORY / "diagnostic-plan.json")
@@ -407,6 +448,8 @@ if __name__ == "__main__":
         prepare_runtime(args.root.resolve())
     elif args.action == "prepare-repair":
         prepare_repair(args.root.resolve())
+    elif args.action == "prepare-provenance":
+        prepare_repair(args.root.resolve(), provenance=True)
     elif args.action == "report":
         summarize(args.root.resolve())
     else:

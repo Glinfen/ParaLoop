@@ -22,7 +22,7 @@ from patchloop.context.summary_evidence import (
 from patchloop.providers.base import ModelMessage
 
 SEGMENTER_VERSION = "structure_lines_v1"
-SUMMARY_RENDER_VERSION = "sparse_metadata_v2"
+SUMMARY_RENDER_VERSION = "shared_provenance_v3"
 MAX_CATALOG_ENTRIES = 4096
 MAX_CATALOG_BYTES = 2 * 1024 * 1024
 
@@ -84,7 +84,9 @@ class FragmentCatalog(BaseModel):
 class FragmentEvidenceState(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    render_version: Literal["full_metadata_v1", "sparse_metadata_v2"] = Field(
+    render_version: Literal[
+        "full_metadata_v1", "sparse_metadata_v2", "shared_provenance_v3", "compact_links_v4"
+    ] = Field(
         default="full_metadata_v1", exclude_if=lambda value: value == "full_metadata_v1"
     )
     catalog: FragmentCatalog
@@ -168,6 +170,8 @@ def render_fragment_summary(candidate: FragmentCandidate, state: FragmentEvidenc
     }
     mapping = {fragment.identity: fragment for fragment in state.fragments}
     references = {}
+    groups = {}
+    group_ids = {}
     for entry in state.catalog.entries:
         if entry.alias in selected:
             fragment = mapping[entry.identity]
@@ -189,7 +193,7 @@ def render_fragment_summary(candidate: FragmentCandidate, state: FragmentEvidenc
                     }
                 ),
             }
-            if state.render_version == "sparse_metadata_v2":
+            if state.render_version != "full_metadata_v1":
                 # Missing optional metadata denotes the stored default. Keep zero
                 # offsets, true warnings and reference chains; full records remain
                 # available through history_ref. Old intents retain their renderer.
@@ -198,11 +202,28 @@ def render_fragment_summary(candidate: FragmentCandidate, state: FragmentEvidenc
                     for key, value in references[entry.alias].items()
                     if value is not None and value is not False and value != []
                 }
+            if state.render_version == "shared_provenance_v3" and fragment.prior_evidence_refs:
+                chain = tuple(fragment.prior_evidence_refs)
+                if chain not in group_ids:
+                    group_ids[chain] = f"P{len(group_ids) + 1:06}"
+                    groups[group_ids[chain]] = list(chain)
+                references[entry.alias].pop("prior_evidence_refs")
+                references[entry.alias]["prior_evidence_group"] = group_ids[chain]
+            if state.render_version == "compact_links_v4":
+                # The immutable referenced fragment retains complete metadata and
+                # its ancestor links. Publication needs only a useful lookup index.
+                for key in ("start", "end", "version", "prior_evidence_refs"):
+                    references[entry.alias].pop(key, None)
 
     def render(item, label):
         return f"[{label}] {item.text} [{', '.join(dict.fromkeys(item.evidence_ids))}]"
 
     decisions = [render(item, item.kind) for item in candidate.items if item.kind != "failure"]
+    if groups:
+        decisions.append(
+            "evidence_reference_groups="
+            + json.dumps(groups, ensure_ascii=False, separators=(",", ":"))
+        )
     if references:
         decisions.append(
             "evidence_references="
@@ -540,6 +561,22 @@ def freeze_fragment_sources(
                 except (ValueError, KeyError, TypeError):
                     summary = {}
                 referenced = {}
+                groups = {}
+                for decision in summary.get("decisions", []) if isinstance(summary, dict) else []:
+                    if isinstance(decision, str) and decision.startswith(
+                        "evidence_reference_groups="
+                    ):
+                        try:
+                            parsed_groups = json.loads(decision.split("=", 1)[1])
+                        except ValueError as exc:
+                            raise ValueError("prior summary evidence groups malformed") from exc
+                        if not isinstance(parsed_groups, dict) or any(
+                            not isinstance(refs, list) or not refs
+                            or any(not isinstance(ref, str) for ref in refs)
+                            for refs in parsed_groups.values()
+                        ) or set(groups) & set(parsed_groups):
+                            raise ValueError("prior summary evidence groups malformed")
+                        groups.update(parsed_groups)
                 for decision in summary.get("decisions", []) if isinstance(summary, dict) else []:
                     if not isinstance(decision, str) or not decision.startswith(
                         "evidence_references="
@@ -558,6 +595,11 @@ def freeze_fragment_sources(
                             metadata.get("history_ref"),
                             *metadata.get("prior_evidence_refs", []),
                         ]
+                        if "prior_evidence_group" in metadata:
+                            group_id = metadata["prior_evidence_group"]
+                            if not isinstance(group_id, str) or group_id not in groups:
+                                raise ValueError("prior summary evidence group unreadable")
+                            refs.extend(groups[group_id])
                         for ref in refs:
                             if not isinstance(ref, str):
                                 raise ValueError("prior summary evidence reference unreadable")

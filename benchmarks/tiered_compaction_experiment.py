@@ -496,7 +496,7 @@ def install_diagnostic_evidence(store, task, source):
             )
 
 
-def framework_configurations():
+def framework_configurations(*, include_practical=False):
     """The fixed 12 policy combinations and two unreduced controls."""
     base = tiered_experiment_profile("fragment-framework-v1")
     configurations = {}
@@ -517,6 +517,10 @@ def framework_configurations():
                         "generation_mode": mode,
                     }
                 )
+    if include_practical:
+        configurations["structured_v1-below_recovery-practical_direct"] = (
+            tiered_experiment_profile("fragment-framework-practical-v2")
+        )
     return configurations
 
 
@@ -550,7 +554,7 @@ def prepare_framework(source, binding, repository, *, configuration=None):
         )
     ]
 
-    configurations = framework_configurations()
+    configurations = framework_configurations(include_practical=configuration is not None)
     if configuration is not None:
         configurations = {configuration: configurations[configuration]}
     rows = []
@@ -617,7 +621,7 @@ def check_framework(lock, source, binding, repository):
     if (
         not names
         or len(set(names)) != len(names)
-        or not set(names) <= framework_configurations().keys()
+        or not set(names) <= framework_configurations(include_practical=True).keys()
     ):
         raise ValueError("framework lock has invalid configuration selection")
     for row in lock["configurations"]:

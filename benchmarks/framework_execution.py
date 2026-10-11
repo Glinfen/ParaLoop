@@ -150,7 +150,7 @@ def verify(root: Path, manifest_data: dict, authorization: dict | None, *, check
         }
         if any(authorization.get(key) != value for key, value in expected.items()):
             raise ValueError("framework authorization scope does not match the manifest")
-    configurations = framework_configurations()
+    configurations = framework_configurations(include_practical=True)
     checked_locks = {}
     resolved = {}
     for trial in manifest.trials:

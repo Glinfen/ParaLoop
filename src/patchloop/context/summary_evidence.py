@@ -94,7 +94,7 @@ class Candidate(StrictModel):
 class FragmentQuestion(StrictModel):
     text: str = Field(min_length=1, max_length=800)
     evidence_ids: list[Annotated[str, Field(pattern=r"^E[0-9]{6}$")]] = Field(
-        min_length=1, max_length=3
+        min_length=1, max_length=16
     )
 
 
