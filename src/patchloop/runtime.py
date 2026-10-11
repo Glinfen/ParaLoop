@@ -8,7 +8,7 @@ import os
 from collections.abc import Callable
 from contextlib import suppress
 from time import monotonic
-from typing import Any, Literal, cast
+from typing import Any, Literal, Never, cast
 from uuid import uuid4
 
 from patchloop.context import (
@@ -286,6 +286,8 @@ class AgentRuntime:
         self._task_deadline_monotonic: float | None = None
         self._context_windows = 0
         self._context_compactions = 0
+        self._context_reductions = 0
+        self._last_context_reduction = None
         self._max_context_tokens_used = 0
         self._truncated_tool_outputs = 0
         self._working_memory: WorkingMemoryManager | None = None
@@ -342,6 +344,8 @@ class AgentRuntime:
         self._attempt_usages = {}
         self._context_windows = 0
         self._context_compactions = 0
+        self._context_reductions = 0
+        self._last_context_reduction = None
         self._max_context_tokens_used = 0
         self._truncated_tool_outputs = 0
         self._semantic_facts_created = 0
@@ -498,6 +502,7 @@ class AgentRuntime:
         self._diagnostic_presentation_tokens = checkpoint.diagnostic_presentation_tokens
         self._diagnostic_presented_call_ids = set(checkpoint.diagnostic_presented_call_ids)
         self.gateway.context.exploration_policy = task.execution.exploration_policy
+        self.gateway.context.tool_output_policy = task.execution.tool_output_policy
         self.gateway.context.layered_context = (
             task.execution.append_only_optimization == "layered_v1"
         )
@@ -530,6 +535,22 @@ class AgentRuntime:
         self._prompt_cache = self._restore_prompt_cache(task, checkpoint)
         self._context_publication = checkpoint.context_publication_state
         self._pending_context_compaction = checkpoint.pending_context_compaction
+        pending_compaction = checkpoint.pending_context_compaction
+        if (
+            pending_compaction is not None
+            and pending_compaction.tiered_state is not None
+            and pending_compaction.tiered_state.config.prompt_version == "fragment_compaction_v1"
+        ):
+            self._emit(
+                "context.framework.recovered",
+                task,
+                {
+                    "request_id": pending_compaction.request_id,
+                    "prompt_version": "fragment_compaction_v1",
+                    "recovery_identity": semantic_hash(pending_compaction),
+                    "phase": pending_compaction.tiered_state.phase,
+                },
+            )
         self._last_tiered_compaction = checkpoint.last_tiered_compaction
         if task.execution.append_only_optimization == "layered_v1" and (
             checkpoint.context_config_hash
@@ -562,6 +583,8 @@ class AgentRuntime:
                 raise CheckpointSchemaError("layered history cursor is ahead of stored history")
         self._context_windows = checkpoint.context_windows
         self._context_compactions = checkpoint.context_compactions
+        self._context_reductions = checkpoint.context_reductions
+        self._last_context_reduction = checkpoint.last_context_reduction
         self._max_context_tokens_used = checkpoint.max_context_tokens_used
         self._truncated_tool_outputs = checkpoint.truncated_tool_outputs
         self._semantic_facts_created = checkpoint.semantic_facts_created
@@ -711,6 +734,34 @@ class AgentRuntime:
             if (
                 pending is not None
                 and pending.tiered_state is not None
+                and pending.tiered_state.config.prompt_version == "fragment_compaction_v1"
+                and pending.tiered_state.phase == "terminal"
+                and all(
+                    record.settled
+                    or (
+                        self.state_store is not None
+                        and not self.state_store.list_provider_attempts(record.request.request_id)
+                    )
+                    for record in pending.tiered_state.requests
+                )
+                and self._pending_input_turns(task, state.consumed_input_sequence)
+            ):
+                assert self.state_store is not None
+                self.state_store.append_history(
+                    task.id,
+                    source_key=f"compaction-invalidated:{pending.request_id}",
+                    kind="program_publication",
+                    content=pending.model_dump_json(),
+                    request_id=pending.request_id,
+                    lease_guard=self._lease_guard(),
+                )
+                self._pending_context_compaction = None
+                state = state.model_copy(update={"pending_context_compaction": None})
+                state, messages = self._consume_pending_inputs(task, state, messages)
+                pending = None
+            if (
+                pending is not None
+                and pending.tiered_state is not None
                 and pending.tiered_state.phase == "terminal"
             ):
                 raise CompressionFailure(pending.tiered_state.terminal_reason or "tiered_stopped")
@@ -718,7 +769,11 @@ class AgentRuntime:
             if (
                 configured is not None
                 and configured.prompt_version
-                in {summary_evidence.PROMPT_VERSION, "tiered_compaction_evidence_v2"}
+                in {
+                    summary_evidence.PROMPT_VERSION,
+                    "tiered_compaction_evidence_v2",
+                    "fragment_compaction_v1",
+                }
                 and not any(t.name == "read_history" for t in self.gateway.specifications())
             ):
                 raise CompressionFailure("tiered_evidence_reader_unavailable")
@@ -901,7 +956,7 @@ class AgentRuntime:
                                 if tool is None:
                                     continue
                                 arguments = (
-                                    tool.input_model_for(task.execution.tool_contract_version)
+                                    tool.input_model_for_context(self.gateway.context)
                                     .model_validate(call.get("arguments", {}))
                                     .model_dump(mode="json")
                                 )
@@ -1640,6 +1695,7 @@ class AgentRuntime:
                         per_tool_chars=min(16000, task.budget.max_tool_output_chars),
                         redactor=context_engine.redactor,
                         exploration_policy=task.execution.exploration_policy,
+                        tool_output_policy=task.execution.tool_output_policy,
                         calls=response.tool_calls,
                         presentations=messages[tool_group_start:],
                         capture_missing={
@@ -3096,6 +3152,7 @@ class AgentRuntime:
             cache_write_reported_calls=cache_usage["cache_write_reported_calls"],
             context_windows=self._context_windows,
             context_compactions=self._context_compactions,
+            context_reductions=self._context_reductions,
             max_context_tokens_used=self._max_context_tokens_used,
             truncated_tool_outputs=self._truncated_tool_outputs,
             working_memory_updates=(
@@ -4239,7 +4296,11 @@ class AgentRuntime:
                         result, cache.append_only_state.root_prefix_message_count
                     )
                 cache.commit_layered_local_rebase()
-                self._context_compactions += 1
+                if not (
+                    task.execution.tiered_compaction is not None
+                    and task.execution.tiered_compaction.prompt_version == "fragment_compaction_v1"
+                ):
+                    self._context_compactions += 1
                 need_compaction = result.decision.action == "compact"
                 self._emit(
                     "context.local_rebase",
@@ -4265,12 +4326,33 @@ class AgentRuntime:
             need_compaction = (
                 checked.estimated_input_tokens >= budget.window_budget.C or not checked.fits
             )
+            if (
+                task.execution.tiered_compaction is not None
+                and task.execution.tiered_compaction.prompt_version == "fragment_compaction_v1"
+            ):
+                from patchloop.context.reduction import needs_framework_compaction
+
+                need_compaction = needs_framework_compaction(
+                    input_units=checked.estimated_input_tokens,
+                    trigger_units=budget.window_budget.C,
+                    admission_fits=checked.fits,
+                )
             self._emit(
                 "context.trigger",
                 task,
                 {
                     **checked.model_dump(mode="json"),
                     "input_fingerprint": input_fingerprint(preview),
+                    "triggered": need_compaction,
+                    "trigger_reason": "hard_admission" if not checked.fits else "C_threshold",
+                    "step_index": state.next_step_index,
+                    "request_id": self._provider_request_id(
+                        task,
+                        purpose=ProviderRequestPurpose.EPOCH_COMPRESSION,
+                        step_index=state.next_step_index,
+                        epoch_generation=self._provider_epoch_generation(cache),
+                        input_revision=state.consumed_input_sequence,
+                    ),
                     "window_budget": budget.window_budget.model_dump(mode="json"),
                 },
             )
@@ -4738,6 +4820,7 @@ class AgentRuntime:
             raise CheckpointSchemaError("tiered compaction requires durable layered state")
         if state.pending_effect_ids or state.pending_provider_request_id is not None:
             raise CheckpointSchemaError("tiered compaction requires a complete tool boundary")
+        framework = config.prompt_version == "fragment_compaction_v1"
         source_hash = semantic_hash(
             {
                 "epoch": cache.epoch_id,
@@ -4753,6 +4836,47 @@ class AgentRuntime:
             }
         )
         intent = self._pending_context_compaction
+        if framework and intent is None:
+            for previous in (self._last_tiered_compaction, self._last_context_reduction):
+                if previous is None or previous.target_epoch_id != cache.epoch_id:
+                    continue
+                prior = previous.tiered_state
+                if prior is None or prior.config != config:
+                    continue
+                request = prior.requests[0].request if prior.requests else None
+                step_index = (
+                    request.step_index if request else (prior.partition or {}).get("step_index")
+                )
+                revision = (
+                    request.input_revision
+                    if request
+                    else (prior.partition or {}).get("input_revision")
+                )
+                if (
+                    step_index == state.next_step_index
+                    and revision == state.consumed_input_sequence
+                ):
+                    self._emit(
+                        "context.compression.failed",
+                        task,
+                        {
+                            "request_id": previous.request_id,
+                            "reason_code": "context_no_progress",
+                            "compression_policy": "tiered_summary_v1",
+                            "source_fingerprint": source_hash,
+                            "request_sent": False,
+                        },
+                    )
+                    raise CompressionFailure("context_no_progress")
+        if (
+            framework
+            and intent is not None
+            and intent.tiered_state is not None
+            and intent.tiered_state.publication_kind == "history_reduction"
+        ):
+            return self._commit_history_reduction(
+                task, state, specifications, engine, budget, intent
+            )
         if intent is None:
             target = cache.next_layered_local_epoch_id()
             prefix = cache.append_only_state
@@ -4805,7 +4929,13 @@ class AgentRuntime:
             )
             if partition is not None:
                 assert budget.window_budget is not None
-                while not capacity["available_tiers"] and len(partition["tail_groups"]) > 1:
+                layout_operations = []
+                while (
+                    "large" not in capacity["available_tiers"]
+                    if framework
+                    else not capacity["available_tiers"]
+                ) and len(partition["tail_groups"]) > (0 if framework else 1):
+                    layout_operations.append("move_oldest_tail_group_to_summary")
                     partition = partition_history(
                         messages,
                         root_count=root_count,
@@ -4826,6 +4956,82 @@ class AgentRuntime:
                         builder, layout, specifications, config, self.provider_binding
                     )
             cursor = max((e.sequence for e in source_history), default=0)
+            if framework and partition is not None:
+                for omit_environment in (False, True):
+                    if "large" in capacity["available_tiers"]:
+                        break
+                    layout_operations.append(
+                        "omit_environment" if omit_environment else "omit_note_bodies"
+                    )
+                    layout = builder.build(
+                        epoch_id=target,
+                        messages=[*messages[:root_count], *retained],
+                        tools=specifications,
+                        state=execution_state,
+                        notes=notes,
+                        environment=None if omit_environment else environment,
+                        omit_note_bodies=True,
+                    )
+                    capacity = tiered.publication_capacity(
+                        builder, layout, specifications, config, self.provider_binding
+                    )
+                partition["layout_operations"] = layout_operations
+
+            def fail_preparation(reason: str, detail: str) -> Never:
+                frozen = TieredCompactionState(
+                    config=config,
+                    config_hash=semantic_hash(config.model_dump(mode="json")),
+                    template_hash=tiered.template_hash(config),
+                    snapshot_hash=snapshot_hash,
+                    layout_hash=semantic_hash(layout.model_dump(mode="json")),
+                    capacity_hash=semantic_hash(capacity),
+                    binding_fingerprint=self.provider_binding.fingerprint,
+                    layout=layout,
+                    capacity=capacity,
+                    available_tiers=capacity["available_tiers"],
+                    window_budget=budget.window_budget,
+                    partition=partition,
+                    partition_hash=semantic_hash(partition) if partition is not None else None,
+                    phase="terminal",
+                    terminal_reason=reason,
+                    last_failure={"stage": "preparation", "detail": detail, "request_sent": False},
+                )
+                failed = ContextCompactionIntent(
+                    request_id=self._provider_request_id(
+                        task,
+                        purpose=ProviderRequestPurpose.EPOCH_COMPRESSION,
+                        step_index=state.next_step_index,
+                        epoch_generation=self._provider_epoch_generation(cache),
+                        input_revision=state.consumed_input_sequence,
+                    ),
+                    source_epoch_id=cache.epoch_id,
+                    source_fingerprint=source_hash,
+                    source_message_count=len(messages),
+                    history_cursor=cursor,
+                    target_epoch_id=target,
+                    hard=hard,
+                    compression_policy="tiered_summary_v1",
+                    mode="tiered_dialogue_v1",
+                    tiered_state=frozen,
+                )
+                self._pending_context_compaction = failed
+                self._persist_checkpoint(
+                    state.model_copy(update={"pending_context_compaction": failed})
+                )
+                self._emit(
+                    "context.compression.failed",
+                    task,
+                    {
+                        "request_id": failed.request_id,
+                        "reason_code": reason,
+                        "compression_policy": "tiered_summary_v1",
+                        "last_failure": frozen.last_failure,
+                    },
+                )
+                raise CompressionFailure(reason, detail)
+
+            if framework and config.history_reduction == "none" and not capacity["available_tiers"]:
+                fail_preparation("compaction_layout_unfit", json.dumps(capacity))
             old_cursor = (
                 0
                 if self._context_publication is None
@@ -4833,6 +5039,232 @@ class AgentRuntime:
             )
             entries = [e for e in source_history if old_cursor < e.sequence <= cursor]
             evidence_state = None
+            fragment_state = None
+            reduction_plan = None
+            if framework:
+                from patchloop.context import fragments as fragment_evidence
+                from patchloop.context.reduction import (
+                    ContextReductionState,
+                    can_commit_reduction,
+                    plan_reduction,
+                    reduction_probe_report,
+                )
+
+                try:
+                    sources = fragment_evidence.freeze_fragment_sources(
+                        messages,
+                        source_history,
+                        task_id=task.id,
+                        next_messages=layout.messages,
+                        partition=partition,
+                    )
+                except ValueError as exc:
+                    fail_preparation("state_consistency", str(exc))
+                sources = [
+                    source
+                    for source in sources
+                    if source.origin.get("disposition") != "independent_layer"
+                ]
+                try:
+                    catalog, fragments = fragment_evidence.build_catalog(task.id, sources)
+                except ValueError as exc:
+                    fail_preparation("evidence_storage_unavailable", str(exc))
+                assert budget.window_budget is not None
+                reduction_request = ProviderRequest(
+                    request_id="reduction",
+                    task_id=task.id,
+                    step_index=state.next_step_index,
+                    purpose=ProviderRequestPurpose.AGENT_STEP,
+                    messages=tuple(messages),
+                    tools=tuple(specifications),
+                    max_output_tokens=budget.window_budget.G,
+                )
+                reduction_plan = plan_reduction(
+                    reduction_request, config, catalog, fragments, sources
+                )
+                readable_ids = {
+                    entry.alias
+                    for entry in catalog.entries
+                    if next(s for s in sources if s.source_id == entry.source_id).readable
+                }
+                summarized_ids = {
+                    entry.alias
+                    for entry in catalog.entries
+                    if partition is None or entry.source_index in partition["summarized"]
+                }
+                allowed = set(reduction_plan.kept_ids) & readable_ids & summarized_ids
+                fragment_state = fragment_evidence.FragmentEvidenceState(
+                    catalog=catalog,
+                    fragments=fragments,
+                    sources=sources,
+                    allowed_evidence_ids=[
+                        entry.alias for entry in catalog.entries if entry.alias in allowed
+                    ],
+                )
+                try:
+                    store.store_evidence_catalog(
+                        task.id, catalog, fragments, sources, lease_guard=self._lease_guard()
+                    )
+                except ValueError as exc:
+                    fail_preparation("evidence_storage_unavailable", str(exc))
+                self._emit(
+                    "context.framework.prepared",
+                    task,
+                    {
+                        "request_id": self._provider_request_id(
+                            task,
+                            purpose=ProviderRequestPurpose.EPOCH_COMPRESSION,
+                            step_index=state.next_step_index,
+                            epoch_generation=self._provider_epoch_generation(cache),
+                            input_revision=state.consumed_input_sequence,
+                        ),
+                        "prompt_version": config.prompt_version,
+                        "source_fingerprint": source_hash,
+                        "policy": config.history_reduction,
+                        "generation_mode": config.generation_mode,
+                        "original_units": reduction_plan.original_units,
+                        "reduced_units": reduction_plan.candidate_units,
+                        "reduction_version": reduction_plan.schema_version,
+                        **reduction_probe_report(reduction_plan),
+                        "original_body_units": reduction_plan.original_body_units,
+                        "retained_body_units": reduction_plan.retained_body_units,
+                        "omitted_ids": reduction_plan.omitted_ids,
+                        "first_changed_message": reduction_plan.first_changed_message,
+                    },
+                )
+                reduced_request = reduction_request.model_copy(
+                    update={"messages": tuple(reduction_plan.messages)}
+                )
+                reduced_admission = self._admit_request(task, reduced_request)
+                if can_commit_reduction(
+                    config,
+                    original_units=reduction_plan.original_units,
+                    candidate_units=reduced_admission.estimated_input_tokens,
+                    trigger_units=budget.window_budget.C,
+                    admission_fits=reduced_admission.fits,
+                    integrity_valid=True,
+                ):
+                    assert self._context_publication is not None
+                    from patchloop.context.models import LayeredBudgetDecision
+
+                    publication = self._context_publication.model_copy(
+                        update={
+                            "epoch_id": target,
+                            "publication_kind": "history_reduction",
+                            "compaction_cursor": cursor,
+                            "selected_tier": None,
+                            "summary_limit_local_units": None,
+                            "accepted_response_ref": None,
+                        }
+                    )
+                    reduced_layout = layout.model_copy(
+                        update={
+                            "messages": reduction_plan.messages,
+                            "publication": publication,
+                            "decision": LayeredBudgetDecision(
+                                action="continue",
+                                reason="history_reduction",
+                                candidate_input_tokens=reduced_admission.estimated_input_tokens,
+                                ordinary_limit=budget.ordinary_limit,
+                            ),
+                        }
+                    )
+                    reduction_state = ContextReductionState(
+                        source_hash=source_hash,
+                        candidate_hash=semantic_hash(
+                            [m.model_dump(mode="json") for m in reduction_plan.messages]
+                        ),
+                        policy=config.history_reduction,
+                        source_epoch_id=cache.epoch_id,
+                        target_epoch_id=target,
+                        original_units=reduction_plan.original_units,
+                        candidate_units=reduced_admission.estimated_input_tokens,
+                        first_changed_message=reduction_plan.first_changed_message,
+                    )
+                    reduced_tier = TieredCompactionState(
+                        publication_kind="history_reduction",
+                        phase="accepted",
+                        reduction_state=reduction_state,
+                        reduction_plan=reduction_plan,
+                        reduction_plan_hash=reduction_plan.plan_hash,
+                        fragment_state=fragment_state,
+                        evidence_catalog_ref=catalog.history_ref,
+                        config=config,
+                        config_hash=semantic_hash(config.model_dump(mode="json")),
+                        template_hash=tiered.template_hash(config),
+                        snapshot_hash=snapshot_hash,
+                        notes_snapshot_hash=semantic_hash(
+                            {
+                                "notes": [
+                                    n.model_dump(mode="json")
+                                    for n in store.list_task_notes(task.id, include_archived=True)
+                                ]
+                            }
+                        ),
+                        layout=reduced_layout,
+                        layout_hash=semantic_hash(reduced_layout.model_dump(mode="json")),
+                        capacity=capacity,
+                        capacity_hash=semantic_hash(capacity),
+                        available_tiers=[],
+                        binding_fingerprint=self.provider_binding.fingerprint,
+                        window_budget=budget.window_budget,
+                        partition={
+                            "execution_hash": semantic_hash(task.execution),
+                            "environment": environment,
+                            "step_index": state.next_step_index,
+                            "input_revision": state.consumed_input_sequence,
+                        },
+                    )
+                    reduction_intent = ContextCompactionIntent(
+                        request_id=self._provider_request_id(
+                            task,
+                            purpose=ProviderRequestPurpose.EPOCH_COMPRESSION,
+                            step_index=state.next_step_index,
+                            epoch_generation=self._provider_epoch_generation(cache),
+                            input_revision=state.consumed_input_sequence,
+                        ),
+                        source_epoch_id=cache.epoch_id,
+                        source_fingerprint=source_hash,
+                        source_message_count=len(messages),
+                        history_cursor=cursor,
+                        target_epoch_id=target,
+                        hard=hard,
+                        compression_policy="tiered_summary_v1",
+                        mode="tiered_dialogue_v1",
+                        tiered_state=reduced_tier,
+                    )
+                    self._pending_context_compaction = reduction_intent
+                    prepared_checkpoint = state.model_copy(
+                        update={
+                            "pending_context_compaction": reduction_intent,
+                        }
+                    )
+                    self._persist_checkpoint(prepared_checkpoint)
+                    return self._commit_history_reduction(
+                        task, prepared_checkpoint, specifications, engine, budget, reduction_intent
+                    )
+                if not capacity["available_tiers"]:
+                    fail_preparation("compaction_layout_unfit", json.dumps(capacity))
+                records = [
+                    json.dumps(
+                        {
+                            **record,
+                            **(
+                                {
+                                    "visible_text": reduction_plan.rendered_bodies[record["id"]],
+                                    "log_folds": reduction_plan.log_folds[record["id"]],
+                                    "presentation": "deterministic_log_fold_v1",
+                                }
+                                if record["id"] in reduction_plan.rendered_bodies
+                                else {}
+                            ),
+                        },
+                        ensure_ascii=False,
+                    )
+                    for record in fragment_evidence.visible_catalog_records(
+                        catalog, fragments, allowed
+                    )
+                ]
             if config.prompt_version in {
                 summary_evidence.PROMPT_VERSION,
                 "tiered_compaction_evidence_v2",
@@ -4854,7 +5286,7 @@ class AgentRuntime:
                 except ValueError as exc:
                     raise CompressionFailure("state_consistency", str(exc)) from exc
                 records = summary_evidence.source_records(evidence_state)
-            else:
+            elif not framework:
                 records = history_records(messages, entries, include_publications=True)
             dialogue = (
                 ModelMessage(role="system", content=tiered.system_instruction(config)),
@@ -4870,7 +5302,7 @@ class AgentRuntime:
                             "independent_state": execution_state.model_dump(mode="json"),
                             "independent_notes": (
                                 [{"ref": n.ref} for n in notes]
-                                if evidence_state is not None
+                                if evidence_state is not None or fragment_state is not None
                                 else [n.model_dump(mode="json") for n in notes]
                             ),
                         },
@@ -4899,6 +5331,16 @@ class AgentRuntime:
                 partition=partition,
                 partition_hash=semantic_hash(partition) if partition is not None else None,
                 evidence_state=evidence_state,
+                fragment_state=fragment_state,
+                reduction_plan=reduction_plan,
+                reduction_plan_hash=reduction_plan.plan_hash if reduction_plan else None,
+                evidence_catalog_ref=fragment_state.catalog.history_ref if fragment_state else None,
+                publication_limit_units=(
+                    capacity["direct_publication_limit_units"]
+                    if framework and config.generation_mode == "direct"
+                    else None
+                ),
+                phase="summary" if framework and config.generation_mode == "direct" else "select",
                 config=config,
                 config_hash=semantic_hash(config.model_dump(mode="json")),
                 template_hash=tiered.template_hash(config),
@@ -5012,6 +5454,7 @@ class AgentRuntime:
                     "source_fingerprint": source_hash,
                     "reason_code": reason,
                     "compression_policy": "tiered_summary_v1",
+                    "prompt_version": config.prompt_version,
                     "attempts_used": tier_state.attempts_used,
                     "last_failure": tier_state.last_failure,
                     **(
@@ -5036,6 +5479,22 @@ class AgentRuntime:
 
         if tier_state.phase == "terminal":
             raise CompressionFailure(tier_state.terminal_reason or "tiered_stopped")
+        if framework:
+            if not any(tool.name == "read_history" for tool in specifications):
+                stop("tiered_evidence_reader_unavailable")
+            try:
+                tiered.verify_evidence_publication(tier_state)
+                frozen_fragments = tier_state.fragment_state
+                assert frozen_fragments is not None
+                store.store_evidence_catalog(
+                    task.id,
+                    frozen_fragments.catalog,
+                    frozen_fragments.fragments,
+                    frozen_fragments.sources,
+                    lease_guard=self._lease_guard(),
+                )
+            except ValueError as exc:
+                stop("state_consistency", detail=str(exc))
         if config.prompt_version in {
             summary_evidence.PROMPT_VERSION,
             "tiered_compaction_evidence_v2",
@@ -5108,6 +5567,16 @@ class AgentRuntime:
             persist(tiered.prepare_request(tier_state, base))
             record = tier_state.requests[-1]
             request = record.request
+            if (
+                framework
+                and self._pending_input_turns(task, state.consumed_input_sequence)
+                and not store.list_provider_attempts(request.request_id)
+            ):
+                stop(
+                    "tiered_input_changed",
+                    rejected_request_id=request.request_id,
+                    request_sent=False,
+                )
             if record.input_fingerprint != tiered.request_fingerprint(request):
                 stop("state_consistency", detail="frozen tiered request changed")
             try:
@@ -5300,6 +5769,10 @@ class AgentRuntime:
                             "request_id": request.request_id,
                             "compression_part": request.compression_part,
                             "response_ref": None,
+                            "prompt_version": tier_state.config.prompt_version,
+                            "local_length_breakdown": tiered.request_length_breakdown(request)
+                            if tier_state.config.prompt_version == "fragment_compaction_v1"
+                            else None,
                             "failure_receipt_refs": record.failure_receipt_refs,
                             "finish_reason": record.finish_reason,
                             "usage_trusted": record.usage_trusted,
@@ -5320,6 +5793,12 @@ class AgentRuntime:
                     "request_id": request.request_id,
                     "compression_part": request.compression_part,
                     "response_ref": tier_state.requests[-1].response_ref,
+                    "prompt_version": tier_state.config.prompt_version,
+                    "generation_mode": tier_state.config.generation_mode,
+                    "local_length_breakdown": tiered.request_length_breakdown(request)
+                    if tier_state.config.prompt_version == "fragment_compaction_v1"
+                    else None,
+                    "publication_limit_units": tier_state.publication_limit_units,
                     "failure_receipt_refs": tier_state.requests[-1].failure_receipt_refs,
                     "selected_tier": tier_state.selected_tier,
                     "available_tiers": tier_state.available_tiers,
@@ -5405,6 +5884,9 @@ class AgentRuntime:
                 "request_id": intent.request_id,
                 "accepted_response_ref": tier_state.accepted_response_ref,
                 "source_fingerprint": source_hash,
+                "step_index": state.next_step_index,
+                "potential_prefix": tiered.unchanged_prefix_lengths(messages, compacted.messages),
+                "prompt_version": tier_state.config.prompt_version,
                 "epoch_id": cache.epoch_id,
                 "compression_policy": "tiered_summary_v1",
                 "selected_tier": tier_state.selected_tier,
@@ -5425,6 +5907,119 @@ class AgentRuntime:
         )
         return updated, engine.build_append_only(
             compacted.messages, specifications, max_input_tokens=budget.ordinary_limit
+        )
+
+    def _commit_history_reduction(
+        self,
+        task: Task,
+        state: RuntimeCheckpoint,
+        specifications: list[ToolSpec],
+        engine: ContextEngine,
+        budget: PrefixBudget,
+        intent: ContextCompactionIntent,
+    ) -> tuple[RuntimeCheckpoint, ContextWindow]:
+        """One local view transition; no Provider request or model-summary accounting."""
+        from patchloop.context.fragments import verify_fragment_state
+        from patchloop.context.reduction import can_commit_reduction
+
+        frozen = intent.tiered_state
+        cache, store = self._prompt_cache, self.state_store
+        assert frozen and frozen.reduction_state and frozen.reduction_plan and frozen.fragment_state
+        assert cache is not None and store is not None and frozen.window_budget is not None
+        reduction = frozen.reduction_state
+        if frozen.phase == "terminal":
+            raise CompressionFailure(frozen.terminal_reason or "context_reduction_stopped")
+        verify_fragment_state(frozen.fragment_state)
+        config = task.execution.tiered_compaction
+        request = ProviderRequest(
+            request_id="reduction-admission",
+            task_id=task.id,
+            step_index=state.next_step_index,
+            purpose=ProviderRequestPurpose.AGENT_STEP,
+            messages=tuple(frozen.layout.messages),
+            tools=tuple(specifications),
+            max_output_tokens=frozen.window_budget.G,
+        )
+        admission = self._admit_request(task, request)
+        if (
+            config != frozen.config
+            or cache.epoch_id != intent.source_epoch_id
+            or cache.next_layered_local_epoch_id() != intent.target_epoch_id
+            or self._tiered_current_snapshot(task, (frozen.partition or {}).get("environment"))
+            != frozen.snapshot_hash
+            or not can_commit_reduction(
+                frozen.config,
+                original_units=reduction.original_units,
+                candidate_units=admission.estimated_input_tokens,
+                trigger_units=frozen.window_budget.C,
+                admission_fits=admission.fits,
+                integrity_valid=True,
+            )
+        ):
+            raise CompressionFailure("state_consistency", "frozen reduction changed")
+        completed = intent.model_copy(
+            update={
+                "tiered_state": frozen.model_copy(
+                    update={
+                        "reduction_state": reduction.model_copy(update={"phase": "committed"}),
+                    }
+                )
+            }
+        )
+        cache.commit_layered_local_rebase()
+        self._context_publication = frozen.layout.publication
+        self._last_context_reduction = completed
+        self._pending_context_compaction = None
+        self._context_reductions += 1
+        updated = self._checkpoint(
+            task,
+            state.next_step_index,
+            frozen.layout.messages,
+            state.previous_fingerprint,
+            state.repeated_actions,
+            state.repeated_errors,
+            state.tool_failures,
+            state.elapsed_seconds,
+            tool_specifications=specifications,
+            consumed_input_sequence=state.consumed_input_sequence,
+        )
+        try:
+            self._persist_checkpoint(updated)
+        except TieredPublicationConflict as exc:
+            saved = store.get_checkpoint(task.id)
+            self._prompt_cache = self._restore_prompt_cache(task, saved)
+            self._context_publication = saved.context_publication_state
+            self._last_context_reduction = saved.last_context_reduction
+            self._context_reductions = saved.context_reductions
+            terminal_intent = intent.model_copy(
+                update={"tiered_state": tiered.terminal(frozen, exc.reason_code)}
+            )
+            self._pending_context_compaction = terminal_intent
+            self._persist_checkpoint(
+                saved.model_copy(update={"pending_context_compaction": terminal_intent})
+            )
+            raise CompressionFailure(exc.reason_code) from exc
+        self._emit(
+            "context.history_reduction.completed",
+            task,
+            {
+                "request_id": intent.request_id,
+                "epoch_id": cache.epoch_id,
+                "publication_kind": "history_reduction",
+                "prompt_version": frozen.config.prompt_version,
+                "step_index": state.next_step_index,
+                "potential_prefix": tiered.unchanged_prefix_lengths(
+                    state.messages, frozen.layout.messages
+                ),
+                "policy": reduction.policy,
+                "original_units": reduction.original_units,
+                "candidate_units": reduction.candidate_units,
+                "first_changed_message": reduction.first_changed_message,
+                "omitted_ids": frozen.reduction_plan.omitted_ids,
+            },
+        )
+        return updated, engine.build_append_only(
+            frozen.layout.messages, specifications, max_input_tokens=budget.ordinary_limit
         )
 
     def _tiered_current_snapshot(self, task: Task, environment: dict[str, object] | None) -> str:
@@ -6516,6 +7111,8 @@ class AgentRuntime:
             context_publication_state=self._context_publication,
             pending_context_compaction=self._pending_context_compaction,
             last_tiered_compaction=self._last_tiered_compaction,
+            last_context_reduction=self._last_context_reduction,
+            context_reductions=self._context_reductions,
             context_history_cursor=(
                 self.state_store.get_history_cursor(task.id)
                 if task.execution.append_only_optimization == "layered_v1"
@@ -6619,6 +7216,7 @@ class AgentRuntime:
         self.gateway.context.task_id = task.id
         self._tool_call_labels = {}
         self.gateway.context.exploration_policy = task.execution.exploration_policy
+        self.gateway.context.tool_output_policy = task.execution.tool_output_policy
         self.gateway.context.layered_context = (
             task.execution.append_only_optimization == "layered_v1"
         )
@@ -7485,6 +8083,9 @@ class AgentRuntime:
 
     def _emit(self, event_type: str, task: Task, data: dict[str, object]) -> None:
         if self.event_logger is not None:
+            config = task.execution.tiered_compaction
+            if config is not None and config.prompt_version == "fragment_compaction_v1":
+                data = {**data, "prompt_version": config.prompt_version}
             self.event_logger.emit(Event(type=event_type, task_id=task.id, data=data))
 
 

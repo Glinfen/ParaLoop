@@ -46,6 +46,27 @@ def known_usage():
     )
 
 
+def test_explicit_peak_reservation_and_restart_remain_budgeted(tmp_path):
+    binding = trial_binding()
+    delegate = SimpleNamespace(complete_request=lambda *a, **k: ModelResponse(usage=known_usage()))
+    path = tmp_path / "peak.json"
+    options = dict(
+        peak_upper_bound=True,
+        input_ceiling=128000,
+        clock=lambda: datetime(2026, 10, 9, 1, tzinfo=UTC),
+    )
+    guard = CnyTrialProvider(delegate, binding, Decimal("1"), path, **options)
+    guard.complete_request(request())
+    assert guard.spent == usage_cny(known_usage()) * 2
+    recovered = CnyTrialProvider(delegate, binding, Decimal("1"), path, **options)
+    assert recovered.spent == guard.spent
+    with pytest.raises(ValueError, match="mismatch"):
+        CnyTrialProvider(delegate, binding, Decimal("1"), path)
+    recovered.cap = Decimal("0.001")
+    with pytest.raises(ProviderError, match="reserve"):
+        recovered.complete_request(request("second"))
+
+
 def test_cny_uses_native_rates_not_exchange_and_missing_cache_is_conservative():
     assert usage_cny(known_usage()) == Decimal("0.0001204")
     missing = known_usage().model_copy(update={"cache_hit_tokens_source": None})

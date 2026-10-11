@@ -1020,6 +1020,10 @@ class RuntimeCheckpoint(BaseModel):
     elapsed_seconds: float = Field(default=0.0, ge=0)
     context_windows: int = Field(default=0, ge=0)
     context_compactions: int = Field(default=0, ge=0)
+    context_reductions: int = Field(default=0, ge=0, exclude_if=lambda v: v == 0)
+    last_context_reduction: ContextCompactionIntent | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     max_context_tokens_used: int = Field(default=0, ge=0)
     truncated_tool_outputs: int = Field(default=0, ge=0)
     working_memory: WorkingMemorySnapshot | None = None
@@ -1554,6 +1558,98 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                 event_id=event_id,
             )
 
+    def store_evidence_catalog(
+        self,
+        task_id: str,
+        catalog: Any,
+        fragments: Any,
+        sources: Any,
+        *,
+        lease_guard: LeaseGuard | None = None,
+    ) -> str:
+        """Atomically verify and append a frozen manifest and its readable fragments."""
+        from patchloop.context.fragments import (
+            segment_source,
+            verify_catalog,
+            verify_frozen_sources,
+        )
+        from patchloop.context.summary_evidence import digest
+        from patchloop.security import UntrustedContentGuard
+
+        verify_catalog(catalog, fragments)
+        verify_frozen_sources(catalog, fragments, sources)
+        if catalog.task_id != task_id or catalog.source_fingerprint != digest(
+            [source.model_dump(mode="json") for source in sources]
+        ):
+            raise ValueError("evidence source manifest mismatch")
+        source_refs: dict[str, list[tuple[str, str]]] = {}
+        for source in sources:
+            for item in segment_source(source):
+                source_refs.setdefault(item.identity, []).extend(source.ref_hashes.items())
+        with connect_write(self.path) as connection:
+            task = self._require_task(connection, task_id)
+            if task.session_id is not None:
+                if lease_guard is None:
+                    raise LeaseLost(task_id)
+                self._assert_guard(connection, lease_guard)
+            records = []
+            for fragment in fragments:
+                if fragment.identity not in source_refs or (
+                    UntrustedContentGuard(self.redactor).inspect(fragment.visible_text).safe_text
+                    != fragment.visible_text
+                ):
+                    raise ValueError("evidence fragment source mismatch or unsafe text")
+                references = [*fragment.ref_hashes.items(), *source_refs[fragment.identity]]
+                for ref, expected in references:
+                    if not ref.startswith("history:h-"):
+                        raise ValueError("evidence requires immutable task history references")
+                    row = connection.execute(
+                        "SELECT content, content_sha256, readable FROM task_history "
+                        "WHERE task_id = ? AND history_id = ?",
+                        (task_id, ref[8:]),
+                    ).fetchone()
+                    if (
+                        row is None
+                        or not row["readable"]
+                        or row["content"] is None
+                        or row["content_sha256"] != expected
+                        or content_hash(row["content"]) != expected
+                    ):
+                        raise ValueError("evidence_storage_unavailable: source unreadable")
+                records.append(
+                    ("evidence-fragment:" + fragment.identity, fragment.model_dump_json())
+                )
+            records.append(("evidence-catalog:" + catalog.catalog_hash, catalog.model_dump_json()))
+            used = connection.execute(
+                "SELECT COALESCE(SUM(LENGTH(CAST(content AS BLOB))), 0) "
+                "FROM task_history WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()[0]
+            additional = 0
+            for key, body in records:
+                if self.redactor.redact_text(body) != body:
+                    raise ValueError("evidence contains unfiltered metadata")
+                previous = connection.execute(
+                    "SELECT content, content_sha256, readable FROM task_history "
+                    "WHERE task_id = ? AND source_key = ?",
+                    (task_id, key),
+                ).fetchone()
+                if previous is None:
+                    additional += len(body.encode("utf-8"))
+                elif (
+                    previous["content"] != body
+                    or not previous["readable"]
+                    or previous["content_sha256"] != content_hash(body)
+                ):
+                    raise ValueError("evidence immutable record changed")
+            if used + additional > HISTORY_BODY_QUOTA_BYTES:
+                raise ValueError("evidence_storage_unavailable: task quota")
+            for key, body in records:
+                self._append_history_tx(
+                    connection, task_id, source_key=key, kind="program_publication", content=body
+                )
+        return catalog.history_ref
+
     def list_task_history(
         self, task_id: str, *, kind: HistoryKind | None = None
     ) -> list[HistoryEntry]:
@@ -1644,6 +1740,23 @@ class SQLiteStore(SQLiteWorkspaceMixin):
             raise ValueError("historical content is unavailable")
         if content_hash(entry.content) != entry.content_sha256:
             raise ValueError("historical content hash mismatch")
+        if entry.source_key.startswith("evidence-fragment:"):
+            from patchloop.context.fragments import EvidenceFragment, verify_fragment
+
+            fragment = EvidenceFragment.model_validate_json(entry.content)
+            verify_fragment(fragment)
+            if entry.source_key != "evidence-fragment:" + fragment.identity:
+                raise ValueError("evidence fragment identity mismatch")
+            page = self._history_page_for_content(
+                ref, entry.kind, entry.created_at, fragment.visible_text, offset, limit
+            )
+            return page.model_copy(
+                update={
+                    "capture_incomplete": fragment.capture_incomplete,
+                    "complete": page.complete and not fragment.capture_incomplete,
+                    "evidence_metadata": fragment.model_dump(exclude={"visible_text"}),
+                }
+            )
         if offset > len(entry.content):
             raise ValueError("history offset is beyond content")
         end = min(len(entry.content), offset + limit)
@@ -1873,12 +1986,194 @@ class SQLiteStore(SQLiteWorkspaceMixin):
         diagnostic = ToolDiagnosticV1.model_validate_json(entry.content)
         return diagnostic, "capture_incomplete" if entry.capture_incomplete else "recorded"
 
+    def _verify_reduction_publication_tx(self, connection, checkpoint, current) -> None:
+        from patchloop.context.fragments import verify_fragment_state
+        from patchloop.context.reduction import can_commit_reduction, plan_reduction
+        from patchloop.persistence_contracts import TieredPublicationConflict
+        from patchloop.providers.base import ProviderRequest
+        from patchloop.providers.context_budget import admit_context, window_budget
+
+        completed = checkpoint.last_context_reduction
+        if completed is None:
+            return
+        row = connection.execute(
+            "SELECT payload_json FROM checkpoints WHERE task_id=?", (checkpoint.task_id,)
+        ).fetchone()
+        old = RuntimeCheckpoint.model_validate_json(row[0]) if row else None
+        if old is not None and old.last_context_reduction == completed:
+            return
+        try:
+            frozen = completed.tiered_state
+            if (
+                old is None
+                or frozen is None
+                or frozen.reduction_state is None
+                or frozen.fragment_state is None
+                or frozen.reduction_plan is None
+                or frozen.publication_kind != "history_reduction"
+                or frozen.phase != "accepted"
+                or frozen.reduction_state.phase != "committed"
+                or frozen.requests
+                or frozen.accepted_response_ref is not None
+            ):
+                raise ValueError("invalid reduction publication")
+            prepared = completed.model_copy(
+                update={
+                    "tiered_state": frozen.model_copy(
+                        update={
+                            "reduction_state": frozen.reduction_state.model_copy(
+                                update={"phase": "prepared"}
+                            ),
+                        }
+                    )
+                }
+            )
+            if old.pending_context_compaction != prepared:
+                raise ValueError("reduction intent CAS mismatch")
+            if (
+                old.cache_epoch_state is None
+                or checkpoint.cache_epoch_state is None
+                or old.cache_epoch_state.epoch_id != completed.source_epoch_id
+                or checkpoint.cache_epoch_state.epoch_id != completed.target_epoch_id
+                or checkpoint.cache_epoch_state.generation != old.cache_epoch_state.generation + 1
+                or frozen.layout.publication.epoch_id != completed.target_epoch_id
+                or frozen.layout.publication.publication_kind != "history_reduction"
+            ):
+                raise ValueError("reduction epoch changed")
+            if (
+                current.session_id is not None
+                and connection.execute(
+                    "SELECT 1 FROM turns WHERE session_id=? "
+                    "AND json_extract(payload_json,'$.role')='user' "
+                    "AND sequence>? LIMIT 1",
+                    (current.session_id, checkpoint.consumed_input_sequence),
+                ).fetchone()
+            ):
+                raise TieredPublicationConflict("tiered_input_changed", current.id)
+            if (
+                checkpoint.consumed_input_sequence != old.consumed_input_sequence
+                or frozen.config != current.execution.tiered_compaction
+                or frozen.config_hash != semantic_hash(frozen.config.model_dump(mode="json"))
+                or (frozen.partition or {}).get("execution_hash")
+                != semantic_hash(current.execution)
+                or checkpoint.context_compactions != old.context_compactions
+                or checkpoint.context_reductions != old.context_reductions + 1
+                or checkpoint.last_tiered_compaction != old.last_tiered_compaction
+                or checkpoint.tool_specifications != old.tool_specifications
+            ):
+                raise ValueError("reduction authority/accounting changed")
+            source_hash = semantic_hash(
+                {
+                    "epoch": completed.source_epoch_id,
+                    "messages": [m.model_dump(mode="json") for m in old.messages],
+                    "tools": [t.model_dump(mode="json") for t in old.tool_specifications or ()],
+                }
+            )
+            if (
+                source_hash != completed.source_fingerprint
+                or source_hash != frozen.reduction_state.source_hash
+                or len(old.messages) != completed.source_message_count
+            ):
+                raise ValueError("reduction source changed")
+            notes = connection.execute(
+                "SELECT n.payload_json FROM task_note_revisions n JOIN "
+                "(SELECT note_id,MAX(revision) revision FROM task_note_revisions WHERE task_id=? "
+                "GROUP BY note_id) l ON n.note_id=l.note_id AND n.revision=l.revision "
+                "WHERE n.task_id=? ORDER BY n.note_id",
+                (current.id, current.id),
+            ).fetchall()
+            if frozen.notes_snapshot_hash != semantic_hash(
+                {
+                    "notes": [
+                        TaskNoteContentV1.model_validate_json(note[0]).model_dump(mode="json")
+                        for note in notes
+                    ]
+                }
+            ):
+                raise ValueError("reduction notes changed")
+            manifest = frozen.fragment_state
+            verify_fragment_state(manifest)
+            if manifest.catalog.task_id != current.id:
+                raise ValueError("reduction catalog task mismatch")
+            records = [
+                (manifest.catalog.history_ref, content_hash(manifest.catalog.model_dump_json()))
+            ]
+            fragments = {fragment.identity: fragment for fragment in manifest.fragments}
+            records.extend(
+                (entry.history_ref, content_hash(fragments[entry.identity].model_dump_json()))
+                for entry in manifest.catalog.entries
+            )
+            records.extend(
+                pair for source in manifest.sources for pair in source.ref_hashes.items()
+            )
+            for ref, expected in records:
+                row = connection.execute(
+                    "SELECT content, content_sha256, readable FROM task_history "
+                    "WHERE task_id=? AND history_id=?",
+                    (current.id, ref[8:]),
+                ).fetchone()
+                if (
+                    row is None
+                    or not row["readable"]
+                    or row["content"] is None
+                    or row["content_sha256"] != expected
+                    or content_hash(row["content"]) != expected
+                ):
+                    raise ValueError("reduction evidence unavailable")
+            binding = current.execution.provider
+            if binding is None or frozen.window_budget != window_budget(
+                current.budget.max_context_tokens, binding, frozen.config
+            ):
+                raise ValueError("reduction budget changed")
+            request = ProviderRequest(
+                request_id="verify-reduction",
+                task_id=current.id,
+                step_index=old.next_step_index,
+                purpose="agent_step",
+                messages=tuple(old.messages),
+                tools=tuple(old.tool_specifications or ()),
+                max_output_tokens=frozen.window_budget.G,
+            )
+            expected_plan = plan_reduction(
+                request,
+                frozen.config,
+                manifest.catalog,
+                manifest.fragments,
+                manifest.sources,
+                rule_version=frozen.reduction_plan.schema_version,
+            )
+            admission = admit_context(
+                request.model_copy(update={"messages": tuple(checkpoint.messages)}),
+                binding,
+                request_input_limit=frozen.window_budget.B,
+            )
+            if (
+                expected_plan != frozen.reduction_plan
+                or checkpoint.messages != expected_plan.messages
+                or checkpoint.context_publication_state != frozen.layout.publication
+                or semantic_hash([m.model_dump(mode="json") for m in checkpoint.messages])
+                != frozen.reduction_state.candidate_hash
+                or frozen.layout_hash != semantic_hash(frozen.layout.model_dump(mode="json"))
+                or not can_commit_reduction(
+                    frozen.config,
+                    original_units=expected_plan.original_units,
+                    candidate_units=admission.estimated_input_tokens,
+                    trigger_units=frozen.window_budget.C,
+                    admission_fits=admission.fits,
+                    integrity_valid=True,
+                )
+            ):
+                raise ValueError("reduction candidate changed or does not fit")
+        except (ValueError, KeyError) as exc:
+            raise TieredPublicationConflict("state_consistency", checkpoint.task_id) from exc
+
     def save_checkpoint(
         self, checkpoint: RuntimeCheckpoint, *, lease_guard: LeaseGuard | None = None
     ) -> None:
         with connect_write(self.path) as connection:
             self._assert_legacy_write_guard(connection, checkpoint.task_id, lease_guard)
             current = self._require_task(connection, checkpoint.task_id)
+            self._verify_reduction_publication_tx(connection, checkpoint, current)
             completed = checkpoint.last_tiered_compaction
             if completed is not None:
                 from patchloop.persistence_contracts import TieredPublicationConflict
@@ -1929,6 +2224,80 @@ class SQLiteStore(SQLiteWorkspaceMixin):
 
                     try:
                         verify_evidence_publication(frozen)
+                        if frozen.fragment_state is not None:
+                            from patchloop.context.tiered import parse_response
+
+                            manifest = frozen.fragment_state
+                            if manifest.catalog.task_id != checkpoint.task_id:
+                                raise ValueError("fragment catalog belongs to a different task")
+                            records = [
+                                (manifest.catalog.history_ref, manifest.catalog.model_dump_json())
+                            ]
+                            fragment_map = {f.identity: f for f in manifest.fragments}
+                            records.extend(
+                                (entry.history_ref, fragment_map[entry.identity].model_dump_json())
+                                for entry in manifest.catalog.entries
+                            )
+                            for ref, expected_body in records:
+                                row = connection.execute(
+                                    "SELECT content, content_sha256, readable FROM task_history "
+                                    "WHERE task_id=? AND history_id=?",
+                                    (checkpoint.task_id, ref[8:]),
+                                ).fetchone()
+                                if (
+                                    row is None
+                                    or not row["readable"]
+                                    or row["content"] != expected_body
+                                    or row["content_sha256"] != content_hash(expected_body)
+                                ):
+                                    raise ValueError(
+                                        "frozen evidence record is unreadable or changed"
+                                    )
+                            for source in manifest.sources:
+                                for ref, expected_hash in source.ref_hashes.items():
+                                    row = connection.execute(
+                                        "SELECT content, content_sha256, readable "
+                                        "FROM task_history "
+                                        "WHERE task_id=? AND history_id=?",
+                                        (checkpoint.task_id, ref[8:]),
+                                    ).fetchone()
+                                    if (
+                                        row is None
+                                        or not row["readable"]
+                                        or row["content"] is None
+                                        or content_hash(row["content"]) != expected_hash
+                                        or row["content_sha256"] != expected_hash
+                                    ):
+                                        raise ValueError("frozen fragment source changed")
+                            accepted = next(
+                                (
+                                    record
+                                    for record in frozen.requests
+                                    if record.response_ref == frozen.accepted_response_ref
+                                ),
+                                None,
+                            )
+                            if accepted is None or not accepted.settled:
+                                raise ValueError("fragment publication requires accepted receipt")
+                            receipt = self._provider_request_row(
+                                connection, accepted.request.request_id
+                            )
+                            if (
+                                receipt is None
+                                or receipt.task_id != checkpoint.task_id
+                                or receipt.response is None
+                                or receipt.request_id
+                                not in checkpoint.accounted_provider_request_ids
+                                or parse_response(
+                                    receipt.response.content,
+                                    selected_tier=frozen.selected_tier,
+                                    available=frozen.available_tiers,
+                                    phase="summary",
+                                    prompt_version=frozen.config.prompt_version,
+                                )
+                                != manifest.accepted_candidate
+                            ):
+                                raise ValueError("accepted fragment receipt changed")
                         if frozen.window_budget is not None:
                             from patchloop.context.builder import ContextBuilder
                             from patchloop.context.tiered import publish_candidate
@@ -4450,12 +4819,17 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                     task.execution.append_only_optimization == "layered_v1"
                     or task.execution.tool_contract_version == "recovery_v1"
                 ):
+                    display_ref = self._append_tool_display_tx(
+                        connection, safe.task_id, safe_call, safe_result, history_capture
+                    )
                     self._append_history_tx(
                         connection,
                         safe.task_id,
                         source_key=f"tool-result:{safe_call.id}",
                         kind="tool_result",
-                        content=self._tool_history_content(safe_result, history_capture),
+                        content=self._tool_history_content(
+                            safe_result, history_capture, display_ref
+                        ),
                         capture_incomplete=(
                             False if history_capture is None else history_capture[1]
                         ),
@@ -5181,12 +5555,15 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                 task.execution.append_only_optimization == "layered_v1"
                 or task.execution.tool_contract_version == "recovery_v1"
             ):
+                display_ref = self._append_tool_display_tx(
+                    connection, task_id, safe_call, safe_result, history_capture
+                )
                 self._append_history_tx(
                     connection,
                     task_id,
                     source_key=f"tool-result:{safe_call.id}",
                     kind="tool_result",
-                    content=self._tool_history_content(safe_result, history_capture),
+                    content=self._tool_history_content(safe_result, history_capture, display_ref),
                     capture_incomplete=(False if history_capture is None else history_capture[1]),
                     missing_bytes=0 if history_capture is None else history_capture[2],
                     call_id=safe_call.id,
@@ -5215,15 +5592,65 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                 )
             return safe_result
 
+    def _append_tool_display_tx(
+        self,
+        connection: sqlite3.Connection,
+        task_id: str,
+        call: ToolCall,
+        result: ToolResult,
+        capture: tuple[str, bool, int] | None,
+    ) -> str | None:
+        if capture is None:
+            return None
+        captured = json.loads(capture[0])
+        display = captured.get("display_observation")
+        if not isinstance(display, dict):
+            return None
+        from patchloop.security import UntrustedContentGuard
+
+        guard = UntrustedContentGuard(self.redactor)
+        display = {
+            key: guard.inspect(value).safe_text if isinstance(value, str) else value
+            for key, value in display.items()
+        }
+        entry = self._append_history_tx(
+            connection,
+            task_id,
+            source_key=f"tool-display:{call.id}",
+            kind="tool_result",
+            call_id=call.id,
+            content=json.dumps(
+                {
+                    "schema_version": "tool_display_observation_v1",
+                    "source_kind": "tool_result",
+                    "call_id": call.id,
+                    "tool_name": call.name,
+                    "arguments": call.arguments,
+                    "success": result.success,
+                    "error_kind": result.error_kind,
+                    "observation": display,
+                    "full_capture_incomplete": capture[1],
+                    "part_of_capture_prefix": False,
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ),
+        )
+        return entry.ref
+
     def _tool_history_content(
         self,
         result: ToolResult,
         capture: tuple[str, bool, int] | None,
+        display_ref: str | None = None,
     ) -> str:
         if capture is None:
             return self._redacted_json(result)
+        captured = json.loads(capture[0])
+        if display_ref is not None:
+            captured["display_observation"] = {"ref": display_ref, "part_of_capture_prefix": False}
         return json.dumps(
-            {"result": json.loads(self._redacted_json(result)), "capture": json.loads(capture[0])},
+            {"result": json.loads(self._redacted_json(result)), "capture": captured},
             ensure_ascii=False,
             separators=(",", ":"),
         )

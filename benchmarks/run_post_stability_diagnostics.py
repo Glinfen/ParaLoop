@@ -122,7 +122,14 @@ def verify(root, auth, *, check_only):
     return lock, fixture, binding
 
 
-def run(root, authorization_path, *, check_only=False, provider=None):
+def run(root, authorization_path, *, check_only=False, provider=None, resume=False):
+    framework_auth = read(authorization_path)
+    if framework_auth.get("revision") == "compaction-framework-v1":
+        from benchmarks.window_v2_experiment import run as run_framework
+
+        return run_framework(
+            root, framework_auth, check_only=check_only, provider=provider, resume=resume
+        )
     auth = read(authorization_path)
     if auth.get("revision") in TIERED_REVISIONS:
         from benchmarks.tiered_compaction_experiment import run as run_tiered
@@ -323,9 +330,44 @@ def save_summary(stage, auth, rows, stop):
 
 
 if __name__ == "__main__":
+    from benchmarks.window_v2_experiment import add_framework_arguments, framework_cli_preflight
+
     parser = argparse.ArgumentParser(description=__doc__)
+    add_framework_arguments(parser)
     parser.add_argument("--root", type=Path, default=Path.cwd())
-    parser.add_argument("--authorization", type=Path, required=True)
+    parser.add_argument("--authorization", type=Path)
     parser.add_argument("--check-only", action="store_true")
     args = parser.parse_args()
-    print(json.dumps(run(args.root.resolve(), args.authorization, check_only=args.check_only)))
+    if args.framework_profile:
+        if args.framework_manifest:
+            from benchmarks.framework_execution import run as run_framework
+
+            if not args.check_only and args.authorization is None:
+                parser.error("framework execution requires --authorization")
+            if any(
+                (
+                    args.framework_source,
+                    args.framework_binding,
+                    args.framework_lock,
+                    args.framework_configuration,
+                )
+            ):
+                parser.error("manifest execution cannot override its frozen inputs")
+            result = run_framework(
+                args.root.resolve(),
+                read(args.framework_manifest),
+                read(args.authorization) if args.authorization else None,
+                check_only=args.check_only,
+                resume=args.resume,
+            )
+        else:
+            if not args.check_only:
+                parser.error("framework execution requires --framework-manifest")
+            result = framework_cli_preflight(parser, args, check_only=True)
+    else:
+        if args.authorization is None:
+            parser.error("--authorization is required")
+        result = run(
+            args.root.resolve(), args.authorization, check_only=args.check_only, resume=args.resume
+        )
+    print(json.dumps(result))

@@ -8,7 +8,9 @@ import re
 
 from pydantic import BaseModel, Field
 
+from patchloop.context.engine import ContextEngine
 from patchloop.context.history import READ_HISTORY_MAX_CHARS
+from patchloop.providers.base import ModelMessage
 from patchloop.tools.base import Tool, ToolContext, ToolInputModel
 
 
@@ -27,6 +29,31 @@ class ReadHistoryTool(Tool):
         request = ReadHistoryInput.model_validate(arguments)
         if context.state_store is None or not context.task_id:
             raise RuntimeError("task history is unavailable")
+        if context.tool_output_policy == "bounded_evidence_v2":
+            # Re-page the immutable source, never slice its serialized JSON shell.
+            limit = min(request.limit, 8000)
+            while True:
+                page = context.state_store.read_history(
+                    context.task_id, request.ref, offset=request.offset, limit=limit
+                )
+                value = {
+                    **page.model_dump(mode="json"),
+                    "offset": request.offset,
+                    "page_sha256": hashlib.sha256(page.content.encode()).hexdigest(),
+                    "effective_limit": limit,
+                }
+                rendered = json.dumps(value, ensure_ascii=False)
+                # Leave capacity for the program-owned batch receipt and source reference.
+                if (
+                    ContextEngine.estimate_message(
+                        ModelMessage(role="tool", tool_call_id=context.call_id, content=rendered)
+                    )
+                    <= 2000
+                ):
+                    return rendered
+                if limit == 1:
+                    raise ValueError("tool_envelope_unfit")
+                limit = max(1, limit // 2)
         page = context.state_store.read_history(
             context.task_id, request.ref, offset=request.offset, limit=request.limit
         )

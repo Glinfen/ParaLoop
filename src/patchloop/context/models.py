@@ -7,6 +7,8 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from patchloop.compaction_config import Tier, TieredCompactionConfig
+from patchloop.context.fragments import FragmentEvidenceState
+from patchloop.context.reduction import ContextReductionState, ReductionPlan
 from patchloop.context.summary_evidence import EvidenceState
 from patchloop.providers.base import ModelMessage, ProviderRequest
 from patchloop.providers.context_budget import WindowBudgetSnapshot
@@ -55,6 +57,9 @@ class ContextPublicationSnapshot(BaseModel):
     selected_tier: Tier | None = Field(default=None, exclude_if=lambda v: v is None)
     summary_limit_local_units: int | None = Field(default=None, exclude_if=lambda v: v is None)
     accepted_response_ref: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    publication_kind: Literal["model_summary", "history_reduction"] = Field(
+        default="model_summary", exclude_if=lambda v: v == "model_summary"
+    )
 
 
 class ContextCompactionIntent(BaseModel):
@@ -148,6 +153,23 @@ class TieredRequestState(BaseModel):
 class TieredCompactionState(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    publication_kind: Literal["model_summary", "history_reduction"] = Field(
+        default="model_summary", exclude_if=lambda v: v == "model_summary"
+    )
+
+    publication_limit_units: int | None = Field(default=None, gt=0, exclude_if=lambda v: v is None)
+    reduction_plan_hash: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda v: v is None
+    )
+    evidence_catalog_ref: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    reduction_state: ContextReductionState | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    reduction_plan: ReductionPlan | None = Field(default=None, exclude_if=lambda v: v is None)
+    fragment_state: FragmentEvidenceState | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+
     window_budget: WindowBudgetSnapshot | None = Field(default=None, exclude_if=lambda v: v is None)
     partition: dict[str, Any] | None = Field(default=None, exclude_if=lambda v: v is None)
     partition_hash: str | None = Field(default=None, exclude_if=lambda v: v is None)
@@ -173,6 +195,76 @@ class TieredCompactionState(BaseModel):
     terminal_reason: str | None = None
     last_failure: dict[str, Any] = Field(default_factory=dict)
     evidence_state: EvidenceState | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    @model_validator(mode="after")
+    def validate_framework_capacity(self) -> TieredCompactionState:
+        if self.publication_kind == "history_reduction":
+            if (
+                self.config.prompt_version != "fragment_compaction_v1"
+                or self.reduction_state is None
+                or self.reduction_plan is None
+                or self.fragment_state is None
+                or self.requests
+                or self.accepted_response_ref
+                or self.accepted_summary
+                or self.selected_tier
+                or self.selection_response_ref
+            ):
+                raise ValueError("history reduction requires frozen plan and no Provider receipt")
+            return self
+        if self.config.prompt_version != "fragment_compaction_v1":
+            if any(
+                value is not None
+                for value in (
+                    self.publication_limit_units,
+                    self.reduction_plan_hash,
+                    self.evidence_catalog_ref,
+                    self.reduction_state,
+                    self.fragment_state,
+                    self.reduction_plan,
+                )
+            ):
+                raise ValueError("legacy intent cannot contain framework state")
+            return self
+        if self.phase == "terminal" and self.last_failure.get("stage") == "preparation":
+            if (
+                self.requests
+                or self.accepted_response_ref
+                or self.accepted_summary
+                or self.selected_tier
+                or self.selection_response_ref
+                or self.publication_limit_units is not None
+                or self.terminal_reason
+                not in {
+                    "compaction_layout_unfit",
+                    "evidence_storage_unavailable",
+                    "state_consistency",
+                }
+            ):
+                raise ValueError("preparation failure cannot contain a Provider publication")
+            return self
+        if not self.available_tiers or any(
+            tier not in self.capacity.get("available_tiers", []) for tier in self.available_tiers
+        ):
+            raise ValueError("compaction_layout_unfit")
+        if self.config.generation_mode == "direct":
+            expected = max(self.config.tier_limits_local_units[t] for t in self.available_tiers)
+            if (
+                self.selected_tier is not None
+                or self.phase == "select"
+                or self.publication_limit_units != expected
+                or self.selection_response_ref is not None
+            ):
+                raise ValueError(
+                    "direct requires summary phase and maximum available publication limit"
+                )
+        elif self.selected_tier is not None and (
+            self.selected_tier not in self.available_tiers
+            or self.publication_limit_units
+            != self.config.tier_limits_local_units[self.selected_tier]
+        ):
+            raise ValueError("selection requires its frozen publication limit")
+        return self
 
 
 ContextCompactionIntent.model_rebuild()

@@ -48,7 +48,7 @@ def offpeak_window(now: datetime, seconds: float) -> bool:
     return True
 
 
-def usage_cny(usage: ModelUsage) -> Decimal:
+def usage_cny(usage: ModelUsage, *, rate_multiplier: int = 1) -> Decimal:
     if (
         usage.input_tokens_reported is not True
         or usage.output_tokens_reported is not True
@@ -61,10 +61,14 @@ def usage_cny(usage: ModelUsage) -> Decimal:
     if not 0 <= hits <= usage.input_tokens:
         raise ValueError("cache usage is inconsistent")
     return (
-        Decimal(hits) * Decimal(CNY_RATES["cache_hit"])
-        + Decimal(usage.input_tokens - hits) * Decimal(CNY_RATES["cache_miss"])
-        + Decimal(usage.output_tokens) * Decimal(CNY_RATES["output"])
-    ) / 1_000_000
+        (
+            Decimal(hits) * Decimal(CNY_RATES["cache_hit"])
+            + Decimal(usage.input_tokens - hits) * Decimal(CNY_RATES["cache_miss"])
+            + Decimal(usage.output_tokens) * Decimal(CNY_RATES["output"])
+        )
+        * rate_multiplier
+        / 1_000_000
+    )
 
 
 class CnyTrialProvider:
@@ -77,7 +81,14 @@ class CnyTrialProvider:
         cap: Decimal,
         receipt: Path,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        *,
+        peak_upper_bound: bool = False,
+        input_ceiling: int = SERVICE_INPUT_CEILING,
     ) -> None:
+        if not 0 < input_ceiling <= SERVICE_INPUT_CEILING:
+            raise ValueError("invalid input ceiling")
+        self.input_ceiling = input_ceiling
+        self.rate_multiplier = 2 if peak_upper_bound else 1
         self.delegate = delegate
         self.binding = binding
         self.cap = cap
@@ -90,7 +101,9 @@ class CnyTrialProvider:
         if receipt.exists():
             prior = json.loads(receipt.read_text(encoding="utf-8"))
             if (
-                prior.get("currency") != "CNY"
+                prior.get("rate_multiplier", 1) != self.rate_multiplier
+                or prior.get("input_ceiling", SERVICE_INPUT_CEILING) != self.input_ceiling
+                or prior.get("currency") != "CNY"
                 or prior.get("rates_per_million") != CNY_RATES
                 or prior.get("pricing_url") != PRICING_URL
                 or Decimal(prior["cap_cny"]) != cap
@@ -107,7 +120,10 @@ class CnyTrialProvider:
                 if row["state"] not in {"settled", "reserved", "unknown"}:
                     raise ValueError("invalid receipt state")
                 if row["state"] == "settled":
-                    cost = usage_cny(ModelUsage.model_validate(row["usage"]))
+                    cost = usage_cny(
+                        ModelUsage.model_validate(row["usage"]),
+                        rate_multiplier=self.rate_multiplier,
+                    )
                     if cost != Decimal(row["cost_cny"]):
                         raise ValueError("receipt cost mismatch")
                     self.spent += cost
@@ -127,6 +143,8 @@ class CnyTrialProvider:
             self.receipt,
             {
                 "currency": "CNY",
+                "rate_multiplier": self.rate_multiplier,
+                "input_ceiling": self.input_ceiling,
                 "rates_per_million": CNY_RATES,
                 "trial_id": self.receipt.stem,
                 "binding_fingerprint": self.binding.fingerprint,
@@ -169,9 +187,9 @@ class CnyTrialProvider:
         usage = attempt.usage
         if usage is None or attempt.usage_conflict:
             raise ValueError("CNY reconciliation has no trustworthy final usage")
-        cost = usage_cny(usage)
+        cost = usage_cny(usage, rate_multiplier=self.rate_multiplier)
         if (
-            usage.input_tokens > SERVICE_INPUT_CEILING
+            usage.input_tokens > self.input_ceiling
             or usage.output_tokens > row["maximum_output_tokens"]
             or cost > Decimal(row["maximum_cny"])
         ):
@@ -223,10 +241,18 @@ class CnyTrialProvider:
             self.binding.transport.total_timeout_seconds,
             request.total_timeout_seconds or self.binding.transport.total_timeout_seconds,
         )
-        if not offpeak_window(now, duration + 60):
+        if self.rate_multiplier == 1 and not offpeak_window(now, duration + 60):
             self.reject("offpeak window too short")
         output = request.max_output_tokens or self.binding.generation.max_output_tokens
-        reserve = (Decimal(SERVICE_INPUT_CEILING) + Decimal(output) * 4) / 1_000_000
+        reserve = (
+            (Decimal(self.input_ceiling) + Decimal(output) * 4) * self.rate_multiplier / 1_000_000
+        )
+        if self.input_ceiling != SERVICE_INPUT_CEILING:
+            from patchloop.providers.context_budget import admit_context
+
+            admission = admit_context(request, self.binding, task_input_limit=self.input_ceiling)
+            if not admission.fits:
+                self.reject("request exceeds frozen input/model ceiling")
         if self.spent + reserve > self.cap:
             self.reject("CNY trial allowance cannot reserve next request")
         row: dict[str, Any] = {
@@ -272,14 +298,14 @@ class CnyTrialProvider:
                 on_event(event)
 
         def settle(usage: ModelUsage, outcome: str) -> None:
-            cost = usage_cny(usage)
+            cost = usage_cny(usage, rate_multiplier=self.rate_multiplier)
             if (
-                usage.input_tokens > SERVICE_INPUT_CEILING
+                usage.input_tokens > self.input_ceiling
                 or usage.output_tokens > output
                 or cost > reserve
             ):
                 raise ValueError("reported usage exceeds reserved service ceiling")
-            if not offpeak_window(self.clock(), 0):
+            if self.rate_multiplier == 1 and not offpeak_window(self.clock(), 0):
                 raise ValueError("response outside admitted offpeak window")
             self.spent += cost
             row.update(

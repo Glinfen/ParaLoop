@@ -67,9 +67,21 @@ def bound_tool_batch(
     presentations: Sequence[ModelMessage] = (),
     capture_missing: dict[str, int] | None = None,
     exploration_policy: str = "legacy_v1",
+    tool_output_policy: str = "legacy_v1",
     calls: Sequence[ToolCall] = (),
 ) -> list[ModelMessage]:
+    framework = tool_output_policy == "bounded_evidence_v2"
+    limits = {
+        "read_file": (8000, 2000),
+        "search_text": (4000, 1500),
+        "search_code": (4000, 1500),
+        "list_files": (4000, 1500),
+        "run_tests": (8000, 2500),
+        "run_command": (8000, 2500),
+        "read_history": (8000, 2500),
+    }
     bodies: list[object] = []
+    original_omissions: list[bool] = []
     envelopes = []
     for index, result in enumerate(results):
         raw = UntrustedContentGuard(redactor).inspect(result.output).safe_text
@@ -92,6 +104,7 @@ def bound_tool_batch(
                         key: value
                         for key, value in call.arguments.items()
                         if key in {"path", "ref", "offset", "start_line", "end_line"}
+                        or (framework and key in {"command", "start_offset", "query", "pattern"})
                     }
                 )
         if index < len(presentations):
@@ -158,6 +171,24 @@ def bound_tool_batch(
             }
         )
         bodies.append(body)
+        original_omissions.append(
+            bool(body.get("display_omitted")) if isinstance(body, dict) else False
+        )
+        if framework:
+            chars, units_limit = limits.get(result.tool_name, (8000, 2000))
+            envelopes[-1]["presentation_limits"] = {
+                "body_chars": min(chars, per_tool_chars),
+                "message_units": units_limit,
+            }
+            if isinstance(body, dict) and result.tool_name in {"run_tests", "run_command"}:
+                envelopes[-1].update({key: value for key, value in body.items() if key != "output"})
+                bodies[-1] = body.get("output", "")
+            if isinstance(body, dict) and body.get("schema_version") == (
+                "patchloop.bounded-observation.v2"
+            ):
+                envelopes[-1].update({key: value for key, value in body.items() if key != "rows"})
+                envelopes[-1]["display_omitted"] = True
+                bodies[-1] = body["rows"]
 
     def render(values: Sequence[dict[str, object]]) -> list[ModelMessage]:
         return [
@@ -174,6 +205,16 @@ def bound_tool_batch(
         return (
             sum(len(message.content) for message in messages) <= TOOL_BATCH_MAX_CHARS
             and ContextEngine.estimate_messages(messages) <= TOOL_BATCH_MAX_TOKENS
+            and (
+                not framework
+                or all(
+                    ContextEngine.estimate_message(message)
+                    <= limits.get(result.tool_name, (8000, 2000))[1]
+                    and len(json.dumps(value.get("output", ""), ensure_ascii=False)) - 2
+                    <= min(per_tool_chars, limits.get(result.tool_name, (8000, 2000))[0])
+                    for result, message, value in zip(results, messages, values, strict=True)
+                )
+            )
             and fits(messages)
         )
 
@@ -182,8 +223,20 @@ def bound_tool_batch(
         sum(len(message.content) for message in minimum) > TOOL_BATCH_MAX_CHARS
         or ContextEngine.estimate_messages(minimum) > TOOL_BATCH_MAX_TOKENS
         or any(len(message.content) > per_tool_chars for message in minimum)
+        or (
+            framework
+            and any(
+                ContextEngine.estimate_message(message)
+                > limits.get(result.tool_name, (8000, 2000))[1]
+                for result, message in zip(results, minimum, strict=True)
+            )
+        )
     ):
-        raise ContextBudgetError("minimum tool group envelopes exceed presentation allowance")
+        raise ContextBudgetError(
+            "tool_envelope_unfit"
+            if framework
+            else "minimum tool group envelopes exceed presentation allowance"
+        )
     if not within(envelopes):
         # Capacity of mandatory context is handled at the subsequent safe compression boundary.
         # An oversized receipt/diagnostic itself cannot be silently cut.
@@ -257,6 +310,19 @@ def bound_tool_batch(
                 candidate = deepcopy(envelopes)
                 candidate[index]["output"] = value
                 candidate[index]["output_truncated"] = value != bodies[index]
+                if framework and isinstance(value, list) and value:
+                    row = value[-1]
+                    if isinstance(row, dict):
+                        candidate[index].update(
+                            {
+                                key: row[key]
+                                for key in ("next_offset", "next_start_line", "next_start_offset")
+                                if key in row
+                            }
+                        )
+                    candidate[index]["display_omitted"] = (
+                        value != bodies[index] or original_omissions[index]
+                    )
                 if results[index].tool_name == "read_file" and isinstance(value, str):
                     numbers = [
                         int(match[1])

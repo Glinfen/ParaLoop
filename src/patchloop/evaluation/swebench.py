@@ -8,7 +8,7 @@ import random
 import subprocess
 from collections import defaultdict
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
@@ -238,6 +238,7 @@ class EvaluationBudgetLedger:
         *,
         currency: Literal["USD", "CNY"] = "USD",
         allow_unknown: bool = False,
+        crash_safe_lock: bool = False,
     ) -> None:
         self.path = path
         self.limit = Decimal(str(limit_usd))
@@ -245,18 +246,33 @@ class EvaluationBudgetLedger:
             raise ValueError("unsupported ledger currency")
         self.currency = currency
         self.allow_unknown = allow_unknown
+        self.crash_safe_lock = crash_safe_lock
         self.limit_key = f"limit_{currency.lower()}"
         self.cap_key = f"cap_{currency.lower()}"
         self.cost_key = f"cost_{currency.lower()}"
         if not self.limit.is_finite() or self.limit <= 0:
             raise ValueError("invalid evaluation budget")
+        if self.crash_safe_lock:
+            from patchloop.evaluation.locking import reject_legacy_lock
+
+            reject_legacy_lock(self.path.with_suffix(self.path.suffix + ".lock"))
 
     @contextmanager
     def _transaction(self) -> Iterator[dict[str, Any]]:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         lock = self.path.with_suffix(self.path.suffix + ".lock")
-        lock.open("x").close()
-        try:
+        with ExitStack() as stack:
+            if self.crash_safe_lock:
+                from patchloop.evaluation.locking import exclusive_process_lock
+
+                stack.enter_context(
+                    exclusive_process_lock(
+                        self.path.with_suffix(self.path.suffix + ".guard"), legacy_path=lock
+                    )
+                )
+            else:
+                lock.open("x").close()
+                stack.callback(lock.unlink)
             data = (
                 json.loads(self.path.read_text())
                 if self.path.exists()
@@ -266,8 +282,6 @@ class EvaluationBudgetLedger:
                 raise EvaluationBudgetError("evaluation budget differs from existing ledger")
             yield data
             write_json(self.path, data)
-        finally:
-            lock.unlink()
 
     def reserve(self, identity: str, cap_usd: float) -> None:
         cap = Decimal(str(cap_usd))

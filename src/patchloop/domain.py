@@ -302,6 +302,7 @@ class TaskReport(BaseModel):
     cache_write_reported_calls: int = Field(default=0, ge=0)
     context_windows: int = Field(default=0, ge=0)
     context_compactions: int = Field(default=0, ge=0)
+    context_reductions: int = Field(default=0, ge=0, exclude_if=lambda v: v == 0)
     max_context_tokens_used: int = Field(default=0, ge=0)
     truncated_tool_outputs: int = Field(default=0, ge=0)
     working_memory_updates: int = Field(default=0, ge=0)
@@ -364,6 +365,9 @@ class TaskBudget(BaseModel):
 
 
 class TaskExecutionConfig(BaseModel):
+    tool_output_policy: Literal["legacy_v1", "bounded_evidence_v2"] = Field(
+        default="legacy_v1", exclude_if=lambda v: v == "legacy_v1", frozen=True
+    )
     context_budget_policy: Literal["legacy_v1", "separated_v2"] = Field(
         default="legacy_v1", exclude_if=lambda v: v == "legacy_v1", frozen=True
     )
@@ -417,6 +421,17 @@ class TaskExecutionConfig(BaseModel):
         )
         if (self.context_budget_policy == "separated_v2") != inherited:
             raise ValueError("separated_v2 requires tiered_summary_v1 with inherit_client_v1")
+        framework = (
+            self.tiered_compaction is not None
+            and self.tiered_compaction.prompt_version == "fragment_compaction_v1"
+        )
+        if framework and (
+            self.exploration_policy != "bounded_v1"
+            or self.tool_output_policy != "bounded_evidence_v2"
+        ):
+            raise ValueError("fragment framework requires bounded_v1/bounded_evidence_v2")
+        if self.tool_output_policy == "bounded_evidence_v2" and not framework:
+            raise ValueError("bounded_evidence_v2 requires fragment framework")
         if self.tiered_compaction is not None and self.provider is not None:
             if self.provider.transport.max_retries != 0:
                 raise ValueError("tiered_summary_v1 requires zero transport retries")

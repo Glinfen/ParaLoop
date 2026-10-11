@@ -192,6 +192,7 @@ class ExperimentToolGateway(ToolGateway):
             ToolPolicy(frozenset({PermissionLevel.READ})),
         )
         self.logical_calls = 0
+        self.logical_call_limit = MAX_TOOL_CALLS
 
     def execute(self, task_id: str, call: ToolCall) -> ToolResult:
         if self.context.state_store is not None:
@@ -206,7 +207,7 @@ class ExperimentToolGateway(ToolGateway):
             )
         else:
             self.logical_calls += 1
-        if self.logical_calls > MAX_TOOL_CALLS:
+        if self.logical_calls > self.logical_call_limit:
             return self._finish(
                 task_id,
                 call,
@@ -302,13 +303,18 @@ def run_agent_trial(
         "legacy_v1", "summary_repair_v1", "tiered_summary_v1"
     ] = "legacy_v1",
     tiered_compaction: TieredCompactionConfig | None = None,
+    context_budget_policy: Literal["legacy_v1", "separated_v2"] = "legacy_v1",
+    tool_output_policy: Literal["legacy_v1", "bounded_evidence_v2"] = "legacy_v1",
+    resume: bool = False,
 ) -> Task:
     """Run one isolated read-only trial through the production Runtime and Gateway."""
     corpus = corpus.resolve(strict=True)
     state_directory = state_directory.resolve()
     if state_directory.is_relative_to(corpus):
         raise ValueError("trial state must be outside the model-readable corpus")
-    state_directory.mkdir(parents=True, exist_ok=False)
+    if resume and not (state_directory / "state.sqlite").is_file():
+        raise ValueError("cannot resume a missing trial database")
+    state_directory.mkdir(parents=True, exist_ok=resume)
     trace = EventLogger(state_directory / "trace.jsonl")
     store = SQLiteStore(state_directory / "state.sqlite")
     gateway = build_gateway(ToolContext(corpus), trace, arm, cache_directory, corpus_sha256)
@@ -323,10 +329,17 @@ def run_agent_trial(
     )
     if exploration_policy == "bounded_v1" and budget.max_logical_tool_calls is None:
         budget = budget.model_copy(update={"max_logical_tool_calls": MAX_TOOL_CALLS})
-    if budget.max_logical_tool_calls is not None and budget.max_logical_tool_calls > MAX_TOOL_CALLS:
+    if (
+        context_budget_policy == "legacy_v1"
+        and budget.max_logical_tool_calls is not None
+        and budget.max_logical_tool_calls > MAX_TOOL_CALLS
+    ):
         raise ValueError("retrieval trial logical call cap cannot exceed 40")
+    gateway.logical_call_limit = budget.max_logical_tool_calls or MAX_TOOL_CALLS
     execution = TaskExecutionConfig(
+        context_budget_policy=context_budget_policy,
         exploration_policy=exploration_policy,
+        tool_output_policy=tool_output_policy,
         compression_policy=compression_policy,
         tiered_compaction=tiered_compaction,
         retrieval_profile="evidence_v1" if arm == "B1" else "legacy_v1",
@@ -358,6 +371,22 @@ def run_agent_trial(
         if not callable(getattr(provider, "complete_request", None)):
             raise ValueError("a bound retrieval trial requires a ProviderGateway")
         trial_provider = StopOnUnknownUsageProvider(cast(ProviderGateway, provider), binding)
-    result = AgentRuntime(trial_provider, gateway, trace, store).run(task)
+    runtime = AgentRuntime(trial_provider, gateway, trace, store)
+    if resume:
+        saved = store.get_task(task_id)
+        if (saved.goal, saved.repository, saved.budget, saved.execution) != (
+            task.goal,
+            task.repository,
+            task.budget,
+            task.execution,
+        ):
+            raise ValueError("retrieval resume task configuration changed")
+        result = (
+            runtime.resume(saved, store.get_checkpoint(task_id))
+            if saved.status.value == "running"
+            else saved
+        )
+    else:
+        result = runtime.run(task)
     (state_directory / "result.json").write_text(result.model_dump_json(indent=2), encoding="utf-8")
     return result

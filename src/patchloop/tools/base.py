@@ -83,6 +83,7 @@ class ToolContext:
         self.state_store: SQLiteStore | None = None
         self.layered_context = False
         self.exploration_policy = "legacy_v1"
+        self.tool_output_policy = "legacy_v1"
         self.tool_contract_version = "legacy_v1"
         self.diagnostic_read_allowed = False
         self.prepared_mutation: PreparedTaskMutation | None = None
@@ -146,6 +147,9 @@ class Tool(ABC):
 
     def input_model_for(self, version: str) -> type[BaseModel]:
         return self.input_model
+
+    def input_model_for_context(self, context: ToolContext) -> type[BaseModel]:
+        return self.input_model_for(context.tool_contract_version)
 
     def policy_descriptor(
         self, arguments: BaseModel, context: ToolContext, *, include_state: bool = True
@@ -211,8 +215,11 @@ class Tool(ABC):
             risk=risk,
         )
 
-    def specification(self, version: str = "legacy_v1") -> ToolSpec:
-        schema: dict[str, Any] = self.input_model_for(version).model_json_schema()
+    def specification(
+        self, version: str = "legacy_v1", *, context: ToolContext | None = None
+    ) -> ToolSpec:
+        model = self.input_model_for_context(context) if context else self.input_model_for(version)
+        schema: dict[str, Any] = model.model_json_schema()
         return ToolSpec(
             name=self.name,
             description=self.description,

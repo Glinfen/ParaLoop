@@ -339,7 +339,10 @@ def prepare(root, *, revision=REVISION, profile=None):
 
 
 if __name__ == "__main__":
+    from benchmarks.window_v2_experiment import add_framework_arguments, framework_cli_preflight
+
     parser = argparse.ArgumentParser(description=__doc__)
+    add_framework_arguments(parser)
     parser.add_argument("--root", type=Path, default=Path.cwd())
     parser.add_argument(
         "--revision", choices=(REVISION, *sorted(TIERED_REVISIONS)), default=REVISION
@@ -353,4 +356,9 @@ if __name__ == "__main__":
         ),
     )
     args = parser.parse_args()
-    print(json.dumps(prepare(args.root.resolve(), revision=args.revision, profile=args.profile)))
+    result = (
+        framework_cli_preflight(parser, args)
+        if args.framework_profile
+        else prepare(args.root.resolve(), revision=args.revision, profile=args.profile)
+    )
+    print(json.dumps(result))

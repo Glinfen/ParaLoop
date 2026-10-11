@@ -56,7 +56,11 @@ def verify_schedule(lock):
 
 
 def review_type(lock):
-    if lock.get("revision") not in {AGENT_REVISION, AGENT_REVIEW_FIX_REVISION}:
+    if lock.get("revision") not in {
+        AGENT_REVISION,
+        AGENT_REVIEW_FIX_REVISION,
+        "context-budget-window-v2",
+    }:
         return "human"
     policy = lock.get("review_policy", {})
     if (

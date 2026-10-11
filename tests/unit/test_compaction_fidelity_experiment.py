@@ -14,6 +14,33 @@ from patchloop.providers.config import ProfileResolver
 from tests.support.compaction_fidelity_fixtures import fixture
 
 
+def test_window_v2_diagnostic_preflight_inherits_generation_and_has_reader(tmp_path):
+    from patchloop.providers.contracts import ProviderBinding
+
+    source = copy.deepcopy(fixture("full-source-1"))
+    source["task"]["budget"].update(
+        max_context_tokens=32000, max_output_tokens=262144, max_input_tokens=500000
+    )
+    data = (
+        ProfileResolver()
+        .resolve("deepseek", config_path=Path("providers.toml"))
+        .model_dump(mode="json")
+    )
+    data["capabilities"]["max_output_tokens"] = 65536
+    data["generation"]["max_output_tokens"] = 65536
+    data["fingerprint"] = ""
+    result = capture_source(
+        source,
+        ProviderBinding.model_validate(data),
+        tiered_experiment_profile("tiers-1024-2048-4096-evidence-window-v2"),
+        "window-preflight",
+        tmp_path,
+    )
+    assert result["passed"]
+    assert result["maximum_compaction_output_tokens"] == 262144
+    assert result["selection_request"]["max_output_tokens"] == 65536
+
+
 def setup_review(root):
     source = fixture("full-source-1")
     write_json(root / "source.json", source)
@@ -310,3 +337,168 @@ def test_window_profile_preparation_requires_explicit_endpoint_capability():
     assert prepared["window_budget"]["G"] == 65536
     assert prepared["window_budget"]["W"] == 60480
     assert prepared["status"] == "pending_endpoint_acceptance"
+
+
+@pytest.mark.parametrize("mode", ["direct", "select_then_generate"])
+def test_framework_preflight_is_offline_and_reproducible(tmp_path, monkeypatch, mode):
+    from benchmarks.tiered_compaction_experiment import (
+        check_framework,
+        framework_configurations,
+        prepare_framework,
+    )
+    from patchloop.providers.factory import ProviderFactory
+    from tests.unit.test_context_window_policy import wide_binding
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("offline preflight must not construct a real client")
+
+    monkeypatch.setattr(ProviderFactory, "create", forbidden)
+    configs = framework_configurations()
+    assert len(configs) == 14
+    source = copy.deepcopy(fixture("full-source-1"))
+    source["task"]["budget"].update(
+        max_context_tokens=32000, max_output_tokens=262144, max_input_tokens=500000
+    )
+    binding = wide_binding(g=8192)
+    lock = prepare_framework(
+        source, binding, tmp_path, configuration="none-always_summarize-" + mode
+    )
+    result = check_framework(lock, source, binding, tmp_path)
+    assert result["passed"], lock
+    assert result["paid_calls"] == 0
+    assert lock["semantic_review"] == "pending"
+    assert lock["schema_version"] == "fragment-framework-preflight.v2"
+    assert lock["reduction_version"] == "history_reduction_v2"
+    assert lock["binding_contract"]["G"] == 8192
+    window = lock["configurations"][0]["window_budget"]
+    assert window["W"] == window["C"] + window["H"] + window["D"] + window["P"]
+    assert window["L"] == window["C"] - window["H"]
+    schemas = {tool["name"]: tool for tool in lock["entry_tool_schemas"]}
+    assert "start_offset" in schemas["read_file"]["parameters"]["properties"]
+    state = lock["configurations"][0]["capture"]["intent"]["tiered_state"]
+    assert state["phase"] == ("summary" if mode == "direct" else "select")
+    assert state["selected_tier"] is None
+    assert state["requests"][0]["request"]["max_output_tokens"] == 8192
+    changed = copy.deepcopy(source)
+    changed["messages"][0]["content"] += "changed"
+    with pytest.raises(ValueError, match="source changed"):
+        check_framework(lock, changed, binding, tmp_path)
+    from benchmarks.tiered_compaction_experiment import digest
+
+    stale = {**lock, "segmenter_version": "stale-version"}
+    stale["lock_sha256"] = digest(
+        {key: value for key, value in stale.items() if key != "lock_sha256"}
+    )
+    with pytest.raises(ValueError, match="policy, schema, capacity or layout changed"):
+        check_framework(stale, source, binding, tmp_path)
+    with pytest.raises(ValueError, match="audit-only"):
+        check_framework(
+            {**lock, "schema_version": "fragment-framework-preflight.v1"}, source, binding, tmp_path
+        )
+    altered = binding.model_dump(mode="json")
+    altered["generation"]["max_output_tokens"] = 4096
+    altered["fingerprint"] = ""
+    from patchloop.providers.contracts import ProviderBinding
+
+    with pytest.raises(ValueError, match="binding changed"):
+        check_framework(lock, source, ProviderBinding.model_validate(altered), tmp_path)
+    if mode == "direct":
+        for field, value in (("protocol", "responses"), ("model", "another-model")):
+            changed_binding = binding.model_dump(mode="json")
+            changed_binding.update({field: value, "fingerprint": ""})
+            with pytest.raises(ValueError, match="binding changed"):
+                check_framework(
+                    lock, source, ProviderBinding.model_validate(changed_binding), tmp_path
+                )
+        for field in ("context_window_tokens", "max_output_tokens"):
+            changed_binding = binding.model_dump(mode="json")
+            changed_binding["capabilities"][field] += 1024
+            changed_binding["fingerprint"] = ""
+            with pytest.raises(ValueError, match="binding changed"):
+                check_framework(
+                    lock, source, ProviderBinding.model_validate(changed_binding), tmp_path
+                )
+        for mutation in ("rule", "capacity", "layout", "window"):
+            altered_lock = copy.deepcopy(lock)
+            row = altered_lock["configurations"][0]
+            if mutation == "rule":
+                altered_lock["reduction_version"] = "history_reduction_v1"
+            elif mutation == "capacity":
+                row["capture"]["capacity"]["available_tiers"] = []
+            elif mutation == "layout":
+                row["capture"]["intent"]["tiered_state"]["layout_hash"] = "0" * 64
+            else:
+                row["window_budget"]["W"] += 1
+            altered_lock["lock_sha256"] = digest(
+                {k: v for k, v in altered_lock.items() if k != "lock_sha256"}
+            )
+            with pytest.raises(ValueError, match="policy, schema, capacity or layout changed"):
+                check_framework(altered_lock, source, binding, tmp_path)
+
+
+def test_framework_preflight_reports_infeasible_mandatory_layout(tmp_path):
+    from benchmarks.tiered_compaction_experiment import check_framework, prepare_framework
+    from tests.unit.test_context_window_policy import wide_binding
+
+    source = copy.deepcopy(fixture("full-source-1"))
+    source["task"]["budget"].update(
+        max_context_tokens=32000, max_output_tokens=262144, max_input_tokens=500000
+    )
+    source["messages"][0]["content"] += "mandatory root content\n" * 12000
+    binding = wide_binding(g=8192)
+    name = "none-always_summarize-direct"
+    lock = prepare_framework(source, binding, tmp_path, configuration=name)
+    capture = lock["configurations"][0]["capture"]
+    assert not capture["passed"]
+    assert capture["paid_calls"] == 0
+    assert capture["reason_code"] == "compaction_layout_unfit"
+    assert check_framework(lock, source, binding, tmp_path)["infeasible_configurations"] == [name]
+
+
+def test_framework_cli_prepares_and_checks_all_configurations_offline(
+    tmp_path, monkeypatch, capsys
+):
+    import json
+    import runpy
+    import socket
+    import sys
+
+    from patchloop.providers.factory import ProviderFactory
+    from tests.unit.test_context_window_policy import wide_binding
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("offline CLI attempted network or real Provider construction")
+
+    monkeypatch.setattr(ProviderFactory, "create", forbidden)
+    monkeypatch.setattr(socket, "create_connection", forbidden)
+    source = copy.deepcopy(fixture("full-source-1"))
+    source["task"]["budget"].update(
+        max_context_tokens=32000, max_output_tokens=262144, max_input_tokens=500000
+    )
+    source_path, binding_path, lock_path = [
+        tmp_path / name for name in ("source.json", "binding.json", "lock.json")
+    ]
+    write_json(source_path, source)
+    write_json(binding_path, wide_binding(g=8192).model_dump(mode="json"))
+    options = [
+        "--root",
+        str(tmp_path),
+        "--framework-profile",
+        "fragment-framework-v1",
+        "--framework-source",
+        str(source_path),
+        "--framework-binding",
+        str(binding_path),
+        "--framework-lock",
+        str(lock_path),
+    ]
+    monkeypatch.setattr(sys, "argv", ["prepare", *options])
+    runpy.run_module("benchmarks.prepare_post_stability_experiment", run_name="__main__")
+    report = json.loads(capsys.readouterr().out)
+    assert report["prepared"] and report["configuration_count"] == 14
+    assert report["paid_calls"] == 0
+    monkeypatch.setattr(sys, "argv", ["diagnostics", *options, "--check-only"])
+    runpy.run_module("benchmarks.run_post_stability_diagnostics", run_name="__main__")
+    checked = json.loads(capsys.readouterr().out)
+    assert checked["passed"] and checked["paid_calls"] == 0
+    assert checked["infeasible_configurations"] == []

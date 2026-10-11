@@ -131,9 +131,7 @@ class ToolPolicy:
         parsed: BaseModel | None = None,
         include_state: bool = True,
     ) -> PolicyEvaluation:
-        parsed = parsed or tool.input_model_for(context.tool_contract_version).model_validate(
-            call.arguments
-        )
+        parsed = parsed or tool.input_model_for_context(context).model_validate(call.arguments)
         descriptor = (
             tool.policy_descriptor(parsed, context, include_state=include_state)
             if type(tool).policy_descriptor is Tool.policy_descriptor
@@ -206,7 +204,7 @@ class ToolPolicy:
                     reason=f"permission denied for {tool.permission} tool: {call.name}",
                 )
             parsed, failure = validate_arguments(
-                tool.input_model_for("recovery_v1"), call.arguments, call.arguments_error
+                tool.input_model_for_context(context), call.arguments, call.arguments_error
             )
             if failure is not None or parsed is None:
                 return RiskAssessment(
@@ -366,7 +364,8 @@ class ToolGateway:
     def specifications(self) -> list[ToolSpec]:
         self.policy.contract_version = self.context.tool_contract_version
         return [
-            tool.specification(self.context.tool_contract_version) for tool in self._tools.values()
+            tool.specification(self.context.tool_contract_version, context=self.context)
+            for tool in self._tools.values()
         ]
 
     def prepare_call(self, task_id: str, call: ToolCall) -> ToolPreparation:
@@ -489,7 +488,7 @@ class ToolGateway:
                 )
             )
         parsed, failure = validate_arguments(
-            tool.input_model_for("recovery_v1"), call.arguments, call.arguments_error
+            tool.input_model_for_context(self.context), call.arguments, call.arguments_error
         )
         if failure is not None or parsed is None:
             return rejected(failure or argument_failure("invalid_arguments", "invalid arguments"))
@@ -781,7 +780,7 @@ class ToolGateway:
         if self.ownership_assertion is not None:
             self.ownership_assertion(tool.permission)
         try:
-            arguments = tool.input_model_for("recovery_v1").model_validate(
+            arguments = tool.input_model_for_context(self.context).model_validate(
                 prepared.normalized_arguments
             )
             self.context.call_id = call.id

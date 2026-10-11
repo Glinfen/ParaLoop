@@ -72,7 +72,11 @@ class DiagnosticRuntime(AgentRuntime):
         self.capture = capture
 
     def _tiered_source_history(self, task):
-        if task.execution.tiered_compaction.prompt_version == "tiered_compaction_evidence_v1":
+        if task.execution.tiered_compaction.prompt_version in {
+            "fragment_compaction_v1",
+            "tiered_compaction_evidence_v1",
+            "tiered_compaction_evidence_v2",
+        }:
             return [
                 e
                 for e in self.state_store.list_task_history(task.id)
@@ -81,7 +85,11 @@ class DiagnosticRuntime(AgentRuntime):
         return [HistoryEntry.model_validate(e) for e in self.source["history"]]
 
     def _tiered_history_task_id(self, task):
-        if task.execution.tiered_compaction.prompt_version == "tiered_compaction_evidence_v1":
+        if task.execution.tiered_compaction.prompt_version in {
+            "fragment_compaction_v1",
+            "tiered_compaction_evidence_v1",
+            "tiered_compaction_evidence_v2",
+        }:
             return task.id
         return self.source["task"]["id"]
 
@@ -108,9 +116,13 @@ class DiagnosticRuntime(AgentRuntime):
         self._task_deadline_monotonic = monotonic() + max(
             0, task.budget.max_seconds - state.elapsed_seconds
         )
-        if state.last_tiered_compaction is not None:
+        if state.last_tiered_compaction is not None or state.last_context_reduction is not None:
             return task
-        if task.execution.tiered_compaction.prompt_version == "tiered_compaction_evidence_v1":
+        if task.execution.tiered_compaction.prompt_version in {
+            "fragment_compaction_v1",
+            "tiered_compaction_evidence_v1",
+            "tiered_compaction_evidence_v2",
+        }:
             install_diagnostic_evidence(self.state_store, task, self.source)
         messages = [ModelMessage.model_validate(m) for m in self.source["messages"]]
         tools = [ToolSpec.model_validate(t) for t in self.source["tools"]]
@@ -186,6 +198,11 @@ def diagnostic_task(source, binding, config, identity, repository):
             "compression_policy": "tiered_summary_v1",
             "tiered_compaction": config.model_dump(mode="json"),
             **(
+                {"exploration_policy": "bounded_v1", "tool_output_policy": "bounded_evidence_v2"}
+                if config.prompt_version == "fragment_compaction_v1"
+                else {}
+            ),
+            **(
                 {"context_budget_policy": "separated_v2"}
                 if config.generation_policy == "inherit_client_v1"
                 else {}
@@ -206,6 +223,25 @@ def diagnostic_task(source, binding, config, identity, repository):
 
 
 def capture_source(source, binding, config, identity, repository):
+    captured = _capture_source(source, binding, config, identity, repository)
+    if config.prompt_version != "fragment_compaction_v1":
+        return captured
+    from patchloop.context.reduction import ReductionPlan, reduction_probe_report
+
+    state = captured.get("intent", {}).get("tiered_state", {})
+    plan = state.get("reduction_plan")
+    report = (
+        reduction_probe_report(ReductionPlan.model_validate(plan))
+        if plan
+        else {
+            "reduction_probe_gate": "not_applicable",
+            "probe_reasons": ["no_reduction_plan"],
+        }
+    )
+    return {**captured, "capacity_gate": "passed" if captured["passed"] else "failed", **report}
+
+
+def _capture_source(source, binding, config, identity, repository):
     """Freeze the production Q0 and its intent without constructing a transport."""
     with tempfile.TemporaryDirectory(prefix="tiered-preflight-") as tmp:
         store = SQLiteStore(Path(tmp) / "state.sqlite")
@@ -220,10 +256,30 @@ def capture_source(source, binding, config, identity, repository):
         with suppress(Captured):
             runtime.run(task)
         checkpoint = store.get_checkpoint(task.id)
-        intent = checkpoint.pending_context_compaction
+        task = store.get_task(task.id)
+        intent = checkpoint.pending_context_compaction or checkpoint.last_context_reduction
         if intent is None or intent.tiered_state is None:
+            if config.prompt_version == "fragment_compaction_v1" and task.report is not None:
+                return {
+                    "passed": False,
+                    "reason_code": "compaction_layout_unfit"
+                    if "compaction_layout_unfit" in task.report.summary
+                    else "preflight_not_frozen",
+                    "detail": task.report.summary,
+                    "capacity": {"available_tiers": []},
+                    "paid_calls": 0,
+                }
             raise ValueError("Runtime did not freeze a tiered intent")
         value = intent.tiered_state
+        if value.publication_kind == "history_reduction":
+            return {
+                "passed": True,
+                "paid_calls": 0,
+                "intent": intent.model_dump(mode="json"),
+                "branch": "history_reduction",
+                "capacity": value.capacity,
+                "estimator_version": "request_projection_v3",
+            }
         if value.phase == "terminal":
             return {
                 "passed": False,
@@ -234,10 +290,15 @@ def capture_source(source, binding, config, identity, repository):
             }
         request = value.requests[0].request
         tiered.verify_prefix(value, binding)
-        output_total = config.selection_max_output_tokens + sum(config.summary_output_token_limits)
+        output_total = (
+            binding.generation.max_output_tokens * (3 if config.generation_mode == "direct" else 4)
+            if config.generation_policy == "inherit_client_v1"
+            else config.selection_max_output_tokens + sum(config.summary_output_token_limits)
+        )
         reserve = (
             runtime._final_output_reserve(task)
             if task.execution.exploration_policy == "bounded_v1"
+            and config.generation_policy != "inherit_client_v1"
             else 0
         )
         if output_total + reserve > task.budget.max_output_tokens:
@@ -252,7 +313,11 @@ def capture_source(source, binding, config, identity, repository):
             "capacity": value.capacity,
             "context_tokens": task.budget.max_context_tokens,
             "single_window_tokens": task.budget.single_window_tokens,
-            "estimator_version": "request_projection_v2",
+            "estimator_version": (
+                "request_projection_v3"
+                if config.prompt_version == "fragment_compaction_v1"
+                else "request_projection_v2"
+            ),
             "maximum_compaction_output_tokens": output_total,
             "final_output_reserve": reserve,
         }
@@ -321,7 +386,14 @@ def diagnostic_gateway(repository, config):
 
     return ToolGateway(
         ToolContext(repository),
-        [ReadHistoryTool()] if config.prompt_version == "tiered_compaction_evidence_v1" else [],
+        [ReadHistoryTool()]
+        if config.prompt_version
+        in {
+            "tiered_compaction_evidence_v1",
+            "tiered_compaction_evidence_v2",
+            "fragment_compaction_v1",
+        }
+        else [],
     )
 
 
@@ -424,6 +496,235 @@ def install_diagnostic_evidence(store, task, source):
             )
 
 
+def framework_configurations():
+    """The fixed 12 policy combinations and two unreduced controls."""
+    base = tiered_experiment_profile("fragment-framework-v1")
+    configurations = {}
+    for policy in ("head_tail_v1", "structured_v1", "none"):
+        gates = (
+            ("always_summarize",)
+            if policy == "none"
+            else ("below_trigger", "below_recovery", "always_summarize")
+        )
+        for gate in gates:
+            for mode in ("direct", "select_then_generate"):
+                key = f"{policy}-{gate}-{mode}"
+                configurations[key] = type(base).model_validate(
+                    {
+                        **base.model_dump(mode="json"),
+                        "history_reduction": policy,
+                        "after_reduction": gate,
+                        "generation_mode": mode,
+                    }
+                )
+    return configurations
+
+
+def prepare_framework(source, binding, repository, *, configuration=None):
+    """Offline lock material from the production Runtime; no transport or credentials."""
+    from patchloop.context.fragments import SEGMENTER_VERSION
+    from patchloop.context.reduction import FRAMEWORK_PREFLIGHT_VERSION, REDUCTION_VERSION
+    from patchloop.providers.context_budget import window_budget
+    from patchloop.tools import (
+        ListFilesTool,
+        ReadFileTool,
+        ReadHistoryTool,
+        RunCommandTool,
+        RunTestsTool,
+        SearchTextTool,
+    )
+
+    entry_context = ToolContext(repository)
+    entry_context.tool_contract_version = "recovery_v1"
+    entry_context.tool_output_policy = "bounded_evidence_v2"
+    entry_context.exploration_policy = "bounded_v1"
+    entry_schemas = [
+        tool.specification(context=entry_context).model_dump(mode="json")
+        for tool in (
+            ReadFileTool(),
+            SearchTextTool(),
+            ListFilesTool(),
+            RunCommandTool(),
+            RunTestsTool(),
+            ReadHistoryTool(),
+        )
+    ]
+
+    configurations = framework_configurations()
+    if configuration is not None:
+        configurations = {configuration: configurations[configuration]}
+    rows = []
+    for key, config in configurations.items():
+        captured = capture_source(
+            source, binding, config, "framework-" + digest(key)[:24], repository
+        )
+        rows.append(
+            {
+                "configuration": key,
+                "policy": config.model_dump(mode="json"),
+                "policy_sha256": digest(config.model_dump(mode="json")),
+                "window_budget": window_budget(
+                    source["task"]["budget"]["max_context_tokens"], binding, config
+                ).model_dump(mode="json"),
+                "capture": captured,
+                "capture_sha256": digest(captured),
+            }
+        )
+    material = {
+        "schema_version": FRAMEWORK_PREFLIGHT_VERSION,
+        "prompt_version": "fragment_compaction_v1",
+        "segmenter_version": SEGMENTER_VERSION,
+        "reduction_version": REDUCTION_VERSION,
+        "estimator_version": "request_projection_v3",
+        "binding": binding.model_dump(mode="json"),
+        "binding_sha256": digest(binding.model_dump(mode="json")),
+        "binding_contract": {
+            "protocol": binding.protocol.value,
+            "dialect": binding.dialect.value,
+            "reasoning_transport": binding.capabilities.reasoning_transport.value,
+            "model": binding.model,
+            "M": binding.capabilities.context_window_tokens,
+            "output_capability": binding.capabilities.max_output_tokens,
+            "G": binding.generation.max_output_tokens,
+        },
+        "source_sha256": digest(source),
+        "tools": source["tools"],
+        "tools_sha256": digest(source["tools"]),
+        "entry_tool_schemas": entry_schemas,
+        "entry_tool_schemas_sha256": digest(entry_schemas),
+        "configurations": rows,
+        "paid_calls": 0,
+        "semantic_review": "pending",
+        "real_experiment_ready": False,
+    }
+    return {**material, "lock_sha256": digest(material)}
+
+
+def check_framework(lock, source, binding, repository):
+    """Recompute a preflight without constructing a real Provider or accessing the network."""
+    from patchloop.context.reduction import FRAMEWORK_PREFLIGHT_VERSION
+
+    if lock.get("schema_version") != FRAMEWORK_PREFLIGHT_VERSION:
+        raise ValueError("framework lock version is audit-only; prepare a new v2 lock")
+    material = {key: value for key, value in lock.items() if key != "lock_sha256"}
+    if digest(material) != lock.get("lock_sha256"):
+        raise ValueError("framework preflight lock changed")
+    if digest(source) != lock["source_sha256"]:
+        raise ValueError("framework frozen source changed")
+    if digest(binding.model_dump(mode="json")) != lock["binding_sha256"]:
+        raise ValueError("framework binding changed")
+    names = [row["configuration"] for row in lock["configurations"]]
+    if (
+        not names
+        or len(set(names)) != len(names)
+        or not set(names) <= framework_configurations().keys()
+    ):
+        raise ValueError("framework lock has invalid configuration selection")
+    for row in lock["configurations"]:
+        fresh = prepare_framework(source, binding, repository, configuration=row["configuration"])
+        common = {
+            key: value
+            for key, value in fresh.items()
+            if key not in {"configurations", "lock_sha256"}
+        }
+        if (
+            any(material.get(key) != value for key, value in common.items())
+            or fresh["configurations"][0] != row
+        ):
+            raise ValueError("framework policy, schema, capacity or layout changed")
+    return {
+        "passed": all(row["capture"]["passed"] for row in lock["configurations"]),
+        "capacity_gate": (
+            "passed"
+            if all(row["capture"]["passed"] for row in lock["configurations"])
+            else "failed"
+        ),
+        "reduction_probe_gates": {
+            row["configuration"]: row["capture"]["reduction_probe_gate"]
+            for row in lock["configurations"]
+        },
+        "paid_calls": 0,
+        "infeasible_configurations": [
+            row["configuration"] for row in lock["configurations"] if not row["capture"]["passed"]
+        ],
+        "semantic_review": "pending",
+    }
+
+
+def export_framework_review(store, task_id, output, *, trace_path=None):
+    """Export durable observations for later independent review, never model input."""
+    checkpoint = store.get_checkpoint(task_id)
+    intents = {
+        intent.request_id: intent
+        for intent in (
+            checkpoint.pending_context_compaction,
+            checkpoint.last_tiered_compaction,
+            checkpoint.last_context_reduction,
+        )
+        if intent is not None
+        and intent.tiered_state is not None
+        and intent.tiered_state.config.prompt_version == "fragment_compaction_v1"
+    }
+    cycles = []
+    for intent in intents.values():
+        state = intent.tiered_state
+        evidence = state.fragment_state
+        cycles.append(
+            {
+                "intent_id": intent.request_id,
+                "phase": state.phase,
+                "publication_kind": state.publication_kind,
+                "original_frozen_observations": [
+                    item.model_dump(mode="json") for item in evidence.sources
+                ]
+                if evidence
+                else [],
+                "reduction": state.reduction_plan.model_dump(mode="json")
+                if state.reduction_plan
+                else None,
+                "visible_fragment_catalog": evidence.model_dump(mode="json") if evidence else None,
+                "requests_and_candidates": [
+                    item.model_dump(mode="json") for item in state.requests
+                ],
+                "published_summary": state.accepted_summary,
+                "publication_committed": intent is checkpoint.last_tiered_compaction,
+                "reference_mapping": [
+                    entry.model_dump(mode="json") for entry in evidence.catalog.entries
+                ]
+                if evidence
+                else [],
+            }
+        )
+    trace = (
+        [
+            json.loads(line)
+            for line in Path(trace_path).read_text(encoding="utf-8").splitlines()
+            if line
+        ]
+        if trace_path is not None
+        else []
+    )
+    material = {
+        "schema_version": "fragment-framework-review.v1",
+        "task_id": task_id,
+        "semantic_review": "pending",
+        "semantic_validation": "not_performed",
+        "cycles": cycles,
+        "immutable_history": [
+            entry.model_dump(mode="json") for entry in store.list_task_history(task_id)
+        ],
+        "continuation_trajectory": [
+            step.model_dump(mode="json") for step in store.list_steps(task_id)
+        ],
+        "trace": [event for event in trace if event.get("task_id") == task_id],
+        "task_result": store.get_task(task_id).model_dump(mode="json"),
+        "scope": "Checkpoint-retained intents plus complete immutable task history and trajectory. "
+        "No semantic score is inferred from structural acceptance or an unpublished candidate.",
+    }
+    write_json(Path(output), material)
+    return material
+
+
 def prepare_window_configuration(binding, *, context_tokens=32000):
     """Prepare an explicit pending configuration; never infer endpoint capability."""
     from patchloop.providers.context_budget import window_budget
@@ -466,6 +767,10 @@ def prepare(root, *, profile, revision=TIERED_REVISION):
     if cfg.generation_policy == "inherit_client_v1" or revision == SEPARATED_WINDOW_REVISION:
         if cfg.generation_policy != "inherit_client_v1" or revision != SEPARATED_WINDOW_REVISION:
             raise ValueError("window v2 requires its own explicit revision and profile")
+        if (output_root(root, revision) / "providers.toml").exists():
+            from benchmarks.window_v2_experiment import prepare as prepare_window
+
+            return prepare_window(root, profile=profile)
         binding = ProfileResolver().resolve("deepseek", config_path=root / "providers.toml")
         out = output_root(root, revision)
         try:
@@ -650,6 +955,10 @@ def prepare(root, *, profile, revision=TIERED_REVISION):
 
 
 def verify(root, authorization, *, check_only):
+    if authorization.get("revision") == "context-budget-window-v2":
+        from benchmarks.window_v2_experiment import verify as verify_window
+
+        return verify_window(root, authorization, check_only=check_only)
     from patchloop.evaluation.retrieval_cny import CNY_RATES
     from patchloop.providers.config import ProfileResolver
 
@@ -756,6 +1065,10 @@ def run(root, authorization_path, *, check_only=False, provider=None):
     from patchloop.evaluation.swebench import EvaluationBudgetLedger
 
     auth = read(authorization_path)
+    if auth.get("revision") == "context-budget-window-v2":
+        from benchmarks.window_v2_experiment import run as run_window
+
+        return run_window(root, auth, check_only=check_only, provider=provider)
     lock, binding, cfg, remaining = verify(root, auth, check_only=check_only)
     if check_only:
         rows = [read(verified_ref(root, c["preflight"])) for c in lock["cases"]]

@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import json
 from pathlib import Path
 from typing import Self
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from patchloop.context.history import HISTORY_CAPTURE_LIMIT_BYTES
+from patchloop.security import SecretRedactor, UntrustedContentGuard
 from patchloop.tools.base import Tool, ToolContext, ToolInputModel
 from patchloop.tools.contracts import ToolContractError, file_failure
 
@@ -23,6 +26,44 @@ IGNORED_DIRECTORIES = {
     "build",
     "dist",
 }
+
+
+def _safe_observation(text: str, context: ToolContext) -> str:
+    redactor = context.state_store.redactor if context.state_store else SecretRedactor()
+    return UntrustedContentGuard(redactor).inspect(text).safe_text
+
+
+def _capture_observation(context: ToolContext, text: str, source: dict[str, object]) -> None:
+    """Capture the requested observation before display paging, with a bounded UTF-8 prefix."""
+    raw = text.encode("utf-8")
+    prefix = raw[:HISTORY_CAPTURE_LIMIT_BYTES].decode("utf-8", errors="ignore")
+    missing = len(raw) - len(prefix.encode("utf-8"))
+    context.raw_history_capture = (
+        json.dumps(
+            {"source": source, "text": prefix, "missing_size_known": True}, ensure_ascii=False
+        ),
+        missing > 0,
+        missing,
+    )
+
+
+def _observation_page(
+    rows: list[dict[str, object]],
+    source: dict[str, object],
+    *,
+    truncated: bool,
+    **metadata: object,
+) -> str:
+    return json.dumps(
+        {
+            "schema_version": "patchloop.bounded-observation.v2",
+            "source": source,
+            "rows": rows,
+            "display_omitted": truncated,
+            **metadata,
+        },
+        ensure_ascii=False,
+    )
 
 
 def _files_under(root: Path, context: ToolContext) -> list[Path]:
@@ -82,6 +123,24 @@ class ListFilesTool(Tool):
             for path in _files_under(root, context)
             if fnmatch.fnmatch(path.name, request.pattern)
         ]
+        if context.tool_output_policy == "bounded_evidence_v2":
+            source = {"kind": "list_files", "path": request.path, "pattern": request.pattern}
+            safe = _safe_observation("\n".join(matches), context)
+            _capture_observation(context, safe, source)
+            rows = []
+            used = 0
+            for index, path in enumerate(safe.splitlines()[: request.max_files]):
+                if used + len(path) > 4000:
+                    break
+                rows.append({"text": path, "offset": index, "next_offset": index + 1})
+                used += len(path)
+            return _observation_page(
+                rows,
+                source,
+                truncated=len(rows) < len(matches),
+                total_count=len(matches),
+                scan_incomplete=False,
+            )
         truncated = len(matches) > request.max_files
         matches = matches[: request.max_files]
         if truncated:
@@ -111,6 +170,10 @@ class RecoveryReadFileInput(ReadFileInput):
         return self
 
 
+class BoundedReadFileInput(RecoveryReadFileInput):
+    start_offset: int = Field(default=0, ge=0)
+
+
 class ReadFileTool(Tool):
     name = "read_file"
     description = "Read a UTF-8 text file or a selected inclusive line range."
@@ -119,8 +182,13 @@ class ReadFileTool(Tool):
     def input_model_for(self, version: str) -> type[BaseModel]:
         return RecoveryReadFileInput if version == "recovery_v1" else self.input_model
 
+    def input_model_for_context(self, context: ToolContext) -> type[BaseModel]:
+        if context.tool_output_policy == "bounded_evidence_v2":
+            return BoundedReadFileInput
+        return super().input_model_for_context(context)
+
     def run(self, arguments: BaseModel, context: ToolContext) -> str:
-        request = ReadFileInput.model_validate(arguments)
+        request = self.input_model_for_context(context).model_validate(arguments)
         path = context.resolve_path(request.path)
         if not path.is_file():
             if context.tool_contract_version == "recovery_v1":
@@ -143,6 +211,60 @@ class ReadFileTool(Tool):
             ).hexdigest()
         lines = content.splitlines()
         selected = lines[request.start_line - 1 : request.end_line]
+        if context.tool_output_policy == "bounded_evidence_v2":
+            safe = _safe_observation("\n".join(selected), context)
+            source = {
+                "kind": "read_file",
+                "path": request.path,
+                "version": hashlib.sha256(_safe_observation(content, context).encode()).hexdigest(),
+                "start_line": request.start_line,
+                "end_line": request.end_line,
+                "start_offset": getattr(request, "start_offset", 0),
+            }
+            safe_lines = safe.split("\n") if selected else []
+            requested_offset = getattr(request, "start_offset", 0)
+            if requested_offset > (len(safe_lines[0]) if safe_lines else 0):
+                raise ValueError("start_offset exceeds line length")
+            requested_text = "\n".join(
+                [safe_lines[0][requested_offset:], *safe_lines[1:]] if safe_lines else []
+            )
+            _capture_observation(context, requested_text, source)
+            rows = []
+            used = 0
+            display_limit = min(request.max_chars, 1000)
+            for index, line in enumerate(safe_lines):
+                number = request.start_line + index
+                offset = getattr(request, "start_offset", 0) if index == 0 else 0
+                if offset > len(line):
+                    raise ValueError("start_offset exceeds line length")
+                # Whole lines are preferred; one oversized line makes bounded forward progress.
+                remaining = display_limit - used
+                if len(line) - offset > remaining and rows:
+                    break
+                piece = line[offset : offset + max(0, remaining)]
+                partial = offset + len(piece) < len(line)
+                rows.append(
+                    {
+                        "text": piece,
+                        "line": number,
+                        "start_offset": offset,
+                        "end_offset": offset + len(piece),
+                        "partial_line": partial,
+                        "next_start_line": number if partial else number + 1,
+                        "next_start_offset": offset + len(piece) if partial else 0,
+                    }
+                )
+                used += len(piece) + 1
+                if partial or used >= display_limit:
+                    break
+            complete = len(rows) == len(safe_lines) and not (rows and rows[-1]["partial_line"])
+            return _observation_page(
+                rows,
+                source,
+                truncated=not complete,
+                requested_line_count=len(safe_lines),
+                effective_body_chars=display_limit,
+            )
         numbered = [
             f"{number}: {line}" for number, line in enumerate(selected, start=request.start_line)
         ]
@@ -192,6 +314,9 @@ class SearchTextTool(Tool):
         root = context.resolve_path(request.path)
         query = request.query if request.case_sensitive else request.query.casefold()
         matches: list[str] = []
+        framework = context.tool_output_policy == "bounded_evidence_v2"
+        collected: list[dict[str, object]] = []
+        limit = min(request.max_results, 200) if framework else request.max_results
         for path in _files_under(root, context):
             if not fnmatch.fnmatch(path.name, request.pattern):
                 continue
@@ -205,7 +330,65 @@ class SearchTextTool(Tool):
                     relative = path.relative_to(context.repository).as_posix()
                     context.remember_access(path)
                     matches.append(f"{relative}:{line_number}:{line.strip()}")
-                    if len(matches) >= request.max_results:
+                    if framework:
+                        text = _safe_observation(line, context)
+                        collected.append(
+                            {
+                                "path": relative,
+                                "line": line_number,
+                                "text": text,
+                                "version": hashlib.sha256(
+                                    _safe_observation("\n".join(lines), context).encode()
+                                ).hexdigest(),
+                            }
+                        )
+                    if len(matches) >= limit:
+                        if framework:
+                            return _search_page(context, request, collected, incomplete=True)
                         matches.append(f"... truncated after {request.max_results} results")
                         return "\n".join(matches)
+        if framework:
+            return _search_page(context, request, collected, incomplete=False)
         return "\n".join(matches)
+
+
+def _search_page(
+    context: ToolContext,
+    request: SearchTextInput,
+    collected: list[dict[str, object]],
+    *,
+    incomplete: bool,
+) -> str:
+    source = {
+        "kind": "search_text",
+        "path": request.path,
+        "query": request.query,
+        "pattern": request.pattern,
+    }
+    _capture_observation(context, json.dumps(collected, ensure_ascii=False), source)
+    rows = []
+    used = 0
+    for index, match in enumerate(collected):
+        original = str(match["text"])
+        text = original[: min(1000, 4000 - used)]
+        if not text and original:
+            break
+        rows.append(
+            {
+                **match,
+                "text": text,
+                "partial_line": len(text) < len(original),
+                "offset": index,
+                "next_offset": index + 1,
+            }
+        )
+        used += len(text)
+    return _observation_page(
+        rows,
+        source,
+        truncated=len(rows) != len(collected) or any(row["partial_line"] for row in rows),
+        collected_count=len(collected),
+        has_more=incomplete,
+        scan_incomplete=incomplete,
+        missing_size_known=not incomplete,
+    )

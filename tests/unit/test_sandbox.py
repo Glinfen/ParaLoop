@@ -356,7 +356,7 @@ def test_local_sandbox_interrupts_for_runtime_control(tmp_path: Path) -> None:
         interruption_probe=lambda: "pause",
     )
 
-    with pytest.raises(SandboxInterruptedError, match="pause"):
+    with pytest.raises(SandboxInterruptedError, match="pause") as interrupted:
         sandbox.execute(
             [sys.executable, "-c", "import time; time.sleep(10)"],
             tmp_path,
@@ -365,6 +365,7 @@ def test_local_sandbox_interrupts_for_runtime_control(tmp_path: Path) -> None:
         )
     sandbox.unbind_execution()
 
+    assert interrupted.value.captured is not None
     assert finished[0].status is ManagedCommandStatus.TERMINATED
     assert finished[0].cleanup_reason == "pause"
 

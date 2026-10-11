@@ -119,6 +119,9 @@ def project_history_records(
     *,
     include_publications: bool = False,
 ) -> list[dict[str, Any]]:
+    from patchloop.context.fragments import is_evidence_record
+
+    entries = [entry for entry in entries if not is_evidence_record(entry.source_key)]
     by_call: dict[str, list[str]] = {}
     for entry in entries:
         if entry.call_id is not None:
@@ -217,6 +220,8 @@ def partition_history(
 
     tail: list[list[int]] = []
     for group in reversed(groups):
+        if tail_group_limit == 0:
+            break
         if tail and (
             units([j for g in tail for j in g]) >= min(8192, target // 5)
             or (tail_group_limit is not None and len(tail) >= tail_group_limit)

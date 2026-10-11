@@ -274,6 +274,28 @@ def setup_window_runtime(tmp_path, candidates, runtime_class=AgentRuntime):
     provider = FakeProvider(
         [read("old"), read("middle"), read("recent"), *candidates, response("Done.")]
     )
+    original_complete = provider.complete
+
+    def complete_with_frozen_fixture_refs(messages, tools):
+        value = original_complete(messages, tools)
+        if '"fixture-tool-evidence"' not in value.content:
+            return value
+        checkpoint = store.get_checkpoint(task.id)
+        catalog = checkpoint.pending_context_compaction.tiered_state.evidence_state.catalog
+        source = next(
+            s
+            for s in catalog
+            if s.source_kind == "tool_result" and "source evidence" in s.visible_text
+        )
+        return value.model_copy(
+            update={
+                "content": value.content.replace(
+                    '"fixture-tool-evidence"', json.dumps(source.source_id)
+                )
+            }
+        )
+
+    provider.complete = complete_with_frozen_fixture_refs
     task.execution = TaskExecutionConfig(
         append_only_optimization="layered_v1",
         context_budget_policy="separated_v2",
@@ -365,7 +387,9 @@ def thought(value, length):
 
 
 def oversized_window_candidate():
-    item = candidate(source_id="s0005", quote="source evidence", text="observed " * 85)["items"][0]
+    item = candidate(
+        source_id="fixture-tool-evidence", quote="source evidence", text="observed " * 85
+    )["items"][0]
     return evidence_response({"items": [item] * 6, "open_questions": []})
 
 

@@ -51,6 +51,8 @@ class SandboxCleanupError(RuntimeError):
 
 
 class SandboxInterruptedError(SandboxError):
+    captured: CapturedOutput | None = None
+
     def __init__(self, reason: str) -> None:
         super().__init__(f"managed command interrupted: {reason}")
         self.reason = reason
@@ -756,7 +758,9 @@ class _ManagedSandboxBase:
             timeout.captured = exc.captured
             raise timeout from None
         except OutputCollectionInterrupted as exc:
-            raise SandboxInterruptedError(exc.reason) from None
+            interrupted = SandboxInterruptedError(exc.reason)
+            interrupted.captured = exc.captured
+            raise interrupted from None
         except OutputCollectionError as exc:
             raise SandboxCleanupError(
                 f"managed command output cleanup failed: {identity.id}"

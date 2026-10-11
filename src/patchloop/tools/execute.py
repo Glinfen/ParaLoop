@@ -10,7 +10,13 @@ from typing import ClassVar
 from pydantic import BaseModel, Field
 
 from patchloop.domain import ErrorKind
-from patchloop.sandbox import SandboxError, SandboxResult, SandboxTimeoutError
+from patchloop.sandbox import (
+    SandboxError,
+    SandboxInterruptedError,
+    SandboxResult,
+    SandboxTimeoutError,
+)
+from patchloop.security import SecretRedactor, UntrustedContentGuard
 from patchloop.tools.base import (
     PermissionLevel,
     Tool,
@@ -48,15 +54,24 @@ class RunTestsTool(Tool):
                 command,
                 context.repository,
                 timeout_seconds=request.timeout_seconds,
-                max_output_chars=request.max_output_chars,
+                max_output_chars=(
+                    min(request.max_output_chars, 8000)
+                    if context.tool_output_policy == "bounded_evidence_v2"
+                    else request.max_output_chars
+                ),
             )
         except SandboxTimeoutError as exc:
-            _record_timeout_capture(context, exc)
+            _record_timeout_capture(context, exc, command)
             raise ToolTimeoutError(
                 f"test command timed out after {request.timeout_seconds:g} seconds"
             ) from exc
+        except SandboxInterruptedError as exc:
+            if context.tool_output_policy == "bounded_evidence_v2":
+                _record_timeout_capture(context, exc, command)
+            raise ValueError(str(exc)) from exc
         except SandboxError as exc:
             raise ValueError(str(exc)) from exc
+        completed = _safe_completed(context, completed)
         _record_history_capture(context, completed)
         return json.dumps(
             {
@@ -66,6 +81,11 @@ class RunTestsTool(Tool):
                 "output_truncated": completed.output_truncated,
                 "stdout_bytes": completed.stdout_bytes,
                 "stderr_bytes": completed.stderr_bytes,
+                **(
+                    {"command": command, "termination": "exited"}
+                    if context.tool_output_policy == "bounded_evidence_v2"
+                    else {}
+                ),
             },
             ensure_ascii=False,
         )
@@ -147,15 +167,24 @@ class RunCommandTool(Tool):
                 command,
                 context.repository,
                 timeout_seconds=request.timeout_seconds,
-                max_output_chars=request.max_output_chars,
+                max_output_chars=(
+                    min(request.max_output_chars, 8000)
+                    if context.tool_output_policy == "bounded_evidence_v2"
+                    else request.max_output_chars
+                ),
             )
         except SandboxTimeoutError as exc:
-            _record_timeout_capture(context, exc)
+            _record_timeout_capture(context, exc, command)
             raise ToolTimeoutError(
                 f"command timed out after {request.timeout_seconds:g} seconds"
             ) from exc
+        except SandboxInterruptedError as exc:
+            if context.tool_output_policy == "bounded_evidence_v2":
+                _record_timeout_capture(context, exc, command)
+            raise ValueError(str(exc)) from exc
         except SandboxError as exc:
             raise ValueError(str(exc)) from exc
+        completed = _safe_completed(context, completed)
         _record_history_capture(context, completed)
         return json.dumps(
             {
@@ -165,6 +194,11 @@ class RunCommandTool(Tool):
                 "output_truncated": completed.output_truncated,
                 "stdout_bytes": completed.stdout_bytes,
                 "stderr_bytes": completed.stderr_bytes,
+                **(
+                    {"command": command, "termination": "exited"}
+                    if context.tool_output_policy == "bounded_evidence_v2"
+                    else {}
+                ),
             },
             ensure_ascii=False,
         )
@@ -236,11 +270,43 @@ class RunCommandTool(Tool):
             raise ValueError("compileall requires a repository-relative target")
 
 
+def _safe_command_text(context: ToolContext, text: str) -> str:
+    if context.tool_output_policy != "bounded_evidence_v2":
+        return text
+    redactor = context.state_store.redactor if context.state_store else SecretRedactor()
+    return UntrustedContentGuard(redactor).inspect(text).safe_text
+
+
+def _safe_completed(context: ToolContext, completed: SandboxResult) -> SandboxResult:
+    if context.tool_output_policy != "bounded_evidence_v2":
+        return completed
+    return completed.model_copy(
+        update={
+            key: _safe_command_text(context, getattr(completed, key))
+            for key in ("output", "history_stdout", "history_stderr")
+        }
+    )
+
+
 def _record_history_capture(context: ToolContext, completed: SandboxResult) -> None:
     if not context.layered_context:
         return
     body = json.dumps(
-        {"stdout": completed.history_stdout, "stderr": completed.history_stderr},
+        {
+            "stdout": completed.history_stdout,
+            "stderr": completed.history_stderr,
+            **(
+                {
+                    "display_observation": {
+                        "text": completed.output,
+                        "projection": "display_tail",
+                        "part_of_capture_prefix": False,
+                    }
+                }
+                if context.tool_output_policy == "bounded_evidence_v2"
+                else {}
+            ),
+        },
         ensure_ascii=False,
         separators=(",", ":"),
     )
@@ -251,14 +317,34 @@ def _record_history_capture(context: ToolContext, completed: SandboxResult) -> N
     )
 
 
-def _record_timeout_capture(context: ToolContext, error: SandboxTimeoutError) -> None:
+def _record_timeout_capture(
+    context: ToolContext,
+    error: SandboxTimeoutError | SandboxInterruptedError,
+    command: list[str],
+) -> None:
     if not context.layered_context or error.captured is None:
         return
     body = json.dumps(
         {
-            "stdout": error.captured.stdout_history,
-            "stderr": error.captured.stderr_history,
-            "termination": "timeout",
+            "stdout": _safe_command_text(context, error.captured.stdout_history),
+            "stderr": _safe_command_text(context, error.captured.stderr_history),
+            "termination": (
+                error.reason if isinstance(error, SandboxInterruptedError) else "timeout"
+            ),
+            **(
+                {
+                    "command": command,
+                    "missing_size_known": False,
+                    "display_observation": {
+                        "stdout": _safe_command_text(context, error.captured.stdout_tail),
+                        "stderr": _safe_command_text(context, error.captured.stderr_tail),
+                        "projection": "display_tail",
+                        "part_of_capture_prefix": False,
+                    },
+                }
+                if context.tool_output_policy == "bounded_evidence_v2"
+                else {}
+            ),
         },
         ensure_ascii=False,
         separators=(",", ":"),

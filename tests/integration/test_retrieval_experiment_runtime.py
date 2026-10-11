@@ -67,6 +67,69 @@ def test_agent_trial_uses_supplied_budget_in_the_production_runtime(tmp_path: Pa
     assert result.status is not TaskStatus.COMPLETED
 
 
+def test_window_v2_trial_transmits_policy_and_larger_tool_budget(tmp_path):
+    from patchloop.compaction_config import tiered_experiment_profile
+    from patchloop.providers.config import ProfileResolver
+
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    base = ProfileResolver().resolve("deepseek", config_path=Path("providers.toml"))
+    data = base.model_dump(mode="json")
+    data["capabilities"]["max_output_tokens"] = 65536
+    data["generation"]["max_output_tokens"] = 65536
+    data["fingerprint"] = ""
+    binding = ProviderBinding.model_validate(data)
+    responses = FakeProvider(
+        [
+            ModelResponse(
+                content="done",
+                usage=ModelUsage(
+                    input_tokens=100,
+                    output_tokens=10,
+                    input_tokens_reported=True,
+                    output_tokens_reported=True,
+                ),
+            )
+        ]
+    )
+
+    class Gateway:
+        name = "mock-gateway"
+
+        def __init__(self):
+            self.requests = []
+
+        def complete_request(self, request, **kwargs):
+            self.requests.append(request)
+            return responses.complete(list(request.messages), list(request.tools))
+
+    provider = Gateway()
+    result = run_agent_trial(
+        provider,
+        arm="A",
+        corpus=corpus,
+        cache_directory=tmp_path / "index",
+        corpus_sha256="fixture",
+        state_directory=tmp_path / "state",
+        task_id="pressure-p02",
+        prompt="Find the policy",
+        binding=binding,
+        budget=TaskBudget(
+            max_steps=1,
+            max_context_tokens=9000,
+            max_output_tokens=1048576,
+            max_input_tokens=4000000,
+            max_logical_tool_calls=80,
+        ),
+        compression_policy="tiered_summary_v1",
+        context_budget_policy="separated_v2",
+        tiered_compaction=tiered_experiment_profile("tiers-1024-2048-4096-evidence-window-v2"),
+    )
+    assert result.execution.context_budget_policy == "separated_v2"
+    assert result.budget.max_logical_tool_calls == 80
+    assert provider.requests[0].max_output_tokens == 65536
+
+
 def test_agent_arms_have_only_the_planned_tools_and_isolated_state(tmp_path: Path) -> None:
     corpus = tmp_path / "corpus"
     corpus.mkdir()

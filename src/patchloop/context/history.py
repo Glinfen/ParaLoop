@@ -58,6 +58,7 @@ class HistoryPage(BaseModel):
     next_offset: int | None
     complete: bool
     capture_incomplete: bool
+    evidence_metadata: dict | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 def history_id(task_id: str, source_key: str) -> str:

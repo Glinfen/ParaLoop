@@ -27,11 +27,48 @@ class TieredCompactionConfig(BaseModel):
     dialogue_reserve_local_units: StrictInt = Field(gt=0)
     summary_language: str = Field(min_length=1, max_length=64)
     prompt_version: Literal[
-        "tiered_compaction_v1", "tiered_compaction_evidence_v1", "tiered_compaction_evidence_v2"
+        "tiered_compaction_v1",
+        "tiered_compaction_evidence_v1",
+        "tiered_compaction_evidence_v2",
+        "fragment_compaction_v1",
     ]
+    history_reduction: Literal["none", "head_tail_v1", "structured_v1"] = Field(
+        default="none", exclude_if=lambda v: v == "none"
+    )
+    after_reduction: Literal["below_trigger", "below_recovery", "always_summarize"] = Field(
+        default="always_summarize", exclude_if=lambda v: v == "always_summarize"
+    )
+    generation_mode: Literal["select_then_generate", "direct"] = Field(
+        default="select_then_generate", exclude_if=lambda v: v == "select_then_generate"
+    )
+    recovery_ratio: Literal[0.75] = Field(default=0.75, exclude_if=lambda v: v == 0.75)
+    reduction_body_ratio: Literal[0.50] = Field(default=0.50, exclude_if=lambda v: v == 0.50)
+    direct_max_publication_units: Literal[12288] = Field(
+        default=12288, exclude_if=lambda v: v == 12288
+    )
+    fragment_target_units: Literal[256] = Field(default=256, exclude_if=lambda v: v == 256)
+    fragment_max_units: Literal[512] = Field(default=512, exclude_if=lambda v: v == 512)
+    max_summary_attempts: Literal[3] = Field(default=3, exclude_if=lambda v: v == 3)
+    repair_policy: Literal["append_only_v1"] = Field(
+        default="append_only_v1", exclude_if=lambda v: v == "append_only_v1"
+    )
 
     @model_validator(mode="after")
     def validate_limits(self) -> Self:
+        framework = self.prompt_version == "fragment_compaction_v1"
+        if not framework and (
+            self.history_reduction != "none"
+            or self.after_reduction != "always_summarize"
+            or self.generation_mode != "select_then_generate"
+        ):
+            raise ValueError("framework strategies require fragment_compaction_v1")
+        if self.history_reduction == "none" and self.after_reduction != "always_summarize":
+            raise ValueError("none requires always_summarize")
+        if framework and (
+            self.generation_policy != "inherit_client_v1"
+            or self.tier_limits_local_units != {"small": 4096, "medium": 8192, "large": 12288}
+        ):
+            raise ValueError("fragment framework requires inherited generation and frozen tiers")
         limits = self.tier_limits_local_units
         if set(limits) != {"small", "medium", "large"}:
             raise ValueError("exactly small/medium/large limits are required")
@@ -46,10 +83,11 @@ class TieredCompactionConfig(BaseModel):
             if self.compression_instruction_reserve_units is None:
                 raise ValueError("inherit_client_v1 requires instruction reserve")
             if (
-                self.prompt_version != "tiered_compaction_evidence_v2"
+                self.prompt_version
+                not in {"tiered_compaction_evidence_v2", "fragment_compaction_v1"}
                 or self.summary_language != "zh-CN"
             ):
-                raise ValueError("inherit_client_v1 requires evidence_v2 and zh-CN")
+                raise ValueError("inherit_client_v1 requires evidence_v2 or fragment and zh-CN")
             return self
         if self.selection_max_output_tokens is None or self.summary_output_token_limits is None:
             raise ValueError("legacy generation requires phase output limits")
@@ -62,6 +100,18 @@ class TieredCompactionConfig(BaseModel):
 
 
 def tiered_experiment_profile(name: str) -> TieredCompactionConfig:
+    if name == "fragment-framework-v1":
+        return TieredCompactionConfig(
+            tier_limits_local_units={"small": 4096, "medium": 8192, "large": 12288},
+            generation_policy="inherit_client_v1",
+            dialogue_reserve_local_units=16384,
+            compression_instruction_reserve_units=4096,
+            summary_language="zh-CN",
+            prompt_version="fragment_compaction_v1",
+            history_reduction="structured_v1",
+            after_reduction="below_recovery",
+            generation_mode="direct",
+        )
     if name == "tiers-1024-2048-4096-evidence-window-v2":
         return TieredCompactionConfig(
             tier_limits_local_units={"small": 1024, "medium": 2048, "large": 4096},

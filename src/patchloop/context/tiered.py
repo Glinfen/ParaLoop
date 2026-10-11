@@ -9,6 +9,7 @@ from typing import Annotated, Any, Literal, cast
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from patchloop.compaction_config import TIERS, Tier, TieredCompactionConfig
+from patchloop.context import fragments as fragment_evidence
 from patchloop.context import summary_evidence as evidence
 from patchloop.context.builder import ContextBuilder, context_block, parse_context_block
 from patchloop.context.compaction import measure_summary
@@ -118,7 +119,18 @@ def parse_response(
     selected_tier: Tier | None,
     available: list[Tier],
     prompt_version: str = "tiered_compaction_v1",
-) -> Selected | InsufficientCapacity | SummaryCandidate:
+    phase: str | None = None,
+) -> Selected | InsufficientCapacity | SummaryCandidate | evidence.FragmentCandidate:
+    if prompt_version == "fragment_compaction_v1":
+        raw = json.loads(text, object_pairs_hook=_unique_object)
+        if isinstance(raw, dict) and raw.get("status") == "insufficient_capacity":
+            return InsufficientCapacity.model_validate(raw)
+        if phase == "select":
+            selected = Selected.model_validate(raw)
+            if selected.tier not in available:
+                raise ValueError("selection must choose one of the provided tiers")
+            return selected
+        return evidence.FragmentCandidate.model_validate(raw)
     if prompt_version not in {
         "tiered_compaction_v1",
         evidence.PROMPT_VERSION,
@@ -142,6 +154,8 @@ def parse_response(
 
 
 def system_instruction(config: TieredCompactionConfig) -> str:
+    if config.prompt_version == "fragment_compaction_v1":
+        return evidence.FRAGMENT_SYSTEM_TEMPLATE.replace("{language}", config.summary_language)
     if config.prompt_version in {evidence.PROMPT_VERSION, "tiered_compaction_evidence_v2"}:
         text = evidence.SYSTEM_TEMPLATE.replace("{language}", config.summary_language)
         if config.prompt_version == "tiered_compaction_evidence_v2":
@@ -156,6 +170,22 @@ def system_instruction(config: TieredCompactionConfig) -> str:
 
 
 def template_hash(config: TieredCompactionConfig) -> str:
+    if config.prompt_version == "fragment_compaction_v1":
+        return semantic_hash(
+            {
+                "system": system_instruction(config),
+                "protocol": config.prompt_version,
+                "selection": FRAGMENT_SELECTION_TEMPLATE,
+                "generation": FRAGMENT_GENERATION_TEMPLATE,
+                "feedback": FRAGMENT_FEEDBACK_TEMPLATE,
+                "estimator_version": "request_projection_v3",
+                "segmenter_version": fragment_evidence.SEGMENTER_VERSION,
+                "source_prefix": SOURCE_PREFIX,
+                "source_suffix": SOURCE_SUFFIX,
+                "constraints": evidence.CONSTRAINTS,
+                "next_step": evidence.NEXT_STEP,
+            }
+        )
     if config.prompt_version in {evidence.PROMPT_VERSION, "tiered_compaction_evidence_v2"}:
         return semantic_hash(
             {
@@ -198,6 +228,91 @@ GENERATION_TEMPLATE = (
     "Keep necessary facts; if they cannot fit, report insufficient_capacity. "
     "Follow the summary_language from the system message.\n"
 )
+FRAGMENT_SELECTION_TEMPLATE = (
+    "Choose an AVAILABLE tier sufficient to retain necessary information. Return only "
+    '{"status":"selected","tier":"small|medium|large","reason":"reason"}, '
+    'or {"status":"insufficient_capacity","reason":"reason"}. Do not summarize yet.\n'
+)
+FRAGMENT_GENERATION_TEMPLATE = (
+    "Generate the fragment summary JSON now. Select only IDs whose bodies were supplied.\n"
+)
+FRAGMENT_FEEDBACK_TEMPLATE = "Repair the specified structure, ID or measured capacity error.\n"
+
+
+def unchanged_prefix_lengths(
+    before: list[ModelMessage], after: list[ModelMessage]
+) -> dict[str, int]:
+    count = 0
+    for left, right in zip(before, after, strict=False):
+        if left != right:
+            break
+        count += 1
+    encoded = json.dumps(
+        [m.model_dump(mode="json") for m in before[:count]],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return {"message_count": count, "local_json_bytes": len(encoded) if count else 0}
+
+
+def request_length_breakdown(request: ProviderRequest) -> dict[str, int | str]:
+    """Telescoping projection deltas, with wire envelopes/rounding in the residual.
+
+    These are local request units, never Provider reasoning token measurements.
+    Removal order is fixed so components add up even with JSON escaping/rounding.
+    """
+    version = "request_projection_v3"
+    remaining = request
+    total = projection_units(remaining, version=version)[0]
+    previous = total
+    result: dict[str, int | str] = {"estimator_version": version, "total_units": total}
+    changes = (
+        ("tool_definition_units", {"tools": ()}),
+        (
+            "continuation_units",
+            {
+                "messages": tuple(
+                    m.model_copy(update={"continuation": None}) for m in remaining.messages
+                )
+            },
+        ),
+    )
+    for name, change in changes:
+        remaining = remaining.model_copy(update=change)
+        current = projection_units(remaining, version=version)[0]
+        result[name] = previous - current
+        previous = current
+    for name in ("candidate_body_units", "feedback_body_units", "ordinary_body_units"):
+        messages = []
+        for index, message in enumerate(remaining.messages):
+            category = (
+                "candidate_body_units"
+                if message.role == "assistant"
+                else "feedback_body_units"
+                if index >= 2
+                else "ordinary_body_units"
+            )
+            messages.append(
+                message.model_copy(update={"content": ""}) if category == name else message
+            )
+        remaining = remaining.model_copy(update={"messages": tuple(messages)})
+        current = projection_units(remaining, version=version)[0]
+        result[name] = previous - current
+        previous = current
+    result["envelope_units"] = previous
+    return result
+
+
+def publication_limit(state: TieredCompactionState) -> int:
+    if state.config.prompt_version == "fragment_compaction_v1":
+        if state.publication_limit_units is None:
+            raise ValueError("missing explicit publication limit")
+        return state.publication_limit_units
+    if state.selected_tier is None:
+        raise ValueError("publication requires selected tier")
+    return state.config.tier_limits_local_units[state.selected_tier]
+
+
 FEEDBACK_TEMPLATE = (
     "程序反馈 / Program feedback: repair the following specific failure in the same frozen tier. "
     "Merge repetition; preserve constraints, unfinished work and verification conclusions. "
@@ -212,7 +327,7 @@ def summary_guard_increment(limit: int) -> int:
 
 
 def capacity_feedback(
-    published: int, allowed: int, tier: Tier, attempts_used: int
+    published: int, allowed: int, tier: Tier | None, attempts_used: int
 ) -> dict[str, Any]:
     excess = max(0, published - allowed)
     return {
@@ -277,6 +392,22 @@ def publication_capacity(
             available.append(tier)
     return {
         "available_tiers": available,
+        **(
+            {
+                "direct_publication_limit_units": max(
+                    (config.tier_limits_local_units[tier] for tier in available), default=0
+                ),
+                "direct_limit_reason": (
+                    "large_available"
+                    if "large" in available
+                    else "large_unavailable"
+                    if available
+                    else "compaction_layout_unfit"
+                ),
+            }
+            if config.prompt_version == "fragment_compaction_v1"
+            else {}
+        ),
         "available_summary_units": max(
             0,
             min(
@@ -307,6 +438,8 @@ def prepare_request(state: TieredCompactionState, base: ProviderRequest) -> Tier
     if state.phase == "select":
         output = state.config.selection_max_output_tokens
         content = SELECTION_TEMPLATE
+        if state.config.prompt_version == "fragment_compaction_v1":
+            content = FRAGMENT_SELECTION_TEMPLATE
         content += json.dumps(
             {
                 "available_tiers": {
@@ -336,9 +469,7 @@ def prepare_request(state: TieredCompactionState, base: ProviderRequest) -> Tier
         content += json.dumps(
             {
                 "selected_tier": state.selected_tier,
-                "allowed_estimated_units": state.config.tier_limits_local_units[
-                    state.selected_tier or "small"
-                ],
+                "allowed_estimated_units": publication_limit(state),
                 "attempts_used": state.attempts_used,
                 "attempts_remaining": 3 - state.attempts_used,
                 "failure": state.last_failure,
@@ -346,6 +477,20 @@ def prepare_request(state: TieredCompactionState, base: ProviderRequest) -> Tier
             ensure_ascii=False,
             sort_keys=True,
         )
+        if state.config.prompt_version == "fragment_compaction_v1":
+            content = (
+                FRAGMENT_GENERATION_TEMPLATE
+                if state.attempts_used == 0
+                else FRAGMENT_FEEDBACK_TEMPLATE
+            ) + json.dumps(
+                {
+                    "publication_limit_units": publication_limit(state),
+                    "attempts_remaining": 3 - state.attempts_used,
+                    "failure": state.last_failure,
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            )
     if state.config.generation_policy == "inherit_client_v1":
         if state.window_budget is None:
             raise ValueError("inherit_client_v1 requires frozen window budget")
@@ -408,7 +553,11 @@ def accept_response(
                         "semantic_validation": "not_performed",
                     }
                     if state.config.prompt_version
-                    in {evidence.PROMPT_VERSION, "tiered_compaction_evidence_v2"}
+                    in {
+                        evidence.PROMPT_VERSION,
+                        "tiered_compaction_evidence_v2",
+                        "fragment_compaction_v1",
+                    }
                     else {}
                 ),
             },
@@ -437,6 +586,7 @@ def accept_response(
             selected_tier=state.selected_tier,
             available=state.available_tiers,
             prompt_version=state.config.prompt_version,
+            phase=state.phase,
         )
         if isinstance(parsed, InsufficientCapacity):
             return terminal(state, "tiered_information_insufficient", model_reason=parsed.reason)
@@ -446,10 +596,48 @@ def accept_response(
                     "phase": "summary",
                     "selected_tier": parsed.tier,
                     "selection_response_ref": record.response_ref,
+                    **(
+                        {
+                            "publication_limit_units": state.config.tier_limits_local_units[
+                                parsed.tier
+                            ]
+                        }
+                        if state.config.prompt_version == "fragment_compaction_v1"
+                        else {}
+                    ),
                 }
             )
-        assert state.selected_tier is not None
-        summary = parsed.summary
+        summary = parsed.summary if isinstance(parsed, SummaryCandidate) else {}
+        if isinstance(parsed, evidence.FragmentCandidate):
+            fragment_state = state.fragment_state
+            if fragment_state is None:
+                return terminal(state, "state_consistency", detail="missing frozen fragments")
+            fragment_evidence.verify_fragment_state(fragment_state)
+            fragment_issues = fragment_evidence.validate_fragment_candidate(parsed, fragment_state)
+            validation = {
+                "structural_validation": "failed" if fragment_issues else "passed",
+                "semantic_validation": "not_performed",
+                "issues": fragment_issues,
+            }
+            record = record.model_copy(update={"observation": {**record.observation, **validation}})
+            fragment_state = fragment_state.model_copy(update={"validation": validation})
+            state = state.model_copy(
+                update={
+                    "fragment_state": fragment_state,
+                    "requests": [*state.requests[:-1], record],
+                }
+            )
+            if fragment_issues:
+                state = state.model_copy(
+                    update={
+                        "last_failure": {
+                            "reason_code": fragment_issues[0]["code"],
+                            "issues": fragment_issues,
+                        }
+                    }
+                )
+                return terminal(state, "tiered_attempts_exhausted") if attempt >= 3 else state
+            summary = fragment_evidence.render_fragment_summary(parsed, fragment_state)
         if state.config.prompt_version in {
             evidence.PROMPT_VERSION,
             "tiered_compaction_evidence_v2",
@@ -481,7 +669,7 @@ def accept_response(
         measured = measure_summary(
             json.dumps(summary, ensure_ascii=False),
             epoch_id=epoch_id,
-            limit=state.config.tier_limits_local_units[state.selected_tier or "small"],
+            limit=publication_limit(state),
         )
         observation = {
             **record.observation,
@@ -528,6 +716,18 @@ def accept_response(
                     }
                 )
                 state = state.model_copy(update={"evidence_state": frozen})
+            if state.fragment_state is not None:
+                state = state.model_copy(
+                    update={
+                        "fragment_state": state.fragment_state.model_copy(
+                            update={
+                                "accepted_candidate": parsed,
+                                "candidate_hash": evidence.digest(parsed.model_dump(mode="json")),
+                                "rendered_hash": content_hash(measured.normalized_summary),
+                            }
+                        )
+                    }
+                )
             return state.model_copy(
                 update={
                     "phase": "accepted",
@@ -538,14 +738,18 @@ def accept_response(
         failure = capacity_feedback(
             measured.published_estimated_units,
             measured.allowed_estimated_units,
-            state.selected_tier or "small",
+            state.selected_tier,
             attempt,
         )
     except ValueError as exc:
         failure = {"reason_code": "tiered_protocol_invalid", "detail": str(exc)[:2000]}
         if state.phase == "select":
             return terminal(state, "tiered_selection_invalid", **failure)
-    if state.config.prompt_version in {evidence.PROMPT_VERSION, "tiered_compaction_evidence_v2"}:
+    if state.config.prompt_version in {
+        evidence.PROMPT_VERSION,
+        "tiered_compaction_evidence_v2",
+        "fragment_compaction_v1",
+    }:
         record = state.requests[-1]
         record = record.model_copy(
             update={
@@ -676,9 +880,7 @@ def publish_candidate(
     publication = layout.publication.model_copy(
         update={
             "selected_tier": state.selected_tier,
-            "summary_limit_local_units": state.config.tier_limits_local_units[
-                state.selected_tier or "small"
-            ],
+            "summary_limit_local_units": publication_limit(state),
             "accepted_response_ref": state.accepted_response_ref,
             "message_indices": sorted(
                 [*(i + (i >= slot) for i in layout.publication.message_indices), slot]
@@ -708,6 +910,29 @@ def publish_candidate(
 
 
 def verify_evidence_publication(state: TieredCompactionState) -> None:
+    if state.config.prompt_version == "fragment_compaction_v1":
+        if state.fragment_state is None:
+            raise ValueError("state_consistency: missing frozen fragments")
+        fragment_evidence.verify_fragment_state(state.fragment_state)
+        if state.phase == "accepted":
+            candidate = state.fragment_state.accepted_candidate
+            if candidate is None or state.accepted_summary is None:
+                raise ValueError("state_consistency: accepted fragment candidate missing")
+            measured = measure_summary(
+                json.dumps(
+                    fragment_evidence.render_fragment_summary(candidate, state.fragment_state),
+                    ensure_ascii=False,
+                ),
+                epoch_id=state.layout.publication.epoch_id,
+                limit=publication_limit(state),
+            )
+            if (
+                measured.normalized_summary != state.accepted_summary
+                or content_hash(state.accepted_summary) != state.fragment_state.rendered_hash
+                or measured.reason_code != "within_budget"
+            ):
+                raise ValueError("state_consistency: fragment rendering changed")
+        return
     if state.config.prompt_version not in {
         evidence.PROMPT_VERSION,
         "tiered_compaction_evidence_v2",
@@ -726,7 +951,7 @@ def verify_evidence_publication(state: TieredCompactionState) -> None:
     rendered = measure_summary(
         json.dumps(evidence.render_summary(frozen.accepted_candidate, frozen), ensure_ascii=False),
         epoch_id=state.layout.publication.epoch_id,
-        limit=state.config.tier_limits_local_units[state.selected_tier or "small"],
+        limit=publication_limit(state),
     )
     if (
         rendered.normalized_summary != state.accepted_summary

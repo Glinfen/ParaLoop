@@ -1,0 +1,365 @@
+import json
+
+import pytest
+
+from patchloop.context.fragments import (
+    build_catalog,
+    segment_source,
+    verify_catalog,
+    verify_fragment,
+    visible_catalog_records,
+)
+from patchloop.context.history import content_hash
+from patchloop.context.reduction import visible_text_units
+from patchloop.context.summary_evidence import Source
+
+
+def source(text, *, version="v1", index=0, entry=None):
+    return Source(
+        source_id=f"s{index:04d}",
+        source_index=index,
+        source_kind="tool_result",
+        visible_text=text,
+        visible_sha256=content_hash(text),
+        history_refs=[entry.ref] if entry else [],
+        ref_hashes={entry.ref: entry.content_sha256} if entry else {},
+        origin={"path": "src/example.py", "version": version, "start_line": 3},
+        capture_incomplete=False,
+        readable=True,
+        body_in_next_context=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "short\nrecord\n",
+        '中😀\\"' * 800,
+        "\n".join(f"def item_{i}(): return {i}" for i in range(400)),
+        json.dumps({"a/b": ["中文" * 800, "second"], "~escaped": "value"}, ensure_ascii=False),
+    ],
+)
+def test_deterministic_contiguous_unicode_source_ranges(text):
+    fragments = segment_source(source(text))
+    assert fragments == segment_source(source(text))
+    assert "".join(fragment.visible_text for fragment in fragments) == text
+    for index, fragment in enumerate(fragments):
+        verify_fragment(fragment)
+        assert visible_text_units(fragment.visible_text) <= 512
+        assert text[fragment.start : fragment.end] == fragment.visible_text
+        assert fragment.previous == (fragments[index - 1].identity if index else None)
+        if index:
+            assert fragments[index - 1].end == fragment.start
+    if "a/b" in text:
+        assert any(fragment.json_pointer == "/a~1b" for fragment in fragments)
+    if "😀" in text:
+        assert any(fragment.partial_line for fragment in fragments)
+
+
+def test_version_and_source_identity_do_not_collapse_equal_text():
+    a = segment_source(source("same", version="a"))[0]
+    b = segment_source(source("same", version="b"))[0]
+    assert a.identity != b.identity
+    assert a.visible_sha256 == b.visible_sha256
+
+
+def test_small_exception_block_stays_intact_between_large_log_records():
+    traceback = (
+        "Traceback (most recent call last):\n"
+        + '  File "example.py", line 1, in test_example\n' * 24
+        + "ValueError: invalid fixture\n\n"
+    )
+    text = "setup log\n" * 300 + traceback + "next log\n" * 300
+    fragments = segment_source(source(text))
+    assert "".join(fragment.visible_text for fragment in fragments) == text
+    block = next(fragment for fragment in fragments if fragment.visible_text == traceback)
+    assert not block.partial_structure
+    assert visible_text_units(block.visible_text) <= 512
+
+
+def test_fragment_protocol_checks_visibility_without_semantic_inference():
+    from patchloop.context.fragments import (
+        FragmentEvidenceState,
+        render_fragment_summary,
+        validate_fragment_candidate,
+        verify_fragment_state,
+    )
+    from patchloop.context.summary_evidence import FragmentCandidate
+
+    derived = source("historical summary observation").model_copy(
+        update={"source_kind": "prior_summary"}
+    )
+    catalog, fragments = build_catalog("task", [derived])
+    state = FragmentEvidenceState(
+        catalog=catalog, fragments=fragments, sources=[derived], allowed_evidence_ids=["E000001"]
+    )
+    verify_fragment_state(state)
+    candidate = FragmentCandidate.model_validate(
+        {
+            "status": "summary",
+            "items": [
+                {"kind": "finding", "text": "a wrong interpretation", "evidence_ids": ["E000001"]},
+                {"kind": "decision", "text": "another statement", "evidence_ids": ["E000001"]},
+            ],
+            "open_questions": [],
+        }
+    )
+    assert validate_fragment_candidate(candidate, state) == []
+    text = json.dumps(render_fragment_summary(candidate, state), ensure_ascii=False)
+    assert text.count("history_ref") == 1
+    assert "prior_summary" in text and "verified" not in text
+    assert derived.visible_text not in text
+    unseen = state.model_copy(update={"allowed_evidence_ids": []})
+    issues = validate_fragment_candidate(candidate, unseen)
+    assert issues[0]["code"] == "unknown_evidence_id"
+    assert issues[0]["pointer"] == "/items/0/evidence_ids/0"
+    with pytest.raises(ValueError):
+        FragmentCandidate.model_validate({**candidate.model_dump(), "tier": "small"})
+    with pytest.raises(ValueError, match="metadata changed"):
+        verify_fragment_state(
+            state.model_copy(
+                update={
+                    "fragments": [fragments[0].model_copy(update={"source_kind": "tool_result"})]
+                }
+            )
+        )
+
+
+def test_catalog_aliases_are_scoped_and_visible_ids_are_explicit():
+    first, fragments = build_catalog("a", [source("first")])
+    second, other = build_catalog("a", [source("second")])
+    assert first.entries[0].alias == second.entries[0].alias == "E000001"
+    assert first.history_ref != second.history_ref
+    with pytest.raises(ValueError, match="manifest"):
+        verify_catalog(first, other)
+    assert visible_catalog_records(first, fragments, set()) == []
+    with pytest.raises(ValueError, match="unknown evidence"):
+        visible_catalog_records(first, fragments, {"E999999"})
+    with pytest.raises(ValueError, match="hash"):
+        verify_fragment(fragments[0].model_copy(update={"visible_text": "tampered"}))
+
+
+def test_fragment_store_atomic_quota_idempotency_and_task_scope(tmp_path, monkeypatch):
+    import patchloop.persistence as persistence
+    from patchloop.domain import Task
+    from patchloop.persistence import SQLiteStore
+
+    store = SQLiteStore(tmp_path / "state.db")
+    task = store.create_task(Task(goal="fragments", repository=str(tmp_path)))
+    entry = store.append_history(
+        task.id, source_key="observed", kind="tool_result", content="中文" * 1400
+    )
+    sources = [source(entry.content, entry=entry)]
+    catalog, fragments = build_catalog(task.id, sources)
+    cursor = store.get_history_cursor(task.id)
+    used = sum(len((e.content or "").encode()) for e in store.list_task_history(task.id))
+    with monkeypatch.context() as patch:
+        patch.setattr(persistence, "HISTORY_BODY_QUOTA_BYTES", used + 1)
+        with pytest.raises(ValueError, match="evidence_storage_unavailable"):
+            store.store_evidence_catalog(task.id, catalog, fragments, sources)
+    assert store.get_history_cursor(task.id) == cursor
+    assert store.store_evidence_catalog(task.id, catalog, fragments, sources) == catalog.history_ref
+    committed_cursor = store.get_history_cursor(task.id)
+    store.store_evidence_catalog(task.id, catalog, fragments, sources)
+    assert store.get_history_cursor(task.id) == committed_cursor
+    # Re-open the database as a fresh process would; old references remain readable.
+    store = SQLiteStore(tmp_path / "state.db")
+    ref = catalog.entries[0].history_ref
+    page = store.read_history(task.id, ref, offset=0, limit=7)
+    assert page.content == fragments[0].visible_text[:7]
+    assert page.next_offset == 7
+    assert page.evidence_metadata["version"] == "v1"
+    other = store.create_task(Task(goal="other", repository=str(tmp_path)))
+    with pytest.raises(KeyError):
+        store.read_history(other.id, ref)
+    with pytest.raises(ValueError, match="source manifest"):
+        store.store_evidence_catalog(other.id, catalog, fragments, sources)
+
+
+def test_reduced_view_reuses_original_fragment_without_recursive_wrappers(tmp_path):
+    from patchloop.context.fragments import freeze_fragment_sources, verify_frozen_sources
+    from patchloop.domain import Task
+    from patchloop.persistence import SQLiteStore
+    from patchloop.providers.base import ModelMessage
+
+    store = SQLiteStore(tmp_path / "state.db")
+    task = store.create_task(Task(goal="reuse fragments", repository=str(tmp_path)))
+    original = store.append_history(
+        task.id, source_key="observed", kind="tool_result", content="中文" * 1400
+    )
+    sources = [source(original.content, entry=original)]
+    catalog, fragments = build_catalog(task.id, sources)
+    store.store_evidence_catalog(task.id, catalog, fragments, sources)
+    kept = fragments[1]
+    ref = catalog.entries[1].history_ref
+    message = ModelMessage(
+        role="tool",
+        tool_call_id="call",
+        content=json.dumps(
+            {
+                "tool_name": "read_file",
+                "call_id": "call",
+                "success": True,
+                "history_ref": original.ref,
+                "history_reduced": True,
+                "output": {
+                    "fragments": [
+                        {"ref": ref, "text": kept.visible_text},
+                        {"ref": catalog.entries[0].history_ref, "omitted": True},
+                    ]
+                },
+            },
+            ensure_ascii=False,
+        ),
+    )
+    for _ in range(3):
+        frozen = freeze_fragment_sources(
+            [message], store.list_task_history(task.id), task_id=task.id
+        )
+        next_catalog, next_fragments = build_catalog(task.id, frozen)
+        verify_frozen_sources(next_catalog, next_fragments, frozen)
+        assert next_fragments == [kept]
+        assert next_catalog.entries[0].history_ref == ref
+        assert frozen[0].visible_text == kept.visible_text
+        store.store_evidence_catalog(task.id, next_catalog, next_fragments, frozen)
+    records = [
+        e for e in store.list_task_history(task.id) if e.source_key.startswith("evidence-fragment:")
+    ]
+    assert len(records) == len(fragments)
+    corrupt = frozen[0].model_copy(update={"visible_text": "fabricated"})
+    with pytest.raises(ValueError, match="reused fragment source changed"):
+        build_catalog(task.id, [corrupt])
+
+
+def test_folded_logs_keep_original_refs_and_are_derived_on_next_cycle(tmp_path):
+    from patchloop.compaction_config import tiered_experiment_profile
+    from patchloop.context.fragments import freeze_fragment_sources
+    from patchloop.context.reduction import plan_reduction
+    from patchloop.domain import Task, ToolCall
+    from patchloop.persistence import SQLiteStore
+    from patchloop.providers.base import ModelMessage, ProviderRequest
+
+    store = SQLiteStore(tmp_path / "state.db")
+    task = store.create_task(Task(goal="log provenance", repository=str(tmp_path)))
+    text = "diagnostic observation repeated without semantic inference\n" * 50
+    original = store.append_history(task.id, source_key="command", kind="tool_result", content=text)
+    observed = source(text, index=1, entry=original)
+    observed = observed.model_copy(update={"origin": {**observed.origin, "tool_name": "run_tests"}})
+    catalog, fragments = build_catalog(task.id, [observed])
+    store.store_evidence_catalog(task.id, catalog, fragments, [observed])
+    request = ProviderRequest(
+        request_id="r",
+        task_id=task.id,
+        step_index=0,
+        purpose="agent_step",
+        messages=(
+            ModelMessage(
+                role="assistant",
+                content="",
+                tool_calls=[ToolCall(id="c", name="run_tests", arguments={})],
+            ),
+            ModelMessage(
+                role="tool",
+                tool_call_id="c",
+                content=json.dumps(
+                    {
+                        "tool_name": "run_tests",
+                        "call_id": "c",
+                        "output": text,
+                        "success": False,
+                        "exit_code": 1,
+                        "history_ref": original.ref,
+                    }
+                ),
+            ),
+        ),
+    )
+    plan = plan_reduction(
+        request, tiered_experiment_profile("fragment-framework-v1"), catalog, fragments, [observed]
+    )
+    frozen = freeze_fragment_sources(
+        plan.messages, store.list_task_history(task.id), task_id=task.id
+    )
+    folded = [item for item in frozen if item.origin.get("body_transform")]
+    assert folded
+    assert all(item.source_kind == "prior_summary" for item in folded)
+    assert all(item.origin["prior_evidence_refs"] for item in folded)
+    next_catalog, next_fragments = build_catalog(task.id, frozen)
+    store.store_evidence_catalog(task.id, next_catalog, next_fragments, frozen)
+    changed = json.loads(plan.messages[1].content)
+    piece = next(p for p in changed["output"]["fragments"] if p.get("log_folds"))
+    piece["log_folds"][0]["count"] += 1
+    tampered = [
+        plan.messages[0],
+        plan.messages[1].model_copy(update={"content": json.dumps(changed)}),
+    ]
+    with pytest.raises(ValueError, match="log fold changed"):
+        freeze_fragment_sources(tampered, store.list_task_history(task.id), task_id=task.id)
+
+
+def test_prior_summary_preserves_reference_chain_without_expanding_source_bodies(tmp_path):
+    from patchloop.context.builder import context_block
+    from patchloop.context.fragments import freeze_fragment_sources
+    from patchloop.domain import Task
+    from patchloop.persistence import SQLiteStore
+
+    store = SQLiteStore(tmp_path / "state.db")
+    task = store.create_task(Task(goal="summary chain", repository=str(tmp_path)))
+    original = store.append_history(
+        task.id,
+        source_key="observed",
+        kind="tool_result",
+        content="original observation must not be expanded",
+    )
+    sources = [source(original.content, entry=original)]
+    catalog, fragments = build_catalog(task.id, sources)
+    store.store_evidence_catalog(task.id, catalog, fragments, sources)
+    reference = catalog.entries[0].history_ref
+    summary = {
+        "decisions": [
+            "historical derived assertion",
+            "evidence_references="
+            + json.dumps(
+                {
+                    "E000001": {"history_ref": reference, "prior_evidence_refs": [original.ref]},
+                }
+            ),
+        ]
+    }
+    message = context_block("summary", "epoch-1", 1, {"text": json.dumps(summary)})
+    store.append_history(
+        task.id, source_key="summary", kind="program_publication", content=message.content
+    )
+    frozen = freeze_fragment_sources([message], store.list_task_history(task.id), task_id=task.id)
+    assert len(frozen) == 1 and frozen[0].source_kind == "prior_summary"
+    assert frozen[0].origin["prior_evidence_refs"] == [reference, original.ref]
+    assert original.content not in frozen[0].visible_text
+    next_catalog, next_fragments = build_catalog(task.id, frozen)
+    assert all(f.source_kind == "prior_summary" and f.prior_evidence_refs for f in next_fragments)
+    store.store_evidence_catalog(task.id, next_catalog, next_fragments, frozen)
+    page = store.read_history(task.id, next_catalog.entries[0].history_ref)
+    assert page.evidence_metadata["source_kind"] == "prior_summary"
+    assert page.evidence_metadata["prior_evidence_refs"] == [reference, original.ref]
+    missing = message.model_copy(
+        update={"content": message.content.replace(reference, "history:h-" + "f" * 64)}
+    )
+    with pytest.raises(ValueError, match="reference unreadable"):
+        freeze_fragment_sources([missing], store.list_task_history(task.id), task_id=task.id)
+
+
+def test_store_rejects_tampered_source_before_writing(tmp_path):
+    from patchloop.domain import Task
+    from patchloop.persistence import SQLiteStore
+
+    store = SQLiteStore(tmp_path / "state.db")
+    task = store.create_task(Task(goal="fragments", repository=str(tmp_path)))
+    entry = store.append_history(task.id, source_key="observed", kind="tool_result", content="safe")
+    sources = [source("safe", entry=entry)]
+    catalog, fragments = build_catalog(task.id, sources)
+    with pytest.raises(ValueError, match="hash or range"):
+        store.store_evidence_catalog(
+            task.id,
+            catalog,
+            [fragments[0].model_copy(update={"visible_sha256": "0" * 64})],
+            sources,
+        )

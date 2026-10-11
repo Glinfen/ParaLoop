@@ -41,6 +41,147 @@ def test_strategy_config_and_legacy_serialization():
     assert profile.summary_output_token_limits == (4096, 8192, 8192)
 
 
+def test_potential_prefix_stops_at_first_changed_message():
+    before = [
+        ModelMessage(role="user", content="中文 root"),
+        ModelMessage(role="assistant", content="old"),
+    ]
+    after = [before[0], ModelMessage(role="assistant", content="new"), before[1]]
+    measured = tiered.unchanged_prefix_lengths(before, after)
+    assert measured["message_count"] == 1
+    assert measured["local_json_bytes"] == len(
+        json.dumps(
+            [before[0].model_dump(mode="json")], ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+    )
+    assert tiered.unchanged_prefix_lengths(before, list(reversed(before))) == {
+        "message_count": 0,
+        "local_json_bytes": 0,
+    }
+
+
+def test_fragment_request_breakdown_measures_complete_local_projection():
+    from patchloop.providers.contracts import ProviderContinuation
+
+    request = ProviderRequest(
+        request_id="lengths",
+        task_id="task",
+        step_index=0,
+        purpose="epoch_compression",
+        messages=(
+            ModelMessage(role="system", content="protocol"),
+            ModelMessage(role="user", content="原始观察" * 100),
+            ModelMessage(
+                role="assistant",
+                content='{"candidate":"中文"}',
+                continuation=ProviderContinuation(deepseek_reasoning_content="thought" * 1000),
+            ),
+            ModelMessage(role="user", content="invalid evidence ID"),
+        ),
+    )
+    measured = tiered.request_length_breakdown(request)
+    assert measured["total_units"] == sum(
+        value for key, value in measured.items() if key.endswith("_units") and key != "total_units"
+    )
+    assert measured["continuation_units"] > measured["ordinary_body_units"]
+    assert measured["candidate_body_units"] > 0
+    assert measured["feedback_body_units"] > 0
+    assert measured["tool_definition_units"] == 0
+    assert "reasoning_tokens" not in measured
+
+
+def test_fragment_profile_and_all_strategy_combinations():
+    from patchloop.compaction_config import TieredCompactionConfig
+
+    profile = tiered_experiment_profile("fragment-framework-v1")
+    assert profile.generation_mode == "direct"
+    assert profile.tier_limits_local_units == {"small": 4096, "medium": 8192, "large": 12288}
+    for strategy in ("none", "head_tail_v1", "structured_v1"):
+        for after in ("below_trigger", "below_recovery", "always_summarize"):
+            for mode in ("direct", "select_then_generate"):
+                data = {
+                    **profile.model_dump(),
+                    "history_reduction": strategy,
+                    "after_reduction": after,
+                    "generation_mode": mode,
+                }
+                if strategy == "none" and after != "always_summarize":
+                    with pytest.raises(ValidationError, match="none requires"):
+                        TieredCompactionConfig.model_validate(data)
+                else:
+                    candidate = TieredCompactionConfig.model_validate(data)
+                    assert (
+                        TieredCompactionConfig.model_validate_json(candidate.model_dump_json())
+                        == candidate
+                    )
+
+
+def test_framework_fields_do_not_change_legacy_configuration_identity():
+    from patchloop.compaction_config import TieredCompactionConfig
+
+    original = {
+        "tier_limits_local_units": {"small": 1024, "medium": 2048, "large": 4096},
+        "selection_max_output_tokens": 2048,
+        "summary_output_token_limits": [4096, 8192, 8192],
+        "dialogue_reserve_local_units": 16384,
+        "summary_language": "zh-CN",
+        "prompt_version": "tiered_compaction_v1",
+    }
+    restored = TieredCompactionConfig.model_validate(original)
+    assert restored.model_dump(mode="json") == original
+    assert semantic_hash(restored.model_dump(mode="json")) == semantic_hash(original)
+    assert "tool_output_policy" not in TaskExecutionConfig().model_dump()
+    with pytest.raises(ValidationError, match="framework strategies require"):
+        TieredCompactionConfig.model_validate({**original, "generation_mode": "direct"})
+
+
+def test_framework_execution_bindings_are_required():
+    data = dict(
+        compression_policy="tiered_summary_v1",
+        context_budget_policy="separated_v2",
+        tiered_compaction=tiered_experiment_profile("fragment-framework-v1"),
+        prompt_cache_layout="append_only",
+        append_only_optimization="layered_v1",
+        exploration_policy="bounded_v1",
+        tool_output_policy="bounded_evidence_v2",
+        tool_contract_version="recovery_v1",
+    )
+    assert TaskExecutionConfig(**data).tiered_compaction.generation_mode == "direct"
+    for key, value in (
+        ("exploration_policy", "legacy_v1"),
+        ("tool_output_policy", "legacy_v1"),
+        ("context_budget_policy", "legacy_v1"),
+    ):
+        with pytest.raises(ValidationError):
+            TaskExecutionConfig(**{**data, key: value})
+
+
+def test_framework_direct_capacity_is_a_complete_available_tier():
+    state, _, builder, binding = make_state(ordinary=10000)
+    cfg = tiered_experiment_profile("fragment-framework-v1")
+    capacity = tiered.publication_capacity(builder, state.layout, [], cfg, binding)
+    assert capacity["available_tiers"] == ["small", "medium"]
+    assert capacity["direct_publication_limit_units"] == 8192
+    data = {
+        **state.model_dump(),
+        "config": cfg,
+        "capacity": capacity,
+        "available_tiers": capacity["available_tiers"],
+        "phase": "summary",
+        "publication_limit_units": 8192,
+    }
+    direct = TieredCompactionState.model_validate(data)
+    assert direct.selected_tier is None and direct.phase == "summary"
+    for updates in (
+        {"phase": "select"},
+        {"selected_tier": "medium"},
+        {"publication_limit_units": 9000},
+        {"available_tiers": []},
+    ):
+        with pytest.raises(ValidationError):
+            TieredCompactionState.model_validate({**data, **updates})
+
+
 @pytest.mark.parametrize(
     "text",
     [

@@ -43,6 +43,130 @@ def test_counts_cycles_separately_from_repairs_and_unknown_capacity():
     assert summarize(events + events) == result
 
 
+def test_fragment_protocol_separate_direct_capacity_and_replay():
+    events = [
+        *observed("old-tier-select", selected_tier="small"),
+        *observed(
+            "new-summary-1",
+            prompt_version="fragment_compaction_v1",
+            generation_mode="direct",
+            published_estimated_units=900,
+            allowed_estimated_units=4096,
+        ),
+        event(
+            "context.layered_compression.completed",
+            "new",
+            compression_policy="tiered_summary_v1",
+            prompt_version="fragment_compaction_v1",
+        ),
+    ]
+    result = summarize(events)
+    assert result == summarize(events + events)
+    assert "totals" not in result
+    new = result["by_protocol"]["fragment_compaction_v1"]
+    assert new["totals"]["selection_requests_started"] == 0
+    assert new["totals"]["summary_requests_started"] == 1
+    assert new["totals"]["compactions_published"] == 1
+    assert new["cycles"][0]["capacity_result"] == "no_overflow_observed"
+    assert result["by_protocol"]["legacy_or_unattributed"]["totals"]["selections_completed"] == 1
+    from benchmarks.compaction_statistics import protocol_totals
+
+    assert protocol_totals(result)["fragment_compaction_v1"]["summary_requests_started"] == 1
+
+
+def test_framework_reduction_recovery_and_read_counts_are_logical():
+    version = {"prompt_version": "fragment_compaction_v1"}
+    events = [
+        event("context.trigger", "i", triggered=True, **version),
+        event(
+            "context.framework.prepared",
+            "i",
+            policy="structured_v1",
+            original_units=200,
+            reduced_units=120,
+            original_body_units=100,
+            retained_body_units=50,
+            omitted_ids=["E000001"],
+            reduction_version="history_reduction_v2",
+            reduction_probe_gate="passed",
+            changed_tool_message_count=1,
+            continuation_accounting={"deepseek_reasoning_content": {"eligible_body_units": 100}},
+            **version,
+        ),
+        event("context.history_reduction.completed", "i", **version),
+        event("context.framework.recovered", "i", recovery_identity="frozen", **version),
+        event(
+            "tool.completed",
+            "",
+            call={"name": "read_history", "id": "read1"},
+            result={"success": True, "output": json.dumps({"content": "中文", "offset": 0})},
+            **version,
+        ),
+    ]
+    result = summarize(events)
+    assert result == summarize(events + events)
+    metrics = result["framework_diagnostics"]
+    assert metrics["triggers"] == metrics["reduction_attempts"] == metrics["reduction_commits"] == 1
+    assert metrics["recoveries"] == metrics["read_history_calls"] == 1
+    assert metrics["read_history_characters"] == 2
+    assert metrics["omitted_body_units"] == 50
+    row = metrics["reduction_lengths"][0]
+    assert row["reduction_probe_gate"] == "passed"
+    assert row["changed_tool_message_count"] == 1
+    assert (
+        row["continuation_accounting"]["deepseek_reasoning_content"]["eligible_body_units"] == 100
+    )
+    assert metrics["read_history"][0]["utf8_bytes"] == 6
+    assert (
+        result["by_protocol"]["fragment_compaction_v1"]["totals"]["summary_requests_started"] == 0
+    )
+
+
+def test_framework_post_publication_counts_real_steps_and_nullable_usage():
+    from benchmarks.compaction_statistics import framework_continuation
+
+    events = [
+        event("context.history_reduction.completed", "epoch1", candidate_units=100, step_index=4),
+        event(
+            "model.completed",
+            "ordinary1",
+            step=4,
+            usage={
+                "input_tokens": 110,
+                "input_tokens_reported": True,
+                "output_tokens": 5,
+                "output_tokens_reported": True,
+                "cache_hit_tokens": 40,
+                "cache_hit_tokens_source": "reported",
+                "cost_usd": 0.01,
+                "cost_status": "estimated",
+            },
+        ),
+        event(
+            "context.trigger", "epoch2", triggered=True, trigger_reason="C_threshold", step_index=5
+        ),
+        event(
+            "context.layered_compression.completed",
+            "epoch2",
+            published_input_units=80,
+            step_index=5,
+        ),
+        event("model.completed", "ordinary2", step=5, usage={}),
+    ]
+    events[0]["timestamp"] = "2026-10-11T00:00:00Z"
+    events[2]["timestamp"] = "2026-10-11T00:00:09Z"
+    rows = framework_continuation(events)
+    assert rows == framework_continuation(events + events)
+    assert rows[0]["ordinary_steps_completed"] == rows[1]["ordinary_steps_completed"] == 1
+    assert rows[0]["next_trigger"]["elapsed_seconds"] == 9
+    assert rows[1]["next_trigger"] is None
+    usage = rows[0]["ordinary_requests"][0]
+    assert usage["input_tokens"] == 110 and usage["cache_hit_tokens"] == 40
+    assert usage["cost_usd"] == 0.01 and usage["reasoning_tokens"] is None
+    assert rows[1]["ordinary_requests"][0]["input_tokens"] is None
+    assert rows[1]["ordinary_requests"][0]["cost_usd"] is None
+
+
 def test_multiple_epochs_in_one_task_and_success_after_overflow():
     events = [
         *observed("first-tier-select", selected_tier="small"),

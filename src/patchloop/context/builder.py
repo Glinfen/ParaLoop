@@ -123,6 +123,7 @@ class ContextBuilder:
         publication: ContextPublicationSnapshot | None = None,
         environment: dict[str, object] | None = None,
         summary: str | None = None,
+        omit_note_bodies: bool = False,
     ) -> ContextBuildResult:
         old = publication if publication is not None and publication.epoch_id == epoch_id else None
         base = list(messages)
@@ -200,6 +201,7 @@ class ContextBuilder:
             cost = ContextEngine.estimate_message(message)
             if (
                 not note.archived
+                and not omit_note_bodies
                 and note_tokens + cost <= note_budget
                 and self._fits([*base, *new_messages, message], tools)
             ):
@@ -209,7 +211,7 @@ class ContextBuilder:
                 exposed[note.note_id] = note.revision
                 hashes[f"note:{note.note_id}"] = semantic_hash(payload)
                 revisions[f"note:{note.note_id}"] = note.revision
-            elif old_revision is not None:
+            elif old_revision is not None or omit_note_bodies:
                 notice_payload: dict[str, object] = {
                     "note_id": note.note_id,
                     "revision": note.revision,
