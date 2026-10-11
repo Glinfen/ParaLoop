@@ -9,7 +9,11 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from benchmarks.post_stability_common import digest, read, verified_ref
-from benchmarks.tiered_compaction_experiment import check_framework, framework_configurations
+from benchmarks.tiered_compaction_experiment import (
+    check_framework,
+    framework_completion_policy,
+    framework_configurations,
+)
 from patchloop.domain import TaskBudget
 from patchloop.evaluation.manifest import repository_tree_sha256
 from patchloop.evaluation.retrieval_cny import CNY_RATES, SERVICE_INPUT_CEILING
@@ -494,6 +498,9 @@ def run(root, manifest_data, authorization=None, *, check_only=False, resume=Fal
                         binding=manifest.binding,
                         budget=trial.budget,
                         exploration_policy="bounded_v1",
+                        exploration_completion_policy=framework_completion_policy(
+                            trial.configuration
+                        ),
                         compression_policy="tiered_summary_v1",
                         tiered_compaction=config,
                         context_budget_policy="separated_v2",

@@ -38,6 +38,80 @@ def test_search_json_redaction_preserves_history_reference_validation(tmp_path):
                        history, task_id=task.id, next_messages=[])
 
 
+def test_code_scope_survives_grouping_publication_and_history(tmp_path):
+    import json
+
+    from patchloop.context.fragments import (
+        FragmentEvidenceState,
+        build_catalog,
+        freeze_fragment_sources,
+        render_fragment_summary,
+        visible_catalog_records,
+    )
+    from patchloop.context.summary_evidence import FragmentCandidate
+    from patchloop.context.tool_batch import bound_tool_batch
+    from patchloop.domain import ToolCall
+    from patchloop.providers.base import ModelMessage
+    from patchloop.security import SecretRedactor
+    from patchloop.tools import ReadFileTool, ToolContext, ToolGateway
+
+    lines = ["class First:", "    def normalize(self, value):", "        if value < 0:",
+             "            raise ValueError('negative')", "        return value", "",
+             "class Second:", "    def normalize(self, value):", "        return str(value)"]
+    path = tmp_path / "sample.py"
+    path.write_text("\n".join(lines), encoding="utf-8")
+    store = SQLiteStore(tmp_path / "state.db")
+    task = store.create_task(_task(tmp_path))
+    context = ToolContext(tmp_path)
+    context.tool_output_policy = "bounded_evidence_v2"
+    context.tool_contract_version = "recovery_v1"
+    context.exploration_policy = "bounded_v1"
+    context.layered_context = True
+    gateway = ToolGateway(context, [ReadFileTool()])
+    call = ToolCall(name="read_file", arguments={"path": "sample.py", "start_line": 3})
+    result = gateway.execute(task.id, call)
+    assert result.success
+    store.commit_tool_result(task.id, call, result, history_capture=context.raw_history_capture)
+    messages = bound_tool_batch(
+        task.id, [result], per_tool_chars=8000, fits=lambda _: True,
+        redactor=SecretRedactor(), exploration_policy="bounded_v1",
+        tool_output_policy="bounded_evidence_v2", calls=[call],
+    )
+    # Freezing is entirely from the saved observation, even after the file changes.
+    path.write_text("different", encoding="utf-8")
+    sources = freeze_fragment_sources(
+        [ModelMessage(role="assistant", content="", tool_calls=[call]), *messages],
+        store.list_task_history(task.id), task_id=task.id,
+    )
+    catalog, fragments = build_catalog(task.id, sources)
+    first = next(f for f in fragments if f.qualified_symbol == "sample.First.normalize")
+    assert first.visible_text == "\n".join(lines[2:5])
+    assert (first.line_start, first.line_end) == (3, 5)
+    assert any(f.qualified_symbol == "sample.Second.normalize" for f in fragments)
+    assert not any("First" in f.visible_text for f in fragments if f.line_start == 3)
+    store.store_evidence_catalog(task.id, catalog, fragments, sources)
+    entry = next(e for e in catalog.entries if e.identity == first.identity)
+    assert store.read_history(task.id, entry.history_ref).content == first.visible_text
+    records = visible_catalog_records(catalog, fragments, {entry.alias})
+    assert records[0]["qualified_symbol"] == "sample.First.normalize"
+    state = FragmentEvidenceState(
+        render_version="compact_links_v4", catalog=catalog, fragments=fragments,
+        sources=sources, allowed_evidence_ids=[entry.alias],
+    )
+    candidate = FragmentCandidate.model_validate({
+        "status": "summary", "items": [{"kind": "finding", "text": "reject negative",
+                                         "evidence_ids": [entry.alias]}], "open_questions": [],
+    })
+    assert "sample.First.normalize" in json.dumps(render_fragment_summary(candidate, state))
+    tampered = json.loads(messages[0].content)
+    tampered["output"][0]["text"] = "forged"
+    with pytest.raises(ValueError, match="visible observation changed"):
+        freeze_fragment_sources(
+            [messages[0].model_copy(update={"content": json.dumps(tampered)})],
+            store.list_task_history(task.id), task_id=task.id,
+        )
+
+
 def test_framework_file_capture_survives_file_change_and_bounded_batch(tmp_path):
     import json
 

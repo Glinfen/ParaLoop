@@ -524,7 +524,18 @@ def framework_configurations(*, include_practical=False):
         configurations["structured_v1-below_recovery-practical_answer_only"] = (
             tiered_experiment_profile("fragment-framework-practical-v3")
         )
+        configurations["structured_v1-below_recovery-practical_review"] = (
+            tiered_experiment_profile("fragment-framework-practical-v3")
+        )
     return configurations
+
+
+def framework_completion_policy(configuration):
+    return (
+        "verify_once_v1"
+        if configuration == "structured_v1-below_recovery-practical_review"
+        else "legacy_v1"
+    )
 
 
 def prepare_framework(source, binding, repository, *, configuration=None):
@@ -568,6 +579,8 @@ def prepare_framework(source, binding, repository, *, configuration=None):
         rows.append(
             {
                 "configuration": key,
+                **({"exploration_completion_policy": framework_completion_policy(key)}
+                   if framework_completion_policy(key) != "legacy_v1" else {}),
                 "policy": config.model_dump(mode="json"),
                 "policy_sha256": digest(config.model_dump(mode="json")),
                 "window_budget": window_budget(

@@ -81,6 +81,23 @@ def _module_symbol(relative_path: str, module: str, line_count: int) -> CodeSymb
     )
 
 
+def python_scopes(text: str, relative_path: str, start: int, end: int) -> list[dict[str, object]]:
+    """Describe lexical ownership of a visible range; never infer call relationships."""
+    try:
+        tree = ast.parse(text, filename=relative_path)
+    except (SyntaxError, ValueError, RecursionError):
+        return []
+    visitor = _PythonVisitor(relative_path, module_name(relative_path), len(text.splitlines()))
+    visitor.visit(tree)
+    return [
+        {"symbol": symbol.qualified_name, "start_line": symbol.start_line,
+         "end_line": symbol.end_line}
+        for symbol in visitor.symbols
+        if symbol.kind != SymbolKind.MODULE and symbol.start_line <= end
+        and symbol.end_line >= start
+    ][:32]
+
+
 class _PythonVisitor(ast.NodeVisitor):
     def __init__(self, relative_path: str, module: str, line_count: int) -> None:
         self.relative_path = relative_path

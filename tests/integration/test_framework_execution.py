@@ -321,13 +321,16 @@ def test_legacy_lock_is_preserved_and_requires_audit_before_resume(tmp_path, mar
 
 
 @pytest.mark.parametrize("interrupt", [False, True])
+@pytest.mark.parametrize("configuration", [
+    "head_tail_v1-always_summarize-direct", "structured_v1-below_recovery-practical_review",
+])
 def test_task_mode_uses_real_retrieval_runtime_with_frozen_configuration(
-    tmp_path, monkeypatch, interrupt
+    tmp_path, monkeypatch, interrupt, configuration
 ):
     from benchmarks.framework_execution import run, runtime_tool_schemas, verify
     from patchloop.persistence import SQLiteStore
 
-    manifest, auth, lock = fixture(tmp_path, "head_tail_v1-always_summarize-direct")
+    manifest, auth, lock = fixture(tmp_path, configuration)
     corpus = tmp_path / "corpus"
     corpus.mkdir()
     (corpus / "example.py").write_text("def add(a, b): return a + b\n", encoding="utf-8")
@@ -346,6 +349,20 @@ def test_task_mode_uses_real_retrieval_runtime_with_frozen_configuration(
     provider = FakeGateway(
         ProviderBinding.model_validate(manifest["binding"]), lock["configurations"][0]["capture"]
     )
+    review = configuration.endswith("practical_review")
+    if review:
+        from patchloop.providers.base import ModelUsage
+
+        provider.fake = FakeProvider([
+            response({"answer": text}, continuation=ProviderContinuation(
+                deepseek_reasoning_content="fixture reasoning",
+            )).model_copy(update={"usage": ModelUsage(
+                input_tokens=100, output_tokens=20, input_tokens_reported=True,
+                output_tokens_reported=True, cost_status="estimated",
+            )}) for text in ("draft", "final")
+        ])
+        provider.adapter = LegacyProviderAdapter(provider.fake)
+        assert lock["configurations"][0]["exploration_completion_policy"] == "verify_once_v1"
     if interrupt:
         from patchloop.runtime import AgentRuntime
 
@@ -364,13 +381,16 @@ def test_task_mode_uses_real_retrieval_runtime_with_frozen_configuration(
         monkeypatch.setattr(AgentRuntime, "_commit_provider_response", original)
     result = run(tmp_path, manifest, auth, provider=provider, resume=interrupt)
     assert result["results"][0]["passed"], result
-    assert len(provider.fake.requests) == 1
+    assert len(provider.fake.requests) == (2 if review else 1)
     parsed = FrameworkManifest.model_validate(manifest)
     identity = trial_identity(parsed, parsed.trials[0])
     saved = SQLiteStore(tmp_path / "results" / identity / "state/state.sqlite").get_task(identity)
     assert saved.execution.tool_output_policy == "bounded_evidence_v2"
     assert saved.execution.tiered_compaction.generation_mode == "direct"
     assert saved.execution.provider == parsed.binding
+    assert saved.execution.exploration_completion_policy == (
+        "verify_once_v1" if review else "legacy_v1"
+    )
     assert saved.repository == str(corpus.resolve())
     assert provider.fake.requests[0][1] == parsed.trials[0].task.tool_schemas
     manifest["trials"][0]["task"]["tool_schemas"][0]["description"] += "changed"

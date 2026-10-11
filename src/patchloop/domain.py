@@ -383,6 +383,9 @@ class TaskExecutionConfig(BaseModel):
     exploration_policy: Literal["legacy_v1", "bounded_v1"] = Field(
         default="legacy_v1", exclude_if=lambda value: value == "legacy_v1", frozen=True
     )
+    exploration_completion_policy: Literal["legacy_v1", "verify_once_v1"] = Field(
+        default="legacy_v1", exclude_if=lambda value: value == "legacy_v1", frozen=True
+    )
     tool_contract_version: ToolContractVersion = Field(
         default="legacy_v1", exclude_if=lambda value: value == "legacy_v1"
     )
@@ -408,6 +411,11 @@ class TaskExecutionConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_append_only_optimization(self) -> Self:
+        if (
+            self.exploration_completion_policy != "legacy_v1"
+            and self.exploration_policy != "bounded_v1"
+        ):
+            raise ValueError("exploration completion review requires bounded_v1")
         if self.compression_policy in {"summary_repair_v1", "tiered_summary_v1"} and (
             self.append_only_optimization != "layered_v1"
             or self.prompt_cache_layout is not PromptCacheLayout.APPEND_ONLY

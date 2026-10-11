@@ -366,6 +366,106 @@ def test_bounded_recovery_counts_durable_results_without_replaying_tools(tmp_pat
     assert any("Finalization required" in m.content for m in provider.requests[0][0])
 
 
+@pytest.mark.parametrize("crash", [False, True])
+def test_completion_review_continues_with_tools_once_and_survives_resume(
+    tmp_path, monkeypatch, crash
+):
+    from patchloop.evaluation import retrieval_agent
+    from patchloop.persistence import SQLiteStore
+
+    class Crash(SQLiteStore):
+        armed = crash
+
+        def save_checkpoint(self, checkpoint, **kwargs):
+            saved = super().save_checkpoint(checkpoint, **kwargs)
+            if self.armed and checkpoint.exploration_state.get("completion_review_done"):
+                self.armed = False
+                raise KeyboardInterrupt("completion review checkpoint")
+            return saved
+
+    monkeypatch.setattr(retrieval_agent, "SQLiteStore", Crash)
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "feature.py").write_text("def feature(): return True\n")
+    provider = FakeProvider([
+        ModelResponse(content="Draft: the caller relationship is unconfirmed."),
+        ModelResponse(tool_calls=[ToolCall(
+            id="follow-up", name="read_file", arguments={"path": "feature.py"},
+        )]),
+        ModelResponse(content="Final answer from the additional observation."),
+    ])
+    options = dict(
+        arm="A", corpus=corpus, cache_directory=tmp_path / "index", corpus_sha256="fixture",
+        state_directory=tmp_path / "state", task_id="review", prompt="Locate feature",
+        budget=TaskBudget(max_steps=6, max_context_tokens=64000, max_logical_tool_calls=40),
+        exploration_policy="bounded_v1", exploration_completion_policy="verify_once_v1",
+    )
+    if crash:
+        with pytest.raises(KeyboardInterrupt, match="completion review checkpoint"):
+            run_agent_trial(provider, **options)
+        from patchloop.evaluation.retrieval_agent import build_gateway
+        from patchloop.runtime import AgentRuntime
+
+        store = SQLiteStore(tmp_path / "state" / "state.sqlite")
+        trace = EventLogger(tmp_path / "state" / "trace.jsonl")
+        gateway = build_gateway(ToolContext(corpus), trace, "A", tmp_path / "index", "fixture")
+        result = AgentRuntime(provider, gateway, trace, store).resume(
+            store.get_task("review"), store.get_checkpoint("review")
+        )
+    else:
+        result = run_agent_trial(provider, **options)
+    assert result.status is TaskStatus.COMPLETED, result.error
+    assert result.report.summary == "Final answer from the additional observation."
+    assert len(provider.requests) == 3
+    second_messages, second_tools = provider.requests[1]
+    assert second_tools
+    assert any("Completion review (one review" in m.content for m in second_messages)
+    assert any(m.content.startswith("Draft:") for m in second_messages)
+    trace = EventLogger(tmp_path / "state" / "trace.jsonl").read()
+    assert sum(e.type == "retrieval.completion_review" for e in trace) == 1
+    assert sum(e.type == "tool.completed" for e in trace) == 1
+
+
+@pytest.mark.parametrize(
+    "limit,batches,reminders", [(80, [6] * 5 + [2], 0), (80, [6] * 12 + [8], 2)]
+)
+def test_review_policy_scales_reminders_and_does_not_review_forced_finalization(
+    tmp_path, limit, batches, reminders
+):
+    from patchloop.domain import Task, TaskExecutionConfig
+    from patchloop.evaluation.retrieval_agent import build_gateway
+    from patchloop.persistence import SQLiteStore
+    from patchloop.runtime import AgentRuntime
+
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    (corpus / "feature.py").write_text("x = 1\n")
+    provider = FakeProvider([
+        *(ModelResponse(tool_calls=[ToolCall(
+            id=f"r-{step}-{i}", name="read_file", arguments={"path": "feature.py"},
+        ) for i in range(size)]) for step, size in enumerate(batches)),
+        ModelResponse(content="Final answer at the step limit."),
+    ])
+    trace = EventLogger(tmp_path / "trace.jsonl")
+    store = SQLiteStore(tmp_path / "state.sqlite")
+    gateway = build_gateway(ToolContext(corpus), trace, "A", tmp_path / "index", "fixture")
+    gateway.logical_call_limit = limit
+    task = Task(
+        goal="Locate feature", repository=str(corpus),
+        budget=TaskBudget(max_steps=len(batches) + 1, max_context_tokens=100000,
+                          max_input_tokens=1000000, max_logical_tool_calls=limit),
+        execution=TaskExecutionConfig(
+            append_only_optimization="layered_v1", tool_contract_version="recovery_v1",
+            exploration_policy="bounded_v1", exploration_completion_policy="verify_once_v1",
+        ),
+    )
+    result = AgentRuntime(provider, gateway, trace, store).run(task)
+    assert result.status is TaskStatus.COMPLETED, result.error
+    messages = provider.requests[-1][0]
+    assert sum("Exploration budget reminder:" in m.content for m in messages) == reminders
+    assert not any("Completion review (one review" in m.content for m in messages)
+
+
 @pytest.mark.parametrize("batch_sizes,expected_calls", [([6] * 6 + [4], 40), ([1] * 15, 15)])
 def test_bounded_frozen_limits_and_reminder_cursors(tmp_path, batch_sizes, expected_calls):
     corpus = tmp_path / "corpus"

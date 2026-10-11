@@ -897,7 +897,14 @@ class AgentRuntime:
                                     path = call.get("arguments", {}).get("path")
                                     if path is not None and path not in read_paths:
                                         read_paths.append(path)
-                        for threshold in (30, 36):
+                        review_policy = (
+                            task.execution.exploration_completion_policy == "verify_once_v1"
+                        )
+                        thresholds = (
+                            sorted({max(1, (limit * ratio + 99) // 100) for ratio in (75, 90)})
+                            if review_policy else (30, 36)
+                        )
+                        for threshold in thresholds:
                             if count >= threshold and threshold not in reminders:
                                 self._append_prompt_messages(
                                     task,
@@ -911,7 +918,13 @@ class AgentRuntime:
                                                 f"{max(0, limit - count)} remain. "
                                                 f"Read paths: {json.dumps(read_paths)}. "
                                                 f"Read evidence references: {json.dumps(refs)}. "
-                                                "Use existing evidence to finish."
+                                                + (
+                                                    "Prioritize unresolved parts of the user's "
+                                                    "question; use targeted reads for missing "
+                                                    "links, then finish in the requested format."
+                                                    if review_policy
+                                                    else "Use existing evidence to finish."
+                                                )
                                             ),
                                         )
                                     ],
@@ -1483,13 +1496,41 @@ class AgentRuntime:
                             ErrorKind.PROVIDER_ERROR,
                             "provider returned neither tool calls nor a final response",
                         )
-                    return self._complete(
-                        task,
-                        step,
-                        step_index,
-                        response.content,
-                        completion_reason="provider_final",
+                    review = (
+                        task.execution.exploration_completion_policy == "verify_once_v1"
+                        and not finalizing
+                        and not self._exploration_state.get("completion_review_done")
+                        and step_index + 2 < task.budget.max_steps
+                        and not self._unknown_usage_attempts
                     )
+                    if not review:
+                        return self._complete(
+                            task,
+                            step,
+                            step_index,
+                            response.content,
+                            completion_reason="provider_final",
+                        )
+                    self._exploration_state["completion_review_done"] = True
+                    self._exploration_state["completion_review_step"] = step_index
+                    self._append_prompt_messages(task, messages, [ModelMessage(
+                        role="user",
+                        content=(
+                            "Completion review (one review, within the existing budget): "
+                            "check your draft against every part of the original user question. "
+                            "If a required relationship is still unconfirmed, use targeted tools "
+                            "to locate the missing caller, assignment or branch before finishing. "
+                            "Distinguish necessary gaps from optional implementation details; "
+                            "do not expand the task into an exhaustive audit. Check execution "
+                            "order and branch conditions, not just similarly named definitions. "
+                            "Earlier observations in this same task remain evidence after "
+                            "compaction; re-read only to resolve a real ambiguity or change. "
+                            "Do not turn an unresolved inference into a fact. If the task is "
+                            "already answered, finalize directly. Follow the originally "
+                            "requested output format exactly, including its ending."
+                        ),
+                    )])
+                    self._emit("retrieval.completion_review", task, {"step": step_index})
 
                 if finalizing:
                     self._cancel_pending_effects(task, "finalization does not execute new tools")

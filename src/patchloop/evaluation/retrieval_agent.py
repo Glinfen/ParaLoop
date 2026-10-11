@@ -299,6 +299,7 @@ def run_agent_trial(
     binding: ProviderBinding | None = None,
     budget: TaskBudget | None = None,
     exploration_policy: Literal["legacy_v1", "bounded_v1"] = "legacy_v1",
+    exploration_completion_policy: Literal["legacy_v1", "verify_once_v1"] = "legacy_v1",
     compression_policy: Literal[
         "legacy_v1", "summary_repair_v1", "tiered_summary_v1"
     ] = "legacy_v1",
@@ -339,6 +340,7 @@ def run_agent_trial(
     execution = TaskExecutionConfig(
         context_budget_policy=context_budget_policy,
         exploration_policy=exploration_policy,
+        exploration_completion_policy=exploration_completion_policy,
         tool_output_policy=tool_output_policy,
         compression_policy=compression_policy,
         tiered_compaction=tiered_compaction,

@@ -28,6 +28,22 @@ IGNORED_DIRECTORIES = {
 }
 
 
+def _matches_pattern(path: Path, root: Path, repository: Path, pattern: str) -> bool:
+    if "/" not in pattern:
+        return fnmatch.fnmatch(path.name, pattern)
+    # **/ also matches zero directories; ordinary * remains within one component.
+    def match(parts: tuple[str, ...], glob: tuple[str, ...]) -> bool:
+        if not glob:
+            return not parts
+        if glob[0] == "**":
+            return match(parts, glob[1:]) or bool(parts and match(parts[1:], glob))
+        return bool(parts and fnmatch.fnmatch(parts[0], glob[0]) and match(parts[1:], glob[1:]))
+
+    base = root if root.is_dir() else root.parent
+    return any(match(path.relative_to(scope).parts, tuple(pattern.split("/")))
+               for scope in (repository, base))
+
+
 def _safe_observation(text: str, context: ToolContext) -> str:
     redactor = context.state_store.redactor if context.state_store else SecretRedactor()
     return UntrustedContentGuard(redactor).inspect(text).safe_text
@@ -121,7 +137,7 @@ class ListFilesTool(Tool):
         matches = [
             path.relative_to(context.repository).as_posix()
             for path in _files_under(root, context)
-            if fnmatch.fnmatch(path.name, request.pattern)
+            if _matches_pattern(path, root, context.repository, request.pattern)
         ]
         if context.tool_output_policy == "bounded_evidence_v2":
             source = {"kind": "list_files", "path": request.path, "pattern": request.pattern}
@@ -204,11 +220,11 @@ class ReadFileTool(Tool):
         context.remember_access(path)
         if request.end_line is not None and request.end_line < request.start_line:
             raise ValueError("end_line must be greater than or equal to start_line")
-        content = path.read_text(encoding="utf-8")
+        raw_content = path.read_bytes()
+        content = raw_content.decode("utf-8")
+        file_version = hashlib.sha256(raw_content).hexdigest()
         if context.tool_contract_version == "recovery_v1":
-            context.diagnostics["resource_version"] = hashlib.sha256(
-                content.encode("utf-8")
-            ).hexdigest()
+            context.diagnostics["resource_version"] = file_version
         lines = content.splitlines()
         selected = lines[request.start_line - 1 : request.end_line]
         if context.tool_output_policy == "bounded_evidence_v2":
@@ -216,7 +232,7 @@ class ReadFileTool(Tool):
             source = {
                 "kind": "read_file",
                 "path": request.path,
-                "version": hashlib.sha256(_safe_observation(content, context).encode()).hexdigest(),
+                "version": file_version,
                 "start_line": request.start_line,
                 "end_line": request.end_line,
                 "start_offset": getattr(request, "start_offset", 0),
@@ -228,7 +244,6 @@ class ReadFileTool(Tool):
             requested_text = "\n".join(
                 [safe_lines[0][requested_offset:], *safe_lines[1:]] if safe_lines else []
             )
-            _capture_observation(context, requested_text, source)
             rows = []
             used = 0
             display_limit = min(request.max_chars, 4000)
@@ -262,6 +277,15 @@ class ReadFileTool(Tool):
             complete = len(rows) == len(safe_lines) and not (
                 rows and rows[-1].get("partial_line", False)
             )
+            source["line_grouping"] = "contiguous_v1"
+            if path.suffix == ".py" and rows:
+                from patchloop.intelligence.index import python_scopes
+
+                source["code_scopes"] = python_scopes(
+                    content, path.relative_to(context.repository).as_posix(),
+                    rows[0]["line"], rows[-1]["line"],
+                )
+            _capture_observation(context, requested_text, source)
             return _observation_page(
                 rows,
                 source,
@@ -322,10 +346,11 @@ class SearchTextTool(Tool):
         collected: list[dict[str, object]] = []
         limit = min(request.max_results, 200) if framework else request.max_results
         for path in _files_under(root, context):
-            if not fnmatch.fnmatch(path.name, request.pattern):
+            if not _matches_pattern(path, root, context.repository, request.pattern):
                 continue
             try:
-                lines = path.read_text(encoding="utf-8").splitlines()
+                raw_content = path.read_bytes()
+                lines = raw_content.decode("utf-8").splitlines()
             except (UnicodeDecodeError, OSError):
                 continue
             for line_number, line in enumerate(lines, start=1):
@@ -341,9 +366,7 @@ class SearchTextTool(Tool):
                                 "path": relative,
                                 "line": line_number,
                                 "text": text,
-                                "version": hashlib.sha256(
-                                    _safe_observation("\n".join(lines), context).encode()
-                                ).hexdigest(),
+                                "version": hashlib.sha256(raw_content).hexdigest(),
                             }
                         )
                     if len(matches) >= limit:

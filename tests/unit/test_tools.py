@@ -98,6 +98,49 @@ def test_bounded_read_presentation_never_skips_an_unfit_middle_line(tmp_path):
     assert visible["next_start_line"] == 2
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_read_and_search_share_the_indexed_file_version_after_redaction(tmp_path, newline):
+    import hashlib
+
+    from patchloop.intelligence import RepositoryIndexer
+
+    repository = make_repository(tmp_path)
+    path = repository / "src" / "versioned.py"
+    raw = newline.join(['API_KEY = "abcdef1234567890"', 'def versioned(): return 1', '']).encode()
+    path.write_bytes(raw)
+    gateway = framework_gateway(repository)
+    read = gateway.execute(
+        "task", ToolCall(name="read_file", arguments={"path": "src/versioned.py"})
+    )
+    search = gateway.execute("task", ToolCall(name="search_text", arguments={
+        "path": "src/versioned.py", "query": "versioned",
+    }))
+    assert read.success and search.success
+    indexed = RepositoryIndexer(repository)._index_file(path)
+    expected = hashlib.sha256(raw).hexdigest()
+    assert json.loads(read.output)["source"]["version"] == expected
+    assert json.loads(search.output)["rows"][0]["version"] == expected == indexed.digest
+    assert "abcdef1234567890" not in read.output
+
+
+@pytest.mark.parametrize("pattern", ["src/**/*.py", "src/*.py", "*.py"])
+def test_readonly_path_globs_find_immediate_and_nested_files(tmp_path, pattern):
+    repository = make_repository(tmp_path)
+    nested = repository / "src" / "nested"
+    nested.mkdir()
+    (nested / "extra.py").write_text("def add(): pass", encoding="utf-8")
+    gateway = framework_gateway(repository)
+    for tool, extra in (("list_files", {}), ("search_text", {"query": "def add"})):
+        result = gateway.execute(
+            "task", ToolCall(name=tool, arguments={"pattern": pattern, **extra})
+        )
+        assert result.success
+        rows = json.loads(result.output)["rows"]
+        paths = {row["path"] if tool == "search_text" else row["text"] for row in rows}
+        assert "src/calculator.py" in paths
+        assert ("src/nested/extra.py" in paths) == (pattern != "src/*.py")
+
+
 def test_bounded_read_fits_a_moderate_function_without_losing_its_middle(tmp_path):
     from patchloop.context.tool_batch import bound_tool_batch
     from patchloop.security import SecretRedactor

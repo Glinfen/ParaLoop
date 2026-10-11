@@ -44,6 +44,7 @@ class EvidenceFragment(BaseModel):
     end: int = Field(ge=0)
     path: str | None = None
     version: str | None = None
+    qualified_symbol: str | None = Field(default=None, exclude_if=lambda v: v is None)
     line_start: int | None = None
     line_end: int | None = None
     json_pointer: str | None = None
@@ -182,6 +183,7 @@ def render_fragment_summary(candidate: FragmentCandidate, state: FragmentEvidenc
                         "source_kind",
                         "path",
                         "version",
+                        "qualified_symbol",
                         "start",
                         "end",
                         "line_start",
@@ -392,6 +394,8 @@ def freeze_fragment_sources(
                                 **source.origin,
                                 "path": fragment.path,
                                 "version": fragment.version,
+                                **({"qualified_symbol": fragment.qualified_symbol}
+                                   if fragment.qualified_symbol else {}),
                                 "prior_evidence_refs": fragment.history_refs,
                                 "start_offset": offset,
                                 "partial_line": fragment.partial_line,
@@ -524,10 +528,26 @@ def freeze_fragment_sources(
             rows = visible.get("output", [])
             if not isinstance(rows, list):
                 raise ValueError("invalid visible observation rows")
+            grouped: list[tuple[list[dict[str, Any]], str | None]] = []
+            contiguous = body["source"].get("line_grouping") == "contiguous_v1"
             for row in rows:
                 if row not in body["rows"]:
                     raise ValueError("visible observation changed")
-                text = row["text"]
+                scopes = [scope for scope in body["source"].get("code_scopes", [])
+                          if scope["start_line"] <= row.get("line", 0) <= scope["end_line"]]
+                scope = min(scopes, key=lambda s: s["end_line"] - s["start_line"]) if scopes else {}
+                symbol = scope.get("symbol")
+                previous = grouped[-1][0][-1] if grouped else None
+                if (contiguous and previous is not None and symbol == grouped[-1][1]
+                        and not previous.get("partial_line") and not row.get("partial_line")
+                        and not previous.get("start_offset") and not row.get("start_offset")
+                        and row["line"] == previous["line"] + 1):
+                    grouped[-1][0].append(row)
+                else:
+                    grouped.append(([row], symbol))
+            for group, symbol in grouped:
+                row = group[0]
+                text = "\n".join(item["text"] for item in group)
                 origin = {
                     **source.origin,
                     **body["source"],
@@ -536,6 +556,7 @@ def freeze_fragment_sources(
                     "start_line": row.get("line"),
                     "start_offset": row.get("start_offset", 0),
                     "row": row,
+                    **({"qualified_symbol": symbol} if symbol else {}),
                     "tool_name": saved.get("tool_name"),
                     "partial_line": row.get("partial_line", False),
                 }
@@ -759,6 +780,7 @@ def segment_source(source: Source, *, target: int = 256, maximum: int = 512):
                     end=upper,
                     path=source.origin.get("path"),
                     version=source.origin.get("version"),
+                    qualified_symbol=source.origin.get("qualified_symbol"),
                     line_start=(base_line + text[:lower].count("\n")) if base_line else None,
                     line_end=(base_line + text[: max(lower, upper - 1)].count("\n"))
                     if base_line
@@ -861,6 +883,7 @@ def visible_catalog_records(
                     "source_kind",
                     "path",
                     "version",
+                    "qualified_symbol",
                     "line_start",
                     "line_end",
                     "start",
