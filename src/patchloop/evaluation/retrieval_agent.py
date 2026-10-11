@@ -285,6 +285,13 @@ reminders describe consumed calls, not missing answers. When asked to finalize, 
 the evidence already available and explicitly identify gaps; do not call any more tools.
 """
 
+CONTINUITY_INSTRUCTIONS = """A context checkpoint continues this same task. Use earlier
+observations and their preserved findings; compaction alone does not invalidate them.
+Re-read a targeted range only for an actual gap, contradiction or changed source. Follow a
+truncated read's next line/offset instead of restarting the file. Keep the TODO list current
+and focus on missing relationships in the question, then finish once those are supported.
+"""
+
 
 def run_agent_trial(
     provider: ModelProvider,
@@ -363,6 +370,7 @@ def run_agent_trial(
         id=task_id,
         goal=f"{EXPLORATION_INSTRUCTIONS}\n"
         f"{BOUNDED_INSTRUCTIONS if exploration_policy == 'bounded_v1' else ''}"
+        f"{CONTINUITY_INSTRUCTIONS if exploration_completion_policy == 'verify_once_v1' else ''}"
         f"\nTask: {prompt}",
         repository=str(corpus),
         budget=budget,

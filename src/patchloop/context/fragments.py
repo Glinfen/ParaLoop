@@ -86,7 +86,8 @@ class FragmentEvidenceState(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     render_version: Literal[
-        "full_metadata_v1", "sparse_metadata_v2", "shared_provenance_v3", "compact_links_v4"
+        "full_metadata_v1", "sparse_metadata_v2", "shared_provenance_v3", "compact_links_v4",
+        "lookup_links_v5",
     ] = Field(
         default="full_metadata_v1", exclude_if=lambda value: value == "full_metadata_v1"
     )
@@ -216,6 +217,8 @@ def render_fragment_summary(candidate: FragmentCandidate, state: FragmentEvidenc
                 # its ancestor links. Publication needs only a useful lookup index.
                 for key in ("start", "end", "version", "prior_evidence_refs"):
                     references[entry.alias].pop(key, None)
+            if state.render_version == "lookup_links_v5":
+                references[entry.alias] = {"history_ref": entry.history_ref}
 
     def render(item, label):
         return f"[{label}] {item.text} [{', '.join(dict.fromkeys(item.evidence_ids))}]"
@@ -290,6 +293,7 @@ def freeze_fragment_sources(
     task_id: str,
     next_messages: Sequence[ModelMessage] = (),
     partition: dict[str, Any] | None = None,
+    project_prior_facts: bool = False,
 ) -> list[Source]:
     """Extend the existing freezer with verified structured visible rows, never raw expansion."""
     from patchloop.context.builder import parse_context_block
@@ -582,6 +586,7 @@ def freeze_fragment_sources(
                 except (ValueError, KeyError, TypeError):
                     summary = {}
                 referenced = {}
+                prior_aliases = set()
                 groups = {}
                 for decision in summary.get("decisions", []) if isinstance(summary, dict) else []:
                     if isinstance(decision, str) and decision.startswith(
@@ -609,6 +614,7 @@ def freeze_fragment_sources(
                         continue
                     if not isinstance(table, dict):
                         continue
+                    prior_aliases.update(table)
                     for metadata in table.values():
                         if not isinstance(metadata, dict):
                             continue
@@ -643,6 +649,32 @@ def freeze_fragment_sources(
                             "origin": {**source.origin, "prior_evidence_refs": list(referenced)},
                         }
                     )
+                if project_prior_facts and referenced:
+                    # Publish only the previous digest's claims to the next
+                    # compressor. Old local aliases and the lookup table are not
+                    # facts, and cannot be compared with this cycle's catalog.
+                    projected = []
+                    for field in ("decisions", "failures", "unfinished"):
+                        for index, text in enumerate(summary.get(field, [])):
+                            if not isinstance(text, str) or text.startswith(
+                                ("evidence_references=", "evidence_reference_groups=")
+                            ):
+                                continue
+                            match = re.search(r" \[(E\d{6}(?:, E\d{6})*)\]$", text)
+                            if match and set(match[1].split(", ")) <= prior_aliases:
+                                text = text[:match.start()]
+                            projected.append((f"/{field}/{index}", text))
+                    if projected:
+                        for pointer, text in projected:
+                            sources.append(source.model_copy(update={
+                                "source_id": f"s{len(sources):04d}",
+                                "visible_text": text,
+                                "visible_sha256": content_hash(text),
+                                "origin": {**source.origin,
+                                           "summary_projection": "facts_v1",
+                                           "summary_pointer": pointer},
+                            }))
+                        continue
             sources.append(source.model_copy(update={"source_id": f"s{len(sources):04d}"}))
     return sources
 

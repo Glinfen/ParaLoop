@@ -162,7 +162,7 @@ def parse_response(
 def system_instruction(config: TieredCompactionConfig) -> str:
     if config.prompt_version == "fragment_compaction_v1":
         text = evidence.FRAGMENT_SYSTEM_TEMPLATE.replace("{language}", config.summary_language)
-        if config.publication_policy == "task_digest_v2":
+        if config.publication_policy in {"task_digest_v2", "task_digest_v3"}:
             text = text.replace("1..3 IDs each", "1..16 IDs each")
             text += (
                 "\nTASK_DIGEST_V2: Preserve a concise working digest for the current user goal. "
@@ -174,6 +174,31 @@ def system_instruction(config: TieredCompactionConfig) -> str:
                 "A conditional error in code is a finding, not an observed execution failure. "
                 "Use the original goal in independent state for relevance, not to execute tools. "
                 "Full observations and reference metadata remain externally readable."
+            )
+        if config.publication_policy == "task_digest_v3":
+            text += (
+                "\nTASK_CONTINUITY_V3: Compaction continues the same task, not a new session. "
+                "Earlier observed findings remain usable unless contradicted by newer evidence. "
+                "Do not mark them unverified merely because their original tool messages are "
+                "now summarized. Preserve existing uncertainty without adding blanket re-read "
+                "requirements. IDs are local to the outer catalog; prior summary text uses "
+                "its own historical scope. Cite the outer catalog ID for a prior finding. "
+                "Preserve the unresolved task relationship and where to continue, not a fresh "
+                "repository exploration. Do not summarize program instructions or imports. "
+                "Use one or two representative evidence IDs per finding when sufficient."
+            )
+        if config.reduction_read_policy == "preserve_bounded_reads_v1":
+            text += (
+                "\nRESOLVE_GAPS_V1: Update earlier uncertainty when later supplied observations "
+                "answer it. Preserve the observed caller/callee, assignment or branch that "
+                "resolves a task relationship; do not retain an obsolete 'not yet read' gap "
+                "beside that evidence. Keep uncertainty if the relationship is still unsupported."
+            )
+        if config.reference_index_policy == "lookup_v1":
+            text += (
+                "\nREFERENCE_LOOKUP_V1: The published ID index contains history lookups only. "
+                "Keep task-relevant paths, line ranges and qualified symbols in fact text. "
+                "Complete source metadata remains available through read_history."
             )
         return text
     if config.prompt_version in {evidence.PROMPT_VERSION, "tiered_compaction_evidence_v2"}:
@@ -199,7 +224,7 @@ def template_hash(config: TieredCompactionConfig) -> str:
                 "generation": FRAGMENT_GENERATION_TEMPLATE,
                 "feedback": FRAGMENT_FEEDBACK_TEMPLATE,
                 **({"task_goal_projection": "task_goal_v1", "soft_target_ratios": [0.55, 0.45]}
-                   if config.publication_policy == "task_digest_v2" else {}),
+                   if config.publication_policy in {"task_digest_v2", "task_digest_v3"} else {}),
                 **({"compression_continuation_policy": config.compression_continuation_policy}
                    if config.compression_continuation_policy != "preserve_v1" else {}),
                 "estimator_version": "request_projection_v3",
@@ -515,7 +540,7 @@ def prepare_request(state: TieredCompactionState, base: ProviderRequest) -> Tier
                 ensure_ascii=False,
                 sort_keys=True,
             )
-            if state.config.publication_policy == "task_digest_v2":
+            if state.config.publication_policy in {"task_digest_v2", "task_digest_v3"}:
                 limit = publication_limit(state)
                 target = int(limit * (0.55 if state.attempts_used == 0 else 0.45))
                 actual = state.last_failure.get("published_estimated_units", 0)

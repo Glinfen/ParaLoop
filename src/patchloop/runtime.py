@@ -4932,6 +4932,20 @@ class AgentRuntime:
                 for e in source_history
                 if e.kind == "user_input" and e.source_key != "root-goal" and e.content is not None
             }
+            # These are runtime control messages, not historical task facts. Keep
+            # the active instruction through an epoch change and budget it as input.
+            exploration = getattr(self, "_exploration_state", state.exploration_state)
+            for message in messages:
+                if message.role != "user":
+                    continue
+                if (
+                    exploration.get("finalization_pending")
+                    and message.content.startswith("Finalization required")
+                ) or (
+                    exploration.get("completion_review_done")
+                    and message.content.startswith("Completion review (one review,")
+                ):
+                    user_inputs.add(message.content)
             root_count = prefix.root_prefix_message_count
             retained = [
                 m
@@ -4973,7 +4987,7 @@ class AgentRuntime:
                 layout_operations = []
                 while (
                     "large" not in capacity["available_tiers"]
-                    if framework
+                    if framework and config.publication_policy != "task_digest_v3"
                     else not capacity["available_tiers"]
                 ) and len(partition["tail_groups"]) > (0 if framework else 1):
                     layout_operations.append("move_oldest_tail_group_to_summary")
@@ -4999,7 +5013,11 @@ class AgentRuntime:
             cursor = max((e.sequence for e in source_history), default=0)
             if framework and partition is not None:
                 for omit_environment in (False, True):
-                    if "large" in capacity["available_tiers"]:
+                    if (
+                        capacity["available_tiers"]
+                        if config.publication_policy == "task_digest_v3"
+                        else "large" in capacity["available_tiers"]
+                    ):
                         break
                     layout_operations.append(
                         "omit_environment" if omit_environment else "omit_note_bodies"
@@ -5098,6 +5116,7 @@ class AgentRuntime:
                         task_id=task.id,
                         next_messages=layout.messages,
                         partition=partition,
+                        project_prior_facts=config.publication_policy == "task_digest_v3",
                     )
                 except ValueError as exc:
                     fail_preparation("state_consistency", str(exc))
@@ -5136,7 +5155,9 @@ class AgentRuntime:
                 allowed = set(reduction_plan.kept_ids) & readable_ids & summarized_ids
                 fragment_state = fragment_evidence.FragmentEvidenceState(
                     render_version=(
-                        "compact_links_v4" if config.publication_policy == "task_digest_v2"
+                        "lookup_links_v5" if config.reference_index_policy == "lookup_v1" else
+                        "compact_links_v4"
+                        if config.publication_policy in {"task_digest_v2", "task_digest_v3"}
                         else fragment_evidence.SUMMARY_RENDER_VERSION
                     ),
                     catalog=catalog,
@@ -5347,7 +5368,8 @@ class AgentRuntime:
                             "independent_state": execution_state.model_dump(mode="json"),
                             **(
                                 {"task_goal": task.goal}
-                                if config.publication_policy == "task_digest_v2" else {}
+                                if config.publication_policy in {"task_digest_v2", "task_digest_v3"}
+                                else {}
                             ),
                             "independent_notes": (
                                 [{"ref": n.ref} for n in notes]

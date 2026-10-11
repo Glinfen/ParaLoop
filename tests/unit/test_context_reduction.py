@@ -121,6 +121,28 @@ def reduction_fixture(*, versions=("v1", "v1")):
     return request, catalog, fragments, sources
 
 
+def test_bounded_read_page_is_not_reduced_a_second_time():
+    from patchloop.context.fragments import build_catalog
+    from patchloop.context.reduction import plan_reduction
+
+    request, _, _, sources = reduction_fixture(versions=("v1", "v2"))
+    sources[0] = sources[0].model_copy(update={"origin": {
+        **sources[0].origin, "kind": "read_file", "tool_name": "read_file",
+    }})
+    catalog, fragments = build_catalog("task", sources)
+    old = plan_reduction(request, tiered_experiment_profile("fragment-framework-practical-v4"),
+                         catalog, fragments, sources)
+    new = plan_reduction(request, tiered_experiment_profile("fragment-framework-practical-v5"),
+                         catalog, fragments, sources)
+    read_ids = {e.alias for e in catalog.entries if e.source_index == 2}
+    assert read_ids.intersection(old.omitted_ids)
+    assert read_ids <= set(new.kept_ids)
+    assert all(new.reasons[alias] == "bounded_read_preserved" for alias in read_ids)
+    assert new.messages[2] == request.messages[2]
+    assert new.omitted_ids  # Other eligible observations still use the existing reducer.
+    assert new.retained_body_units <= new.body_budget_units
+
+
 def test_log_folding_is_contiguous_and_does_not_guess_status():
     from patchloop.context.reduction import fold_log_lines
 

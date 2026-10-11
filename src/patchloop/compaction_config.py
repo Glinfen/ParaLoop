@@ -35,13 +35,19 @@ class TieredCompactionConfig(BaseModel):
     history_reduction: Literal["none", "head_tail_v1", "structured_v1"] = Field(
         default="none", exclude_if=lambda v: v == "none"
     )
+    reduction_read_policy: Literal["all_v1", "preserve_bounded_reads_v1"] = Field(
+        default="all_v1", exclude_if=lambda v: v == "all_v1"
+    )
+    reference_index_policy: Literal["metadata_v1", "lookup_v1"] = Field(
+        default="metadata_v1", exclude_if=lambda v: v == "metadata_v1"
+    )
     after_reduction: Literal["below_trigger", "below_recovery", "always_summarize"] = Field(
         default="always_summarize", exclude_if=lambda v: v == "always_summarize"
     )
     generation_mode: Literal["select_then_generate", "direct"] = Field(
         default="select_then_generate", exclude_if=lambda v: v == "select_then_generate"
     )
-    publication_policy: Literal["strict_v1", "task_digest_v2"] = Field(
+    publication_policy: Literal["strict_v1", "task_digest_v2", "task_digest_v3"] = Field(
         default="strict_v1", exclude_if=lambda v: v == "strict_v1"
     )
     compression_continuation_policy: Literal["preserve_v1", "deepseek_answer_only_v1"] = Field(
@@ -64,6 +70,10 @@ class TieredCompactionConfig(BaseModel):
         framework = self.prompt_version == "fragment_compaction_v1"
         if self.publication_policy != "strict_v1" and not framework:
             raise ValueError("task digest publication requires fragment framework")
+        if self.reduction_read_policy != "all_v1" and not framework:
+            raise ValueError("bounded read preservation requires fragment framework")
+        if self.reference_index_policy != "metadata_v1" and not framework:
+            raise ValueError("reference lookup publication requires fragment framework")
         if not framework and (
             self.history_reduction != "none"
             or self.after_reduction != "always_summarize"
@@ -108,6 +118,18 @@ class TieredCompactionConfig(BaseModel):
 
 
 def tiered_experiment_profile(name: str) -> TieredCompactionConfig:
+    if name == "fragment-framework-practical-v6":
+        return tiered_experiment_profile("fragment-framework-practical-v5").model_copy(
+            update={"reference_index_policy": "lookup_v1"}
+        )
+    if name == "fragment-framework-practical-v5":
+        return tiered_experiment_profile("fragment-framework-practical-v4").model_copy(
+            update={"reduction_read_policy": "preserve_bounded_reads_v1"}
+        )
+    if name == "fragment-framework-practical-v4":
+        return tiered_experiment_profile("fragment-framework-practical-v3").model_copy(
+            update={"publication_policy": "task_digest_v3"}
+        )
     if name == "fragment-framework-practical-v3":
         return tiered_experiment_profile("fragment-framework-practical-v2").model_copy(
             update={"compression_continuation_policy": "deepseek_answer_only_v1"}

@@ -34,6 +34,7 @@ def setup_fragment_runtime(
     publication_policy="strict_v1",
     evidence_count=1,
     continuation_policy="preserve_v1",
+    reference_index_policy="metadata_v1",
 ):
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -46,6 +47,7 @@ def setup_fragment_runtime(
             "after_reduction": after_reduction,
             "publication_policy": publication_policy,
             "compression_continuation_policy": continuation_policy,
+            "reference_index_policy": reference_index_policy,
         }
     )
     task = Task(

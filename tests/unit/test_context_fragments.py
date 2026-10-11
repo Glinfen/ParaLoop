@@ -410,6 +410,23 @@ def test_prior_summary_preserves_reference_chain_without_expanding_source_bodies
     assert len(frozen) == 1 and frozen[0].source_kind == "prior_summary"
     assert frozen[0].origin["prior_evidence_refs"] == [reference, original.ref]
     assert original.content not in frozen[0].visible_text
+    summary["decisions"][summary["decisions"].index("historical derived assertion")] = (
+        "[finding] historical derived assertion [E000001]"
+    )
+    projected_message = context_block("summary", "epoch-1", 1, {"text": json.dumps(summary)})
+    store.append_history(task.id, source_key="projected-summary", kind="program_publication",
+                         content=projected_message.content)
+    projected = freeze_fragment_sources(
+        [projected_message], store.list_task_history(task.id), task_id=task.id,
+        project_prior_facts=True,
+    )
+    assert len(projected) == 1
+    assert projected[0].visible_text == "[finding] historical derived assertion"
+    assert projected[0].source_kind == "prior_summary"
+    assert projected[0].origin["prior_evidence_refs"] == [reference, original.ref]
+    projected_catalog, projected_fragments = build_catalog(task.id, projected)
+    store.store_evidence_catalog(task.id, projected_catalog, projected_fragments, projected)
+    assert store.read_history(task.id, projected_catalog.entries[0].history_ref).content
     next_catalog, next_fragments = build_catalog(task.id, frozen)
     assert all(f.source_kind == "prior_summary" and f.prior_evidence_refs for f in next_fragments)
     store.store_evidence_catalog(task.id, next_catalog, next_fragments, frozen)
@@ -474,6 +491,17 @@ def test_shared_reference_groups_preserve_expanded_mapping_without_repeated_chai
         assert metadata["source_kind"] == "prior_summary"
         assert "prior_evidence_refs" not in metadata
     assert compact["decisions"][:-1] == sparse["decisions"][:-1]
+    minimal = render_fragment_summary(
+        candidate, state.model_copy(update={"render_version": "lookup_links_v5"})
+    )
+    assert minimal["decisions"][:-1] == compact["decisions"][:-1]
+    assert json.loads(minimal["decisions"][-1].split("=", 1)[1]) == {
+        alias: {"history_ref": metadata["history_ref"]} for alias, metadata in lookup.items()
+    }
+    assert measure_summary(json.dumps(minimal), epoch_id="epoch", limit=12288
+                           ).published_estimated_units < measure_summary(
+        json.dumps(compact), epoch_id="epoch", limit=12288
+    ).published_estimated_units
     shared_units = measure_summary(
         json.dumps(shared), epoch_id="epoch", limit=12288
     ).published_estimated_units

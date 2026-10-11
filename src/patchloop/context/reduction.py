@@ -265,6 +265,16 @@ def plan_reduction(
         if index in blocked:
             reasons[entry.alias] = blocked[index]
             continue
+        if (
+            config.reduction_read_policy == "preserve_bounded_reads_v1"
+            and source.origin.get("kind") == "read_file"
+            and source.origin.get("tool_name") == "read_file"
+        ):
+            # The tool and batch already bound this displayed page. A second
+            # head/failure heuristic can erase the assignment connecting two
+            # retained code blocks, even when the model deliberately read it.
+            reasons[entry.alias] = "bounded_read_preserved"
+            continue
         try:
             envelope = json.loads(messages[index].content)
         except ValueError:

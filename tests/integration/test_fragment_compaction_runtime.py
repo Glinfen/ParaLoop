@@ -27,9 +27,16 @@ def test_no_tool_compression_repairs_preserve_answers_and_receipts_without_thoug
     assert original.content == assistant.content
 
 
-def test_practical_digest_completes_three_cycles_and_keeps_history_readable(tmp_path):
+@pytest.mark.parametrize("policy,index_policy", [
+    ("task_digest_v2", "metadata_v1"), ("task_digest_v3", "metadata_v1"),
+    ("task_digest_v3", "lookup_v1"),
+])
+def test_practical_digest_completes_three_cycles_and_keeps_history_readable(
+    tmp_path, policy, index_policy
+):
     runtime, task, _provider, store, counts = setup_fragment_runtime(
-        tmp_path, cycles=3, publication_policy="task_digest_v2", evidence_count=4
+        tmp_path, cycles=3, publication_policy=policy, evidence_count=4,
+        reference_index_policy=index_policy,
     )
     result = runtime.run(task)
     assert result.status is TaskStatus.COMPLETED, result.report
@@ -37,11 +44,49 @@ def test_practical_digest_completes_three_cycles_and_keeps_history_readable(tmp_
     assert checkpoint.context_compactions == 3
     assert counts["summaries"] == 3 and counts["history_reads"] == 1
     frozen = checkpoint.last_tiered_compaction.tiered_state
-    assert frozen.fragment_state.render_version == "compact_links_v4"
+    assert frozen.fragment_state.render_version == (
+        "lookup_links_v5" if index_policy == "lookup_v1" else "compact_links_v4"
+    )
     assert "TASK_DIGEST_TARGET_V2" in frozen.requests[0].request.messages[-1].content
     assert task.goal in frozen.requests[0].request.messages[1].content
-    assert frozen.config.publication_policy == "task_digest_v2"
+    assert frozen.config.publication_policy == policy
     assert len(frozen.fragment_state.accepted_candidate.items[0].evidence_ids) == 4
+    if policy == "task_digest_v3":
+        assert frozen.partition["tail_groups"]
+        assert any(source.origin.get("summary_projection") == "facts_v1"
+                   for source in frozen.fragment_state.sources)
+
+
+@pytest.mark.parametrize("instruction,key", [
+    ("Finalization required now. Answer using existing evidence, cite actual sources and "
+     "state gaps. Do not call tools.", "finalization_pending"),
+    ("Completion review (one review, within the existing budget): check missing links.",
+     "completion_review_done"),
+])
+def test_active_exploration_control_survives_epoch_compaction(tmp_path, instruction, key):
+    from patchloop.providers.base import ModelMessage
+    from patchloop.runtime import AgentRuntime
+
+    class AtControlBoundary(AgentRuntime):
+        def _compact_tiered_window(self, task, state, messages, *args, **kwargs):
+            self._exploration_state[key] = True
+            messages = [*messages, ModelMessage(role="user", content=instruction)]
+            result, window = super()._compact_tiered_window(
+                task, state, messages, *args, **kwargs
+            )
+            assert any(m.content == instruction for m in window.messages)
+            self.observed = True
+            return result, window
+
+    runtime, task, provider, _store, _counts = setup_fragment_runtime(
+        tmp_path, runtime_class=AtControlBoundary, publication_policy="task_digest_v2"
+    )
+    # v2 attempts to remove every tail group while seeking the large tier.
+    # The program instruction must still be retained independently of that tail.
+    runtime.run(task)
+    assert runtime.observed
+    assert any(any(m.content == instruction for m in messages)
+               for messages, tools in provider.requests if tools)
 
 
 @pytest.mark.parametrize("gate", ["below_trigger", "always_summarize"])

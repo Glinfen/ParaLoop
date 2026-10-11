@@ -323,6 +323,8 @@ def test_legacy_lock_is_preserved_and_requires_audit_before_resume(tmp_path, mar
 @pytest.mark.parametrize("interrupt", [False, True])
 @pytest.mark.parametrize("configuration", [
     "head_tail_v1-always_summarize-direct", "structured_v1-below_recovery-practical_review",
+    "structured_v1-below_recovery-practical_reads",
+    "structured_v1-below_recovery-practical_lookup",
 ])
 def test_task_mode_uses_real_retrieval_runtime_with_frozen_configuration(
     tmp_path, monkeypatch, interrupt, configuration
@@ -349,7 +351,7 @@ def test_task_mode_uses_real_retrieval_runtime_with_frozen_configuration(
     provider = FakeGateway(
         ProviderBinding.model_validate(manifest["binding"]), lock["configurations"][0]["capture"]
     )
-    review = configuration.endswith("practical_review")
+    review = configuration.endswith(("practical_review", "practical_reads", "practical_lookup"))
     if review:
         from patchloop.providers.base import ModelUsage
 
@@ -387,6 +389,12 @@ def test_task_mode_uses_real_retrieval_runtime_with_frozen_configuration(
     saved = SQLiteStore(tmp_path / "results" / identity / "state/state.sqlite").get_task(identity)
     assert saved.execution.tool_output_policy == "bounded_evidence_v2"
     assert saved.execution.tiered_compaction.generation_mode == "direct"
+    if configuration.endswith("practical_reads"):
+        assert (
+            saved.execution.tiered_compaction.reduction_read_policy == "preserve_bounded_reads_v1"
+        )
+    if configuration.endswith("practical_lookup"):
+        assert saved.execution.tiered_compaction.reference_index_policy == "lookup_v1"
     assert saved.execution.provider == parsed.binding
     assert saved.execution.exploration_completion_policy == (
         "verify_once_v1" if review else "legacy_v1"
