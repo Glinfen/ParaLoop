@@ -68,7 +68,7 @@ def _observation_page(
 
 def _files_under(root: Path, context: ToolContext) -> list[Path]:
     files: list[Path] = []
-    for path in root.rglob("*"):
+    for path in ([root] if root.is_file() else root.rglob("*")):
         relative = path.relative_to(context.repository)
         if not path.is_file() or any(part in IGNORED_DIRECTORIES for part in relative.parts):
             continue
@@ -231,7 +231,7 @@ class ReadFileTool(Tool):
             _capture_observation(context, requested_text, source)
             rows = []
             used = 0
-            display_limit = min(request.max_chars, 1000)
+            display_limit = min(request.max_chars, 4000)
             for index, line in enumerate(safe_lines):
                 number = request.start_line + index
                 offset = getattr(request, "start_offset", 0) if index == 0 else 0
@@ -241,15 +241,17 @@ class ReadFileTool(Tool):
                 remaining = display_limit - used
                 if len(line) - offset > remaining and rows:
                     break
-                piece = line[offset : offset + max(0, remaining)]
+                piece = line[offset : offset + max(0, min(remaining, 1000))]
                 partial = offset + len(piece) < len(line)
                 rows.append(
                     {
                         "text": piece,
                         "line": number,
-                        "start_offset": offset,
-                        "end_offset": offset + len(piece),
-                        "partial_line": partial,
+                        **({
+                            "start_offset": offset,
+                            "end_offset": offset + len(piece),
+                            "partial_line": partial,
+                        } if offset or partial else {}),
                         "next_start_line": number if partial else number + 1,
                         "next_start_offset": offset + len(piece) if partial else 0,
                     }
@@ -257,7 +259,9 @@ class ReadFileTool(Tool):
                 used += len(piece) + 1
                 if partial or used >= display_limit:
                     break
-            complete = len(rows) == len(safe_lines) and not (rows and rows[-1]["partial_line"])
+            complete = len(rows) == len(safe_lines) and not (
+                rows and rows[-1].get("partial_line", False)
+            )
             return _observation_page(
                 rows,
                 source,

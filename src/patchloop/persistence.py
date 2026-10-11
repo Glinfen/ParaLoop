@@ -2294,6 +2294,7 @@ class SQLiteStore(SQLiteWorkspaceMixin):
                                     available=frozen.available_tiers,
                                     phase="summary",
                                     prompt_version=frozen.config.prompt_version,
+                                    publication_policy=frozen.config.publication_policy,
                                 )
                                 != manifest.accepted_candidate
                             ):

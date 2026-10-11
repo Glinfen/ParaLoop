@@ -39,7 +39,10 @@ class ChatCompletionsAdapter(ProviderAdapter):
 
     def encode(self, request: ProviderRequest, binding: ProviderBinding) -> EncodedRequest:
         self._validate_binding(binding)
-        if self.dialect is ChatDialect.DEEPSEEK and binding.generation.reasoning_enabled:
+        if (
+            self.dialect is ChatDialect.DEEPSEEK and binding.generation.reasoning_enabled
+            and (request.tools or any(message.tool_calls for message in request.messages))
+        ):
             _validate_deepseek_history(request)
 
         streaming = binding.transport.streaming and binding.capabilities.streaming

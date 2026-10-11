@@ -291,7 +291,11 @@ def test_deepseek_enabled_reasoning_requires_replayable_history_and_response() -
     binding = make_binding(dialect=ChatDialect.DEEPSEEK, reasoning_enabled=True)
     with pytest.raises(ProviderError) as missing_history:
         adapter.encode(
-            make_request(messages=(ModelMessage(role="assistant", content="old answer"),)),
+            make_request(
+                messages=(ModelMessage(role="assistant", content="old answer"),),
+                tools=(ToolSpec(name="read_file", description="Read", parameters={},
+                                permission="read"),),
+            ),
             binding,
         )
     assert missing_history.value.kind is ProviderErrorKind.CONTINUATION_UNAVAILABLE
@@ -302,6 +306,18 @@ def test_deepseek_enabled_reasoning_requires_replayable_history_and_response() -
             binding,
         )
     assert missing_response.value.kind is ProviderErrorKind.CONTINUATION_UNAVAILABLE
+
+
+def test_deepseek_no_tool_dialogue_can_replay_answers_without_reasoning() -> None:
+    adapter = ChatCompletionsAdapter(ChatDialect.DEEPSEEK)
+    binding = make_binding(dialect=ChatDialect.DEEPSEEK, reasoning_enabled=True)
+    request = make_request(messages=(
+        ModelMessage(role="assistant", content="old answer"),
+        ModelMessage(role="user", content="shorten the answer"),
+    ))
+    encoded = adapter.encode(request, binding)
+    assert "reasoning_content" not in encoded.body["messages"][0]
+    assert "tools" not in encoded.body
 
 
 def test_chat_stream_reducer_aggregates_tool_fragments_and_usage_only_tail() -> None:

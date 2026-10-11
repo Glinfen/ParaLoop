@@ -351,6 +351,10 @@ def bound_tool_batch(
                             reduced
                         ):
                             envelopes = reduced
+                        elif results[index].tool_name == "read_file":
+                            # File pages must stay contiguous. A later short line
+                            # must not leap over an omitted condition or branch.
+                            stopped.add(index)
                     else:
                         # Numbered output remains a contiguous prefix.
                         stopped.add(index)

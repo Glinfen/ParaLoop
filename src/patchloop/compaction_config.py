@@ -44,6 +44,9 @@ class TieredCompactionConfig(BaseModel):
     publication_policy: Literal["strict_v1", "task_digest_v2"] = Field(
         default="strict_v1", exclude_if=lambda v: v == "strict_v1"
     )
+    compression_continuation_policy: Literal["preserve_v1", "deepseek_answer_only_v1"] = Field(
+        default="preserve_v1", exclude_if=lambda v: v == "preserve_v1"
+    )
     recovery_ratio: Literal[0.75] = Field(default=0.75, exclude_if=lambda v: v == 0.75)
     reduction_body_ratio: Literal[0.50] = Field(default=0.50, exclude_if=lambda v: v == 0.50)
     direct_max_publication_units: Literal[12288] = Field(
@@ -105,6 +108,10 @@ class TieredCompactionConfig(BaseModel):
 
 
 def tiered_experiment_profile(name: str) -> TieredCompactionConfig:
+    if name == "fragment-framework-practical-v3":
+        return tiered_experiment_profile("fragment-framework-practical-v2").model_copy(
+            update={"compression_continuation_policy": "deepseek_answer_only_v1"}
+        )
     if name == "fragment-framework-practical-v2":
         return tiered_experiment_profile("fragment-framework-v1").model_copy(
             update={"publication_policy": "task_digest_v2"}

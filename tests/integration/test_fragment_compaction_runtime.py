@@ -9,9 +9,27 @@ class Crash(BaseException):
     pass
 
 
+def test_no_tool_compression_repairs_preserve_answers_and_receipts_without_thought(tmp_path):
+    runtime, task, _provider, store, counts = setup_fragment_runtime(
+        tmp_path, deepseek=True, repair=True, publication_policy="task_digest_v2",
+        continuation_policy="deepseek_answer_only_v1", evidence_count=4,
+    )
+    result = runtime.run(task)
+    assert result.status is TaskStatus.COMPLETED, result.report
+    assert counts["summaries"] == 2
+    frozen = store.get_checkpoint(task.id).last_tiered_compaction.tiered_state
+    first, repair = [record.request for record in frozen.requests]
+    assert repair.messages[:len(first.messages)] == first.messages
+    assistant = next(message for message in repair.messages if message.role == "assistant")
+    assert assistant.continuation is None and "E999999" in assistant.content
+    original = store.get_provider_request(first.request_id).response
+    assert original.continuation.deepseek_reasoning_content
+    assert original.content == assistant.content
+
+
 def test_practical_digest_completes_three_cycles_and_keeps_history_readable(tmp_path):
     runtime, task, _provider, store, counts = setup_fragment_runtime(
-        tmp_path, cycles=3, publication_policy="task_digest_v2"
+        tmp_path, cycles=3, publication_policy="task_digest_v2", evidence_count=4
     )
     result = runtime.run(task)
     assert result.status is TaskStatus.COMPLETED, result.report
@@ -23,6 +41,7 @@ def test_practical_digest_completes_three_cycles_and_keeps_history_readable(tmp_
     assert "TASK_DIGEST_TARGET_V2" in frozen.requests[0].request.messages[-1].content
     assert task.goal in frozen.requests[0].request.messages[1].content
     assert frozen.config.publication_policy == "task_digest_v2"
+    assert len(frozen.fragment_state.accepted_candidate.items[0].evidence_ids) == 4
 
 
 @pytest.mark.parametrize("gate", ["below_trigger", "always_summarize"])

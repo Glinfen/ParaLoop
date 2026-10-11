@@ -521,6 +521,9 @@ def framework_configurations(*, include_practical=False):
         configurations["structured_v1-below_recovery-practical_direct"] = (
             tiered_experiment_profile("fragment-framework-practical-v2")
         )
+        configurations["structured_v1-below_recovery-practical_answer_only"] = (
+            tiered_experiment_profile("fragment-framework-practical-v3")
+        )
     return configurations
 
 

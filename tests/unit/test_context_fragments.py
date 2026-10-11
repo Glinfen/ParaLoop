@@ -228,6 +228,23 @@ def test_fragment_store_atomic_quota_idempotency_and_task_scope(tmp_path, monkey
         store.store_evidence_catalog(other.id, catalog, fragments, sources)
 
 
+def test_fragment_store_keeps_redacted_json_slices_byte_stable(tmp_path):
+    from patchloop.domain import Task
+    from patchloop.persistence import SQLiteStore
+
+    store = SQLiteStore(tmp_path / "state.db")
+    task = store.create_task(Task(goal="fragments", repository=str(tmp_path)))
+    text = json.dumps({"output": "prefix " * 500 + 'secret=[REDACTED]", invoked=True)'})
+    entry = store.append_history(task.id, source_key="observed", kind="tool_result", content=text)
+    sources = [source(entry.content, entry=entry)]
+    catalog, fragments = build_catalog(task.id, sources)
+    assert len(fragments) > 1
+    assert store.store_evidence_catalog(task.id, catalog, fragments, sources) == catalog.history_ref
+    for record, fragment in zip(catalog.entries, fragments, strict=True):
+        page = store.read_history(task.id, record.history_ref, offset=0, limit=8000)
+        assert page.content == fragment.visible_text
+
+
 def test_reduced_view_reuses_original_fragment_without_recursive_wrappers(tmp_path):
     from patchloop.context.fragments import freeze_fragment_sources, verify_frozen_sources
     from patchloop.domain import Task

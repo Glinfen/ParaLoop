@@ -32,6 +32,8 @@ def setup_fragment_runtime(
     cycles=1,
     deepseek=False,
     publication_policy="strict_v1",
+    evidence_count=1,
+    continuation_policy="preserve_v1",
 ):
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -43,6 +45,7 @@ def setup_fragment_runtime(
             "generation_mode": mode,
             "after_reduction": after_reduction,
             "publication_policy": publication_policy,
+            "compression_continuation_policy": continuation_policy,
         }
     )
     task = Task(
@@ -118,7 +121,10 @@ def setup_fragment_runtime(
                         {
                             "kind": "finding",
                             "text": "记录了历史观察。适用性未复核。",
-                            "evidence_ids": [alias],
+                            "evidence_ids": (
+                                [alias] if repair and counts["summaries"] == 1
+                                else frozen.fragment_state.allowed_evidence_ids[:evidence_count]
+                            ),
                         }
                     ],
                     "open_questions": [],

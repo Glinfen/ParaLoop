@@ -200,6 +200,8 @@ def template_hash(config: TieredCompactionConfig) -> str:
                 "feedback": FRAGMENT_FEEDBACK_TEMPLATE,
                 **({"task_goal_projection": "task_goal_v1", "soft_target_ratios": [0.55, 0.45]}
                    if config.publication_policy == "task_digest_v2" else {}),
+                **({"compression_continuation_policy": config.compression_continuation_policy}
+                   if config.compression_continuation_policy != "preserve_v1" else {}),
                 "estimator_version": "request_projection_v3",
                 "segmenter_version": fragment_evidence.SEGMENTER_VERSION,
                 "source_prefix": SOURCE_PREFIX,
@@ -564,6 +566,23 @@ def terminal(state: TieredCompactionState, reason: str, **detail: Any) -> Tiered
     )
 
 
+def compression_response_projection(
+    state: TieredCompactionState, response: ModelResponse
+) -> ModelResponse:
+    """Project only no-tool DeepSeek compression turns; durable receipts remain intact."""
+    continuation = response.continuation
+    if (
+        state.config.compression_continuation_policy == "deepseek_answer_only_v1"
+        and not response.tool_calls
+        and state.requests and not state.requests[-1].request.tools
+        and continuation is not None
+        and continuation.deepseek_reasoning_content is not None
+        and not continuation.responses_items
+    ):
+        return response.model_copy(update={"continuation": None})
+    return response
+
+
 def accept_response(
     state: TieredCompactionState,
     response: ModelResponse,
@@ -611,11 +630,13 @@ def accept_response(
         return terminal(state, "compression_usage_unknown")
     if response.tool_calls:
         return terminal(state, "tiered_tool_calls")
-    # Store original content and continuation, never the normalized publication JSON.
+    # Preserve original answer text. Full reasoning stays in the durable receipt;
+    # the frozen policy controls whether it participates in this no-tool dialogue.
+    replay = compression_response_projection(state, response)
     dialogue = (
         *state.dialogue,
         ModelMessage(
-            role="assistant", content=response.content, continuation=response.continuation
+            role="assistant", content=response.content, continuation=replay.continuation
         ),
     )
     state = state.model_copy(update={"dialogue": dialogue})

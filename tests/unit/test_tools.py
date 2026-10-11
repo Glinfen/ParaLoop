@@ -61,6 +61,63 @@ def framework_gateway(repository: Path) -> ToolGateway:
     return gateway
 
 
+@pytest.mark.parametrize("bounded", [False, True])
+def test_search_text_accepts_a_single_file_scope(tmp_path, bounded):
+    repository = make_repository(tmp_path)
+    gateway = framework_gateway(repository) if bounded else make_gateway(repository)
+    result = gateway.execute(
+        "task", ToolCall(name="search_text", arguments={
+            "path": "src/calculator.py", "query": "def add",
+        })
+    )
+    assert result.success
+    if bounded:
+        rows = json.loads(result.output)["rows"]
+        assert [(row["path"], row["line"]) for row in rows] == [("src/calculator.py", 1)]
+    else:
+        assert "src/calculator.py:1:def add" in result.output
+
+
+def test_bounded_read_presentation_never_skips_an_unfit_middle_line(tmp_path):
+    from patchloop.context.tool_batch import bound_tool_batch
+    from patchloop.security import SecretRedactor
+
+    repository = make_repository(tmp_path)
+    (repository / "sample.txt").write_text("first\n" + "x" * 900 + "\nlast", encoding="utf-8")
+    gateway = framework_gateway(repository)
+    call = ToolCall(name="read_file", arguments={"path": "sample.txt"})
+    result = gateway.execute("task", call)
+    messages = bound_tool_batch(
+        "task", [result], per_tool_chars=1200, fits=lambda _: True,
+        redactor=SecretRedactor(), exploration_policy="bounded_v1",
+        tool_output_policy="bounded_evidence_v2", calls=[call],
+    )
+    visible = json.loads(messages[0].content)
+    assert [row["line"] for row in visible["output"]] == [1]
+    assert visible["display_omitted"]
+    assert visible["next_start_line"] == 2
+
+
+def test_bounded_read_fits_a_moderate_function_without_losing_its_middle(tmp_path):
+    from patchloop.context.tool_batch import bound_tool_batch
+    from patchloop.security import SecretRedactor
+
+    repository = make_repository(tmp_path)
+    lines = [f"    value_{i} = input_value + {i}" for i in range(40)]
+    (repository / "function.py").write_text("\n".join(lines), encoding="utf-8")
+    gateway = framework_gateway(repository)
+    call = ToolCall(name="read_file", arguments={"path": "function.py", "end_line": 40})
+    result = gateway.execute("task", call)
+    messages = bound_tool_batch(
+        "task", [result], per_tool_chars=16000, fits=lambda _: True,
+        redactor=SecretRedactor(), exploration_policy="bounded_v1",
+        tool_output_policy="bounded_evidence_v2", calls=[call],
+    )
+    visible = json.loads(messages[0].content)
+    assert [row["text"] for row in visible["output"]] == lines
+    assert not visible["display_omitted"]
+
+
 @pytest.mark.parametrize("termination", ["timeout", "cancel"])
 @pytest.mark.parametrize("tool", [RunCommandTool(), RunTestsTool()])
 def test_interrupted_command_preserves_capture_and_unknown_missing_size(

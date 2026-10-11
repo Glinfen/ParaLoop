@@ -60,6 +60,17 @@ def test_nested_json_redaction_preserves_structure_and_is_idempotent() -> None:
     assert "abcdefghijklmnopqrstuvwxyz" not in redactor.redact_text(duplicate)
 
 
+@pytest.mark.parametrize("escapes", [1, 2, 3])
+def test_redacted_marker_in_partial_json_preserves_escape_suffix(escapes):
+    redactor = SecretRedactor()
+    fragment = 'code: secret=[REDACTED]' + '\\' * escapes + '", invoked=True)'
+    assert redactor.redact_text(fragment) == fragment
+    envelope = json.dumps({"visible_text": fragment}, ensure_ascii=False)
+    assert redactor.redact_text(envelope) == envelope
+    unsafe = fragment.replace('[REDACTED]', '[REDACTED]still-sensitive')
+    assert 'still-sensitive' not in redactor.redact_text(unsafe)
+
+
 def test_persisted_tool_arguments_resolve_only_declared_credential_references() -> None:
     persisted = persist_tool_arguments(
         {"username": "agent", "password": "do-not-store"},

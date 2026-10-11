@@ -5637,8 +5637,9 @@ class AgentRuntime:
                     "max_tokens",
                 }:
                     try:
+                        replay = tiered.compression_response_projection(tier_state, response)
                         ContinuationCodec().validate_for_replay(
-                            response,
+                            replay,
                             binding=self.provider_binding,
                             binding_fingerprint=self.provider_binding.fingerprint,
                         )
@@ -5650,7 +5651,7 @@ class AgentRuntime:
                                         ModelMessage(
                                             role="assistant",
                                             content=response.content,
-                                            continuation=response.continuation,
+                                            continuation=replay.continuation,
                                         ),
                                     )
                                 }

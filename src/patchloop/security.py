@@ -133,7 +133,13 @@ class SecretRedactor:
         redacted = self._patterns[0].sub("Bearer " + self.replacement, value)
         redacted = self._patterns[1].sub(self.replacement, redacted)
         return self._patterns[2].sub(
-            lambda match: f"{match.group(1)}{match.group(2)}{self.replacement}{match.group(4)}",
+            # A frozen fragment may be a slice of serialized JSON. An existing
+            # marker plus escape suffix carries no secret; retain its bytes.
+            lambda match: (
+                match.group(0)
+                if match.group(3).rstrip("\\") == self.replacement
+                else f"{match.group(1)}{match.group(2)}{self.replacement}{match.group(4)}"
+            ),
             redacted,
         )
 
