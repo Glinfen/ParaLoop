@@ -366,9 +366,12 @@ def test_bounded_recovery_counts_durable_results_without_replaying_tools(tmp_pat
     assert any("Finalization required" in m.content for m in provider.requests[0][0])
 
 
+@pytest.mark.parametrize("policy", [
+    "verify_once_v1", "verify_relations_v2", "verify_observations_v3",
+])
 @pytest.mark.parametrize("crash", [False, True])
 def test_completion_review_continues_with_tools_once_and_survives_resume(
-    tmp_path, monkeypatch, crash
+    tmp_path, monkeypatch, crash, policy
 ):
     from patchloop.evaluation import retrieval_agent
     from patchloop.persistence import SQLiteStore
@@ -387,18 +390,21 @@ def test_completion_review_continues_with_tools_once_and_survives_resume(
     corpus = tmp_path / "corpus"
     corpus.mkdir()
     (corpus / "feature.py").write_text("def feature(): return True\n")
+    final_text = (json.dumps({"findings": [], "uncertainties": [], "answer_status": "done"})
+                  if policy == "verify_observations_v3" else
+                  "Final answer from the additional observation.")
     provider = FakeProvider([
         ModelResponse(content="Draft: the caller relationship is unconfirmed."),
         ModelResponse(tool_calls=[ToolCall(
             id="follow-up", name="read_file", arguments={"path": "feature.py"},
         )]),
-        ModelResponse(content="Final answer from the additional observation."),
+        ModelResponse(content=final_text),
     ])
     options = dict(
         arm="A", corpus=corpus, cache_directory=tmp_path / "index", corpus_sha256="fixture",
         state_directory=tmp_path / "state", task_id="review", prompt="Locate feature",
         budget=TaskBudget(max_steps=6, max_context_tokens=64000, max_logical_tool_calls=40),
-        exploration_policy="bounded_v1", exploration_completion_policy="verify_once_v1",
+        exploration_policy="bounded_v1", exploration_completion_policy=policy,
     )
     if crash:
         with pytest.raises(KeyboardInterrupt, match="completion review checkpoint"):
@@ -415,12 +421,17 @@ def test_completion_review_continues_with_tools_once_and_survives_resume(
     else:
         result = run_agent_trial(provider, **options)
     assert result.status is TaskStatus.COMPLETED, result.error
-    assert result.report.summary == "Final answer from the additional observation."
+    assert result.report.summary == final_text
     assert len(provider.requests) == 3
     second_messages, second_tools = provider.requests[1]
     assert second_tools
-    assert any("Completion review (one review" in m.content for m in second_messages)
+    assert any("Completion review (" in m.content for m in second_messages)
     assert any(m.content.startswith("Draft:") for m in second_messages)
+    assert any("Try to falsify" in m.content for m in second_messages) == (
+        policy == "verify_relations_v2"
+    )
+    assert any("locate the\ncaller/orchestrator" in m.content
+               for m in provider.requests[0][0]) == (policy != "verify_once_v1")
     trace = EventLogger(tmp_path / "state" / "trace.jsonl").read()
     assert sum(e.type == "retrieval.completion_review" for e in trace) == 1
     assert sum(e.type == "tool.completed" for e in trace) == 1
@@ -429,8 +440,11 @@ def test_completion_review_continues_with_tools_once_and_survives_resume(
 @pytest.mark.parametrize(
     "limit,batches,reminders", [(80, [6] * 5 + [2], 0), (80, [6] * 12 + [8], 2)]
 )
+@pytest.mark.parametrize("policy", [
+    "verify_once_v1", "verify_relations_v2", "verify_observations_v3",
+])
 def test_review_policy_scales_reminders_and_does_not_review_forced_finalization(
-    tmp_path, limit, batches, reminders
+    tmp_path, limit, batches, reminders, policy
 ):
     from patchloop.domain import Task, TaskExecutionConfig
     from patchloop.evaluation.retrieval_agent import build_gateway
@@ -456,7 +470,7 @@ def test_review_policy_scales_reminders_and_does_not_review_forced_finalization(
                           max_input_tokens=1000000, max_logical_tool_calls=limit),
         execution=TaskExecutionConfig(
             append_only_optimization="layered_v1", tool_contract_version="recovery_v1",
-            exploration_policy="bounded_v1", exploration_completion_policy="verify_once_v1",
+            exploration_policy="bounded_v1", exploration_completion_policy=policy,
         ),
     )
     result = AgentRuntime(provider, gateway, trace, store).run(task)
@@ -682,3 +696,58 @@ def test_runtime_does_not_send_second_request_after_unknown_usage(tmp_path: Path
     )
     assert delegate.calls == 1
     assert result.status is not TaskStatus.COMPLETED
+
+
+@pytest.mark.parametrize("crash", [False, True])
+@pytest.mark.parametrize("valid_final", [False, True])
+def test_observation_review_repairs_twice_at_most_and_resume_keeps_count(
+    tmp_path, monkeypatch, crash, valid_final
+):
+    from patchloop.evaluation import retrieval_agent
+    from patchloop.persistence import SQLiteStore
+
+    class Crash(SQLiteStore):
+        armed = crash
+
+        def save_checkpoint(self, checkpoint, **kwargs):
+            saved = super().save_checkpoint(checkpoint, **kwargs)
+            if self.armed and checkpoint.exploration_state.get("evidence_review_count") == 2:
+                self.armed = False
+                raise KeyboardInterrupt("second evidence review saved")
+            return saved
+
+    monkeypatch.setattr(retrieval_agent, "SQLiteStore", Crash)
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    final = (json.dumps({"findings": [], "uncertainties": [], "answer_status": "done"})
+             if valid_final else "Still invalid after both feedbacks")
+    provider = FakeProvider([ModelResponse(content=x) for x in ("draft", "still invalid", final)])
+    options = dict(
+        arm="A", corpus=corpus, cache_directory=tmp_path / "index", corpus_sha256="fixture",
+        state_directory=tmp_path / "state", task_id="review", prompt="Locate feature",
+        budget=TaskBudget(max_steps=8, max_context_tokens=64000, max_logical_tool_calls=40),
+        exploration_policy="bounded_v1", exploration_completion_policy="verify_observations_v3",
+    )
+    if crash:
+        with pytest.raises(KeyboardInterrupt, match="second evidence review saved"):
+            run_agent_trial(provider, **options)
+        from patchloop.runtime import AgentRuntime
+
+        store = SQLiteStore(tmp_path / "state" / "state.sqlite")
+        trace = EventLogger(tmp_path / "state" / "trace.jsonl")
+        gateway = retrieval_agent.build_gateway(
+            ToolContext(corpus), trace, "A", tmp_path / "index", "fixture"
+        )
+        result = AgentRuntime(provider, gateway, trace, store).resume(
+            store.get_task("review"), store.get_checkpoint("review")
+        )
+    else:
+        result = run_agent_trial(provider, **options)
+    assert result.status is TaskStatus.COMPLETED, result.error
+    assert result.report.summary == final
+    assert len(provider.requests) == 3
+    trace = EventLogger(tmp_path / "state" / "trace.jsonl").read()
+    assert sum(e.type == "retrieval.completion_review" for e in trace) == 2
+    checks = [e.data for e in trace if e.type == "retrieval.answer_reference_check"]
+    assert len(checks) == 3 and checks[-1]["issue_count"] == (0 if valid_final else 1)
+    assert all(c["semantic_validation"] == "not_performed" for c in checks)

@@ -325,6 +325,9 @@ def test_legacy_lock_is_preserved_and_requires_audit_before_resume(tmp_path, mar
     "head_tail_v1-always_summarize-direct", "structured_v1-below_recovery-practical_review",
     "structured_v1-below_recovery-practical_reads",
     "structured_v1-below_recovery-practical_lookup",
+    "structured_v1-below_recovery-practical_relations",
+    "structured_v1-below_recovery-practical_paths",
+    "structured_v1-below_recovery-practical_observations",
 ])
 def test_task_mode_uses_real_retrieval_runtime_with_frozen_configuration(
     tmp_path, monkeypatch, interrupt, configuration
@@ -351,12 +354,20 @@ def test_task_mode_uses_real_retrieval_runtime_with_frozen_configuration(
     provider = FakeGateway(
         ProviderBinding.model_validate(manifest["binding"]), lock["configurations"][0]["capture"]
     )
-    review = configuration.endswith(("practical_review", "practical_reads", "practical_lookup"))
+    relation_review = configuration.endswith(("practical_relations", "practical_paths"))
+    observation_review = configuration.endswith("practical_observations")
+    review = observation_review or relation_review or configuration.endswith(
+        ("practical_review", "practical_reads", "practical_lookup")
+    )
+    review_policy = ("verify_observations_v3" if observation_review else
+                     "verify_relations_v2" if relation_review else "verify_once_v1")
     if review:
         from patchloop.providers.base import ModelUsage
 
         provider.fake = FakeProvider([
-            response({"answer": text}, continuation=ProviderContinuation(
+            response(({"findings": [], "uncertainties": [], "answer_status": text}
+                      if observation_review else {"answer": text}),
+                     continuation=ProviderContinuation(
                 deepseek_reasoning_content="fixture reasoning",
             )).model_copy(update={"usage": ModelUsage(
                 input_tokens=100, output_tokens=20, input_tokens_reported=True,
@@ -364,7 +375,7 @@ def test_task_mode_uses_real_retrieval_runtime_with_frozen_configuration(
             )}) for text in ("draft", "final")
         ])
         provider.adapter = LegacyProviderAdapter(provider.fake)
-        assert lock["configurations"][0]["exploration_completion_policy"] == "verify_once_v1"
+        assert lock["configurations"][0]["exploration_completion_policy"] == review_policy
     if interrupt:
         from patchloop.runtime import AgentRuntime
 
@@ -395,9 +406,11 @@ def test_task_mode_uses_real_retrieval_runtime_with_frozen_configuration(
         )
     if configuration.endswith("practical_lookup"):
         assert saved.execution.tiered_compaction.reference_index_policy == "lookup_v1"
+    if configuration.endswith("practical_paths"):
+        assert saved.execution.tiered_compaction.reference_index_policy == "lookup_paths_v2"
     assert saved.execution.provider == parsed.binding
     assert saved.execution.exploration_completion_policy == (
-        "verify_once_v1" if review else "legacy_v1"
+        review_policy if review else "legacy_v1"
     )
     assert saved.repository == str(corpus.resolve())
     assert provider.fake.requests[0][1] == parsed.trials[0].task.tool_schemas

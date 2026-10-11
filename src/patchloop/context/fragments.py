@@ -87,7 +87,7 @@ class FragmentEvidenceState(BaseModel):
 
     render_version: Literal[
         "full_metadata_v1", "sparse_metadata_v2", "shared_provenance_v3", "compact_links_v4",
-        "lookup_links_v5",
+        "lookup_links_v5", "lookup_paths_v6",
     ] = Field(
         default="full_metadata_v1", exclude_if=lambda value: value == "full_metadata_v1"
     )
@@ -217,8 +217,24 @@ def render_fragment_summary(candidate: FragmentCandidate, state: FragmentEvidenc
                 # its ancestor links. Publication needs only a useful lookup index.
                 for key in ("start", "end", "version", "prior_evidence_refs"):
                     references[entry.alias].pop(key, None)
-            if state.render_version == "lookup_links_v5":
+            if state.render_version in {"lookup_links_v5", "lookup_paths_v6"}:
                 references[entry.alias] = {"history_ref": entry.history_ref}
+
+    paths = []
+    if state.render_version == "lookup_paths_v6":
+        selected_sources = {entry.source_id for entry in state.catalog.entries
+                            if entry.alias in selected}
+        direct = [source.origin.get("path") for source in state.sources
+                  if source.source_id in selected_sources]
+        inherited = [path for source in state.sources if source.source_id in selected_sources
+                     for path in source.origin.get("summary_paths", [])]
+        # Orientation metadata, not proof of an edge or a complete repository inventory.
+        # Preserve whole paths, deduplicate once, and bound program-owned overhead.
+        for path in [*direct, *inherited]:
+            if not isinstance(path, str) or not path or path == "." or path in paths:
+                continue
+            if len(paths) < 32 and sum(map(len, paths)) + len(path) <= 2048:
+                paths.append(path)
 
     def render(item, label):
         return f"[{label}] {item.text} [{', '.join(dict.fromkeys(item.evidence_ids))}]"
@@ -236,7 +252,7 @@ def render_fragment_summary(candidate: FragmentCandidate, state: FragmentEvidenc
         )
     return {
         "constraints": [CONSTRAINTS],
-        "paths": [],
+        "paths": paths,
         "decisions": decisions,
         "failures": [render(item, item.kind) for item in candidate.items if item.kind == "failure"],
         "tests": [],
@@ -294,6 +310,7 @@ def freeze_fragment_sources(
     next_messages: Sequence[ModelMessage] = (),
     partition: dict[str, Any] | None = None,
     project_prior_facts: bool = False,
+    preserve_path_index: bool = False,
 ) -> list[Source]:
     """Extend the existing freezer with verified structured visible rows, never raw expansion."""
     from patchloop.context.builder import parse_context_block
@@ -649,6 +666,14 @@ def freeze_fragment_sources(
                             "origin": {**source.origin, "prior_evidence_refs": list(referenced)},
                         }
                     )
+                if preserve_path_index and isinstance(summary, dict):
+                    paths = summary.get("paths", [])
+                    if not isinstance(paths, list) or any(not isinstance(p, str) for p in paths):
+                        raise ValueError("prior summary paths malformed")
+                    if paths:
+                        source = source.model_copy(update={
+                            "origin": {**source.origin, "summary_paths": paths},
+                        })
                 if project_prior_facts and referenced:
                     # Publish only the previous digest's claims to the next
                     # compressor. Old local aliases and the lookup table are not

@@ -194,11 +194,18 @@ def system_instruction(config: TieredCompactionConfig) -> str:
                 "resolves a task relationship; do not retain an obsolete 'not yet read' gap "
                 "beside that evidence. Keep uncertainty if the relationship is still unsupported."
             )
-        if config.reference_index_policy == "lookup_v1":
+        if config.reference_index_policy in {"lookup_v1", "lookup_paths_v2"}:
             text += (
                 "\nREFERENCE_LOOKUP_V1: The published ID index contains history lookups only. "
                 "Keep task-relevant paths, line ranges and qualified symbols in fact text. "
                 "Complete source metadata remains available through read_history."
+            )
+        if config.reference_index_policy == "lookup_paths_v2":
+            text += (
+                "\nPATH_INDEX_V1: Publication separately preserves exact observed paths. "
+                "Use exact repository-relative paths when naming a code location; do not "
+                "invent a directory from a basename. The bounded path list is orientation "
+                "metadata, not evidence that a relationship is true."
             )
         return text
     if config.prompt_version in {evidence.PROMPT_VERSION, "tiered_compaction_evidence_v2"}:

@@ -144,3 +144,47 @@
 - 内容审核：p02 主链与必要位置吻合；保留其附加 uncertainties 对 call/result 同为 None 的处理表述不准确这一缺陷，不把它作为正确事实引用。p01 未通过：开头及结论把工具内部 `_normalize_command` 放在 descriptor／PolicyEngine 之前；实际网关先检查，再经 `_run_policy_checked` 进入 tool.run。该错误属于问题的核心顺序，不能用其它正确的独立定义抵消。其一次自查直接宣称完整，没有核对连接调用者；本轮不进入正式八格。
 - 下一步收敛到调用关系的证据核验：区分函数内部顺序和跨函数调用顺序，不能把多个正确的函数摘要直接拼成一条执行链。现有一次同上下文自查未纠正这个错误，不能视为可靠语义审核。此次归档与测试证明已修复的容量／控制消息／观察丢失问题，不证明完整任务验收已经通过；保留原八格门槛。
 - W11 归档与费用核对后，已确认所有实验调度器退出，并删除服务器临时 `.env`。后续重新运行真实实验时再按既有授权加密传输必要凭据。当前新增修复尚未提交，最近用户要求的提交仍为 `093122e`。
+
+
+### TASK-W15：先核对连接证据，再综合跨函数关系（W12）
+
+- W11 的实际普通请求和摘要均保存了多个函数内部的正确行为，但 gateway.execute 的观察止于 635 行之前，未覆盖连接策略检查与工具执行的调用段。最终第 19 步直接认证草稿，把两个独立定义拼成错误顺序。现有证据不足以证明这是压缩模型写入的新错误；本次定位为检索缺口与最终综合错误，不再扩大压缩参数。
+- 新配置 `structured_v1-below_recovery-practical_relations` 沿用 practical-v6 的全部压缩、窗口与工具规则，只冻结新的 `exploration_completion_policy=verify_relations_v2`。旧 verify_once_v1 及已有配置不改变。检索根指令要求先寻找调用者／编排位置，再按实际调用或赋值连接关系，避免优先枚举大量无关规则。
+- `evaluation/retrieval_agent.py` 与 `runtime.py`：仍使用原任务、模型、消息、工具、费用账本及一次复查状态。新复查要求尝试反驳草稿中的核心顺序／数据流，检查调用语句、接收者和分支；只有定义、未读完的调用者或自身旧结论时，定向读取缺失连接。已经直接观察过的边无需重复读。禁止把核心缺口降级为可选细节，最终直接交付修正答案，不要求自我认证说明。
+- 这是明确的流程提示假设，不是程序证明、独立审核或强制语义校验。程序不注入两题的答案、路径或正确顺序，也不以多调用一次工具作为通过标准；是否有效只能由冻结任务的新真实结果判断。
+- `domain.py` 扩展冻结策略枚举；提醒比例、最大步数／工具数、预算和强制收尾门槛保持。回归复用一次复查后的工具执行、崩溃恢复不重复、强制收尾不追加复查、框架预检到真实 Runtime 的策略传递。定向本地／Linux 验证后以 W12 两项 smoke 复验，通过才进入新八格正式验收。
+- 用户要求的工作区提交已完成：`7a37f64`，包含 W9–W11 修复与结果；本节及后续修改另行保留为未提交工作。
+- W12 本地与 Linux 定向验证均 20 项通过，Ruff 通过；部署 27 个文件 hash 一致、冻结语料不变。两题 smoke 已启动，累计已结算 28.52446360 元，本阶段最多 10 元；仍需审核实际答案及随后八格验收。
+
+- W12 两题均 completed，均完成 5 次压缩；费用 p01 1.11395912 元、p02 0.90751600 元，累计 30.54593872 元。原始归档本地／服务器 SHA256 一致：`365a837cf4fe433ac32dccfe3cc5becd1a30a1f5474ede758c16d9fb4994b524`。全部调度器退出，服务器临时 `.env` 已删除。
+- W12 内容审核（主 agent，非独立盲审）：p01 已纠正策略先于工具内部规范化的顺序，并引用 gateway.py:654/662–676；仍明确未确认 assess 与下游调用体，工具异常映射也有缺口。最终 JSON 引用不存在的 `src/patchloop/agent/runtime.py`、`src/patchloop/policy.py`，不能作为有效支撑。p02 的 call.id→Effect.provider_call_id→提交相等校验→tool_calls 写入／回放主关系吻合，但将 SQLiteStore 的符号名写成 StateStore，部分附加引用范围不足。W12 不进入正式八格，不把行为改善当作完整通过。
+- p01 的重试还暴露单条摘要 text 超过 800 字符（第 26 步有三条），最终在三次上限内恢复，并非此次发送窗口失败。暂时保留既有门槛，记录为生成协议开销。
+
+### TASK-W16：由程序保留准确路径清单，防止跨周期重新拼路径（W13 准备）
+
+- W12 第 26 步摘要仍含 `src/patchloop/execution/policy.py`；第 30 步摘要缩为 `policy.py`，最终第 31 步 JSON 改成不存在的 `src/patchloop/policy.py`。旧 renderer 固定发布 `paths=[]`，lookup 索引只有 history_ref，完整路径完全依赖模型在正文重复生成。本次修复这个明确的信息保护缺口，不以路径正确替代调用关系正确。
+- 新 `fragment-framework-practical-v7` / `reference_index_policy=lookup_paths_v2` / `render_version=lookup_paths_v6`；配置名 `structured_v1-below_recovery-practical_paths`，保留 W12 的 verify_relations_v2。旧 profile／renderer／冻结实验保持原样。
+- `context/fragments.py` 从本稿所引用 Source 的准确 origin.path 去重生成 summary.paths；对引用的 prior_summary，同时继承其已发布路径清单。原模型事实正文与 history_ref 不变，不展开历史正文，不把缩写推断成新路径。最新直接路径优先，最多 32 条、路径正文合计 2048 字符，整条保留或省略，不截断单条路径。清单只是有界定位辅助，不是完整文件清单、行号证明或语义校验。
+- `freeze_fragment_sources` 仅新策略把上一轮 paths 保存为已冻结 Source.origin.summary_paths，在事实投影时一并继承；实际发布长度仍由原本地测量和容量检查约束。压缩提示说明准确相对路径与清单用途，未加入任务专属路径或答案。
+- 验证新旧渲染正文／引用一致、路径去重与上限、上一轮清单跨三次真实 Runtime 压缩保留、历史仍可回读、框架冻结与恢复。通过后以 W13 新身份复验；W12 结果不重写。剩余未确认调用关系与引用符号错误仍需真实任务解决，不能预先认定这个局部修复充分。
+- W13 本地／Linux 定向回归均 34 项通过，Ruff／diff 检查通过；27 个部署文件 SHA256 一致。两题 smoke 已启动，原累计 30.54593872 元加本阶段预留 10 元，最坏 40.54593872 元；尚未通过完整内容验收。
+
+- W13 两项均 completed，各完成 5 次压缩；p01 0.87784584 元、p02 0.92000064 元，累计 32.34378520 元。归档 SHA256 本地／服务器一致：`ceec4447b206c10ecf5196f50d79379d75691a40be1173318546a9d2d3b0d496`。本轮仍不进入正式八格。
+- 路径与内容分开审核：最终 p01 的 18 个引用、p02 的 9 个引用都指向存在的文件且行号未越界；这仅证明本轮未复现缺失路径。p01 对类变量 `_allowed_git_commands` 的符号匹配提示属离线检测未识别未限定成员名，不判为模型错误。p02 四个引用的 `SqliteStateStore.commit_effect` 仍错误，真实类名为 SQLiteStore。
+- p01 正确读到并引用 `_run_policy_checked` 的 `return tool.run`，也确认工具 ValueError 映射为 EXECUTION_ERROR；但最终断言命令规范化“只在工具内部”且策略看“未规范化的原始参数”，遗漏 Tool.policy_descriptor→execution.policy.normalize_command 的另一层规范化，属于核心语义错误，不能因调用次序改善而通过。
+- p02 仍明确未直接观察 `Effect(provider_call_id=call.id)` 初始化；最终还凭空写出 `_uses_layered_context(task)` 条件、`SqliteStateStore` 类名及 `tool call ... does not belong to Effect` 异常文本。冻结源码分别为直接比较 append_only_optimization、SQLiteStore、统一 `tool observation does not belong to the Effect`；这些不是格式差异。
+- 追溯 W13 p02：以上三个错误字符串在所有原始 tool_result 中均不存在，也未出现在压缩响应的事实项；第 19 步草稿未含前两个标识符，第 26 步最终综合首次包含。复查确实补读了 persistence.py:4083–4219 等代码，却未补读 effects.py 的构造位置。这支持把下一项工作转向“最终综合与复查的事实约束／任务覆盖”，不能继续把这次错误归因于压缩改写，也不能通过再调摘要档位解决。
+- W13 已确认全部实验调度器退出并删除服务器临时 `.env`；本地保留完整归档、终态摘要、辅助引用核对记录。本轮 W12/W13 新修改尚未提交，完整目标仍未完成。
+
+
+### TASK-W17：把已提交观察用于答案引用反馈，优先补齐任务缺口（W14）
+
+- W13 的同上下文反驳复查消耗了多次补读，却漏掉答案自身承认的关键初始化赋值，且最终新增错误符号和伪造代码措辞。决定保留原压缩 v7，调整答案收尾阶段，不再调摘要长度。
+- 新配置 `structured_v1-below_recovery-practical_observations` 冻结 `exploration_completion_policy=verify_observations_v3`。根任务仍说明如何按调用/赋值连接证据；新复查优先解决原问题所需、且草稿自身列为未知的连接，再处理引用反馈，避免验证无关的假想替代实现。
+- `evaluation/retrieval_scoring.py::draft_reference_feedback` 复用现有答案解析和 committed_visibility，以请求指纹匹配且响应已提交的工具展示为依据。仅比对 read_file 观察的路径、可见行和词法归属，识别未观察范围、错误类/函数名，支持类成员。无仓库额外读取、gold 输入、模型审核或隐式工具执行。`path_not_in_observed_reads` 表示观察未建立，不宣称文件不存在；引用通过也不证明论断正确。
+- committed_visibility 新增缺省关闭的 include_metadata 选项，保留真实已发送 bounded envelope 的 source/rows，旧评分行为不变。反馈最多展示 8 条问题及剩余数量，路径和符号限长；全部是数据，不提供指令权威，不把原始但未发送的工具结果冒充已见证据。
+- `runtime.py` 在新策略每份无工具草稿上记录 `retrieval.answer_reference_check`（semantic_validation 固定 not_performed）。首次沿原复查入口追加覆盖与事实核对；若后续草稿仍有引用问题且预算允许，最多再反馈一次，总计不超过两次。次数随 exploration_state 持久化，旧策略仍只有一次；原步数、工具、模型费用、强制收尾和未知费用门槛不变。
+- 程序没有自动判定语义或强制保证所有问题被修正；预算不足／两次后仍有问题时，终态保留最终回答及核对事件，完整实验验收仍按实际答案判失败。这个设计用于给模型具体可修复的反馈，不把 completed 当作正确性保证。
+- 验证：已提交与未提交展示分离、错误归属／合法类成员、反馈限长、无仓库读取；两次修复及恢复不重复、强制收尾不扩预算、预检冻结到 Runtime。离线 W13 核对已定位 p02 四个 SqliteStateStore 错误，p01 引用无结构错误但语义仍错误，明确验证结构检查的能力边界。通过后 W14 两题 smoke，再决定正式八格。
+- 本地首轮 33 项通过、1 项恢复夹具失败：未绑定 FakeProvider 的 task 配置在 run_agent_trial 重建时不一致。按已有同类用例使用保存任务/检查点进入 Runtime.resume 后，四个次数上限与恢复场景通过；其余检查不重复。旧 scoring 15 项兼容测试通过，Ruff 通过。Linux 已部署核对 29 个文件 hash，正在运行相同范围。
+- W14 Linux 定向回归 51 项全部通过；两题 smoke 已启动，累计结算 32.34378520 元加本阶段预留 10 元，最坏 42.34378520 元。运行完成、引用检查和完整内容验收仍分别判断。

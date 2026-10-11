@@ -383,7 +383,9 @@ class TaskExecutionConfig(BaseModel):
     exploration_policy: Literal["legacy_v1", "bounded_v1"] = Field(
         default="legacy_v1", exclude_if=lambda value: value == "legacy_v1", frozen=True
     )
-    exploration_completion_policy: Literal["legacy_v1", "verify_once_v1"] = Field(
+    exploration_completion_policy: Literal[
+        "legacy_v1", "verify_once_v1", "verify_relations_v2", "verify_observations_v3"
+    ] = Field(
         default="legacy_v1", exclude_if=lambda value: value == "legacy_v1", frozen=True
     )
     tool_contract_version: ToolContractVersion = Field(

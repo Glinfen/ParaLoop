@@ -29,7 +29,7 @@ def test_no_tool_compression_repairs_preserve_answers_and_receipts_without_thoug
 
 @pytest.mark.parametrize("policy,index_policy", [
     ("task_digest_v2", "metadata_v1"), ("task_digest_v3", "metadata_v1"),
-    ("task_digest_v3", "lookup_v1"),
+    ("task_digest_v3", "lookup_v1"), ("task_digest_v3", "lookup_paths_v2"),
 ])
 def test_practical_digest_completes_three_cycles_and_keeps_history_readable(
     tmp_path, policy, index_policy
@@ -45,10 +45,19 @@ def test_practical_digest_completes_three_cycles_and_keeps_history_readable(
     assert counts["summaries"] == 3 and counts["history_reads"] == 1
     frozen = checkpoint.last_tiered_compaction.tiered_state
     assert frozen.fragment_state.render_version == (
+        "lookup_paths_v6" if index_policy == "lookup_paths_v2" else
         "lookup_links_v5" if index_policy == "lookup_v1" else "compact_links_v4"
     )
     assert "TASK_DIGEST_TARGET_V2" in frozen.requests[0].request.messages[-1].content
     assert task.goal in frozen.requests[0].request.messages[1].content
+    if index_policy == "lookup_paths_v2":
+        from patchloop.context.fragments import render_fragment_summary
+        summary = render_fragment_summary(
+            frozen.fragment_state.accepted_candidate, frozen.fragment_state
+        )
+        assert summary["paths"]
+        assert all(path.endswith(".txt") for path in summary["paths"])
+        assert any(source.origin.get("summary_paths") for source in frozen.fragment_state.sources)
     assert frozen.config.publication_policy == policy
     assert len(frozen.fragment_state.accepted_candidate.items[0].evidence_ids) == 4
     if policy == "task_digest_v3":
@@ -61,6 +70,8 @@ def test_practical_digest_completes_three_cycles_and_keeps_history_readable(
     ("Finalization required now. Answer using existing evidence, cite actual sources and "
      "state gaps. Do not call tools.", "finalization_pending"),
     ("Completion review (one review, within the existing budget): check missing links.",
+     "completion_review_done"),
+    ("Completion review (observed evidence, within the existing budget): check references.",
      "completion_review_done"),
 ])
 def test_active_exploration_control_survives_epoch_compaction(tmp_path, instruction, key):

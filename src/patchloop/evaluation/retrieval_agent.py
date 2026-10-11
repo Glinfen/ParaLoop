@@ -293,6 +293,17 @@ and focus on missing relationships in the question, then finish once those are s
 """
 
 
+RELATION_INSTRUCTIONS = """For questions about execution order or data flow, locate the
+caller/orchestrator and follow its call sites or assignments before expanding helper details.
+A function definition establishes its local behavior, not when another function calls it.
+Support each necessary cross-function edge with an observed call site or value assignment;
+keep branch conditions and concrete receiver/class ownership with that edge. If a read stops
+before the connecting statement, continue at its cursor or search that symbol's call sites.
+Do not infer an order from the order in which files were read or findings were listed. Prioritize
+the missing connecting code over enumerating unrelated validation rules or error branches.
+"""
+
+
 def run_agent_trial(
     provider: ModelProvider,
     *,
@@ -306,7 +317,9 @@ def run_agent_trial(
     binding: ProviderBinding | None = None,
     budget: TaskBudget | None = None,
     exploration_policy: Literal["legacy_v1", "bounded_v1"] = "legacy_v1",
-    exploration_completion_policy: Literal["legacy_v1", "verify_once_v1"] = "legacy_v1",
+    exploration_completion_policy: Literal[
+        "legacy_v1", "verify_once_v1", "verify_relations_v2", "verify_observations_v3"
+    ] = "legacy_v1",
     compression_policy: Literal[
         "legacy_v1", "summary_repair_v1", "tiered_summary_v1"
     ] = "legacy_v1",
@@ -370,7 +383,9 @@ def run_agent_trial(
         id=task_id,
         goal=f"{EXPLORATION_INSTRUCTIONS}\n"
         f"{BOUNDED_INSTRUCTIONS if exploration_policy == 'bounded_v1' else ''}"
-        f"{CONTINUITY_INSTRUCTIONS if exploration_completion_policy == 'verify_once_v1' else ''}"
+        f"{CONTINUITY_INSTRUCTIONS if exploration_completion_policy != 'legacy_v1' else ''}"
+        f"{RELATION_INSTRUCTIONS if exploration_completion_policy in
+           {'verify_relations_v2', 'verify_observations_v3'} else ''}"
         f"\nTask: {prompt}",
         repository=str(corpus),
         budget=budget,

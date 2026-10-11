@@ -38,7 +38,7 @@ class TieredCompactionConfig(BaseModel):
     reduction_read_policy: Literal["all_v1", "preserve_bounded_reads_v1"] = Field(
         default="all_v1", exclude_if=lambda v: v == "all_v1"
     )
-    reference_index_policy: Literal["metadata_v1", "lookup_v1"] = Field(
+    reference_index_policy: Literal["metadata_v1", "lookup_v1", "lookup_paths_v2"] = Field(
         default="metadata_v1", exclude_if=lambda v: v == "metadata_v1"
     )
     after_reduction: Literal["below_trigger", "below_recovery", "always_summarize"] = Field(
@@ -118,6 +118,10 @@ class TieredCompactionConfig(BaseModel):
 
 
 def tiered_experiment_profile(name: str) -> TieredCompactionConfig:
+    if name == "fragment-framework-practical-v7":
+        return tiered_experiment_profile("fragment-framework-practical-v6").model_copy(
+            update={"reference_index_policy": "lookup_paths_v2"}
+        )
     if name == "fragment-framework-practical-v6":
         return tiered_experiment_profile("fragment-framework-practical-v5").model_copy(
             update={"reference_index_policy": "lookup_v1"}

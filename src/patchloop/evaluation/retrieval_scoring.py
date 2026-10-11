@@ -476,7 +476,9 @@ def automatically_check(
     }
 
 
-def committed_visibility(events: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str]:
+def committed_visibility(
+    events: list[dict[str, Any]], *, include_metadata: bool = False
+) -> tuple[list[dict[str, Any]], str]:
     """Only committed requests with matching frozen input fingerprints prove visibility."""
     from copy import deepcopy
 
@@ -518,6 +520,9 @@ def committed_visibility(events: list[dict[str, Any]]) -> tuple[list[dict[str, A
             except (ValueError, TypeError, AttributeError, KeyError):
                 continue
             item = deepcopy(source)
+            if (include_metadata and isinstance(body, list)
+                    and isinstance(envelope.get("source"), dict)):
+                body = {"rows": body, "source": envelope["source"]}
             item["data"]["result"]["output"] = (
                 body if isinstance(body, str) else json.dumps(body, ensure_ascii=False)
             )
@@ -573,3 +578,78 @@ def committed_visibility(events: list[dict[str, Any]]) -> tuple[list[dict[str, A
         if event["data"].get("result", {}).get("success") is not True
     )
     return visible, "response_committed" if committed else "unknown"
+
+
+def draft_reference_feedback(raw: str, events: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compare a draft with committed visible metadata, without repo reads or gold answers.
+
+    Unknown means not established by the available observation, not nonexistent.
+    Even a matched reference says nothing about whether its claim is true.
+    """
+    answer = parse_answer(raw)
+    visible, status = committed_visibility(events, include_metadata=True)
+    observed: dict[str, dict[str, Any]] = {}
+    for event in visible:
+        data = event.get("data", {})
+        if data.get("call", {}).get("name") != "read_file":
+            continue
+        if data.get("result", {}).get("success") is not True:
+            continue
+        try:
+            body = json.loads(data["result"]["output"])
+            source = body["source"]
+            path = source["path"].replace("\\", "/")
+            rows = body["rows"]
+        except (ValueError, TypeError, KeyError, AttributeError):
+            continue
+        record = observed.setdefault(path, {"scopes": [], "lines": set(), "text": []})
+        for scope in source.get("code_scopes", []):
+            if scope not in record["scopes"]:
+                record["scopes"].append(scope)
+        for row in rows:
+            if isinstance(row, dict) and isinstance(row.get("line"), int):
+                record["lines"].add(row["line"])
+                record["text"].append(str(row.get("text", "")))
+    issues = []
+    checked = 0
+    if answer is None:
+        issues.append({"code": "answer_format", "detail": "End with the requested findings JSON."})
+    else:
+        for index, finding in enumerate(answer.findings):
+            for ref in finding.evidence_refs:
+                checked += 1
+                path = ref.path.replace("\\", "/")
+                record = observed.get(path)
+                issue = {"finding": index + 1, "path": path[:256],
+                         "lines": [ref.start_line, ref.end_line]}
+                if record is None:
+                    issues.append({**issue, "code": "path_not_in_observed_reads"})
+                    continue
+                if not any(ref.start_line <= line <= ref.end_line for line in record["lines"]):
+                    issues.append({**issue, "code": "range_not_in_observed_reads"})
+                    continue
+                if not ref.symbol or not record["scopes"]:
+                    continue
+                names = [scope["symbol"] for scope in record["scopes"]
+                         if scope["start_line"] <= ref.end_line
+                         and scope["end_line"] >= ref.start_line]
+                symbol = ref.symbol
+                matched = any(name == symbol or name.endswith("." + symbol) for name in names)
+                # Class attributes have no function scope. Require both the observed
+                # owner and the actual member spelling, never guess a class prefix.
+                if not matched and "." in symbol:
+                    owner, member = symbol.rsplit(".", 1)
+                    matched = any(name == owner or name.endswith("." + owner) for name in names)
+                    matched = matched and any(
+                        re.search(r"(?<!\w)" + re.escape(member) + r"(?!\w)", text)
+                        for text in record["text"]
+                    )
+                if not matched:
+                    issues.append({**issue, "code": "symbol_not_in_observed_scope",
+                                   "symbol": symbol[:256],
+                                   "observed_scopes": [name[:256] for name in names[:3]]})
+    return {"version": "observed_references_v1", "visibility": status,
+            "answer_parsed": answer is not None, "references_checked": checked,
+            "issue_count": len(issues), "issues": issues[:8],
+            "issues_omitted": max(0, len(issues) - 8),
+            "semantic_validation": "not_performed"}

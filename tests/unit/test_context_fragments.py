@@ -386,6 +386,7 @@ def test_prior_summary_preserves_reference_chain_without_expanding_source_bodies
     store.store_evidence_catalog(task.id, catalog, fragments, sources)
     reference = catalog.entries[0].history_ref
     summary = {
+        "paths": ["src/example.py"],
         "decisions": [
             "historical derived assertion",
             "evidence_references="
@@ -410,6 +411,7 @@ def test_prior_summary_preserves_reference_chain_without_expanding_source_bodies
     assert len(frozen) == 1 and frozen[0].source_kind == "prior_summary"
     assert frozen[0].origin["prior_evidence_refs"] == [reference, original.ref]
     assert original.content not in frozen[0].visible_text
+    assert "summary_paths" not in frozen[0].origin
     summary["decisions"][summary["decisions"].index("historical derived assertion")] = (
         "[finding] historical derived assertion [E000001]"
     )
@@ -418,11 +420,12 @@ def test_prior_summary_preserves_reference_chain_without_expanding_source_bodies
                          content=projected_message.content)
     projected = freeze_fragment_sources(
         [projected_message], store.list_task_history(task.id), task_id=task.id,
-        project_prior_facts=True,
+        project_prior_facts=True, preserve_path_index=True,
     )
     assert len(projected) == 1
     assert projected[0].visible_text == "[finding] historical derived assertion"
     assert projected[0].source_kind == "prior_summary"
+    assert projected[0].origin["summary_paths"] == ["src/example.py"]
     assert projected[0].origin["prior_evidence_refs"] == [reference, original.ref]
     projected_catalog, projected_fragments = build_catalog(task.id, projected)
     store.store_evidence_catalog(task.id, projected_catalog, projected_fragments, projected)
@@ -529,3 +532,38 @@ def test_store_rejects_tampered_source_before_writing(tmp_path):
             [fragments[0].model_copy(update={"visible_sha256": "0" * 64})],
             sources,
         )
+
+
+def test_path_index_keeps_exact_unique_paths_and_bounds_program_overhead():
+    from patchloop.context.fragments import (
+        FragmentCandidate,
+        FragmentEvidenceState,
+        render_fragment_summary,
+    )
+
+    sources = [source("def check(): pass", index=i).model_copy(update={"origin": {
+        "path": f"src/package_{i}/policy.py", "start_line": 1,
+        "summary_paths": ["src/previous/runtime.py", "src/package_0/policy.py"],
+    }}) for i in range(40)]
+    catalog, fragments = build_catalog("paths", sources)
+    state = FragmentEvidenceState(
+        render_version="lookup_paths_v6", catalog=catalog, fragments=fragments,
+        sources=sources, allowed_evidence_ids=[e.alias for e in catalog.entries],
+    )
+    candidate = FragmentCandidate.model_validate({"status": "summary", "items": [
+        {"kind": "finding", "text": "The helper is in policy.py.",
+         "evidence_ids": [e.alias]} for e in catalog.entries
+    ], "open_questions": []})
+    rendered = render_fragment_summary(candidate, state)
+    assert len(rendered["paths"]) == 32
+    assert sum(map(len, rendered["paths"])) <= 2048
+    assert rendered["paths"] == [s.origin["path"] for s in sources[:32]]
+    small = candidate.model_copy(update={"items": candidate.items[:2]})
+    paths = render_fragment_summary(small, state)["paths"]
+    assert paths == ["src/package_0/policy.py", "src/package_1/policy.py",
+                     "src/previous/runtime.py"]
+    old = render_fragment_summary(
+        small, state.model_copy(update={"render_version": "lookup_links_v5"})
+    )
+    assert old["paths"] == []
+    assert old["decisions"] == render_fragment_summary(small, state)["decisions"]

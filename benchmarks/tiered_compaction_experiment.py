@@ -533,10 +533,24 @@ def framework_configurations(*, include_practical=False):
         configurations["structured_v1-below_recovery-practical_lookup"] = (
             tiered_experiment_profile("fragment-framework-practical-v6")
         )
+        configurations["structured_v1-below_recovery-practical_relations"] = (
+            tiered_experiment_profile("fragment-framework-practical-v6")
+        )
+        configurations["structured_v1-below_recovery-practical_paths"] = (
+            tiered_experiment_profile("fragment-framework-practical-v7")
+        )
+        configurations["structured_v1-below_recovery-practical_observations"] = (
+            tiered_experiment_profile("fragment-framework-practical-v7")
+        )
     return configurations
 
 
 def framework_completion_policy(configuration):
+    if configuration == "structured_v1-below_recovery-practical_observations":
+        return "verify_observations_v3"
+    if configuration in {"structured_v1-below_recovery-practical_relations",
+                         "structured_v1-below_recovery-practical_paths"}:
+        return "verify_relations_v2"
     return (
         "verify_once_v1"
         if configuration in {"structured_v1-below_recovery-practical_review",

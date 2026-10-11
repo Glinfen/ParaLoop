@@ -14,7 +14,7 @@ from patchloop.providers.contracts import ProviderBinding
 
 DIRECTORY = Path(".patchloop/cvm-working-20261011")
 BASELINE = Path(".patchloop/cvm-framework-20261011")
-CONFIGURATION = "structured_v1-below_recovery-practical_lookup"
+CONFIGURATION = "structured_v1-below_recovery-practical_observations"
 
 
 def prepare(root: Path, phase: str, acceptance: bool):
