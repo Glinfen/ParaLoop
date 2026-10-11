@@ -139,6 +139,58 @@ def test_catalog_aliases_are_scoped_and_visible_ids_are_explicit():
         verify_fragment(fragments[0].model_copy(update={"visible_text": "tampered"}))
 
 
+def test_sparse_publication_preserves_facts_warnings_and_reference_identity():
+    from patchloop.context.compaction import measure_summary
+    from patchloop.context.fragments import FragmentEvidenceState, render_fragment_summary
+    from patchloop.context.summary_evidence import FragmentCandidate
+
+    observed = source("a fact").model_copy(
+        update={"capture_incomplete": True,
+                "origin": {"prior_evidence_refs": ["history:original"]}}
+    )
+    catalog, fragments = build_catalog("task", [observed])
+    legacy = FragmentEvidenceState(
+        catalog=catalog, fragments=fragments, sources=[observed],
+        allowed_evidence_ids=["E000001"],
+    )
+    # Existing checkpoints do not grow a field, and still render byte-for-byte.
+    payload = legacy.model_dump(mode="json")
+    assert "render_version" not in payload
+    restored = FragmentEvidenceState.model_validate(payload)
+    candidate = FragmentCandidate.model_validate({
+        "status": "summary", "items": [{"kind": "finding", "text": "a fact",
+                                            "evidence_ids": ["E000001"]}],
+        "open_questions": [],
+    })
+    full = render_fragment_summary(candidate, legacy)
+    assert render_fragment_summary(candidate, restored) == full
+    sparse_state = legacy.model_copy(update={"render_version": "sparse_metadata_v2"})
+    sparse = render_fragment_summary(candidate, sparse_state)
+    assert sparse["decisions"][:-1] == full["decisions"][:-1]
+    assert {k: v for k, v in sparse.items() if k != "decisions"} == {
+        k: v for k, v in full.items() if k != "decisions"
+    }
+    old = json.loads(full["decisions"][-1].partition("=")[2])["E000001"]
+    new = json.loads(sparse["decisions"][-1].partition("=")[2])["E000001"]
+    assert new["history_ref"] == old["history_ref"]
+    assert new["start"] == 0 and new["end"] == len("a fact")
+    assert new["capture_incomplete"] is True
+    assert new["prior_evidence_refs"] == ["history:original"]
+    assert {**old, **new} == old
+    assert all(
+        old[key] is None or old[key] is False or old[key] == []
+        for key in old.keys() - new.keys()
+    )
+    assert FragmentEvidenceState.model_validate(sparse_state.model_dump()).render_version == (
+        "sparse_metadata_v2"
+    )
+    def units(value):
+        measured = measure_summary(json.dumps(value), epoch_id="epoch", limit=12288)
+        return measured.published_estimated_units
+
+    assert units(sparse) < units(full)
+
+
 def test_fragment_store_atomic_quota_idempotency_and_task_scope(tmp_path, monkeypatch):
     import patchloop.persistence as persistence
     from patchloop.domain import Task

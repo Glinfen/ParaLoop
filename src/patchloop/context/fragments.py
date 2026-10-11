@@ -22,6 +22,7 @@ from patchloop.context.summary_evidence import (
 from patchloop.providers.base import ModelMessage
 
 SEGMENTER_VERSION = "structure_lines_v1"
+SUMMARY_RENDER_VERSION = "sparse_metadata_v2"
 MAX_CATALOG_ENTRIES = 4096
 MAX_CATALOG_BYTES = 2 * 1024 * 1024
 
@@ -83,6 +84,9 @@ class FragmentCatalog(BaseModel):
 class FragmentEvidenceState(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    render_version: Literal["full_metadata_v1", "sparse_metadata_v2"] = Field(
+        default="full_metadata_v1", exclude_if=lambda value: value == "full_metadata_v1"
+    )
     catalog: FragmentCatalog
     fragments: list[EvidenceFragment]
     sources: list[Source]
@@ -185,6 +189,15 @@ def render_fragment_summary(candidate: FragmentCandidate, state: FragmentEvidenc
                     }
                 ),
             }
+            if state.render_version == "sparse_metadata_v2":
+                # Missing optional metadata denotes the stored default. Keep zero
+                # offsets, true warnings and reference chains; full records remain
+                # available through history_ref. Old intents retain their renderer.
+                references[entry.alias] = {
+                    key: value
+                    for key, value in references[entry.alias].items()
+                    if value is not None and value is not False and value != []
+                }
 
     def render(item, label):
         return f"[{label}] {item.text} [{', '.join(dict.fromkeys(item.evidence_ids))}]"

@@ -5094,6 +5094,7 @@ class AgentRuntime:
                 }
                 allowed = set(reduction_plan.kept_ids) & readable_ids & summarized_ids
                 fragment_state = fragment_evidence.FragmentEvidenceState(
+                    render_version=fragment_evidence.SUMMARY_RENDER_VERSION,
                     catalog=catalog,
                     fragments=fragments,
                     sources=sources,

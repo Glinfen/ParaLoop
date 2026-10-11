@@ -341,8 +341,14 @@ def test_fragment_production_dialogue_publish_read_and_continue(tmp_path, mode, 
 
 
 @pytest.mark.parametrize("point", ["catalog", "receipt", "accepted", "published"])
-def test_fragment_resume_reuses_frozen_catalog_and_paid_response(tmp_path, point, monkeypatch):
+@pytest.mark.parametrize("render_version", ["full_metadata_v1", "sparse_metadata_v2"])
+def test_fragment_resume_reuses_frozen_catalog_and_paid_response(
+    tmp_path, point, monkeypatch, render_version
+):
+    from patchloop.context import fragments
     from patchloop.runtime import AgentRuntime
+
+    monkeypatch.setattr(fragments, "SUMMARY_RENDER_VERSION", render_version)
 
     class CrashRuntime(AgentRuntime):
         def _commit_provider_response(self, request_id, value):
@@ -374,6 +380,8 @@ def test_fragment_resume_reuses_frozen_catalog_and_paid_response(tmp_path, point
         runtime.run(task)
     if point == "catalog":
         monkeypatch.setattr(store, "store_evidence_catalog", original)
+    # Upgrade the active renderer before restoring a checkpoint created by either version.
+    monkeypatch.setattr(fragments, "SUMMARY_RENDER_VERSION", "sparse_metadata_v2")
     before = store.get_checkpoint(task.id)
     entries = {
         e.ref: e.content_sha256
