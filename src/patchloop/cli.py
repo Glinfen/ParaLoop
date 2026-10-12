@@ -344,13 +344,13 @@ def _parse_append_only_optimization(
 ) -> AppendOnlyOptimizationVersion:
     if value is None:
         return TaskExecutionConfig(prompt_cache_layout=layout).append_only_optimization
-    if value not in {"baseline_v1", "balanced_v1", "layered_v1"}:
+    if value not in {"baseline_v1", "balanced_v1", "layered_v1", "harness_v1"}:
         raise CliUsageError(
-            "append_only_optimization must be baseline_v1, balanced_v1 or layered_v1"
+            "append_only_optimization must be baseline_v1, balanced_v1, layered_v1 or harness_v1"
         )
     optimization = cast(AppendOnlyOptimizationVersion, value)
     if (
-        optimization in {"balanced_v1", "layered_v1"}
+        optimization in {"balanced_v1", "layered_v1", "harness_v1"}
         and layout is not PromptCacheLayout.APPEND_ONLY
     ):
         raise CliUsageError(f"{optimization} optimization requires append_only prompt layout")
@@ -1139,7 +1139,7 @@ def start_session_task(
         str | None,
         typer.Option(
             "--append-only-optimization",
-            help="Optimization: balanced_v1 by default for append_only; baseline_v1 otherwise.",
+            help="Optimization: harness_v1 by default for append_only; baseline_v1 otherwise.",
         ),
     ] = None,
     context_features: Annotated[
@@ -2802,7 +2802,7 @@ def run_task(
         str | None,
         typer.Option(
             "--append-only-optimization",
-            help="Optimization: balanced_v1 by default for append_only; baseline_v1 otherwise.",
+            help="Optimization: harness_v1 by default for append_only; baseline_v1 otherwise.",
         ),
     ] = None,
     context_features: Annotated[

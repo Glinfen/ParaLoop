@@ -175,8 +175,11 @@ def test_error_and_question_are_explicitly_evicted_when_resolved() -> None:
     assert "question:scope" not in keys
 
 
-def test_completed_phase_and_verification_are_promoted_once() -> None:
-    memory = WorkingMemoryManager("task-promote", "Implement parser", token_budget=900)
+@pytest.mark.parametrize("enable_promotions", [True, False])
+def test_completed_phase_and_verification_are_promoted_once(enable_promotions) -> None:
+    memory = WorkingMemoryManager(
+        "task-promote", "Implement parser", token_budget=900, enable_promotions=enable_promotions
+    )
     running = Plan(
         items=[PlanItem(id="parser", description="Implement parser", status=StepStatus.RUNNING)]
     )
@@ -208,11 +211,17 @@ def test_completed_phase_and_verification_are_promoted_once() -> None:
         changed_paths=["src/parser.py"],
     )
 
-    assert {record.kind for record in promotion.records} == {
-        MemoryKind.SEMANTIC,
-        MemoryKind.EPISODIC,
-    }
-    assert len(promotion.sources) == 1
+    assert {record.kind for record in promotion.records} == (
+        {
+            MemoryKind.SEMANTIC,
+            MemoryKind.EPISODIC,
+        }
+        if enable_promotions
+        else set()
+    )
+    assert len(promotion.sources) == int(enable_promotions)
+    if not enable_promotions:
+        assert memory.snapshot().phase_events
     replay = memory.observe_tool(
         update_completed,
         _result(update_completed, "plan completed"),
@@ -230,8 +239,12 @@ def test_completed_phase_and_verification_are_promoted_once() -> None:
         plan=completed,
         changed_paths=["src/parser.py"],
     )
-    assert len(verification.records) == 1
-    assert verification.records[0].kind is MemoryKind.SEMANTIC
+    assert len(verification.records) == int(enable_promotions)
+    if enable_promotions:
+        assert verification.records[0].kind is MemoryKind.SEMANTIC
+    else:
+        assert memory.snapshot().promoted_count == 0
+        assert tests.id in {event.call_id for event in memory.snapshot().phase_events}
 
 
 def test_snapshot_round_trip_restores_the_same_context() -> None:

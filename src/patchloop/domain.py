@@ -16,7 +16,9 @@ from patchloop.providers.contracts import (
     validate_context_window,
 )
 
-type AppendOnlyOptimizationVersion = Literal["baseline_v1", "balanced_v1", "layered_v1"]
+type AppendOnlyOptimizationVersion = Literal[
+    "baseline_v1", "balanced_v1", "layered_v1", "harness_v1"
+]
 type ToolContractVersion = Literal["legacy_v1", "recovery_v1"]
 
 
@@ -85,7 +87,7 @@ DEFAULT_PROMPT_CACHE_LAYOUT = PromptCacheLayout.APPEND_ONLY
 
 
 def default_append_only_optimization(layout: PromptCacheLayout) -> AppendOnlyOptimizationVersion:
-    return "balanced_v1" if layout is PromptCacheLayout.APPEND_ONLY else "baseline_v1"
+    return "harness_v1" if layout is PromptCacheLayout.APPEND_ONLY else "baseline_v1"
 
 
 class StepStatus(StrEnum):
@@ -475,7 +477,7 @@ class TaskExecutionConfig(BaseModel):
         if self.sandbox_backend == "local" and self.sandbox_workspace_limit_mb is not None:
             raise ValueError("workspace limits require the Docker sandbox")
         if (
-            self.append_only_optimization in {"balanced_v1", "layered_v1"}
+            self.append_only_optimization in {"balanced_v1", "layered_v1", "harness_v1"}
             and self.prompt_cache_layout is not PromptCacheLayout.APPEND_ONLY
         ):
             raise ValueError(

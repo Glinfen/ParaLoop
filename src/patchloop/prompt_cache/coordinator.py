@@ -26,6 +26,7 @@ from patchloop.prompt_cache.epoch import (
     CacheEpochBoundary,
     CacheEpochSnapshot,
     compression_instruction,
+    harness_compression_instruction,
     validate_compression_summary,
 )
 from patchloop.prompt_cache.layout import PromptLayout
@@ -83,6 +84,14 @@ class AppendOnlyOptimizationPolicy(BaseModel):
                 soft_limit_ratio=0.95,
                 soft_compression_backoff_steps=3,
                 summary_target_max_tokens=1_024,
+                fixed_projection_budget=True,
+            )
+        if version == "harness_v1":
+            return cls(
+                version=version,
+                projection_mode="structured_v1",
+                soft_limit_ratio=0.80,
+                soft_compression_backoff_steps=3,
                 fixed_projection_budget=True,
             )
         if version == "layered_v1":
@@ -234,6 +243,23 @@ def compute_prefix_budget(
         )
 
     active_policy = policy or AppendOnlyOptimizationPolicy.for_version("baseline_v1")
+    if active_policy.version == "harness_v1":
+        instruction = harness_compression_instruction()
+        reserve = (
+            ContextEngine.estimate_message(ModelMessage(role="user", content=instruction)) + 64
+        )
+        ordinary_limit = input_limit - reserve
+        if ordinary_limit < 640:
+            raise ContextBudgetError("input budget is too small for a checkpoint and task state")
+        return PrefixBudget(
+            input_limit=input_limit,
+            ordinary_limit=ordinary_limit,
+            soft_limit=math.floor(ordinary_limit * active_policy.soft_limit_ratio),
+            memory_message_limit=min(2048, ordinary_limit // 10),
+            # Local publication space is independent of API generation/thinking tokens.
+            summary_limit=min(8192, max(128, ordinary_limit // 4)),
+            compression_instruction=instruction,
+        )
     if tiered_compaction is not None:
         assert tiered_compaction.selection_max_output_tokens is not None
         assert tiered_compaction.summary_output_token_limits is not None
@@ -1431,7 +1457,7 @@ class PromptCacheCoordinator:
         ):
             raise ValueError("memory candidate messages must match their publication state")
         summary_limit = budget.summary_limit
-        if provider_binding is not None:
+        if provider_binding is not None and state.optimization_version != "harness_v1":
             summary_limit = min(summary_limit, provider_binding.generation.max_output_tokens)
 
         next_state = AppendOnlyPromptState.model_validate(
@@ -1612,6 +1638,7 @@ class PromptCacheCoordinator:
             )
             rebased_messages = [
                 *candidate_epoch.frozen_prefix,
+                *self._retained_compression_tail(prepared),
                 *[message.model_copy(deep=True) for message in prepared.unsent_suffix],
                 *rebased_publication.messages,
             ]
@@ -1675,6 +1702,37 @@ class PromptCacheCoordinator:
             summary_estimated_tokens=summary_estimated_tokens,
             summary_target_tokens=prepared.summary_target_tokens,
         )
+
+    def _retained_compression_tail(
+        self, prepared: PromptCacheCompressionPreparation
+    ) -> list[ModelMessage]:
+        """Keep a bounded recent suffix, on complete assistant/tool boundaries.
+
+        Like DeepSeek harness's retention region, this preserves recent raw evidence.
+        Derive it from the validated frozen request on both first execution and recovery.
+        The compression request itself remains the original prefix plus one instruction.
+        """
+        state = self._append_only_state
+        if state is None or state.optimization_version != "harness_v1":
+            return []
+        assert prepared.ordinary_limit is not None
+        assert self._epoch is not None
+        source = prepared.request.messages[self._epoch.prefix_message_count:-1]
+        target = math.floor(prepared.ordinary_limit * 0.16)
+        units, start = 0, len(source)
+        while start > 0:
+            group_start = start - 1
+            # A parallel tool batch is one indivisible group, including opaque reasoning.
+            while group_start > 0 and source[group_start].role == "tool":
+                group_start -= 1
+            group_units = ContextEngine.estimate_messages(source[group_start:start])
+            if units + group_units > target:
+                break
+            units += group_units
+            start = group_start
+        tail = source[start:]
+        ContextEngine._validate_tool_groups(tail)
+        return [message.model_copy(deep=True) for message in tail]
 
     def next_layered_local_epoch_id(self) -> str:
         """Return the deterministic next epoch identity without changing state."""

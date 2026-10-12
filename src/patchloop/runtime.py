@@ -382,6 +382,11 @@ class AgentRuntime:
                     task.goal,
                     task.repository,
                     working_token_budget=self._working_memory_budget(task),
+                    memory_policy=(
+                        "task_local_v1"
+                        if task.execution.append_only_optimization == "harness_v1"
+                        else "legacy_v1"
+                    ),
                     plan=task.plan,
                     store=self.state_store.memory if self.state_store is not None else None,
                     lease_guard=self._lease_guard(),
@@ -6895,6 +6900,8 @@ class AgentRuntime:
                 compression_output_limit = (
                     prefix.compression_max_output_tokens
                     if recovering_compression
+                    else self._ordinary_output_limit(task)
+                    if prefix.optimization_version == "harness_v1"
                     else None
                     if self.provider_binding.generation.reasoning_enabled
                     else prepared.summary_limit
@@ -6966,6 +6973,16 @@ class AgentRuntime:
                             "request_id": request_id,
                         },
                     )
+                    if prefix.optimization_version == "harness_v1" and (
+                        response.finish_reason in {"length", "max_tokens", "content_filter"}
+                        or response.response_status in {"incomplete", "failed", "cancelled"}
+                        or response.incomplete_reason is not None
+                    ):
+                        action = cache.record_compression_failure(prepared, "incomplete_summary")
+                        raise PromptCompressionRejected(
+                            "incomplete_summary", action,
+                            detail="compression response did not finish normally",
+                        )
                     if response.tool_calls:
                         action = cache.record_compression_failure(prepared, "invalid_summary")
                         raise PromptCompressionRejected(

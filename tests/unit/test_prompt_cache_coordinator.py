@@ -183,6 +183,80 @@ def _compression_decision(
     )
 
 
+def test_harness_budget_has_independent_publication_cap_and_simple_prompt():
+    from patchloop.runtime import AgentRuntime
+
+    binding = AgentRuntime._binding_for_provider(None, None)
+    budget = compute_prefix_budget(
+        TaskBudget(max_context_tokens=32_000), binding, _tools(),
+        policy=AppendOnlyOptimizationPolicy.for_version("harness_v1"), max_output_tokens=256,
+    )
+    assert budget.soft_limit == int(budget.ordinary_limit * 0.8)
+    assert 7000 < budget.summary_limit <= 8192
+    assert budget.summary_target_tokens is None
+    assert "PATCHLOOP_CHECKPOINT_HARNESS_V1" in budget.compression_instruction
+    assert "1024" not in budget.compression_instruction
+    assert "BALANCED_V1" not in budget.compression_instruction
+    assert "Use the user's language" in budget.compression_instruction
+    assert budget.ordinary_limit < budget.input_limit
+
+
+@pytest.mark.parametrize("oversize_batch", [False, True])
+def test_harness_rebase_retains_complete_recent_groups_and_original_compression_prefix(
+    oversize_batch,
+):
+    root = [ModelMessage(role="system", content="protocol"),
+            ModelMessage(role="user", content="Fix the parser")]
+    tools = _tools()
+    coordinator = PromptCacheCoordinator.bootstrap(
+        root, tools, layout=PromptCacheLayout.APPEND_ONLY, prefix_message_count=2,
+        optimization_version="harness_v1",
+    )
+    batch = [
+        ModelMessage(role="assistant", content="Read both sources", tool_calls=[
+            ToolCall(id="a", name="read_file"), ToolCall(id="b", name="read_file"),
+        ]),
+        ModelMessage(role="tool", tool_call_id="a", content="exact A " * 10),
+        ModelMessage(role="tool", tool_call_id="b",
+                     content="exact B " * (1800 if oversize_batch else 10)),
+    ]
+    latest = ModelMessage(role="user", content="Preserve the new validation behavior.")
+    source = [*root, ModelMessage(role="assistant", content="old findings " * 2300),
+              *batch, latest]
+    request = coordinator.prepare_request(
+        0, source, provider="fake", model="model-1", request_id="source",
+    )
+    coordinator.observe_response(request, _usage())
+    budget = compute_prefix_budget(
+        TaskBudget(max_context_tokens=16_000), None, tools, policy=coordinator.optimization_policy,
+    )
+    # Force a checkpoint independently of how much the repeated fixture text estimates to.
+    boundary = CacheEpochBoundary.EXPLICIT_COMPRESSION
+    unsent = [ModelMessage(role="assistant", content="Most recent action, not yet sent")]
+    candidate = [*source, *unsent]
+    prepared = coordinator.prepare_compression(
+        1, candidate, boundary=boundary, provider="fake", model="model-1",
+        source_messages=source, unsent_suffix_messages=unsent,
+        source_request_id="source", source_message_count=len(source), budget=budget,
+        decision=_compression_decision(coordinator, candidate, unsent, budget,
+                                       step=1, boundary=boundary),
+    )
+    assert prepared.request.messages[:-1] == source
+    assert prepared.request.tools == tools
+    assert prepared.summary_limit > 1024
+    coordinator.observe_compression_response(prepared, _usage())
+    summary = _strict_summary("preserved detail " * 350)
+    assert ContextEngine.estimate_message(ModelMessage(role="assistant", content=summary)) > 1024
+    completion = coordinator.complete_append_only_compression(prepared, summary)
+    recent = [latest] if oversize_batch else [*batch, latest]
+    assert completion.messages[len(completion.epoch.prefix_messages):][:len(recent)] == recent
+    assert completion.messages[len(completion.epoch.prefix_messages) + len(recent)] == unsent[0]
+    assert completion.rebased_input_tokens < completion.candidate_input_tokens
+    ContextEngine._validate_tool_groups(completion.messages)
+    restored = PromptCacheCoordinator.from_snapshot(coordinator.snapshot())
+    assert restored.optimization_policy.version == "harness_v1"
+
+
 def test_bootstrap_prepares_frozen_provider_request_and_records_response() -> None:
     tools = _tools()
     coordinator = PromptCacheCoordinator.start(_messages(), tools, layout=PromptCacheLayout.LEGACY)

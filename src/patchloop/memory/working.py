@@ -210,10 +210,12 @@ class WorkingMemoryManager:
         token_budget: int,
         snapshot: WorkingMemorySnapshot | None = None,
         redactor: SecretRedactor | None = None,
+        enable_promotions: bool = True,
     ) -> None:
         if token_budget < 128:
             raise ValueError("working memory token budget must be at least 128")
         self.task_id = task_id
+        self._enable_promotions = enable_promotions
         self.token_budget = token_budget
         self.redactor = redactor or SecretRedactor()
         self._goal_terms = {
@@ -496,6 +498,8 @@ class WorkingMemoryManager:
         source: MemorySource,
         promotion_key: str,
     ) -> None:
+        if not self._enable_promotions:
+            return
         actions = [
             f"step {event.step_index} {event.tool_name} "
             f"{'passed' if event.success else 'failed'}: {event.summary}"
@@ -545,6 +549,8 @@ class WorkingMemoryManager:
         summary: str,
         step_index: int,
     ) -> None:
+        if not self._enable_promotions:
+            return
         promotion_key = f"verification:{result.call_id}"
         if promotion_key in self._promoted_keys:
             return

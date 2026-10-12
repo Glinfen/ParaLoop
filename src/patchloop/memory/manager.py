@@ -32,6 +32,8 @@ from patchloop.memory.working import (
     WorkingMemorySnapshot,
 )
 
+MemoryPolicy = Literal["legacy_v1", "task_local_v1"]
+
 
 class MemoryManagerStore(Protocol):
     def list_records(self, task_id: str) -> list[MemoryRecord]: ...
@@ -91,6 +93,9 @@ class MemoryManagerSnapshot(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     schema_version: Literal["1.0"] = "1.0"
+    memory_policy: MemoryPolicy = Field(
+        default="legacy_v1", exclude_if=lambda value: value == "legacy_v1"
+    )
     task_id: str = Field(min_length=1)
     cursor: MemoryEventCursor = Field(default_factory=MemoryEventCursor)
     working_memory: WorkingMemorySnapshot
@@ -166,10 +171,13 @@ class MemoryManager:
         legacy_episodic: EpisodicMemorySnapshot | None = None,
         compression_policy: MemoryCompressionPolicy | None = None,
         lease_guard: MemoryLeaseGuard | None = None,
+        memory_policy: MemoryPolicy = "legacy_v1",
     ) -> None:
         if snapshot is not None and snapshot.task_id != task_id:
             raise ValueError("memory manager snapshot belongs to another task")
         self.task_id = task_id
+        # Recovery freezes the policy; never reinterpret an existing task's history.
+        self.memory_policy = snapshot.memory_policy if snapshot is not None else memory_policy
         self.goal = goal
         self.repository_scope_id = repository_scope_id
         self.store = store
@@ -221,6 +229,7 @@ class MemoryManager:
             goal,
             token_budget=working_token_budget,
             snapshot=working_snapshot,
+            enable_promotions=self.memory_policy == "legacy_v1",
         )
         if working_snapshot is None:
             self.working.sync_plan(plan, step_index=step_index)
@@ -230,11 +239,15 @@ class MemoryManager:
             snapshot=episodic_snapshot,
             records=recovered_records if episodic_snapshot is None else None,
         )
-        self.semantic = SemanticMemoryManager(
-            task_id,
-            goal,
-            repository_scope_id,
-            records=recovered_records,
+        self.semantic = (
+            SemanticMemoryManager(
+                task_id,
+                goal,
+                repository_scope_id,
+                records=recovered_records,
+            )
+            if self.memory_policy == "legacy_v1"
+            else None
         )
         if snapshot is None:
             self._restore_legacy_cursor(episodic_snapshot, recovered_records)
@@ -254,6 +267,8 @@ class MemoryManager:
     def inactive_context_values(self) -> list[str]:
         """Return obsolete semantic values that must not leak through raw history."""
 
+        if self.memory_policy == "task_local_v1":
+            return []
         active_values = {
             value
             for record in self._volatile_records.values()
@@ -276,7 +291,7 @@ class MemoryManager:
         event_id = f"task:{self.task_id}:goal"
         if event_id in self._processed_event_ids:
             return self._duplicate_update(event_id)
-        semantic = self.semantic.initial_facts()
+        semantic = self.semantic.initial_facts() if self.semantic is not None else None
         return self._complete_event(event_id, semantic=semantic)
 
     def ingest_tool(
@@ -307,13 +322,17 @@ class MemoryManager:
             plan=plan,
             changed_paths=changed_paths,
         )
-        semantic = self.semantic.observe_tool(
-            call,
-            result,
-            step_index=step_index,
-            plan=plan,
-            changed_paths=changed_paths,
-            diff=diff,
+        semantic = (
+            self.semantic.observe_tool(
+                call,
+                result,
+                step_index=step_index,
+                plan=plan,
+                changed_paths=changed_paths,
+                diff=diff,
+            )
+            if self.semantic is not None
+            else None
         )
         return self._complete_event(
             event_id,
@@ -367,6 +386,8 @@ class MemoryManager:
                     fallback_reason=reason,
                     read_duration_ms=duration,
                 )
+        if self.memory_policy == "task_local_v1":
+            records = [record for record in records if record.kind is not MemoryKind.SEMANTIC]
         context = self.retriever.retrieve(
             task_id=self.task_id,
             repository_scope_id=self.repository_scope_id,
@@ -394,6 +415,7 @@ class MemoryManager:
         processed = list(self._processed_event_ids)
         return MemoryManagerSnapshot(
             task_id=self.task_id,
+            memory_policy=self.memory_policy,
             cursor=MemoryEventCursor(
                 next_event_index=len(processed),
                 last_event_id=processed[-1] if processed else None,
@@ -468,6 +490,7 @@ class MemoryManager:
             record
             for record in self._volatile_records.values()
             if record.status is MemoryStatus.ACTIVE
+            and (self.memory_policy == "legacy_v1" or record.kind is not MemoryKind.SEMANTIC)
         ]
         uncompressed = [record for record in active if record.compression_generation == 0]
         compressed = [record for record in active if record.compression_generation > 0]
@@ -506,7 +529,8 @@ class MemoryManager:
             write_duration = (perf_counter() - write_started) * 1_000
             self._write_duration_ms += write_duration
         self._remember((), batch.writes)
-        self.semantic.synchronize_records(list(self._volatile_records.values()))
+        if self.semantic is not None:
+            self.semantic.synchronize_records(list(self._volatile_records.values()))
         self._compactions += 1
         self._compression_input_tokens += batch.report.input_tokens
         self._compression_output_tokens += batch.report.output_tokens

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -442,7 +443,7 @@ class _CompressionBoundaryStore(SQLiteStore):
             raise KeyboardInterrupt("epoch_saved")
 
 
-@pytest.mark.parametrize("optimization_version", ["baseline_v1", "balanced_v1"])
+@pytest.mark.parametrize("optimization_version", ["baseline_v1", "balanced_v1", "harness_v1"])
 @pytest.mark.parametrize("fault", ["request_registered", "epoch_saved"])
 def test_compression_request_and_epoch_checkpoint_recover_exactly_once(
     tmp_path: Path,
@@ -576,7 +577,7 @@ def test_cancelled_compression_keeps_unknown_attempt_and_old_epoch(
     assert attempts[0].usage_status.value == "unknown"
 
 
-@pytest.mark.parametrize("optimization_version", ["baseline_v1", "balanced_v1"])
+@pytest.mark.parametrize("optimization_version", ["baseline_v1", "balanced_v1", "harness_v1"])
 def test_invalid_compression_continues_soft_then_pauses_hard_and_defers_source(
     tmp_path: Path,
     optimization_version: AppendOnlyOptimizationVersion,
@@ -620,8 +621,12 @@ def test_invalid_compression_continues_soft_then_pauses_hard_and_defers_source(
         assert len(compressions) >= 2
         # Soft failure still permits an ordinary request before the next attempt.
         assert compressions[1] > compressions[0] + 1
-    else:
+    elif optimization_version == "balanced_v1":
         assert len(compressions) == 1  # balanced_v1 backoff prevents a redundant retry.
+    else:
+        # The earlier soft boundary can precede a later hard-limit attempt on NEW history.
+        assert len(compressions) <= 2
+        assert all(b > a + 1 for a, b in pairwise(compressions))
     retry = FakeProvider([])
     resumed = AgentRuntime(
         retry,
@@ -630,6 +635,36 @@ def test_invalid_compression_continues_soft_then_pauses_hard_and_defers_source(
     ).resume(store.get_task(task.id), checkpoint)
     assert resumed.runtime_condition is TaskRuntimeCondition.PAUSED
     assert retry.requests == []
+
+
+def test_default_harness_rejects_truncated_but_valid_json_checkpoint(tmp_path):
+    class TruncatedProvider(_CompressingProvider):
+        def complete(self, messages, tools):
+            response = super().complete(messages, tools)
+            if "PATCHLOOP_CHECKPOINT_HARNESS_V1" in messages[-1].content:
+                return response.model_copy(update={"finish_reason": "length"})
+            return response
+
+    calls = []
+    store = SQLiteStore(tmp_path / "state.db")
+    task = Task(
+        repository=str(tmp_path), goal="Read observations.",
+        budget=TaskBudget(max_steps=20, max_context_tokens=4500, max_tool_output_chars=3000),
+    )
+    provider = TruncatedProvider()
+    result = AgentRuntime(
+        provider, ToolGateway(ToolContext(tmp_path), [_Observe(calls, long=True)]),
+        state_store=store,
+    ).run(task)
+    assert result.runtime_condition is TaskRuntimeCondition.PAUSED, result.error
+    checkpoint = store.get_checkpoint(task.id)
+    assert checkpoint.cache_epoch_state.generation == 0
+    assert checkpoint.append_only_state.optimization_version == "harness_v1"
+    # The legacy Provider adapter already rejects length before the coordinator sees it.
+    # Its ambiguous failed request remains durable instead of publishing a partial summary.
+    assert checkpoint.append_only_state.compression_request_id is not None
+    assert result.report.context_compactions == 0
+    assert any("PATCHLOOP_CHECKPOINT_HARNESS_V1" in m[-1].content for m, _ in provider.requests)
 
 
 @pytest.mark.parametrize("optimization_version", ["baseline_v1", "balanced_v1"])

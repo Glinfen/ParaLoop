@@ -15,7 +15,7 @@ PatchLoop 默认以只读权限启动。文件写入和命令执行必须显式�
 - Python AST 索引与混合代码检索，返回文件、行号、符号、片段和排序依据。
 - 结构化计划、原子文件修改、受限命令执行、测试运行和 Git diff 检查。
 - SQLite 持久化、步骤检查点、任务恢复，以及对已确认工具结果的安全回放。
-- 工作记忆、语义记忆和情景记忆，支持预算化上下文、压缩谱系和可解释召回。
+- 默认使用有预算的任务内工作记录、情景记录和上下文摘要；layered 模式提供独立状态与任务笔记，旧语义记忆路径保留用于兼容恢复。
 - Session、Task 与 Workspace 执行租约，防止多个执行者同时写入同一工作区。
 - Docker 命令沙箱、权限策略、风险审批、路径边界检查和敏感信息脱敏。
 - JSONL 事件轨迹、任务回放、指标统计、上下文诊断和机器可读评测。
@@ -251,11 +251,26 @@ python -m patchloop.evaluation.provider \
 ## Prompt 前缀稳定性（PPS）
 
 `run` 和 `session start` 都支持 `--prompt-cache-layout legacy|stable|append_only`。
-2026-09-25 项目决定：为开展真实评测，新任务默认使用 `append_only + balanced_v1`，两个 CLI 入口与 Task 配置一致。显式选择 `legacy` 或 `stable` 时，优化版本默认使用 `baseline_v1`；也可通过 `--append-only-optimization baseline_v1` 对照未优化的 append_only。
+2026-10-12 起，新任务默认使用 `append_only + harness_v1`，两个 CLI 入口与 Task 配置一致。这是基于既有压缩链路的常规 baseline，参考 DeepSeek harness 的提前触发和近期原文保留机制，不使用实验选档／分片框架。显式选择 `legacy` 或 `stable` 时，优化版本仍默认使用 `baseline_v1`；使用 `--append-only-optimization balanced_v1` 可回退此前默认行为。
 此前修订 `a21862e` 的 L2 十二项任务完成，其余检查通过，warm 命中率为 69.17%，比 70% 门槛低 0.83 个百分点。本次默认切换是项目决策，不代表正式收益门禁全部通过；70% 检查及原始报告保留，后续继续提高缓存命中率并验证真实任务的 token 与费用收益，70% 不是最终优化目标。
 已有任务恢复沿用保存的布局与优化版本；旧记录缺失字段时保留历史 `legacy` / `baseline_v1` 默认值，不迁移运行中的任务。
 `append_only` 在同一 epoch 内保持已发送消息及工具顺序，新输入和记忆增量只追加到末尾；
 预算压缩会显式创建新 epoch，保留固定根前缀和最新摘要。
+
+`harness_v1` 的默认整理过程：
+
+1. 工具结果首次进入消息列表时沿用已有首尾裁剪与脱敏，默认正文上限 8000 字符；已发送历史不在每轮重新裁剪。
+2. 输入超过普通请求可用预算的 80% 时尝试生成 checkpoint。普通预算已扣除压缩指令空间，发送前仍检查模型容量、输出预留和安全余量；不是模型标称容量的固定 80%。
+3. 向同一 Provider 发送原已提交前缀及工具声明，末尾追加简短摘要请求。直接生成，不选档、不要求逐条证据编号，也不要求模型精确计数。沿用七字段 JSON 契约，要求跟随用户语言。
+4. 本地摘要发布上限为普通预算的 25%，最高 8192 个估算单位；默认 32000 窗口下约 7900。API 生成额度沿用普通单次调用额度，由 Provider 配置和剩余任务预算约束，不用摘要单位硬限推理／输出额度。
+5. 新上下文保留根指令、一个合并后的摘要、最近完整消息组、尚未发送的后缀及重建后的记忆发布。近期原文最多使用普通预算的 16%，不拆 assistant/tool 配对；单组超过额度时不保留该组，也不把孤立的工具响应塞入新上下文。摘要请求仍携带完整原历史。
+6. 仅在响应完整、摘要有效、新上下文实际变短且仍能发送时提交新 epoch。失败保留旧历史；尚可发送时继续，硬上限时暂停。同一失败来源不重复提交，软触发沿用三步退避，不新增多轮修复对话。恢复沿用持久化请求身份和既有响应，避免重复计费或工具执行。
+
+参考本地 `deepseek-harness/packages/compaction/compaction-basic/src/config.ts`、`region.ts`、`summarizer.ts`，以及 `compaction-tool-result-pruner/src/config.ts`。这里复用其机制并适配已有 Python Runtime／Coordinator，未引入 TypeScript 服务或复制其实现。与参考实现的区别包括：裁剪只发生在新工具观察入场时；保留预算是硬上限；摘要使用现有 JSON 契约；容量采用 PatchLoop 自身估算与准入检查。该 baseline 的压缩、恢复和旧版本兼容性用离线测试验证，尚不宣称真实模型质量或缓存收益。
+
+底层 `compression_policy="legacy_v1"` 仍表示普通 epoch 压缩分支，具体默认行为由 `append_only_optimization="harness_v1"` 版本冻结；显式 `layered_v1`／`tiered_summary_v1` 实验配置不因默认切换改变。
+
+默认 harness 新任务的记忆策略为 `task_local_v1`：保留有预算的工作记录、任务内 episode 和原始审计，不再自动从工具输出抽取语义事实、提升验证/计划为语义记忆或回灌失效旧值清单。策略持久化在 `memory_manager.memory_policy`；旧 checkpoint 缺少该字段时仍按 `legacy_v1` 恢复，不迁移其已发送上下文。显式 baseline/balanced 保持旧记忆路径，layered 原本就不创建该管理器。此处的工作记录仍是旧发布协议下的有界任务记录，不等同于 layered 状态栏。设计、兼容边界和验证见 [任务内记忆简化方案](docs/PHASE_3_TASK_LOCAL_MEMORY_SIMPLIFICATION_PLAN.md)。
 
 长度预算分离使用显式 `context_budget_policy="separated_v2"`，只允许
 `append_only + layered_v1 + tiered_summary_v1`，并搭配

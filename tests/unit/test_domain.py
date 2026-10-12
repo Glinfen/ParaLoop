@@ -56,7 +56,7 @@ def test_balanced_append_only_optimization_requires_append_only_layout() -> None
 def test_new_tasks_default_to_optimized_append_only() -> None:
     execution = Task(goal="Inspect", repository="repo").execution
     assert execution.prompt_cache_layout is PromptCacheLayout.APPEND_ONLY
-    assert execution.append_only_optimization == "balanced_v1"
+    assert execution.append_only_optimization == "harness_v1"
 
 
 def test_task_execution_workspace_limits_round_trip_and_default_compatibility() -> None:

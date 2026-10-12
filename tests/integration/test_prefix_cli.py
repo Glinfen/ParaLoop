@@ -34,14 +34,14 @@ def test_cli_task_entries_share_layout_selection(tmp_path, monkeypatch, layout, 
     expected = DEFAULT_PROMPT_CACHE_LAYOUT if layout is None else PromptCacheLayout(layout)
     assert task.execution.prompt_cache_layout is expected
     assert task.execution.append_only_optimization == (
-        "balanced_v1" if expected is PromptCacheLayout.APPEND_ONLY else "baseline_v1"
+        "harness_v1" if expected is PromptCacheLayout.APPEND_ONLY else "baseline_v1"
     )
     if expected is PromptCacheLayout.APPEND_ONLY:
         assert any("PATCHLOOP_MEMORY_SNAPSHOT_V2" in m.content for m in provider.requests[0][0])
 
 
 @pytest.mark.parametrize("entry", ["run", "session"])
-@pytest.mark.parametrize("optimization", ["baseline_v1", "balanced_v1"])
+@pytest.mark.parametrize("optimization", ["baseline_v1", "balanced_v1", "harness_v1"])
 def test_cli_creates_explicit_append_only_tasks_without_changing_resume_options(
     tmp_path, monkeypatch, entry, optimization
 ):
