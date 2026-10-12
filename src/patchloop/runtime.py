@@ -6652,6 +6652,7 @@ class AgentRuntime:
             self.provider_binding,
             specifications,
             policy=policy,
+            harness_summary_mid_units=task.execution.harness_summary_mid_units,
         )
         prefix = cache.append_only_state
         recovering_compression = prefix.compression_request_id is not None
@@ -7005,6 +7006,8 @@ class AgentRuntime:
                             "candidate_input_tokens": completion.candidate_input_tokens,
                             "rebased_input_tokens": completion.rebased_input_tokens,
                             "summary_estimated_tokens": completion.summary_estimated_tokens,
+                            **({"soft_tier": completion.soft_tier_observation}
+                               if completion.soft_tier_observation is not None else {}),
                             "summary_target_tokens": completion.summary_target_tokens,
                             "summary_target_met": (
                                 completion.summary_target_tokens is None

@@ -367,6 +367,10 @@ class TaskBudget(BaseModel):
 
 
 class TaskExecutionConfig(BaseModel):
+    harness_summary_mid_units: int | None = Field(
+        default=None, ge=128, le=32768, strict=True, frozen=True,
+        exclude_if=lambda value: value is None,
+    )
     tool_output_policy: Literal["legacy_v1", "bounded_evidence_v2"] = Field(
         default="legacy_v1", exclude_if=lambda v: v == "legacy_v1", frozen=True
     )
@@ -415,6 +419,11 @@ class TaskExecutionConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_append_only_optimization(self) -> Self:
+        if self.harness_summary_mid_units is not None and (
+            self.append_only_optimization != "harness_v1"
+            or self.prompt_cache_layout is not PromptCacheLayout.APPEND_ONLY
+        ):
+            raise ValueError("harness_summary_mid_units requires append_only/harness_v1")
         if (
             self.exploration_completion_policy != "legacy_v1"
             and self.exploration_policy != "bounded_v1"

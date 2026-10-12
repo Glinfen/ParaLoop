@@ -59,6 +59,30 @@ def test_new_tasks_default_to_optimized_append_only() -> None:
     assert execution.append_only_optimization == "harness_v1"
 
 
+def test_harness_soft_mid_is_opt_in_frozen_and_persisted():
+    default = TaskExecutionConfig()
+    assert default.harness_summary_mid_units is None
+    assert "harness_summary_mid_units" not in default.model_dump()
+    configured = TaskExecutionConfig(harness_summary_mid_units=1024)
+    assert TaskExecutionConfig.model_validate_json(configured.model_dump_json()) == configured
+    with pytest.raises(ValidationError, match="frozen"):
+        configured.harness_summary_mid_units = 2048
+
+
+@pytest.mark.parametrize("value", [0, 127, 32769, True, 128.5, "1024"])
+def test_harness_soft_mid_rejects_invalid_units(value):
+    with pytest.raises(ValidationError):
+        TaskExecutionConfig(harness_summary_mid_units=value)
+
+
+@pytest.mark.parametrize("optimization", ["baseline_v1", "balanced_v1", "layered_v1"])
+def test_harness_soft_mid_requires_harness(optimization):
+    with pytest.raises(ValidationError, match="requires append_only/harness_v1"):
+        TaskExecutionConfig(
+            append_only_optimization=optimization, harness_summary_mid_units=1024,
+        )
+
+
 def test_task_execution_workspace_limits_round_trip_and_default_compatibility() -> None:
     legacy = TaskExecutionConfig.model_validate(
         {"sandbox_backend": "docker", "sandbox_image": "image:tag"}

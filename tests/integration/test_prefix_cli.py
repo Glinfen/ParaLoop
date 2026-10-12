@@ -98,6 +98,27 @@ def test_run_cli_persists_explicit_time_budget(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("entry", ["run", "session"])
+def test_cli_persists_opt_in_harness_soft_tiers(tmp_path, monkeypatch, entry):
+    monkeypatch.setattr(
+        "patchloop.cli._provider_from_env", lambda: FakeProvider([ModelResponse(content="done")])
+    )
+    runner = CliRunner()
+    if entry == "run":
+        arguments = ["run", "Inspect", "--repo", str(tmp_path)]
+    else:
+        prefix = ["session", "--repo", str(tmp_path)]
+        created = runner.invoke(app, [*prefix, "create"])
+        assert created.exit_code == 0, created.output
+        arguments = [*prefix, "start", json.loads(created.stdout)["id"], "Inspect"]
+    result = runner.invoke(app, [*arguments, "--harness-summary-mid-units", "1024"])
+    assert result.exit_code == 0, result.output
+    task_id = json.loads(result.stdout)["id"]
+    saved = SQLiteStore(tmp_path / ".patchloop" / "patchloop.db").get_task(task_id)
+    assert saved.execution.append_only_optimization == "harness_v1"
+    assert saved.execution.harness_summary_mid_units == 1024
+
+
+@pytest.mark.parametrize("entry", ["run", "session"])
 @pytest.mark.parametrize(
     ("layout", "optimization"),
     [("legacy", "balanced_v1"), ("append_only", "unknown_v1")],

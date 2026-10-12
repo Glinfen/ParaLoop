@@ -201,6 +201,69 @@ def test_harness_budget_has_independent_publication_cap_and_simple_prompt():
     assert budget.ordinary_limit < budget.input_limit
 
 
+@pytest.mark.parametrize("failure", [None, "hard_summary", "rebuilt_window", "schema", "tier"])
+def test_harness_soft_tiers_use_only_existing_hard_publication_guards(failure):
+    root = _messages()[:2]
+    coordinator = PromptCacheCoordinator.bootstrap(
+        root, _tools(), layout=PromptCacheLayout.APPEND_ONLY,
+        prefix_message_count=2, optimization_version="harness_v1",
+    )
+    source = [*root, ModelMessage(role="assistant", content="old findings " * 2300)]
+    if failure == "rebuilt_window":
+        source.append(ModelMessage(role="user", content="recent fact " * 450))
+    request = coordinator.prepare_request(
+        0, source, provider="fake", model="model-1", request_id="source",
+    )
+    coordinator.observe_response(request, _usage())
+    budget = compute_prefix_budget(
+        TaskBudget(max_context_tokens=16000), None, _tools(),
+        policy=coordinator.optimization_policy, harness_summary_mid_units=128,
+    )
+    # Preflight reserves the summary; retained recent history must also fit at publication.
+    suffix_units = (
+        budget.ordinary_limit - budget.summary_limit - 600 if failure == "rebuilt_window" else 0
+    )
+    unsent = [ModelMessage(role="user", content="x" * (suffix_units * 3))] if suffix_units else []
+    candidate = [*source, *unsent]
+    boundary = CacheEpochBoundary.EXPLICIT_COMPRESSION
+    prepared = coordinator.prepare_compression(
+        1, candidate, boundary=boundary, provider="fake", model="model-1",
+        source_messages=source, unsent_suffix_messages=unsent,
+        source_request_id="source", source_message_count=len(source), budget=budget,
+        decision=_compression_decision(
+            coordinator, candidate, unsent, budget, step=1, boundary=boundary,
+        ),
+    )
+    coordinator.observe_compression_response(prepared, _usage())
+    repeats = {"hard_summary": 4000, "rebuilt_window": 2000}.get(failure, 400)
+    inner = json.loads(_strict_summary("fact " * repeats))
+    if failure == "schema":
+        inner["tests"] = "not an array"
+    # JSON object key order is not a publication constraint.
+    reply = json.dumps({"summary": inner, "tier": "unknown" if failure == "tier" else "low"})
+    old_epoch = coordinator.epoch_id
+    if failure:
+        with pytest.raises(PromptCompressionRejected) as rejected:
+            coordinator.complete_append_only_compression(prepared, reply)
+        expected_reason = "no_gain" if failure == "rebuilt_window" else "invalid_summary"
+        assert rejected.value.reason == expected_reason
+        assert coordinator.epoch_id == old_epoch
+        assert coordinator.frozen_prefix == root
+    else:
+        completion = coordinator.complete_append_only_compression(prepared, reply)
+        observation = completion.soft_tier_observation
+        assert observation["selected_limit"] == 64
+        assert observation["publication_units"] > 10 * observation["selected_limit"]
+        assert observation["exceeded_selected"] is True
+        assert completion.summary_estimated_tokens <= prepared.summary_limit
+        assert completion.rebased_input_tokens <= prepared.ordinary_limit
+        assert coordinator.epoch_id != old_epoch
+        published = completion.epoch.prefix_messages[-1].content
+        assert '"tier"' not in published
+        assert '"summary"' not in published
+        assert inner["next_step"] in published
+
+
 @pytest.mark.parametrize("oversize_batch", [False, True])
 def test_harness_rebase_retains_complete_recent_groups_and_original_compression_prefix(
     oversize_batch,

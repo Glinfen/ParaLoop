@@ -12,9 +12,11 @@ from patchloop.providers.contracts import ProviderBinding
 from patchloop.runtime import AgentRuntime
 
 
-@pytest.mark.parametrize("scenario", ["baseline", "task_local"])
+@pytest.mark.parametrize(
+    ("scenario", "soft_mid"), [("baseline", None), ("task_local", None), ("task_local", 128)]
+)
 def test_live_runner_requires_compaction_and_reuses_durable_summary(
-    tmp_path, monkeypatch, scenario
+    tmp_path, monkeypatch, scenario, soft_mid
 ):
     files = scenario_files(scenario)
 
@@ -33,18 +35,19 @@ def test_live_runner_requires_compaction_and_reuses_durable_summary(
             )
             if "PATCHLOOP_CHECKPOINT_HARNESS_V1" in messages[-1].content:
                 self.summaries += 1
+                summary = {
+                    "constraints": [],
+                    "paths": files[: self.index],
+                    "decisions": [],
+                    "failures": [],
+                    "tests": [],
+                    "unfinished": files[self.index :],
+                    "next_step": "Continue reading the next unread file.",
+                }
+                if soft_mid is not None:
+                    summary = {"tier": "low", "summary": summary}
                 return ModelResponse(
-                    content=json.dumps(
-                        {
-                            "constraints": [],
-                            "paths": files[: self.index],
-                            "decisions": [],
-                            "failures": [],
-                            "tests": [],
-                            "unfinished": files[self.index :],
-                            "next_step": "Continue reading the next unread file.",
-                        }
-                    ),
+                    content=json.dumps(summary),
                     usage=usage,
                 )
             if self.index < len(files):
@@ -83,7 +86,7 @@ def test_live_runner_requires_compaction_and_reuses_durable_summary(
     binding = ProviderBinding.model_validate(config)
     provider.binding = binding
     output = tmp_path / "run"
-    run(binding, Path("unused.env"), output, scenario)
+    run(binding, Path("unused.env"), output, scenario, soft_mid)
     report = json.loads((output / "engineering-checks.json").read_text())
     assert report["passed"], report["failed_checks"]
     assert report["compactions"] == provider.summaries >= 2

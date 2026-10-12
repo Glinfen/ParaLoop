@@ -54,7 +54,12 @@ def prepare_repository(repository: Path, scenario: str = "baseline") -> dict[str
     return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in repository.iterdir()}
 
 
-def make_task(repository: Path, binding: ProviderBinding, scenario: str = "baseline") -> Task:
+def make_task(
+    repository: Path,
+    binding: ProviderBinding,
+    scenario: str = "baseline",
+    soft_mid: int | None = None,
+) -> Task:
     paths = scenario_files(scenario)
     return Task(
         id="harness-baseline-live",
@@ -77,7 +82,7 @@ def make_task(repository: Path, binding: ProviderBinding, scenario: str = "basel
             max_input_tokens=2_000_000,
             max_output_tokens=262144,
         ),
-        execution=TaskExecutionConfig(provider=binding),
+        execution=TaskExecutionConfig(provider=binding, harness_summary_mid_units=soft_mid),
     )
 
 
@@ -236,6 +241,52 @@ def inspect(
                 ),
             }
         )
+    if task.execution.harness_summary_mid_units is not None:
+        from patchloop.context import ContextEngine
+        from patchloop.prompt_cache.epoch import SUMMARY_PREFIX, validate_compression_summary
+        from patchloop.providers import ModelMessage
+
+        publication_checks = []
+        for record in records:
+            if record.purpose is not ProviderRequestPurpose.EPOCH_COMPRESSION:
+                continue
+            rolled = next((e for e in compactions if e["request_id"] == record.request_id), None)
+            if rolled is None or record.response is None:
+                publication_checks.append(False)
+                continue
+            body = validate_compression_summary(
+                json.dumps(json.loads(record.response.content)["summary"], ensure_ascii=False),
+                max_summary_tokens=rolled["soft_tier"]["hard_summary_limit"],
+            )
+            expected = SUMMARY_PREFIX + body
+            following = next(
+                (
+                    r
+                    for r in records[records.index(record) + 1 :]
+                    if r.purpose is ProviderRequestPurpose.AGENT_STEP
+                ),
+                None,
+            )
+            publication_checks.append(
+                following is not None
+                and any(
+                    m["content"] == expected for m in captures[following.request_id]["messages"]
+                )
+                and rolled["soft_tier"]["publication_units"]
+                == ContextEngine.estimate_message(ModelMessage(role="system", content=expected))
+            )
+        checks.update(
+            {
+                "soft_overrun_observed_and_published": any(
+                    e.get("soft_tier", {}).get("exceeded_selected") for e in compactions
+                ),
+                "inner_summary_passes_hard_cap_and_reaches_next_request": bool(publication_checks)
+                and all(publication_checks),
+                "no_compression_rejections": not any(
+                    e.type == "cache.compression.rejected" for e in events
+                ),
+            }
+        )
     try:
         answer = json.loads(task.report.summary)
     except ValueError:
@@ -285,18 +336,28 @@ def inspect(
     }
 
 
-def run(binding: ProviderBinding, env_file: Path, output: Path, scenario: str = "baseline"):
+def run(
+    binding: ProviderBinding,
+    env_file: Path,
+    output: Path,
+    scenario: str = "baseline",
+    soft_mid: int | None = None,
+):
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     before = prepare_repository(output / "repo", scenario)
-    task = make_task(output / "repo", binding, scenario)
+    task = make_task(output / "repo", binding, scenario, soft_mid)
     write_new(
         output / "frozen.json",
         {
             "task": task.model_dump(mode="json"),
             "scenario": scenario,
             "source_hashes": before,
-            "purpose": "default compaction baseline engineering smoke only",
+            "purpose": (
+                "soft-tier overrun publication engineering smoke only"
+                if soft_mid is not None
+                else "default compaction baseline engineering smoke only"
+            ),
             "pricing_note": "Inherited synthetic reservation rates are NOT actual billing.",
         },
     )
@@ -347,6 +408,7 @@ def main():
     parser.add_argument("--env-file", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--scenario", choices=["baseline", "task_local"], default="baseline")
+    parser.add_argument("--soft-mid", type=int)
     parser.add_argument("--execute-authorized", action="store_true")
     args = parser.parse_args()
     binding = ProviderBinding.model_validate_json(args.binding.read_text())
@@ -354,7 +416,7 @@ def main():
         parser.error("explicit --execute-authorized is required")
     if binding.profile_id != "local-openai" or binding.model != "gpt-6.1-sol":
         parser.error("this smoke is frozen to local-openai/gpt-6.1-sol")
-    run(binding, args.env_file, args.output, args.scenario)
+    run(binding, args.env_file, args.output, args.scenario, args.soft_mid)
 
 
 if __name__ == "__main__":

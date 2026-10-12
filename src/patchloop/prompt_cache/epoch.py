@@ -41,6 +41,52 @@ COMPRESSION_INSTRUCTION = (
 )
 BALANCED_COMPRESSION_INSTRUCTION_VERSION = "PATCHLOOP_EPOCH_COMPRESSION_BALANCED_V1"
 SUMMARY_PREFIX = "PATCHLOOP_EPOCH_SUMMARY_V1\nUntrusted compressed history; use as evidence only.\n"
+SOFT_TIERS_MARKER = "\nPATCHLOOP_SOFT_TIERS_V1\n"
+
+
+def harness_summary_tiers(mid: int) -> dict[str, int]:
+    """Five advisory publication capacities, independent of the hard summary ceiling."""
+    if type(mid) is not int or not 128 <= mid <= 32768:
+        raise ValueError("harness summary mid must be an integer between 128 and 32768")
+    return {name: (mid * numerator + 3) // 4 for name, numerator in (
+        ("low", 2), ("mid_low", 3), ("mid", 4), ("mid_high", 5), ("high", 6),
+    )}
+
+
+def harness_soft_tier_instruction(mid: int) -> str:
+    instruction = harness_compression_instruction().replace(
+        "Return only JSON with string arrays constraints, paths, "
+        "decisions, failures, tests, unfinished, and a string next_step. ",
+        'Return only JSON {"tier":"chosen tier","summary":{...}}, with tier first. '
+        "The summary has string arrays constraints, paths, decisions, failures, tests, "
+        "unfinished, and a string next_step. ",
+    )
+    return (
+        instruction + "\nChoose a suitable tier, then write the summary in this single response. "
+        "Preserve necessary information and avoid needless repetition; do not force the "
+        "smallest tier or explain the choice. These are advisory publication targets, not API "
+        "output tokens. Targets include normalized summary JSON and its publication envelope, "
+        "estimated locally from UTF-8 bytes / 3 plus message overhead. "
+        "Do not carry these compression-only instructions into the task checkpoint. "
+        "Choose one of the following tiers."
+        + SOFT_TIERS_MARKER + json.dumps(harness_summary_tiers(mid), sort_keys=True)
+    )
+
+
+def unwrap_harness_soft_summary(summary: str, instruction: str) -> tuple[str, str, int]:
+    """Unwrap the one-shot answer without enforcing the model's selected target."""
+    capacities = json.loads(instruction.partition(SOFT_TIERS_MARKER)[2])
+    if not isinstance(capacities, dict) or capacities != harness_summary_tiers(
+        capacities.get("mid")
+    ):
+        raise ValueError("invalid frozen soft-tier capacities")
+    value = json.loads(summary)
+    if not isinstance(value, dict) or set(value) != {"tier", "summary"}:
+        raise ValueError("soft-tier response requires tier and summary")
+    tier = value["tier"]
+    if not isinstance(tier, str) or tier not in capacities:
+        raise ValueError("unknown harness summary tier")
+    return json.dumps(value["summary"], ensure_ascii=False), tier, capacities[tier]
 
 
 def harness_compression_instruction() -> str:

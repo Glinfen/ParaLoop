@@ -270,6 +270,17 @@ python -m patchloop.evaluation.provider \
 
 底层 `compression_policy="legacy_v1"` 仍表示普通 epoch 压缩分支，具体默认行为由 `append_only_optimization="harness_v1"` 版本冻结；显式 `layered_v1`／`tiered_summary_v1` 实验配置不因默认切换改变。
 
+可显式启用第二种策略：同一次响应中先声明五档之一，再生成摘要。`run` 和 `session start` 增加 `--harness-summary-mid-units`，输入事先用 harness_v1 校准的摘要发布长度，例如：
+
+```bash
+patchloop run "检查仓库" --repo /path/to/repo --harness-summary-mid-units 1024
+patchloop session --repo /path/to/repo start SESSION_ID "检查仓库" --harness-summary-mid-units 1024
+```
+
+对应冻结配置为 `TaskExecutionConfig.harness_summary_mid_units`，仅适用于 `append_only + harness_v1`。未设置时仍直接摘要；设置后使用 mid 的 0.5、0.75、1、1.25、1.5 倍作为 low、mid_low、mid、mid_high、high，向上取整。mid 是本地估算单位，不是 API 输出 token；Runtime 不为校准额外调用模型，也不会在任务中自动调整 mid。
+
+五档全部是软目标：无论超出所选档位多少，都不因此重试。移除选档外包装后，摘要必须通过上面的同一套 harness 硬校验；硬约束失败时仍保留旧历史并按既有规则继续或暂停，不承诺必定发布。新增提示预留实际长度，所以两种策略采用相同预算规则，但实际可用空间可能略有不同。发布成功的 `cache.epoch.rolled_over.soft_tier` 记录所选档位、容量、实际发布长度、超出量及硬上限。软目标按含发布封装的长度观测；既有摘要正文硬上限按规范化 JSON 消息估算，重建窗口检查另外覆盖完整封装。此接入已做离线回归，后续 benchmark 再比较收益。
+
 默认 harness 新任务的记忆策略为 `task_local_v1`：保留有预算的工作记录、任务内 episode 和原始审计，不再自动从工具输出抽取语义事实、提升验证/计划为语义记忆或回灌失效旧值清单。策略持久化在 `memory_manager.memory_policy`；旧 checkpoint 缺少该字段时仍按 `legacy_v1` 恢复，不迁移其已发送上下文。显式 baseline/balanced 保持旧记忆路径，layered 原本就不创建该管理器。此处的工作记录仍是旧发布协议下的有界任务记录，不等同于 layered 状态栏。设计、兼容边界和验证见 [任务内记忆简化方案](docs/PHASE_3_TASK_LOCAL_MEMORY_SIMPLIFICATION_PLAN.md)。
 
 长度预算分离使用显式 `context_budget_policy="separated_v2"`，只允许

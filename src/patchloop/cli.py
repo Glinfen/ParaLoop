@@ -1142,6 +1142,11 @@ def start_session_task(
             help="Optimization: harness_v1 by default for append_only; baseline_v1 otherwise.",
         ),
     ] = None,
+    harness_summary_mid_units: Annotated[
+        int | None,
+        typer.Option("--harness-summary-mid-units", min=128, max=32768,
+                     help="Enable single-response soft tiers with a calibrated mid (local units)."),
+    ] = None,
     context_features: Annotated[
         str | None,
         typer.Option("--context-features", help="JSON object of layered display switches."),
@@ -1210,6 +1215,7 @@ def start_session_task(
             execution=TaskExecutionConfig(
                 prompt_cache_layout=cache_layout,
                 append_only_optimization=optimization,
+                harness_summary_mid_units=harness_summary_mid_units,
                 context_features=_parse_context_features(context_features),
                 tool_contract_version=_parse_tool_contract_version(tool_contract_version),
                 allowed_permissions=permissions,
@@ -2805,6 +2811,11 @@ def run_task(
             help="Optimization: harness_v1 by default for append_only; baseline_v1 otherwise.",
         ),
     ] = None,
+    harness_summary_mid_units: Annotated[
+        int | None,
+        typer.Option("--harness-summary-mid-units", min=128, max=32768,
+                     help="Enable single-response soft tiers with a calibrated mid (local units)."),
+    ] = None,
     context_features: Annotated[
         str | None,
         typer.Option("--context-features", help="JSON object of layered display switches."),
@@ -2878,6 +2889,7 @@ def run_task(
         sandbox_workspace_inode_limit=sandbox_workspace_inode_limit,
         prompt_cache_layout=cache_layout,
         append_only_optimization=optimization,
+        harness_summary_mid_units=harness_summary_mid_units,
         context_features=_parse_context_features(context_features),
         tool_contract_version=_parse_tool_contract_version(tool_contract_version),
         retrieval_profile=_parse_retrieval_profile(retrieval_profile),

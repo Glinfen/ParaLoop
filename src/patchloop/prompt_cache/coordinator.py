@@ -21,12 +21,16 @@ from patchloop.prompt_cache.diagnostics import (
 )
 from patchloop.prompt_cache.epoch import (
     COMPRESSION_INSTRUCTION,
+    SOFT_TIERS_MARKER,
+    SUMMARY_PREFIX,
     CacheCompressionRequest,
     CacheEpoch,
     CacheEpochBoundary,
     CacheEpochSnapshot,
     compression_instruction,
     harness_compression_instruction,
+    harness_soft_tier_instruction,
+    unwrap_harness_soft_summary,
     validate_compression_summary,
 )
 from patchloop.prompt_cache.layout import PromptLayout
@@ -194,6 +198,7 @@ def compute_prefix_budget(
     policy: AppendOnlyOptimizationPolicy | None = None,
     max_output_tokens: int | None = None,
     tiered_compaction: TieredCompactionConfig | None = None,
+    harness_summary_mid_units: int | None = None,
 ) -> PrefixBudget:
     """Calculate the append-only input, compression, summary and memory budgets."""
 
@@ -244,7 +249,10 @@ def compute_prefix_budget(
 
     active_policy = policy or AppendOnlyOptimizationPolicy.for_version("baseline_v1")
     if active_policy.version == "harness_v1":
-        instruction = harness_compression_instruction()
+        instruction = (
+            harness_compression_instruction() if harness_summary_mid_units is None
+            else harness_soft_tier_instruction(harness_summary_mid_units)
+        )
         reserve = (
             ContextEngine.estimate_message(ModelMessage(role="user", content=instruction)) + 64
         )
@@ -728,6 +736,7 @@ class PromptCacheCompressionCompletion(BaseModel):
     rebased_input_tokens: int = Field(ge=0)
     summary_estimated_tokens: int = Field(ge=0)
     summary_target_tokens: int | None = Field(default=None, ge=1)
+    soft_tier_observation: dict[str, str | int | bool] | None = None
 
 
 class PromptCacheResponseObservation(BaseModel):
@@ -1599,12 +1608,32 @@ class PromptCacheCoordinator:
             raise PromptCacheCoordinatorError("append-only compression metadata is incomplete")
         self._validate_append_only_compression_preparation(prepared)
 
+        soft_tier_observation = None
         try:
+            selected_tier = None
+            selected_limit = None
+            if SOFT_TIERS_MARKER in prepared.compression_instruction:
+                summary, selected_tier, selected_limit = unwrap_harness_soft_summary(
+                    summary, prepared.compression_instruction,
+                )
             validated_summary = validate_compression_summary(
                 summary,
                 guard=self._epoch.content_guard,
                 max_summary_tokens=prepared.summary_limit,
             )
+            if selected_tier is not None and selected_limit is not None:
+                publication_units = ContextEngine.estimate_message(ModelMessage(
+                    role="system", content=SUMMARY_PREFIX + validated_summary,
+                ))
+                soft_tier_observation = {
+                    "strategy": "soft_tier_once_v1",
+                    "selected_tier": selected_tier,
+                    "selected_limit": selected_limit,
+                    "publication_units": publication_units,
+                    "exceeded_selected": publication_units > selected_limit,
+                    "excess_units": max(0, publication_units - selected_limit),
+                    "hard_summary_limit": prepared.summary_limit,
+                }
         except ValueError as exc:
             raise self._reject_append_only_compression(
                 prepared,
@@ -1701,6 +1730,7 @@ class PromptCacheCoordinator:
             rebased_input_tokens=rebased_input_tokens,
             summary_estimated_tokens=summary_estimated_tokens,
             summary_target_tokens=prepared.summary_target_tokens,
+            soft_tier_observation=soft_tier_observation,
         )
 
     def _retained_compression_tail(
