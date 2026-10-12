@@ -7348,6 +7348,8 @@ class AgentRuntime:
         }
         if task.execution.tool_contract_version != "legacy_v1":
             payload["tool_contract_version"] = task.execution.tool_contract_version
+        if task.execution.python_navigation != "disabled":
+            payload["python_navigation"] = task.execution.python_navigation
         if task.execution.retrieval_profile != "legacy_v1":
             payload["retrieval_profile"] = task.execution.retrieval_profile
         if task.execution.exploration_policy != "legacy_v1":

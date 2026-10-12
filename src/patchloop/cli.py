@@ -112,6 +112,7 @@ from patchloop.tools import (
     CreateFileTool,
     GetDiffTool,
     ListFilesTool,
+    NavigatePythonTool,
     PermissionLevel,
     ReadFileTool,
     ReadHistoryTool,
@@ -460,11 +461,12 @@ def _session_runtime_service(
     trace = EventLogger(_state_dir(services.repository) / "traces" / f"{task.id}.jsonl")
     gateway = ToolGateway(
         ToolContext(Path(task.repository), sandbox),
-        _all_tools(layered=True, retrieval_profile=task.execution.retrieval_profile)
-        if task.execution.append_only_optimization == "layered_v1"
-        else _all_tools(recovery=True)
-        if task.execution.tool_contract_version == "recovery_v1"
-        else _all_tools(),
+        _all_tools(
+            layered=task.execution.append_only_optimization == "layered_v1",
+            recovery=task.execution.tool_contract_version == "recovery_v1",
+            retrieval_profile=task.execution.retrieval_profile,
+            jedi_navigation=task.execution.python_navigation == "jedi_v1",
+        ),
         trace,
         policy,
     )
@@ -1142,6 +1144,9 @@ def start_session_task(
             help="Optimization: harness_v1 by default for append_only; baseline_v1 otherwise.",
         ),
     ] = None,
+    jedi_navigation: Annotated[
+        bool, typer.Option("--jedi-navigation", help="Enable optional static Python navigation.")
+    ] = False,
     harness_summary_mid_units: Annotated[
         int | None,
         typer.Option("--harness-summary-mid-units", min=128, max=32768,
@@ -1216,6 +1221,7 @@ def start_session_task(
                 prompt_cache_layout=cache_layout,
                 append_only_optimization=optimization,
                 harness_summary_mid_units=harness_summary_mid_units,
+                python_navigation="jedi_v1" if jedi_navigation else "disabled",
                 context_features=_parse_context_features(context_features),
                 tool_contract_version=_parse_tool_contract_version(tool_contract_version),
                 allowed_permissions=permissions,
@@ -1846,7 +1852,8 @@ def explain_policy(context: typer.Context, identifier: Annotated[str, typer.Argu
 
 
 def _all_tools(
-    *, layered: bool = False, recovery: bool = False, retrieval_profile: str = "legacy_v1"
+    *, layered: bool = False, recovery: bool = False, retrieval_profile: str = "legacy_v1",
+    jedi_navigation: bool = False,
 ) -> list[Tool]:
     plan_tools: list[Tool] = (
         [RewriteTodoListTool(), UpdateTodoStatusTool(), WriteTaskNoteTool(), ReadHistoryTool()]
@@ -1858,6 +1865,7 @@ def _all_tools(
         ReadFileTool(),
         SearchTextTool(),
         SearchCodeTool(retrieval_profile),
+        *([NavigatePythonTool()] if jedi_navigation else []),
         *plan_tools,
         CreateFileTool(),
         ApplyPatchTool(),
@@ -1925,6 +1933,9 @@ def list_tools(
         Path,
         typer.Option(exists=True, file_okay=False, resolve_path=True),
     ] = Path("."),
+    jedi_navigation: Annotated[
+        bool, typer.Option("--jedi-navigation", help="Include optional Python navigation.")
+    ] = False,
     tool_contract_version: Annotated[
         str,
         typer.Option("--tool-contract-version", help="legacy_v1 or recovery_v1."),
@@ -1935,7 +1946,7 @@ def list_tools(
     tool_context.tool_contract_version = version
     gateway = ToolGateway(
         tool_context,
-        _all_tools(recovery=True) if version == "recovery_v1" else _all_tools(),
+        _all_tools(recovery=version == "recovery_v1", jedi_navigation=jedi_navigation),
     )
     typer.echo(json.dumps([item.model_dump() for item in gateway.specifications()], indent=2))
 
@@ -2811,6 +2822,9 @@ def run_task(
             help="Optimization: harness_v1 by default for append_only; baseline_v1 otherwise.",
         ),
     ] = None,
+    jedi_navigation: Annotated[
+        bool, typer.Option("--jedi-navigation", help="Enable optional static Python navigation.")
+    ] = False,
     harness_summary_mid_units: Annotated[
         int | None,
         typer.Option("--harness-summary-mid-units", min=128, max=32768,
@@ -2890,6 +2904,7 @@ def run_task(
         prompt_cache_layout=cache_layout,
         append_only_optimization=optimization,
         harness_summary_mid_units=harness_summary_mid_units,
+        python_navigation="jedi_v1" if jedi_navigation else "disabled",
         context_features=_parse_context_features(context_features),
         tool_contract_version=_parse_tool_contract_version(tool_contract_version),
         retrieval_profile=_parse_retrieval_profile(retrieval_profile),

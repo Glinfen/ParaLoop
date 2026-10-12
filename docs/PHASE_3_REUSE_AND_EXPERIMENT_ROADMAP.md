@@ -2,6 +2,8 @@
 
 更新日期：2026-10-12。
 
+**最新进展补充**：五档单次软选档及真实超档发布检查已完成，压缩专项按用户决定暂告一段落，X02–X04 暂缓。M04 后续的 Jedi 最小生产接入也已完成：新增可选 `navigate_python` 工具，默认关闭，原离线验收 42 passed／1 skipped；随后 lab-pc / gpt-6.1-sol 定向真实工程场景 2/2 通过，新增 runner 自检 2 项和此前跳过的 Linux 链接检查均通过。真实检索收益尚未评测。详见 [Jedi 接入方案与交付](PHASE_3_JEDI_PRODUCTION_PLAN.md) 和 [五档实验及验证](PHASE_3_FIVE_TIER_SUMMARY_EXPERIMENT.md)。下文保留当时的任务定义和实验协议；涉及“尚未接入”“X01 未启动”的文字是历史状态，以本段为准。
+
 **工程收尾状态**：M01–M03 已完成本地实现与定向验证；M04 已完成 Jedi 离线适配和 12 个固定案例，结论为 adopt_candidate，尚未接入生产工具。详见[工程收尾交付记录](PHASE_3_ENGINEERING_CLOSEOUT_DELIVERY.md)。真实模型实验仍暂停，X01–X04 未启动。以下任务定义保留为实施范围，当前状态以本段和交付记录为准。
 
 **真实验收补充（2026-10-12）**：按用户授权，在 lab-pc 使用 gpt-6.1-sol 完成工程收尾 smoke；初次 125 项 Linux 回归通过、真实场景 7/8 通过。随后复用既有错误契约修复 M01 无计划／不存在历史引用的恢复链路，20 项受影响回归完成验证，missing_plan 单项真实复验通过；其余七项沿用旧记录，没有重跑。详见[结果报告](PHASE_3_ENGINEERING_CLOSEOUT_REAL_SMOKE_RESULTS.md)。本次只覆盖工程检查，不恢复 X01–X04，当前没有运行中的模型测试。

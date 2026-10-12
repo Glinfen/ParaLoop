@@ -3,6 +3,7 @@ from patchloop.tools.execute import RunCommandTool, RunTestsTool
 from patchloop.tools.gateway import ToolGateway, ToolPolicy
 from patchloop.tools.history import ReadHistoryTool
 from patchloop.tools.intelligence import SearchCodeTool
+from patchloop.tools.navigation import NavigatePythonTool
 from patchloop.tools.notes import WriteTaskNoteTool
 from patchloop.tools.plan import RewriteTodoListTool, UpdatePlanTool, UpdateTodoStatusTool
 from patchloop.tools.readonly import ListFilesTool, ReadFileTool, SearchTextTool
@@ -19,6 +20,7 @@ __all__ = [
     "CreateFileTool",
     "GetDiffTool",
     "ListFilesTool",
+    "NavigatePythonTool",
     "PermissionLevel",
     "ReadFileTool",
     "ReadHistoryTool",

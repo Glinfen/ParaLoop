@@ -25,6 +25,7 @@ def test_navigation_rejects_outside_or_ignored_input(tmp_path, path):
 
 
 def test_worker_timeout_is_terminal(monkeypatch, tmp_path):
+    (tmp_path / "main.py").write_text("a = 1\n", encoding="utf-8")
     calls = []
 
     def expire(*args, **kwargs):

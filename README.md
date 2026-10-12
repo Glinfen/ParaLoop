@@ -596,6 +596,19 @@ patchloop search "分页边界实现" --repo /path/to/repository --limit 5
 patchloop tools --repo /path/to/repository
 ```
 
+Python 定义／引用导航可按任务开启，默认关闭：
+
+```bash
+uv sync --frozen --extra navigation
+patchloop run "定位并检查目标函数" --repo /path/to/repository --jedi-navigation
+patchloop session --repo /path/to/repository start SESSION_ID "定位目标函数" --jedi-navigation
+patchloop tools --repo /path/to/repository --jedi-navigation
+```
+
+这会增加只读工具 `navigate_python`。输入为仓库相对 `path`、从 1 开始的 `line`、从 0 开始的字符 `column`，以及 `operation=definition|references`（默认 definition）。例如 `{"path":"src/app.py","line":12,"column":4,"operation":"definition"}`。返回最多 20 个候选位置及源码 hash，Agent 应继续用 `read_file` 核对；候选不是已读取证据，也不保证引用完备。
+
+导航使用 Jedi 静态分析一次性源码快照，不执行仓库代码；排除隐藏目录、索引忽略目录和链接，限制 2000 个 Python 文件、16 MiB 总源码、单文件 1 MiB、worker 5 秒，完整 JSON 最多 6000 字符。每次重新检查源码，不复用旧导航结果；变化、超时、依赖缺失和资源超限会明确失败，模型可继续用现有搜索／读取工具，不自动补搜或重试。依赖可选，缺失时不会改变已冻结的工具 schema。run/session 保存 `python_navigation=jedi_v1`，恢复沿用；暂不与 bounded 探索实验组合。开发与验收见 [Jedi 最小生产接入](docs/PHASE_3_JEDI_PRODUCTION_PLAN.md)。
+
 ## 记忆检查
 
 可以按类型、状态、步骤和查询条件检查任务记忆：

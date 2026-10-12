@@ -367,6 +367,9 @@ class TaskBudget(BaseModel):
 
 
 class TaskExecutionConfig(BaseModel):
+    python_navigation: Literal["disabled", "jedi_v1"] = Field(
+        default="disabled", frozen=True, exclude_if=lambda value: value == "disabled",
+    )
     harness_summary_mid_units: int | None = Field(
         default=None, ge=128, le=32768, strict=True, frozen=True,
         exclude_if=lambda value: value is None,
@@ -419,6 +422,8 @@ class TaskExecutionConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_append_only_optimization(self) -> Self:
+        if self.python_navigation != "disabled" and self.exploration_policy != "legacy_v1":
+            raise ValueError("Python navigation is not supported by bounded exploration yet")
         if self.harness_summary_mid_units is not None and (
             self.append_only_optimization != "harness_v1"
             or self.prompt_cache_layout is not PromptCacheLayout.APPEND_ONLY
