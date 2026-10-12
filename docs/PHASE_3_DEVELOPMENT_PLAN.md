@@ -1,8 +1,12 @@
 # PatchLoop 第三阶段模块开发计划
 
-更新日期：2026-10-04。
+更新日期：2026-10-12。
 
-当前前置工作：[跨模块集成稳定性检查](PHASE_3_INTEGRATION_STABILITY_PLAN.md)的本地、Linux、Docker／Sandbox 及静态检查已通过，证据见[最新验收报告](../.patchloop/integration-stability-v1/quality-fix-20261003/acceptance-report.json)。随后按[修复后的真实诊断与检索复验方案](PHASE_3_POST_STABILITY_EXPERIMENT_PLAN.md)执行 v3：两次诊断中普通请求通过，压缩请求耗尽 2,048 API output tokens 并以 `length` 结束，D0-03 和 E1a/E1b 未启动，详见[v3 实验报告](../.patchloop/retrieval-improvement-deepseek-cny-v3/experiment-report.json)。下一步按[三档上下文压缩与有界修复方案](PHASE_3_TIERED_COMPACTION_PLAN.md)开发、离线验证并准备少量真实探索；三档数值仍待实验，不将 P3-04 检索收益或 P3-05／P3-06 预先标为完成。
+最新验收：lab-pc/Linux 初次定向回归 125 项通过、gpt-6.1-sol 工程 smoke 7/8 通过。M01 的无计划 → plan:0 恢复链路已修复，20 项受影响回归完成验证，失败场景真实复验通过；其余七个场景沿用前次通过记录，未重跑。详见[真实验收结果](PHASE_3_ENGINEERING_CLOSEOUT_REAL_SMOKE_RESULTS.md)。本轮发现的工程缺陷已收口，压缩策略实验未恢复。
+
+当前状态：W1–W16 已归档，真实压缩实验暂停，原完整八格验收未通过。工具契约、分层报告、Hypothesis 组合边界测试和 Jedi 离线评估 M01–M04 已按[成熟方案复用与单项实验路线](PHASE_3_REUSE_AND_EXPERIMENT_ROADMAP.md)完成本轮范围，详见[工程收尾交付](PHASE_3_ENGINEERING_CLOSEOUT_DELIVERY.md)。Jedi 结论为 adopt_candidate，尚未接入生产工具；最新恢复链路修复已通过 lab-pc 定向真实复验。可以继续 P3-04／P3-05 的独立交付；压缩实验仍未恢复，首项仅比较选档与直接生成。检索缺口、错误综合和摘要选择的残余问题不作为继续开发的前提，也不将离线导航结果写成真实任务收益。
+
+历史前置证据：[跨模块集成稳定性检查](PHASE_3_INTEGRATION_STABILITY_PLAN.md)、[v3 实验报告](../.patchloop/retrieval-improvement-deepseek-cny-v3/experiment-report.json)及[W1–W16 记录](PHASE_3_COMPACTION_WORKING_ACCEPTANCE.md)。下文模块表中的早期交付记录保留各自范围，最新推进顺序以上述路线为准。
 
 ## 1. 计划目的与范围
 
@@ -263,7 +267,7 @@ Context Builder 统一校验工具声明、消息封装、关键约束、当前�
 
 这是依赖顺序，不是固定工期。已有可独立验收的修复不必等待所有模块完成；但上下文结构、恢复协议等共享契约未确定时，不应抢先实现相互不兼容的分支。
 
-P3-01～P3-03 的本地开发与离线回归已完成。下一步推进 P3-04 索引复用和 P3-05 验证环境，并在可用 Linux Docker 环境补齐受影响的跨平台验收。P3-06 的正式对照仍受 B4 阻塞，不因离线实现完成而自动启动付费评测。
+P3-01～P3-03 的早期本地交付保留；当前先按新路线收尾具体契约缺陷，再继续 P3-04／P3-05，不重建已有索引缓存。待环境可用时补齐受影响的跨平台验证。P3-06 的正式对照协议和费用授权单独确认；语义仍有错误不会自动阻止其他模块开发，离线完成也不会自动启动付费评测。
 
 ## 6. 整体验证与交付要求
 

@@ -9,9 +9,11 @@ import re
 from pydantic import BaseModel, Field
 
 from patchloop.context.engine import ContextEngine
-from patchloop.context.history import READ_HISTORY_MAX_CHARS
+from patchloop.context.history import READ_HISTORY_MAX_CHARS, HistoryPage
+from patchloop.domain import ArgumentFailureDetails, ToolFailureV1
 from patchloop.providers.base import ModelMessage
 from patchloop.tools.base import Tool, ToolContext, ToolInputModel
+from patchloop.tools.contracts import ToolContractError
 
 
 class ReadHistoryInput(ToolInputModel):
@@ -33,9 +35,7 @@ class ReadHistoryTool(Tool):
             # Re-page the immutable source, never slice its serialized JSON shell.
             limit = min(request.limit, 8000)
             while True:
-                page = context.state_store.read_history(
-                    context.task_id, request.ref, offset=request.offset, limit=limit
-                )
+                page = self._read_page(context, request, limit)
                 value = {
                     **page.model_dump(mode="json"),
                     "offset": request.offset,
@@ -54,9 +54,7 @@ class ReadHistoryTool(Tool):
                 if limit == 1:
                     raise ValueError("tool_envelope_unfit")
                 limit = max(1, limit // 2)
-        page = context.state_store.read_history(
-            context.task_id, request.ref, offset=request.offset, limit=request.limit
-        )
+        page = self._read_page(context, request, request.limit)
         if context.exploration_policy == "bounded_v1":
             value = {
                 **page.model_dump(mode="json"),
@@ -72,6 +70,32 @@ class ReadHistoryTool(Tool):
                 )
             return json.dumps(value, ensure_ascii=False)
         return page.model_dump_json()
+
+    @staticmethod
+    def _read_page(context: ToolContext, request: ReadHistoryInput, limit: int) -> HistoryPage:
+        try:
+            return context.state_store.read_history(
+                context.task_id, request.ref, offset=request.offset, limit=limit
+            )
+        except KeyError as exc:
+            # The store's lookup-miss contract is a correctable reference error.
+            # Do not mask unavailable/corrupt content (ValueError) as a missing ref.
+            raise ToolContractError(ToolFailureV1(
+                code="invalid_evidence_ref",
+                phase="precondition",
+                category="input",
+                message="Historical reference does not exist in this task.",
+                field_paths=["ref"],
+                resource_key="task_history",
+                backend_invoked=True,
+                effect_certainty="confirmed",
+                details=ArgumentFailureDetails(next_action=(
+                    "Use an exact reference returned by this task's tools or context; "
+                    "do not invent references or retry the same missing ref. "
+                    "If no plan exists, create one with rewrite_todo_list using "
+                    "expected_revision=0 and omit new item IDs; then use its returned plan_ref."
+                )),
+            )) from exc
 
 
 def visible_source_output(content: str, offset: int, page: str) -> str:

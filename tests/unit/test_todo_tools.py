@@ -132,6 +132,90 @@ def test_todo_schema_explains_ids_revisions_and_history_refs():
     assert '"expected_revision":0' in RewriteTodoListTool.description
 
 
+@pytest.mark.parametrize("contract", ["legacy_v1", "recovery_v1"])
+@pytest.mark.parametrize("unexpected", [False, True])
+def test_omitted_todo_returns_actionable_feedback_without_mutation(tmp_path, contract, unexpected):
+    context = ToolContext(tmp_path)
+    context.layered_context = True
+    context.tool_contract_version = contract
+    context.plan = Plan(
+        items=[
+            PlanItem(id="keep", description="Inspect"),
+            PlanItem(id="omitted", description="Answer"),
+        ]
+    )
+    original = context.plan.model_dump(mode="json")
+    gateway = ToolGateway(context, [RewriteTodoListTool()])
+    args = {
+        "expected_revision": 1,
+        "items": [
+            {"id": "keep", "description": "Inspect", "status": "completed"},
+            {"description": "New task"},
+        ],
+        "removed_items": [{"id": "keep", "reason": "incorrect"}] if unexpected else [],
+    }
+    result = gateway.execute("task", ToolCall(id="bad", name="rewrite_todo_list", arguments=args))
+    assert not result.success and result.failure.code == "invalid_arguments"
+    assert result.failure.effect_certainty == "not_started"
+    assert result.failure.backend_invoked is False
+    assert result.failure.field_paths == ["removed_items"]
+    feedback = result.failure.details.plan_feedback
+    assert feedback["missing_removed_ids"] == ["omitted"]
+    assert feedback["unexpected_removed_ids"] == (["keep"] if unexpected else [])
+    assert feedback["current_revision"] == 1 and feedback["committed"] is False
+    assert "whole list" in result.failure.details.next_action
+    assert context.prepared_mutation is None
+    assert context.plan.model_dump(mode="json") == original
+    args["removed_items"] = [{"id": "omitted", "reason": "replaced by new task"}]
+    corrected = gateway.execute(
+        "task", ToolCall(id="fixed", name="rewrite_todo_list", arguments=args)
+    )
+    assert corrected.success
+    assert context.prepared_mutation.next_plan.revision == 2
+    assert context.plan.model_dump(mode="json") == original
+
+
+def test_large_removal_feedback_fits_recovery_observation(tmp_path):
+    import json
+
+    from patchloop.context.presentation import recovery_tool_observation
+    from patchloop.domain import ContextFeaturesV1, Task, utc_now
+
+    context = ToolContext(tmp_path)
+    context.layered_context = True
+    context.tool_contract_version = "recovery_v1"
+    context.plan = Plan(items=[PlanItem(id=f"{n:064d}", description="Inspect") for n in range(50)])
+    task = Task(goal="Inspect", repository=str(tmp_path), plan=context.plan)
+    result = ToolGateway(context, [RewriteTodoListTool()]).execute(
+        task.id,
+        ToolCall(
+            id="bad",
+            name="rewrite_todo_list",
+            arguments={
+                "expected_revision": 1,
+                "items": [{"description": "New"}],
+                "removed_items": [{"id": f"{n:064d}", "reason": "wrong"} for n in range(50, 53)],
+            },
+        ),
+    )
+    body = json.loads(
+        recovery_tool_observation(
+            task,
+            result,
+            diagnostic=None,
+            capture_status="captured",
+            features=ContextFeaturesV1(),
+            ordinal=1,
+            event_time=utc_now(),
+            max_chars=6000,
+        )
+    )
+    feedback = body["result"]["diagnostic"]["plan_feedback"]
+    assert feedback["missing_removed_ids"] == [f"{n:064d}" for n in range(3)]
+    assert feedback["removal_ids_truncated"] is True
+    assert body["result"]["diagnostic"]["next_action"]
+
+
 def test_custom_new_id_is_rejected_and_noop_keeps_revision(tmp_path):
     context = ToolContext(tmp_path)
     context.layered_context = True
@@ -173,3 +257,92 @@ def test_custom_new_id_is_rejected_and_noop_keeps_revision(tmp_path):
     assert result.success
     assert not context.prepared_mutation.changed
     assert context.prepared_mutation.next_plan.revision == 1
+
+
+@pytest.mark.parametrize("contract", ["legacy_v1", "recovery_v1"])
+@pytest.mark.parametrize("case", ["duplicates", "replacement", "rewrite_reopen",
+                                  "missing_plan", "reopen_reason", "cancel_reason"])
+def test_todo_preconditions_return_bounded_repair_and_can_be_corrected(tmp_path, contract, case):
+    import json
+
+    from patchloop.context.presentation import recovery_tool_observation
+    from patchloop.domain import ContextFeaturesV1, Task, utc_now
+
+    context = ToolContext(tmp_path)
+    context.layered_context = True
+    context.tool_contract_version = contract
+    context.plan = Plan(items=[
+        PlanItem(id="keep", description="Inspect", status=StepStatus.COMPLETED),
+        PlanItem(id="remove", description="Optional"),
+    ]) if case != "missing_plan" else None
+    original = context.plan.model_copy(deep=True) if context.plan else None
+    revision = 1 if original else 0
+    name = "update_todo_status"
+    args = {"expected_revision": revision, "item_id": "keep", "status": "pending"}
+    fixed_name = name
+    fixed = {**args, "reason": "new evidence"}
+    if case == "missing_plan":
+        args["expected_revision"] = 1
+        fixed_name = "rewrite_todo_list"
+        fixed = {"expected_revision": 0, "items": [{"description": "Inspect"}]}
+    elif case == "cancel_reason":
+        args["status"] = fixed["status"] = "cancelled"
+    elif case in {"duplicates", "replacement", "rewrite_reopen"}:
+        name = fixed_name = "rewrite_todo_list"
+        args = {"expected_revision": 1,
+                "items": [{"id": "keep", "description": "Inspect", "status": "completed"}],
+                "removed_items": [{"id": "remove", "reason": "not needed"}]}
+        fixed = json.loads(json.dumps(args))
+        if case == "duplicates":
+            args["removed_items"] *= 2
+        elif case == "replacement":
+            args["removed_items"][0]["replaced_by"] = "invented"
+            fixed["removed_items"][0]["replaced_by"] = "keep"
+        else:
+            args["items"][0]["status"] = "pending"
+            fixed_name = "update_todo_status"
+            fixed = {"expected_revision": 1, "item_id": "keep", "status": "pending",
+                     "reason": "new evidence"}
+    task = Task(goal="Inspect", repository=str(tmp_path))
+    gateway = ToolGateway(context, [RewriteTodoListTool(), UpdateTodoStatusTool()])
+    result = gateway.execute(task.id, ToolCall(id="bad", name=name, arguments=args))
+    assert result.failure.code == (
+        "revision_conflict" if case == "missing_plan" else "invalid_arguments"
+    )
+    assert result.failure.phase == "precondition" and result.failure.category == "input"
+    assert not result.failure.backend_invoked
+    assert result.failure.effect_certainty == "not_started"
+    assert context.prepared_mutation is None and context.plan == original
+    shown = json.loads(recovery_tool_observation(
+        task, result, diagnostic=None, capture_status="captured", features=ContextFeaturesV1(),
+        ordinal=1, event_time=utc_now(), max_chars=6000,
+    ))["result"]["diagnostic"]
+    assert shown["next_action"]
+    if case != "missing_plan":
+        assert result.failure.field_paths
+    assert shown["plan_feedback"]["current_revision"] == revision
+    assert shown["plan_feedback"]["committed"] is False
+    if case == "missing_plan":
+        assert shown["plan_feedback"]["plan_ref"] is None
+        assert "rewrite_todo_list" in shown["next_action"]
+        assert "expected_revision=0" in shown["next_action"]
+        assert "plan:0" not in result.output
+    corrected = gateway.execute(task.id, ToolCall(id="fixed", name=fixed_name, arguments=fixed))
+    assert corrected.success
+    assert context.prepared_mutation.next_plan.revision == revision + 1
+    assert context.plan == original
+
+
+def test_corrupt_plan_is_not_classified_as_model_input(tmp_path):
+    context = ToolContext(tmp_path)
+    context.layered_context = True
+    context.tool_contract_version = "recovery_v1"
+    context.plan = Plan(items=[PlanItem(id="same", description="A"),
+                               PlanItem(id="same", description="B")])
+    result = ToolGateway(context, [RewriteTodoListTool()]).execute(
+        "task", ToolCall(id="bad", name="rewrite_todo_list", arguments={
+            "expected_revision": 1, "items": [{"description": "New"}],
+        }),
+    )
+    assert not result.success and result.failure.code == "execution_error"
+    assert context.prepared_mutation is None

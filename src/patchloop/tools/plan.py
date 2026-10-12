@@ -23,12 +23,22 @@ from patchloop.tools.contracts import ToolContractError
 class TodoInputError(ToolContractError):
     """Correctable TODO precondition failure, without a committed mutation."""
 
-    def __init__(self, code: str, message: str, plan: Plan | None, expected: int) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        plan: Plan | None,
+        expected: int,
+        *,
+        next_action: str | None = None,
+        extra_feedback: dict[str, Any] | None = None,
+        field_paths: list[str] | None = None,
+    ) -> None:
         current = 0 if plan is None else plan.revision
         feedback = {
             "expected_revision": expected,
             "current_revision": current,
-            "plan_ref": f"plan:{current}",
+            "plan_ref": None if plan is None else f"plan:{current}",
             "committed": False,
             "items": []
             if plan is None
@@ -37,7 +47,11 @@ class TodoInputError(ToolContractError):
             ],
             "items_truncated": plan is not None and len(plan.items) > 8,
         }
+        feedback.update(extra_feedback or {})
         action = (
+            "No plan exists. Create it with rewrite_todo_list using expected_revision=0; "
+            "omit id for new TODOs. Use the returned IDs and revision for later updates."
+        ) if plan is None else next_action or (
             "Read plan_ref with read_history; copy current IDs and revision; "
             "omit id for new TODOs; use readable task history refs for evidence. "
             "Submit at most one plan revision per model turn."
@@ -48,11 +62,23 @@ class TodoInputError(ToolContractError):
                 phase="precondition",
                 category="input",
                 message=message,
+                field_paths=field_paths or [],
                 resource_key="task_plan",
                 backend_invoked=False,
                 effect_certainty="not_started",
                 details=ArgumentFailureDetails(next_action=action, plan_feedback=feedback),
             )
+        )
+
+    @classmethod
+    def invalid(
+        cls, message: str, plan: Plan | None, expected: int, field: str, action: str
+    ) -> TodoInputError:
+        return cls(
+            "invalid_arguments", message, plan, expected,
+            field_paths=[field],
+            next_action=action,
+            extra_feedback={"items": [], "items_truncated": bool(plan and plan.items)},
         )
 
 
@@ -88,7 +114,8 @@ class PlanRevisionService:
         if actual != expected:
             raise TodoInputError(
                 "revision_conflict",
-                f"plan revision conflict: current={actual}, ref=plan:{actual}",
+                "plan revision conflict: no plan exists, current=0"
+                if plan is None else f"plan revision conflict: current={actual}, ref=plan:{actual}",
                 plan,
                 expected,
             )
@@ -129,8 +156,11 @@ class PlanRevisionService:
                 "pending",
                 "in_progress",
             }:
-                raise ValueError(
-                    "reopening a completed or cancelled TODO requires update_todo_status"
+                raise TodoInputError.invalid(
+                    "reopening a completed or cancelled TODO requires update_todo_status",
+                    previous, request.expected_revision, "items",
+                    "Use update_todo_status with the existing item_id and a reason to reopen. "
+                    "Revision is unchanged; read plan_ref with read_history for current IDs.",
                 )
             next_items.append(
                 old.model_copy(
@@ -143,21 +173,62 @@ class PlanRevisionService:
             )
         removed = {item.id: item for item in request.removed_items}
         if len(removed) != len(request.removed_items):
-            raise ValueError("duplicate removed TODO ID")
+            raise TodoInputError.invalid(
+                "duplicate removed TODO ID", previous, request.expected_revision, "removed_items",
+                "Include each removed ID exactly once. Revision is unchanged; "
+                "read plan_ref with read_history for current IDs.",
+            )
         omitted = set(old_items) - seen
         if set(removed) != omitted:
-            raise ValueError("removed_items must account for every omitted TODO")
+            missing = sorted(omitted - set(removed))
+            unexpected = sorted(set(removed) - omitted)
+            # Keep full IDs, but reserve space for the recovery envelope and action.
+            missing_feedback = [v for v in missing if len(v.encode("utf-8")) <= 64][:3]
+            unexpected_feedback = [v for v in unexpected if len(v.encode("utf-8")) <= 64][:3]
+            raise TodoInputError(
+                "invalid_arguments",
+                "removed_items must account for every omitted TODO",
+                previous,
+                request.expected_revision,
+                field_paths=["removed_items"],
+                extra_feedback={
+                    "items": [],
+                    "items_truncated": bool(old_items),
+                    "missing_removed_ids": missing_feedback,
+                    "unexpected_removed_ids": unexpected_feedback,
+                    "removal_ids_truncated": (
+                        len(missing_feedback) < len(missing)
+                        or len(unexpected_feedback) < len(unexpected)
+                    ),
+                },
+                next_action=(
+                    "This replaces the whole list. Keep omitted IDs in items, or include each "
+                    "in removed_items with a reason. Remove unexpected IDs from removed_items. "
+                    "Keep IDs when renaming. Read plan_ref via read_history for the full list. "
+                    "Revision is unchanged; use update_todo_status for a single status change."
+                ),
+            )
         for item_id, removal in removed.items():
             if removal.replaced_by is not None and removal.replaced_by not in {
                 item.id for item in next_items
             }:
-                raise ValueError("replacement TODO ID is not in the new plan")
+                raise TodoInputError.invalid(
+                    "replacement TODO ID is not in the new plan",
+                    previous, request.expected_revision, "removed_items.replaced_by",
+                    "Use an existing ID retained in items as replaced_by, or omit replaced_by. "
+                    "New IDs are generated on commit. Revision is unchanged.",
+                )
             old = old_items[item_id]
             if (
                 old.status not in {StepStatus.COMPLETED, StepStatus.CANCELLED}
                 and not removal.reason
             ):
-                raise ValueError("removing an unfinished TODO requires a cancellation reason")
+                raise TodoInputError.invalid(
+                    "removing an unfinished TODO requires a cancellation reason",
+                    previous, request.expected_revision, "removed_items.reason",
+                    "Provide a cancellation reason for the removed unfinished TODO. "
+                    "Revision is unchanged.",
+                )
         next_plan = Plan(items=next_items, revision=request.expected_revision + 1, updated_at=now)
         previous_json = "null" if previous is None else previous.model_dump_json()
         history = json.dumps(
@@ -182,7 +253,11 @@ class PlanRevisionService:
         previous = context.plan
         cls._check_revision(previous, request.expected_revision)
         if previous is None:
-            raise ValueError("no TODO list exists")
+            raise TodoInputError.invalid(
+                "no TODO list exists", previous, request.expected_revision, "item_id",
+                "Create the list with rewrite_todo_list using expected_revision=0 and no IDs. "
+                "Then use the returned item_id and revision for status updates.",
+            )
         old = next((item for item in previous.items if item.id == request.item_id), None)
         if old is None:
             raise TodoInputError(
@@ -194,9 +269,19 @@ class PlanRevisionService:
             and status in {StepStatus.PENDING, StepStatus.RUNNING}
             and not request.reason
         ):
-            raise ValueError("reopening a completed or cancelled TODO requires a reason")
+            raise TodoInputError.invalid(
+                "reopening a completed or cancelled TODO requires a reason",
+                previous, request.expected_revision, "reason",
+                "Provide a reason for reopening the TODO and keep its existing ID. "
+                "Revision is unchanged.",
+            )
         if status is StepStatus.CANCELLED and not request.reason:
-            raise ValueError("cancelling a TODO requires a reason")
+            raise TodoInputError.invalid(
+                "cancelling a TODO requires a reason",
+                previous, request.expected_revision, "reason",
+                "Provide a cancellation reason and keep the existing item_id. "
+                "Revision is unchanged.",
+            )
         for ref in request.evidence_refs:
             if context.state_store is None or not context.task_id:
                 raise TodoInputError(
@@ -278,7 +363,14 @@ class RewriteTodoListInput(ToolInputModel):
         ),
     )
     items: list[RewriteTodoItemInput] = Field(min_length=1, max_length=50)
-    removed_items: list[RemovedTodoInput] = Field(default_factory=list)
+    removed_items: list[RemovedTodoInput] = Field(
+        default_factory=list,
+        description=(
+            "This tool replaces the whole TODO list. Include every existing ID omitted from "
+            "items exactly once here, with a reason; otherwise retain its original ID in items. "
+            "Do not list IDs that remain in items or IDs that never existed."
+        ),
+    )
 
 
 class UpdateTodoStatusInput(ToolInputModel):
