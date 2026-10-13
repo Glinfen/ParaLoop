@@ -1,6 +1,6 @@
 # P3-05：测试环境与验证结论开发方案
 
-日期：2026-10-12；审查更新：2026-10-13。状态：**主体实现及限定范围 Linux Docker 验收已完成；审查复现两项组合缺陷，待 VAL-FIX-01/02 修复后收尾**。对应[第三阶段模块计划](PHASE_3_DEVELOPMENT_PLAN.md)的 P3-05，代码检查基线为 `1a4d81a` 加当前工作区实现。工作区未提交的 uncompressed 实验改动不作为本方案依赖。既有通过结果保留，新增缺口见第 9 节。
+日期：2026-10-12；收尾复核：2026-10-13。状态：**P3-05 工程收尾完成，VAL-FIX-01/02 已修复并通过复核，可进入 P3-06 准备**。对应[第三阶段模块计划](PHASE_3_DEVELOPMENT_PLAN.md)的 P3-05；实现及修复已提交为 `1f0cd99`。工作区未提交的 uncompressed 实验改动不作为本方案依赖。限定范围 Linux 验收、修复与复核证据分别见第 8、9 节，不据此宣称任务解决率提高。
 
 ## 1. Goal
 
@@ -199,7 +199,7 @@ Linux Docker 限定验收已于 2026-10-13 完成，见第 8 节：覆盖明确�
 
 **真实环境验收条件：** 对应公开 checkout、镜像和可用 Linux Docker。没有这些条件只影响该仓库的可运行声明；配置缺失记录 not_configured，不冒充已验收。
 
-本次离线交付见第 7 节；限定范围 Linux Docker 真实验收见第 8 节。该范围的通过结果保留，不扩展为所有上游仓库或 SWE-bench 镜像均已验收的声明。第 9 节两项组合缺陷尚未修复，P3-05 整体暂不标记完成。精确 JUnit 计数、全树内容绑定、自动影响分析不是后续必做项，只有出现具体需求再单独立项。
+本次离线交付见第 7 节；限定范围 Linux Docker 真实验收见第 8 节。该范围的通过结果保留，不扩展为所有上游仓库或 SWE-bench 镜像均已验收的声明。第 9 节两项组合缺陷已修复并通过复核，P3-05 工程范围完成；旧记录兼容限制及 Linux 证据的版本边界继续保留。精确 JUnit 计数、全树内容绑定、自动影响分析不是后续必做项，只有出现具体需求再单独立项。
 
 
 ## 7. 交付记录（2026-10-12）
@@ -332,8 +332,8 @@ PYTHONPATH=src:. /home/glinfen/patchloop-closeout-20261012/.venv/bin/python \
 审查证据：
 
 - 本地重新运行 `tests/unit/test_verification.py`、`tests/integration/test_verification_runtime.py`，**54 passed**。实际命令如下；沙箱内 Python 查询被拒绝后，通过权限机制在沙箱外执行，无模型或服务器调用。
-- 对照 Linux 归档 source-manifest，152 个源码文件与本次审查工作区一致；证据包 SHA-256 与第 8 节一致。该检查确认被测版本对应关系，不补充新的 Linux 场景覆盖。
-- 在现有 FakeProvider、CountingSandbox 和 tiered fixture 上临时补入“先测试，再压缩发布前中断”的组合复现；同时校验状态栏引用与 `ReadHistoryInput`。复现结果见下文。临时复现尚未落为永久回归用例，修复时必须补入。
+- 首次审查时对照 Linux 归档 source-manifest，152 个源码文件与当时修复前工作区一致；证据包 SHA-256 与第 8 节一致。该检查确认原被测版本对应关系，不补充新的 Linux 场景覆盖，也不表示归档源码与后续修复版本相同。
+- 首次审查在现有 FakeProvider、CountingSandbox 和 tiered fixture 上临时补入“先测试，再压缩发布前中断”的组合复现；同时校验状态栏引用与 `ReadHistoryInput`。修复前结果见下文；这些复现已转为永久回归用例，结果见本节交付与复核记录。
 
 ```bash
 uv run --frozen pytest tests/unit/test_verification.py tests/integration/test_verification_runtime.py -q --basetemp=.tmp-p305-review-20261013 -p no:cacheprovider --tb=short
@@ -391,7 +391,7 @@ uv run --frozen pytest tests/unit/test_verification.py tests/integration/test_ve
 
 ### 修复顺序与收尾门槛
 
-先修 FIX-01，再把 FIX-02 的引用呈现接到同一投影边界，最后运行两个组合回归。两项均完成前，P3-05 状态保持“主体已交付，审查修复待完成”；修复后记录实际命令、结果与兼容边界，再进入 P3-06 准备。
+FIX-01、FIX-02 已按上述顺序完成，并通过两个组合场景的回归与后续复核。P3-05 工程收尾门槛已满足，下一步进入 P3-06 准备；正式评测范围与执行授权另行确认。
 
 只运行新增及直接受影响的 verification、context presentation、tiered recovery 用例。54 项和 Linux 10 项作为已有证据保留，不因补文档重新运行；若修复确实改变其中某条路径，再有针对性复测。此次无需重跑 Jedi、检索、真实模型、完整 benchmark 或整套 Linux 验收。本次修复没有服务器或模型依赖；以下记录实际修复与回归结果。
 
@@ -438,3 +438,17 @@ python -m pytest tests/unit/test_verification.py tests/integration/test_verifica
 该次复测用于确认拆分后的交付不依赖未提交实验代码。证据目录以 `.gitattributes` 禁止自动换行转换，
 Git 暂存内容逐项 SHA-256 与 artifact-manifest 一致，原 Linux 证据包未改写。
 FIX-01、FIX-02 均完成；旧记录兼容限制及 Linux 证据版本边界如上。
+
+### 修复后复核与收尾（2026-10-13）
+
+对照提交 `1f0cd99` 的修复实现和交付记录完成复核，未发现新的阻塞性问题。压缩事实投影与恢复展示分离，真实工作区变化仍阻止发布；状态栏引用可通过 read_history 回读，不可读归档和跨任务拒绝均有回归覆盖。
+
+本次实际运行：
+
+```bash
+uv run --frozen pytest tests/integration/test_tiered_compaction_recovery.py tests/integration/test_verification_runtime.py tests/unit/test_context_presentation.py -q --basetemp=.tmp-p305-rereview-20261013 -p no:cacheprovider --tb=short
+```
+
+结果 **39 passed，92.22 秒**。该结果是对直接受影响路径的复核，不与此前 54 项、39 项或提交前 89 项相加为独立用例总数。归档 artifact-manifest 中 7 个文件的 SHA-256 全部吻合。本次没有连接服务器、调用真实模型、运行 benchmark 或重新执行 Linux 验收。
+
+P3-05 可按已声明工程范围收尾并进入 P3-06 准备。此前已持久化终止原因的旧压缩记录不会自动修复；修复前 Linux 快照不代表修复后新增组合边界已经在 Linux 重测。上述限制保留，不妨碍当前离线工程收尾结论。
