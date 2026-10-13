@@ -128,6 +128,7 @@ def summarize_failure_evidence(task: Task, events: Sequence[Event]) -> dict[str,
                     "execution_success": result["success"],
                     "error_kind": result.get("error_kind"),
                     "assertion_status": "not_classified",
+                    "validation": result.get("validation"),
                     "evidence_event_id": event.id,
                 }
             )
@@ -231,6 +232,7 @@ def summarize_failure_evidence(task: Task, events: Sequence[Event]) -> dict[str,
             ),
         },
         "verification_calls": verification_calls,
+        "verification_summary": task.report.verification_summary if task.report else None,
         "verification_semantics": (
             "Command return status only; assertion coverage/environment diagnosis requires "
             "original output. Runtime completion is independent of official grading."
@@ -248,12 +250,12 @@ def summarize_failure_evidence(task: Task, events: Sequence[Event]) -> dict[str,
         else None,
         "missing_evidence": (
             [
-                "P3-03 diagnostic recommendations and P3-05 verification "
-                "classification are pending.",
+                "Legacy diagnostic recommendations and verification "
+                "classification may be unavailable.",
                 "Real cache hit and provider cost require a measured run.",
             ]
             if layered and task.execution.tool_contract_version != "recovery_v1"
-            else ["P3-05 verification classification and measured provider cost are pending."]
+            else ["Legacy verification facts and measured provider cost may be unavailable."]
             if task.execution.tool_contract_version == "recovery_v1"
             else [
                 "Legacy traces lack failed candidate observations; checkpoints "

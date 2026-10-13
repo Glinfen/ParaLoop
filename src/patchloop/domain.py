@@ -258,11 +258,46 @@ class ToolFailureV1(BaseModel):
 
 
 class ValidationRecord(BaseModel):
+    model_config = ConfigDict(extra="allow")
     tool_name: str
     passed: bool
     error_kind: ErrorKind | None = None
     exit_code: int | None = None
     details: str = ""
+    schema_version: int | None = Field(default=None, exclude_if=lambda v: v is None)
+    call_id: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    requested_command: list[str] | None = Field(default=None, exclude_if=lambda v: v is None)
+    effective_command: list[str] | None = Field(default=None, exclude_if=lambda v: v is None)
+    command_kind: str = Field(
+        default="unknown", exclude_if=lambda v: v == "unknown"
+    )
+    termination: str = Field(default="unknown", exclude_if=lambda v: v == "unknown")
+    command_outcome: str = Field(
+        default="unknown", exclude_if=lambda v: v == "unknown"
+    )
+    reason_code: str = Field(default="legacy_unknown", exclude_if=lambda v: v == "legacy_unknown")
+    workspace_ref: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    environment_ref: dict[str, Any] | None = Field(default=None, exclude_if=lambda v: v is None)
+    output_ref: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    output_truncated: bool | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    @model_validator(mode="after")
+    def validate_known_schema(self) -> Self:
+        if self.schema_version == 1:
+            allowed = {
+                "command_kind": {"test", "collection", "probe", "diagnostic", "unknown"},
+                "termination": {"exited", "timeout", "cancelled", "oom", "backend_error",
+                                "not_started", "unknown"},
+                "command_outcome": {"succeeded", "failed", "not_run", "unknown"},
+                "reason_code": {"legacy_unknown", "unknown", "no_tests", "usage_error",
+                                "runner_error", "interrupted_or_collection_error", "nonzero_exit",
+                                "command_succeeded", "timeout", "cancelled", "oom",
+                                "backend_error", "not_started"},
+            }
+            for name, values in allowed.items():
+                if getattr(self, name) not in values:
+                    raise ValueError(f"invalid validation {name}")
+        return self
 
 
 class TaskReport(BaseModel):
@@ -271,6 +306,9 @@ class TaskReport(BaseModel):
     changed_files: list[str] = Field(default_factory=list)
     diff: str = ""
     validations: list[ValidationRecord] = Field(default_factory=list)
+    verification_summary: dict[str, Any] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     tool_calls: int = Field(default=0, ge=0)
     successful_tool_calls: int = Field(default=0, ge=0)
     failed_tool_calls: int = Field(default=0, ge=0)
@@ -690,6 +728,7 @@ class ToolCall(BaseModel):
 
 
 class ToolResult(BaseModel):
+    validation: ValidationRecord | None = Field(default=None, exclude_if=lambda v: v is None)
     _captured_stack: str | None = PrivateAttr(default=None)
     _available_tools: set[str] = PrivateAttr(default_factory=set)
     call_id: str

@@ -234,6 +234,20 @@ def test_runner_reads_pinned_official_harness_report_layout(tmp_path, monkeypatc
         )
         == "resolved"
     )
+    evidence = json.loads(
+        (tmp_path / "run/grading" / instance.instance_id / "patch-evidence.json").read_text()
+    )
+    assert evidence["patch_sha256"] == hashlib.sha256(b"diff").hexdigest()
+    with pytest.raises(FileExistsError):
+        runner.grade(
+            tmp_path,
+            tmp_path / "run",
+            instance,
+            {},
+            {"model_patch": "changed"},
+            Path("python"),
+            proxy,
+        )
 
 
 def test_evaluation_budget_is_shared_across_runs_and_restarts(tmp_path):
@@ -350,5 +364,5 @@ def test_runner_uses_actual_runtime_and_persists_patch_without_gold(tmp_path, mo
     assert task.execution.append_only_optimization == "balanced_v1"
     assert (workspace / ".patchloop/patchloop.db").is_file()
     assert "answer.py" in export_patch(workspace)
-    trace = (workspace / ".patchloop/trace.jsonl").read_text()
+    trace = (workspace / ".patchloop/trace.jsonl").read_text(encoding="utf-8")
     assert "GOLD-SENTINEL" not in trace and "HIDDEN-SENTINEL" not in trace

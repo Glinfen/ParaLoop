@@ -328,3 +328,111 @@ def test_evidence_profile_keeps_atomic_input_conflict_gate(tmp_path, monkeypatch
     monkeypatch.setattr(suite, "setup_runtime", setup_evidence_runtime)
     monkeypatch.setattr(suite, "summary", evidence_response)
     test_pending_input_is_not_consumed_or_published(tmp_path, injection)
+
+
+def add_verification_before_read(runtime, provider):
+    from patchloop.domain import ToolCall
+    from patchloop.tools import PermissionLevel, RunTestsTool
+    from tests.integration.test_verification_runtime import CountingSandbox
+
+    sandbox = CountingSandbox()
+    runtime.gateway.context.sandbox = sandbox
+    runtime.gateway._tools["run_tests"] = RunTestsTool()
+    runtime.gateway.policy.allowed_permissions |= {PermissionLevel.EXECUTE}
+    runtime.gateway.policy.require_plan_for_mutations = False
+    complete = provider.complete
+    inserted = False
+
+    def with_test(messages, tools):
+        nonlocal inserted
+        result = complete(messages, tools)
+        if result.tool_calls and not inserted:
+            inserted = True
+            result = result.model_copy(update={"tool_calls": [
+                ToolCall(id="verify-before-compress", name="run_tests"), *result.tool_calls,
+            ]})
+        return result
+
+    provider.complete = with_test
+    return sandbox
+
+
+@pytest.mark.parametrize("change_workspace", [False, True])
+def test_verified_pending_summary_recovers_without_presentation_hash_conflict(
+    tmp_path, change_workspace
+):
+    class BeforePublish(AgentRuntime):
+        def _persist_checkpoint(self, checkpoint):
+            super()._persist_checkpoint(checkpoint)
+            pending = checkpoint.pending_context_compaction
+            if pending and pending.tiered_state.phase == "accepted":
+                raise Crash()
+
+    runtime, task, provider, store = setup_runtime(
+        tmp_path, [selected(), summary()], runtime_class=BeforePublish
+    )
+    sandbox = add_verification_before_read(runtime, provider)
+    with pytest.raises(Crash):
+        runtime.run(task)
+    before = store.get_checkpoint(task.id)
+    frozen = before.pending_context_compaction.tiered_state
+    saved = store.get_tool_result(task.id, "verify-before-compress")
+    assert saved.validation.command_outcome == "succeeded"
+    assert len(provider.requests) == 3
+    if change_workspace:
+        other = tmp_path / "other"
+        other.mkdir()
+        runtime.gateway.context.repository = other
+    resumed = AgentRuntime(provider, runtime.gateway, state_store=store)
+    result = resumed.resume(store.get_task(task.id), before)
+    after = store.get_checkpoint(task.id)
+    assert sandbox.calls == 1
+    assert store.get_tool_result(task.id, "verify-before-compress") == saved
+    if change_workspace:
+        assert result.runtime_condition is TaskRuntimeCondition.PAUSED
+        assert after.pending_context_compaction.tiered_state.terminal_reason == "state_consistency"
+        assert after.cache_epoch_state.generation == 0
+        assert len(provider.requests) == 3
+    else:
+        assert result.status is TaskStatus.COMPLETED, result.report
+        assert after.cache_epoch_state.generation == 1
+        assert len(provider.requests) == 4
+        assert result.report.output_tokens == 80
+        published = after.last_tiered_compaction.tiered_state
+        assert published.requests == frozen.requests
+        assert published.accepted_summary == frozen.accepted_summary
+        assert published.layout == frozen.layout
+        assert result.report.verification_summary["freshness"] == "unknown"
+        assert len(after.accounted_provider_request_ids) == len(
+            set(after.accounted_provider_request_ids)
+        )
+
+
+def test_verified_rule_reduction_resumes_once(tmp_path):
+    from tests.support.fragment_fixtures import setup_fragment_runtime
+
+    class BeforeReduction(AgentRuntime):
+        def _persist_checkpoint(self, checkpoint):
+            super()._persist_checkpoint(checkpoint)
+            pending = checkpoint.pending_context_compaction
+            if pending and pending.tiered_state.publication_kind == "history_reduction":
+                raise Crash()
+
+    runtime, task, provider, store, counts = setup_fragment_runtime(
+        tmp_path, after_reduction="below_trigger", runtime_class=BeforeReduction,
+    )
+    sandbox = add_verification_before_read(runtime, provider)
+    with pytest.raises(Crash):
+        runtime.run(task)
+    before = store.get_checkpoint(task.id)
+    frozen = before.pending_context_compaction.tiered_state
+    resumed = AgentRuntime(provider, runtime.gateway, state_store=store)
+    resumed.provider_binding = store.get_task(task.id).execution.provider
+    result = resumed.resume(store.get_task(task.id), before)
+    after = store.get_checkpoint(task.id)
+    assert result.status is TaskStatus.COMPLETED, result.report
+    assert after.context_reductions == after.cache_epoch_state.generation == 1
+    assert after.last_context_reduction.tiered_state.layout == frozen.layout
+    assert sandbox.calls == 1
+    assert counts["summaries"] == counts["selects"] == 0
+    assert result.report.verification_summary["freshness"] == "unknown"

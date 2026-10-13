@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "entries": [
+    {
+      "instance_id": "patchloop__validation-1",
+      "repo": "patchloop/validation",
+      "base_commit": "eebe5dcdf6d4050526d556ebf8937638749b95bc",
+      "source_paths": [
+        "README.md",
+        "test_ok.py"
+      ],
+      "collection": {
+        "argv": [
+          "pytest",
+          "--co",
+          "test_ok.py"
+        ],
+        "timeout_seconds": 30.0
+      },
+      "smoke": {
+        "argv": [
+          "py.test",
+          "-q",
+          "test_ok.py"
+        ],
+        "timeout_seconds": 30.0
+      }
+    }
+  ]
+}

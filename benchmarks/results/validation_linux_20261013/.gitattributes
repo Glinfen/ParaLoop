@@ -1,0 +1,2 @@
+# Preserve the exact bytes covered by artifact-manifest.json.
+* -text whitespace=cr-at-eol

@@ -28,6 +28,7 @@ from patchloop.domain import (
 )
 from patchloop.evaluation.coding import _coding_tools
 from patchloop.evaluation.evidence import write_failure_evidence
+from patchloop.evaluation.public_checks import PublicChecks, run_public_checks
 from patchloop.evaluation.swebench import (
     DATASET,
     DATASET_REVISION,
@@ -325,6 +326,15 @@ def grade(
     prediction_file.write_text(json.dumps(prediction) + "\n", encoding="utf-8")
     # A unique evaluation directory AND run ID prevent stale harness result reuse.
     run_id = "pl-" + uuid4().hex
+    write_json(
+        evaluation / "patch-evidence.json",
+        {
+            "run_id": run_id,
+            "instance_id": instance.instance_id,
+            "base_commit": instance.base_commit,
+            "patch_sha256": hashlib.sha256(prediction["model_patch"].encode()).hexdigest(),
+        },
+    )
     environment = dict(os.environ)
     if grading_proxy:
         parsed = urlsplit(grading_proxy)
@@ -412,6 +422,16 @@ def release_image(root: Path, instance) -> None:
             command(["docker", "image", "rm", reference], timeout=120)
 
 
+def record_public_environment(path: Path, instance_id: str, image_id: str, report: dict) -> None:
+    configuration = json.loads(path.read_text(encoding="utf-8"))
+    environments = configuration.setdefault("public_environments", {})
+    identity = {"agent_image_id": image_id, "sources": report["sources"]}
+    if instance_id in environments and environments[instance_id] != identity:
+        raise ValueError("public environment identity changed within run")
+    environments[instance_id] = identity
+    write_json(path, configuration)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["plan", "preflight", "environment-check", "run"])
@@ -421,6 +441,7 @@ def main() -> int:
     parser.add_argument("--model")
     parser.add_argument("--provider-config", type=Path)
     parser.add_argument("--env-file", type=Path)
+    parser.add_argument("--public-checks", type=Path)
     parser.add_argument("--grading-proxy", help="HTTP proxy for official grader containers only")
     parser.add_argument("--execute-real", action="store_true")
     parser.add_argument("--task-cost-usd", type=float)
@@ -455,6 +476,14 @@ def main() -> int:
     )
     lock = SuiteLock.model_validate_json(LOCK_PATH.read_text(encoding="utf-8"))
     instances = lock.selected(args.stage)
+    public_config = (
+        PublicChecks.model_validate_json(args.public_checks.read_text(encoding="utf-8"))
+        if args.public_checks
+        else None
+    )
+    if public_config is not None:
+        public_config.bind(lock.instances)
+    public_archive = public_config.archive() if public_config else None
     if args.action == "plan" or (args.action == "run" and not args.execute_real):
         print(
             json.dumps(
@@ -468,6 +497,7 @@ def main() -> int:
                     "tool_contract_version": args.tool_contract_version,
                     "source_sha256": source_digest(),
                     "model_calls": 0,
+                    "public_checks": public_archive or "not_configured",
                 },
                 indent=2,
             )
@@ -505,14 +535,21 @@ def main() -> int:
             print(json.dumps({"phase": "prepare", "instance_id": instance.instance_id}), flush=True)
             workspace = controls_dir / "workspaces" / instance.instance_id
             digest, image_id = prepare_workspace(root, instance, workspace)
-            probe = sandbox_for(image_id).execute(
-                ["python", "-m", "pytest", "--version"],
+            public = run_public_checks(
+                public_config.entry_for(instance.instance_id) if public_config else None,
                 workspace,
-                timeout_seconds=60,
-                max_output_chars=4000,
+                sandbox_for(image_id),
             )
-            if probe.exit_code:
-                raise RuntimeError("public test environment unavailable: " + probe.output)
+            write_json(controls_dir / f"{instance.instance_id}.public-checks.json", public)
+            write_json(
+                controls_dir / "configuration.json",
+                {
+                    "public_checks": public_archive,
+                    "images": json.loads((root / "images.lock.json").read_text()),
+                },
+            )
+            if public["blocked"]:
+                raise RuntimeError("public preflight blocked: " + json.dumps(public))
             row = rows[instance.instance_id]
             statuses = {}
             # Gold remains inside the official grader; neither control changes Agent workspace.
@@ -545,6 +582,7 @@ def main() -> int:
                     "instance_id": instance.instance_id,
                     "image_digest": digest,
                     "agent_image_id": image_id,
+                    "public_checks": public,
                     **statuses,
                 }
             )
@@ -553,6 +591,7 @@ def main() -> int:
         report = {
             "source_sha256": source_digest(),
             "controls_dir": str(controls_dir),
+            "public_checks": public_archive,
             "controls": controls,
             "model_calls": 0,
             "grading_proxy": args.grading_proxy,
@@ -564,6 +603,8 @@ def main() -> int:
     readiness = json.loads((root / "environment-readiness.json").read_text())
     if not readiness.get("passed") or readiness.get("source_sha256") != source_digest():
         raise ValueError("matching environment controls must pass before paid model calls")
+    if readiness.get("public_checks") != public_archive:
+        raise ValueError("public checks must match the validated configuration")
     if readiness.get("grading_proxy") != args.grading_proxy:
         raise ValueError("grading proxy must match the validated environment controls")
     if (
@@ -595,6 +636,8 @@ def main() -> int:
         run_dir / "configuration.json",
         {
             "stage": args.stage,
+            "public_checks": public_archive,
+            "images": json.loads((root / "images.lock.json").read_text()),
             "source_sha256": source_digest(),
             "suite": lock.model_dump(),
             "provider": binding.model_dump(mode="json"),
@@ -621,14 +664,19 @@ def main() -> int:
             digest, image_id = prepare_workspace(root, instance, workspace)
             result["image_digest"] = digest
             # No credential is resolved until the exact image passes the managed sandbox probe.
-            probe = sandbox_for(image_id).execute(
-                ["python", "-m", "pytest", "--version"],
+            result["agent_image_id"] = image_id
+            public = run_public_checks(
+                public_config.entry_for(instance.instance_id) if public_config else None,
                 workspace,
-                timeout_seconds=60,
-                max_output_chars=4000,
+                sandbox_for(image_id),
             )
-            if probe.exit_code:
-                raise RuntimeError("public test environment probe failed: " + probe.output)
+            result["public_checks"] = public
+            write_json(run_dir / f"{instance.instance_id}.public-checks.json", public)
+            record_public_environment(
+                run_dir / "configuration.json", instance.instance_id, image_id, public
+            )
+            if public["blocked"]:
+                raise RuntimeError("public preflight blocked: " + json.dumps(public))
             reservation = run_dir.name + ":" + instance.instance_id
             ledger.reserve(reservation, args.task_cost_usd)
             task = run_agent(
@@ -672,6 +720,16 @@ def main() -> int:
             with (run_dir / "predictions.jsonl").open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(prediction) + "\n")
             result["patch_sha256"] = hashlib.sha256(patch.encode()).hexdigest()
+            result["patch_evidence"] = {
+                "patch_sha256": result["patch_sha256"],
+                "task_id": task.id,
+                "workspace_ref": str(workspace),
+                "base_commit": instance.base_commit,
+                "validation_call_ids": [v.call_id for v in task.report.validations]
+                if task.report
+                else [],
+                "semantics": "exported artifact identity; not a tested tree fingerprint",
+            }
             result["outcome"] = grade(
                 root,
                 run_dir,

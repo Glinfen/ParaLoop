@@ -132,7 +132,10 @@ def test_agent_repairs_calculator_fixture_and_runs_tests(tmp_path: Path) -> None
     assert result.report is not None
     assert result.report.changed_files == ["calculator.py"]
     assert result.report.validations[0].passed
-    assert result.result == "Completed the plan and verified passing tests for: calculator.py."
+    assert (
+        result.result
+        == "Completed the plan; the observed test command succeeded for changes in: calculator.py."
+    )
     assert len(provider.requests) == 6
     assert {path.name for path in artifacts} == {"report.json", "changes.diff"}
     tool_events = [event for event in trace.read() if event.type == "tool.completed"]

@@ -1,0 +1,650 @@
+{
+  "schema_version": "patchloop.validation-linux-acceptance.v1",
+  "started_at": "2026-10-13T01:35:53.222565+00:00",
+  "host": "lab-pc",
+  "platform": "Linux-6.8.0-142-generic-x86_64-with-glibc2.39",
+  "docker_version": "29.1.3",
+  "image_reference": "patchloop-sandbox:py313",
+  "image_id": "sha256:564f1ce670ec07cc5e635a942f733f731ac9bc3a61d64e702794ad4a3303caf3",
+  "sandbox_configuration": {
+    "image": "sha256:564f1ce670ec07cc5e635a942f733f731ac9bc3a61d64e702794ad4a3303caf3",
+    "cpus": 1.0,
+    "memory_mb": 512,
+    "pids_limit": 128,
+    "network_enabled": false,
+    "user": null,
+    "tmpfs_mb": 64,
+    "workspace_limit_mb": null,
+    "workspace_inode_limit": 65536
+  },
+  "scope": "self-contained public fixture; not an upstream SWE-bench environment claim",
+  "real_model_calls": 0,
+  "benchmark_runs": 0,
+  "cases": [
+    {
+      "name": "configured_public_preflight",
+      "passed": true,
+      "evidence": {
+        "public_checks": "declared_checks_succeeded",
+        "blocked": false,
+        "checks": [
+          {
+            "name": "probe",
+            "validation": {
+              "tool_name": "run_tests",
+              "passed": true,
+              "error_kind": null,
+              "exit_code": 0,
+              "details": "pytest 9.1.1\n",
+              "schema_version": 1,
+              "call_id": "b2fc99f1-9d17-4cad-ae82-2c448147db8c",
+              "requested_command": [
+                "python",
+                "-m",
+                "pytest",
+                "--version"
+              ],
+              "effective_command": [
+                "/home/glinfen/patchloop-closeout-20261012/.venv/bin/python",
+                "-m",
+                "pytest",
+                "--version"
+              ],
+              "command_kind": "probe",
+              "termination": "exited",
+              "command_outcome": "succeeded",
+              "reason_code": "command_succeeded",
+              "workspace_ref": "/home/glinfen/patchloop-validation-20261013/acceptance/public-repository",
+              "environment_ref": {
+                "backend": "docker",
+                "workspace_observation": {
+                  "cwd": "/home/glinfen/patchloop-validation-20261013/acceptance/public-repository"
+                },
+                "image_reference": "sha256:564f1ce670ec07cc5e635a942f733f731ac9bc3a61d64e702794ad4a3303caf3",
+                "image_id": "sha256:564f1ce670ec07cc5e635a942f733f731ac9bc3a61d64e702794ad4a3303caf3",
+                "execution": {
+                  "execution_id": "standalone-539d1574-1a4a-4b7f-9ccf-05617adbc292",
+                  "managed_command_id": "87c54316-7566-447b-94cc-632e4c046961"
+                }
+              },
+              "output_ref": "tool-result:b2fc99f1-9d17-4cad-ae82-2c448147db8c",
+              "output_truncated": false
+            }
+          },
+          {
+            "name": "collection",
+            "validation": {
+              "tool_name": "run_tests",
+              "passed": true,
+              "error_kind": null,
+              "exit_code": 0,
+              "details": "============================= test session starts ==============================\nplatform linux -- Python 3.13.15, pytest-9.1.1, pluggy-1.6.0\nrootdir: /workspace\nplugins: cov-7.1.0\ncollected 1 item\n\n<Dir workspace>\n  <Module test_ok.py>\n    <Function test_ok>\n\n========================== 1 test collected in 0.02s ===========================\n",
+              "schema_version": 1,
+              "call_id": "5082b2b0-431a-48b4-a044-33383e0ff17f",
+              "requested_command": [
+                "pytest",
+                "--co",
+                "test_ok.py"
+              ],
+              "effective_command": [
+                "/home/glinfen/patchloop-closeout-20261012/.venv/bin/python",
+                "-m",
+                "pytest",
+                "--co",
+                "test_ok.py"
+              ],
+              "command_kind": "collection",
+              "termination": "exited",
+              "command_outcome": "succeeded",
+              "reason_code": "command_succeeded",
+              "workspace_ref": "/home/glinfen/patchloop-validation-20261013/acceptance/public-repository",
+              "environment_ref": {
+                "backend": "docker",
+                "workspace_observation": {
+                  "cwd": "/home/glinfen/patchloop-validation-20261013/acceptance/public-repository"
+                },
+                "image_reference": "sha256:564f1ce670ec07cc5e635a942f733f731ac9bc3a61d64e702794ad4a3303caf3",
+                "image_id": "sha256:564f1ce670ec07cc5e635a942f733f731ac9bc3a61d64e702794ad4a3303caf3",
+                "execution": {
+                  "execution_id": "standalone-5a5b03c2-cdd4-4d98-a428-07e55b72ef47",
+                  "managed_command_id": "94d278d6-8e03-4391-a677-0404973e2a0e"
+                }
+              },
+              "output_ref": "tool-result:5082b2b0-431a-48b4-a044-33383e0ff17f",
+              "output_truncated": false
+            }
+          },
+          {
+            "name": "smoke",
+            "validation": {
+              "tool_name": "run_tests",
+              "passed": true,
+              "error_kind": null,
+              "exit_code": 0,
+              "details": ".                                                                        [100%]\n1 passed in 0.00s\n",
+              "schema_version": 1,
+              "call_id": "e594bf6f-93ee-4854-985a-f82b7c3f95d7",
+              "requested_command": [
+                "py.test",
+                "-q",
+                "test_ok.py"
+              ],
+              "effective_command": [
+                "/home/glinfen/patchloop-closeout-20261012/.venv/bin/python",
+                "-m",
+                "pytest",
+                "-q",
+                "test_ok.py"
+              ],
+              "command_kind": "test",
+              "termination": "exited",
+              "command_outcome": "succeeded",
+              "reason_code": "command_succeeded",
+              "workspace_ref": "/home/glinfen/patchloop-validation-20261013/acceptance/public-repository",
+              "environment_ref": {
+                "backend": "docker",
+                "workspace_observation": {
+                  "cwd": "/home/glinfen/patchloop-validation-20261013/acceptance/public-repository"
+                },
+                "image_reference": "sha256:564f1ce670ec07cc5e635a942f733f731ac9bc3a61d64e702794ad4a3303caf3",
+                "image_id": "sha256:564f1ce670ec07cc5e635a942f733f731ac9bc3a61d64e702794ad4a3303caf3",
+                "execution": {
+                  "execution_id": "standalone-488d772b-1cc0-45b0-9ac0-a56ad7d6396a",
+                  "managed_command_id": "7725b831-f003-4c3d-bb1f-6239fac86b2e"
+                }
+              },
+              "output_ref": "tool-result:e594bf6f-93ee-4854-985a-f82b7c3f95d7",
+              "output_truncated": false
+            }
+          }
+        ],
+        "sources": [
+          {
+            "path": "README.md",
+            "sha256": "2e272c4ce9b6bf3d2b69d908fd167790a50a60420275b74cd3227ad53c3a1746",
+            "declared_base_commit": "eebe5dcdf6d4050526d556ebf8937638749b95bc"
+          },
+          {
+            "path": "test_ok.py",
+            "sha256": "e467ccfee9f3a872e73f6588aef259416df3788c0f74c02a4c1e8edc1d0bad7f",
+            "declared_base_commit": "eebe5dcdf6d4050526d556ebf8937638749b95bc"
+          }
+        ]
+      }
+    },
+    {
+      "name": "test_success",
+      "passed": true,
+      "evidence": {
+        "tool_name": "run_tests",
+        "passed": true,
+        "error_kind": null,
+        "exit_code": 0,
+        "details": ".\n1 passed in 0.00s\n",
+        "schema_version": 1,
+        "call_id": "40547597-6aee-47fb-ba5d-92f3fb3f49d0",
+        "requested_command": [
+          "pytest",
+          "-q",
+          "-s",
+          "test_ok.py"
+        ],
+        "effective_command": [
+          "/home/glinfen/patchloop-closeout-20261012/.venv/bin/python",
+          "-m",
+          "pytest",
+          "-q",
+          "-s",
+          "test_ok.py"
+        ],
+        "command_kind": "test",
+        "termination": "exited",
+        "command_outcome": "succeeded",
+        "reason_code": "command_succeeded",
+        "workspace_ref": "/home/glinfen/patchloop-validation-20261013/acceptance/public-repository",
+        "environment_ref": {
+          "backend": "docker",
+          "workspace_observation": {
+            "cwd": "/home/glinfen/patchloop-validation-20261013/acceptance/public-repository"
+          },
+          "image_reference": "sha256:564f1ce670ec07cc5e635a942f733f731ac9bc3a61d64e702794ad4a3303caf3",
+          "image_id": "sha256:564f1ce670ec07cc5e635a942f733f731ac9bc3a61d64e702794ad4a3303caf3",
+          "execution": {
+            "execution_id": "standalone-13bb31b8-bd1f-4c67-96d0-7d6457e719c7",
+            "managed_command_id": "e459d74f-27d8-44d6-af59-99b4f120987c"
+          }
+        },
+        "output_ref": "tool-result:40547597-6aee-47fb-ba5d-92f3fb3f49d0",
+        "output_truncated": false
+      }
+    },
+    {
+      "name": "test_failure",
+      "passed": true,
+      "evidence": {
+        "tool_name": "run_tests",
+        "passed": false,
+        "error_kind": "test_failure",
+        "exit_code": 1,
+        "details": "F\n=================================== FAILURES ===================================\n__________________________________ test_fail ___________________________________\n\n    def test_fail():\n>       assert False\nE       assert False\n\ntest_fail.py:2: AssertionError\n=========================== short test summary info ============================\nFAILED test_fail.py::test_fail - assert False\n1 failed in 0.01s\n",
+        "schema_version": 1,
+        "call_id": "91a7348e-4268-4b58-88e2-bdc650112cdb",
+        "requested_command": [
+          "pytest",
+          "-q",
+          "-s",
+          "test_fail.py"
+        ],
+        "effective_command": [
+          "/home/glinfen/patchloop-closeout-20261012/.venv/bin/python",
+          "-m",
+          "pytest",
+          "-q",
+          "-s",
+          "test_fail.py"
+        ],
+        "command_kind": "test",
+        "termination": "exited",
+        "command_outcome": "failed",
+        "reason_code": "nonzero_exit",
+        "workspace_ref": "/home/glinfen/patchloop-validation-20261013/acceptance/public-repository",
+        "environment_ref": {
+          "backend": "docker",
+          "workspace_observation": {
+            "cwd": "/home/glinfen/patchloop-validation-20261013/acceptance/public-repository"
+          },
+          "image_reference": "sha256:564f1ce670ec07cc5e635a942f733f731ac9bc3a61d64e702794ad4a3303caf3",
+          "image_id": "sha256:564f1ce670ec07cc5e635a942f733f731ac9bc3a61d64e702794ad4a3303caf3",
+          "execution": {
+            "execution_id": "standalone-77a100d5-ad2c-4bfa-8f44-39308e75d717",
+            "managed_command_id": "1133a280-d22f-44f6-b576-ec9539e02dd9"
+          }
+        },
+        "output_ref": "tool-result:91a7348e-4268-4b58-88e2-bdc650112cdb",
+        "output_truncated": false
+      }
+    },
+    {
+      "name": "collection_error",
+      "passed": true,
+      "evidence": {
+        "tool_name": "run_tests",
+        "passed": false,
+        "error_kind": "test_failure",
+        "exit_code": 2,
+        "details": "\n==================================== ERRORS ====================================\n__________________ ERROR collecting test_collection_error.py ___________________\ntest_collection_error.py:1: in <module>\n    raise RuntimeError('public collection fixture')\nE   RuntimeError: public collection fixture\n=========================== short test summary info ============================\nERROR test_collection_error.py - RuntimeError: public collection fixture\n!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!\n1 error in 0.10s\n",
+        "schema_version": 1,
+        "call_id": "d663f476-ec42-4ddf-8be6-bb08d664b853",
+        "requested_command": [
+          "pytest",
+          "-q",
+          "-s",
+          "test_collection_error.py"
+        ],
+        "effective_command": [
+          "/home/glinfen/patchloop-closeout-20261012/.venv/bin/python",
+          "-m",
+          "pytest",
+          "-q",
+          "-s",
+          "test_collection_error.py"
+        ],
+        "command_kind": "test",
+        "termination": "exited",
+        "command_outcome": "failed",
+        "reason_code": "interrupted_or_collection_error",
+        "workspace_ref": "/home/glinfen/patchloop-validation-20261013/acceptance/public-repository",
+        "environment_ref": {
+          "backend": "docker",
+          "workspace_observation": {
+            "cwd": "/home/glinfen/patchloop-validation-20261013/acceptance/public-repository"
+          },
+          "image_reference": "sha256:564f1ce670ec07cc5e635a942f733f731ac9bc3a61d64e702794ad4a3303caf3",
+          "image_id": "sha256:564f1ce670ec07cc5e635a942f733f731ac9bc3a61d64e702794ad4a3303caf3",
+          "execution": {
+            "execution_id": "standalone-334e8c7d-724d-4a09-816a-c098370b5c95",
+            "managed_command_id": "281326e0-76a3-4f60-a6cb-a1b41a32561e"
+          }
+        },
+        "output_ref": "tool-result:d663f476-ec42-4ddf-8be6-bb08d664b853",
+        "output_truncated": false
+      }
+    },
+    {
+      "name": "no_tests",
+      "passed": true,
+      "evidence": {
+        "tool_name": "run_tests",
+        "passed": false,
+        "error_kind": "test_failure",
+        "exit_code": 5,
+        "details": "\nno tests ran in 0.00s\n",
+        "schema_version": 1,
+        "call_id": "8c1de531-7586-474a-b6e8-016975a41cb1",
+        "requested_command": [
+          "pytest",
+          "-q",
+          "-s",
+          "test_empty.py"
+        ],
+        "effective_command": [
+          "/home/glinfen/patchloop-closeout-20261012/.venv/bin/python",
+          "-m",
+          "pytest",
+          "-q",
+          "-s",
+          "test_empty.py"
+        ],
+        "command_kind": "test",
+        "termination": "exited",
+        "command_outcome": "failed",
+        "reason_code": "no_tests",
+        "workspace_ref": "/home/glinfen/patchloop-validation-20261013/acceptance/public-repository",
+        "environment_ref": {
+          "backend": "docker",
+          "workspace_observation": {
+            "cwd": "/home/glinfen/patchloop-validation-20261013/acceptance/public-repository"
+          },
+          "image_reference": "sha256:564f1ce670ec07cc5e635a942f733f731ac9bc3a61d64e702794ad4a3303caf3",
+          "image_id": "sha256:564f1ce670ec07cc5e635a942f733f731ac9bc3a61d64e702794ad4a3303caf3",
+          "execution": {
+            "execution_id": "standalone-f24bda6b-2cd0-40b7-8816-c3cbe77d5982",
+            "managed_command_id": "5665ddd9-0359-40df-abd5-106d2d92a017"
+          }
+        },
+        "output_ref": "tool-result:8c1de531-7586-474a-b6e8-016975a41cb1",
+        "output_truncated": false
+      }
+    },
+    {
+      "name": "all_skipped_is_only_command_success",
+      "passed": true,
+      "evidence": {
+        "tool_name": "run_tests",
+        "passed": true,
+        "error_kind": null,
+        "exit_code": 0,
+        "details": "s\n1 skipped in 0.00s\n",
+        "schema_version": 1,
+        "call_id": "08df9b9f-21b7-4751-9e72-2b37a9ad6195",
+        "requested_command": [
+          "pytest",
+          "-q",
+          "-s",
+          "test_skipped.py"
+        ],
+        "effective_command": [
+          "/home/glinfen/patchloop-closeout-20261012/.venv/bin/python",
+          "-m",
+          "pytest",
+          "-q",
+          "-s",
+          "test_skipped.py"
+        ],
+        "command_kind": "test",
+        "termination": "exited",
+        "command_outcome": "succeeded",
+        "reason_code": "command_succeeded",
+        "workspace_ref": "/home/glinfen/patchloop-validation-20261013/acceptance/public-repository",
+        "environment_ref": {
+          "backend": "docker",
+          "workspace_observation": {
+            "cwd": "/home/glinfen/patchloop-validation-20261013/acceptance/public-repository"
+          },
+          "image_reference": "sha256:564f1ce670ec07cc5e635a942f733f731ac9bc3a61d64e702794ad4a3303caf3",
+          "image_id": "sha256:564f1ce670ec07cc5e635a942f733f731ac9bc3a61d64e702794ad4a3303caf3",
+          "execution": {
+            "execution_id": "standalone-fa7eb34e-e00e-4115-834b-bff89dafe950",
+            "managed_command_id": "f883f628-be0f-4b2a-84f0-5d772e9a835d"
+          }
+        },
+        "output_ref": "tool-result:08df9b9f-21b7-4751-9e72-2b37a9ad6195",
+        "output_truncated": false
+      }
+    },
+    {
+      "name": "timeout_with_captured_output",
+      "passed": true,
+      "evidence": {
+        "tool_name": "run_tests",
+        "passed": false,
+        "error_kind": "timeout",
+        "exit_code": null,
+        "details": "timeout-marker\n",
+        "schema_version": 1,
+        "call_id": "c997bba2-61a8-4e4a-b9fb-437bb891474b",
+        "requested_command": [
+          "pytest",
+          "-q",
+          "-s",
+          "test_slow.py"
+        ],
+        "effective_command": [
+          "/home/glinfen/patchloop-closeout-20261012/.venv/bin/python",
+          "-m",
+          "pytest",
+          "-q",
+          "-s",
+          "test_slow.py"
+        ],
+        "command_kind": "test",
+        "termination": "timeout",
+        "command_outcome": "failed",
+        "reason_code": "timeout",
+        "workspace_ref": "/home/glinfen/patchloop-validation-20261013/acceptance/public-repository",
+        "environment_ref": {
+          "backend": "docker",
+          "workspace_observation": {
+            "cwd": "/home/glinfen/patchloop-validation-20261013/acceptance/public-repository"
+          },
+          "image_reference": "sha256:564f1ce670ec07cc5e635a942f733f731ac9bc3a61d64e702794ad4a3303caf3",
+          "image_id": "sha256:564f1ce670ec07cc5e635a942f733f731ac9bc3a61d64e702794ad4a3303caf3"
+        },
+        "output_ref": "tool-result:c997bba2-61a8-4e4a-b9fb-437bb891474b",
+        "output_truncated": true
+      }
+    },
+    {
+      "name": "harness_v1_write_after_test",
+      "passed": true,
+      "evidence": {
+        "task_id": "43b25481-a2b9-43b9-b044-deec6b686ad1",
+        "provider": "FakeProvider",
+        "docker_invocations": 1,
+        "verification_summary": {
+          "observations": [
+            {
+              "call_id": "2a9e18aa-874b-40a8-bd38-988fd20c8cbc",
+              "command": [
+                "/home/glinfen/patchloop-closeout-20261012/.venv/bin/python",
+                "-m",
+                "pytest",
+                "-q",
+                "test_ok.py"
+              ],
+              "command_kind": "test",
+              "command_outcome": "succeeded",
+              "termination": "exited",
+              "reason_code": "command_succeeded",
+              "exit_code": 0,
+              "freshness": "needs_recheck",
+              "output_ref": "tool-result:2a9e18aa-874b-40a8-bd38-988fd20c8cbc",
+              "output_truncated": false,
+              "output_scope": "bounded_output",
+              "workspace_ref": "/home/glinfen/patchloop-validation-20261013/acceptance/harness_v1/repo",
+              "environment_ref": {
+                "backend": "docker",
+                "workspace_observation": {
+                  "cwd": "/home/glinfen/patchloop-validation-20261013/acceptance/harness_v1/repo"
+                },
+                "image_reference": "sha256:564f1ce670ec07cc5e635a942f733f731ac9bc3a61d64e702794ad4a3303caf3",
+                "image_id": "sha256:564f1ce670ec07cc5e635a942f733f731ac9bc3a61d64e702794ad4a3303caf3",
+                "execution": {
+                  "execution_id": "a04c434a-0c84-4a1a-91bf-cca275ae4745",
+                  "managed_command_id": "e36c45c5-a5be-4136-8318-a8dc9051fc01"
+                }
+              }
+            }
+          ],
+          "history_refs": [
+            "tool-result:2a9e18aa-874b-40a8-bd38-988fd20c8cbc"
+          ],
+          "status": "needs_recheck",
+          "freshness": "needs_recheck",
+          "coverage": "not_assessed",
+          "task_correctness": "not_assessed",
+          "limitation": "未校验测试自身写入、外部并发修改及完整依赖状态",
+          "review_note": "如修改了测试或共享数据，请核对相关回归；命令结果只描述执行时使用的测试"
+        }
+      }
+    },
+    {
+      "name": "layered_v1_write_after_test",
+      "passed": true,
+      "evidence": {
+        "task_id": "c007483a-85cb-4390-9b8c-1c88333dbde6",
+        "provider": "FakeProvider",
+        "docker_invocations": 1,
+        "verification_summary": {
+          "observations": [
+            {
+              "call_id": "b2444b6c-ad39-427d-a1b1-360a46b774b3",
+              "command": [
+                "/home/glinfen/patchloop-closeout-20261012/.venv/bin/python",
+                "-m",
+                "pytest",
+                "-q",
+                "test_ok.py"
+              ],
+              "command_kind": "test",
+              "command_outcome": "succeeded",
+              "termination": "exited",
+              "reason_code": "command_succeeded",
+              "exit_code": 0,
+              "freshness": "needs_recheck",
+              "output_ref": "history:h-b78d4244f326893d9ad97945578da3453d4b8a9811fc5c86b8f9495e3f5dc519",
+              "output_truncated": false,
+              "output_scope": "archived_result_or_capture",
+              "workspace_ref": "/home/glinfen/patchloop-validation-20261013/acceptance/layered_v1/repo",
+              "environment_ref": {
+                "backend": "docker",
+                "workspace_observation": {
+                  "cwd": "/home/glinfen/patchloop-validation-20261013/acceptance/layered_v1/repo"
+                },
+                "image_reference": "sha256:564f1ce670ec07cc5e635a942f733f731ac9bc3a61d64e702794ad4a3303caf3",
+                "image_id": "sha256:564f1ce670ec07cc5e635a942f733f731ac9bc3a61d64e702794ad4a3303caf3",
+                "execution": {
+                  "execution_id": "1996820a-607b-47ae-bd94-d359e2e824ea",
+                  "managed_command_id": "036b0fed-1754-4118-b0c0-60c8a89e61cf"
+                }
+              },
+              "result_ref": "tool-result:b2444b6c-ad39-427d-a1b1-360a46b774b3",
+              "capture_incomplete": false
+            }
+          ],
+          "history_refs": [
+            "tool-result:b2444b6c-ad39-427d-a1b1-360a46b774b3"
+          ],
+          "status": "needs_recheck",
+          "freshness": "needs_recheck",
+          "coverage": "not_assessed",
+          "task_correctness": "not_assessed",
+          "limitation": "未校验测试自身写入、外部并发修改及完整依赖状态",
+          "review_note": "如修改了测试或共享数据，请核对相关回归；命令结果只描述执行时使用的测试"
+        }
+      }
+    },
+    {
+      "name": "committed_result_recovery_without_rerun",
+      "passed": true,
+      "evidence": {
+        "docker_invocations": 1,
+        "verification_summary": {
+          "observations": [
+            {
+              "call_id": "once",
+              "command": [
+                "/home/glinfen/patchloop-closeout-20261012/.venv/bin/python",
+                "-m",
+                "pytest",
+                "-q",
+                "test_ok.py"
+              ],
+              "command_kind": "test",
+              "command_outcome": "succeeded",
+              "termination": "exited",
+              "reason_code": "command_succeeded",
+              "exit_code": 0,
+              "freshness": "unknown",
+              "output_ref": "tool-result:once",
+              "output_truncated": false,
+              "output_scope": "bounded_output",
+              "workspace_ref": "/home/glinfen/patchloop-validation-20261013/acceptance/recovery/repo",
+              "environment_ref": {
+                "backend": "docker",
+                "workspace_observation": {
+                  "cwd": "/home/glinfen/patchloop-validation-20261013/acceptance/recovery/repo"
+                },
+                "image_reference": "sha256:564f1ce670ec07cc5e635a942f733f731ac9bc3a61d64e702794ad4a3303caf3",
+                "image_id": "sha256:564f1ce670ec07cc5e635a942f733f731ac9bc3a61d64e702794ad4a3303caf3",
+                "execution": {
+                  "execution_id": "2916de87-4423-4f13-a5e5-6f1105c065f6",
+                  "managed_command_id": "6283dbb2-1ef9-47ef-a74f-06a513f90b89"
+                }
+              }
+            }
+          ],
+          "history_refs": [
+            "tool-result:once"
+          ],
+          "status": "observed",
+          "freshness": "unknown",
+          "coverage": "not_assessed",
+          "task_correctness": "not_assessed",
+          "limitation": "未校验测试自身写入、外部并发修改及完整依赖状态",
+          "review_note": "如修改了测试或共享数据，请核对相关回归；命令结果只描述执行时使用的测试"
+        }
+      }
+    }
+  ],
+  "public_configuration": {
+    "content": {
+      "schema_version": 1,
+      "entries": [
+        {
+          "instance_id": "patchloop__validation-1",
+          "repo": "patchloop/validation",
+          "base_commit": "eebe5dcdf6d4050526d556ebf8937638749b95bc",
+          "source_paths": [
+            "README.md",
+            "test_ok.py"
+          ],
+          "collection": {
+            "argv": [
+              "pytest",
+              "--co",
+              "test_ok.py"
+            ],
+            "timeout_seconds": 30.0
+          },
+          "smoke": {
+            "argv": [
+              "py.test",
+              "-q",
+              "test_ok.py"
+            ],
+            "timeout_seconds": 30.0
+          }
+        }
+      ]
+    },
+    "sha256": "1fe95a637ef23d7a69f01bd22cf7418a4962ba49bcb5e9b77d8ece013b917836"
+  },
+  "fixture_base_commit": "eebe5dcdf6d4050526d556ebf8937638749b95bc",
+  "cleanup": {
+    "registered_commands": 24,
+    "remaining_owned_containers": []
+  },
+  "passed": true,
+  "finished_at": "2026-10-13T01:36:40.842953+00:00"
+}

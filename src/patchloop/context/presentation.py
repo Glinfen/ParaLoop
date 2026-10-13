@@ -19,6 +19,7 @@ from patchloop.context.models import (
 )
 from patchloop.domain import ContextFeaturesV1, StepStatus, Task, ToolResult
 from patchloop.providers.base import ModelMessage
+from patchloop.verification import LIMITATION, verification_summary
 
 
 def semantic_hash(value: BaseModel | dict[str, object]) -> str:
@@ -57,6 +58,10 @@ class VerificationEvidenceV1(BaseModel):
     scope: str = "unknown"
     classification: str = "not_classified"
     history_ref: str
+    command_kind: str = Field(default="unknown", exclude_if=lambda v: v == "unknown")
+    termination: str = Field(default="unknown", exclude_if=lambda v: v == "unknown")
+    command_outcome: str = Field(default="unknown", exclude_if=lambda v: v == "unknown")
+    revision_scope: str = Field(default="not_observed", exclude_if=lambda v: v == "not_observed")
 
 
 class ExecutionEnvironmentV1(BaseModel):
@@ -83,6 +88,9 @@ def project_execution_state(
     tool_results: Sequence[ToolResult] = (),
     requires_replan: bool = False,
     include_todos: bool = True,
+    restored_call_ids: set[str] | None = None,
+    current_workspace: dict[str, str] | None = None,
+    readable_verification_refs: dict[str, str] | None = None,
 ) -> ExecutionStateV1:
     plan = task.plan
     active = (
@@ -107,22 +115,27 @@ def project_execution_state(
         if include_todos
         else []
     )
-    observed = [
-        (index, result)
-        for index, result in enumerate(tool_results)
-        if result.tool_name in {"run_tests", "run_command"}
-    ]
-    newer_change = bool(observed) and any(
-        result.success
-        and result.tool_name in {"apply_patch", "create_file", "replace_text", "write_file"}
-        for result in tool_results[observed[-1][0] + 1 :]
+    summary = verification_summary(
+        tool_results, restored_call_ids=restored_call_ids, current_workspace=current_workspace
     )
     verification = VerificationProjectionV1(
-        status="needs_recheck" if newer_change else "observed" if observed else "not_run",
+        status=summary["status"],
+        freshness=summary["freshness"],
+        limitation=LIMITATION + (
+            "; bounded_output: readable validation archive unavailable"
+            if any(
+                entry["command_kind"] == "test"
+                and entry["call_id"] not in (readable_verification_refs or {})
+                for entry in summary["observations"]
+            ) else ""
+        ),
         evidence_refs=[
-            f"history:{history_id(task.id, f'tool-result:{item.call_id}')}"
-            for _, item in observed[-3:]
-        ],
+            readable_verification_refs[entry["call_id"]]
+            for entry in summary["observations"]
+            if entry["command_kind"] == "test"
+            and readable_verification_refs
+            and entry["call_id"] in readable_verification_refs
+        ][-3:],
     )
     step = next((item.id for item in active if item.status is StepStatus.RUNNING), None)
     return ExecutionStateV1(
@@ -136,6 +149,31 @@ def project_execution_state(
         blocker={"kind": "runtime", "reason": "requires_replan"} if requires_replan else None,
         plan_revision=None if plan is None else plan.revision,
     )
+
+
+def project_execution_facts(
+    task: Task,
+    *,
+    tool_results: Sequence[ToolResult] = (),
+    requires_replan: bool = False,
+    include_todos: bool = True,
+    current_workspace: dict[str, str] | None = None,
+) -> ExecutionStateV1:
+    """Frozen identity, preserving the original pre-resume snapshot representation.
+
+    Result IDs here are identity fields, never model-facing readable references.
+    Recovery freshness and archive availability are presentation-only inputs.
+    """
+    state = project_execution_state(
+        task, tool_results=tool_results, requires_replan=requires_replan,
+        include_todos=include_todos, current_workspace=current_workspace,
+    )
+    summary = verification_summary(tool_results, current_workspace=current_workspace)
+    return state.model_copy(update={"verification": state.verification.model_copy(update={
+        "limitation": LIMITATION,
+        "evidence_refs": [entry["output_ref"] for entry in summary["observations"]
+                          if entry["command_kind"] == "test"][-3:],
+    })})
 
 
 def tool_observation_envelope(

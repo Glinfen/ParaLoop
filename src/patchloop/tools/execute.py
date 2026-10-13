@@ -24,6 +24,7 @@ from patchloop.tools.base import (
     ToolInputModel,
     ToolTimeoutError,
 )
+from patchloop.verification import METADATA_KEY, workspace_observation
 
 
 class RunTestsInput(ToolInputModel):
@@ -46,9 +47,11 @@ class RunTestsTool(Tool):
     def run(self, arguments: BaseModel, context: ToolContext) -> str:
         request = RunTestsInput.model_validate(arguments)
         command = self._normalize_command(request.command, context)
+        _begin_validation(context, request.command, command)
         sandbox = context.sandbox
         if sandbox is None:
             raise ValueError("sandbox_not_configured")
+        _end_validation(context, termination="backend_error")
         try:
             completed = sandbox.execute(
                 command,
@@ -61,18 +64,27 @@ class RunTestsTool(Tool):
                 ),
             )
         except SandboxTimeoutError as exc:
+            _end_validation(context, termination="timeout", output_truncated=True)
             _record_timeout_capture(context, exc, command)
             raise ToolTimeoutError(
                 f"test command timed out after {request.timeout_seconds:g} seconds"
             ) from exc
         except SandboxInterruptedError as exc:
-            if context.tool_output_policy == "bounded_evidence_v2":
-                _record_timeout_capture(context, exc, command)
+            _end_validation(context, termination="cancelled", output_truncated=True)
+            _record_timeout_capture(context, exc, command)
             raise ValueError(str(exc)) from exc
         except SandboxError as exc:
             raise ValueError(str(exc)) from exc
         completed = _safe_completed(context, completed)
         _record_history_capture(context, completed)
+        _record_execution_identity(context, completed)
+        _end_validation(
+            context,
+            termination="oom" if completed.oom_killed else "exited",
+            exit_code=completed.exit_code,
+            details=completed.output,
+            output_truncated=completed.output_truncated,
+        )
         return json.dumps(
             {
                 "exit_code": completed.exit_code,
@@ -82,7 +94,7 @@ class RunTestsTool(Tool):
                 "stdout_bytes": completed.stdout_bytes,
                 "stderr_bytes": completed.stderr_bytes,
                 **(
-                    {"command": command, "termination": "exited"}
+                    {"command": command, "termination": "oom" if completed.oom_killed else "exited"}
                     if context.tool_output_policy == "bounded_evidence_v2"
                     else {}
                 ),
@@ -105,7 +117,7 @@ class RunTestsTool(Tool):
         return None
 
     @staticmethod
-    def _normalize_command(command: list[str], context: ToolContext) -> list[str]:
+    def _normalize_command(command: list[str], context: ToolContext | None) -> list[str]:
         if not command:
             raise ValueError("test command cannot be empty")
         executable = Path(command[0]).name.casefold()
@@ -114,7 +126,7 @@ class RunTestsTool(Tool):
             if arguments[:2] not in (["-m", "pytest"], ["-m", "unittest"]):
                 raise ValueError("Python test command must use '-m pytest' or '-m unittest'")
             normalized = [sys.executable, *arguments]
-        elif executable in {"pytest", "pytest.exe"}:
+        elif executable in {"pytest", "pytest.exe", "py.test", "py.test.exe"}:
             normalized = [sys.executable, "-m", "pytest", *arguments]
         else:
             raise ValueError("only pytest and unittest test commands are allowed")
@@ -159,9 +171,11 @@ class RunCommandTool(Tool):
     def run(self, arguments: BaseModel, context: ToolContext) -> str:
         request = RunCommandInput.model_validate(arguments)
         command = self._normalize_command(request.command, context.repository)
+        _begin_validation(context, request.command, command)
         sandbox = context.sandbox
         if sandbox is None:
             raise ValueError("sandbox_not_configured")
+        _end_validation(context, termination="backend_error")
         try:
             completed = sandbox.execute(
                 command,
@@ -174,18 +188,27 @@ class RunCommandTool(Tool):
                 ),
             )
         except SandboxTimeoutError as exc:
+            _end_validation(context, termination="timeout", output_truncated=True)
             _record_timeout_capture(context, exc, command)
             raise ToolTimeoutError(
                 f"command timed out after {request.timeout_seconds:g} seconds"
             ) from exc
         except SandboxInterruptedError as exc:
-            if context.tool_output_policy == "bounded_evidence_v2":
-                _record_timeout_capture(context, exc, command)
+            _end_validation(context, termination="cancelled", output_truncated=True)
+            _record_timeout_capture(context, exc, command)
             raise ValueError(str(exc)) from exc
         except SandboxError as exc:
             raise ValueError(str(exc)) from exc
         completed = _safe_completed(context, completed)
         _record_history_capture(context, completed)
+        _record_execution_identity(context, completed)
+        _end_validation(
+            context,
+            termination="oom" if completed.oom_killed else "exited",
+            exit_code=completed.exit_code,
+            details=completed.output,
+            output_truncated=completed.output_truncated,
+        )
         return json.dumps(
             {
                 "exit_code": completed.exit_code,
@@ -195,7 +218,7 @@ class RunCommandTool(Tool):
                 "stdout_bytes": completed.stdout_bytes,
                 "stderr_bytes": completed.stderr_bytes,
                 **(
-                    {"command": command, "termination": "exited"}
+                    {"command": command, "termination": "oom" if completed.oom_killed else "exited"}
                     if context.tool_output_policy == "bounded_evidence_v2"
                     else {}
                 ),
@@ -322,6 +345,8 @@ def _record_timeout_capture(
     error: SandboxTimeoutError | SandboxInterruptedError,
     command: list[str],
 ) -> None:
+    if error.captured is not None:
+        _end_validation(context, details=error.captured.stdout_tail + error.captured.stderr_tail)
     if not context.layered_context or error.captured is None:
         return
     body = json.dumps(
@@ -350,3 +375,42 @@ def _record_timeout_capture(
         separators=(",", ":"),
     )
     context.raw_history_capture = (body, True, error.captured.history_missing_bytes)
+
+
+def _begin_validation(context: ToolContext, requested: list[str], effective: list[str]) -> None:
+    environment = {
+        "backend": getattr(context.sandbox, "name", "unknown"),
+        "workspace_observation": workspace_observation(context),
+    }
+    config = getattr(context.sandbox, "config", None)
+    if config is not None:
+        environment["image_reference"] = config.image
+        if config.image.startswith("sha256:"):
+            environment["image_id"] = config.image
+    context.diagnostics[METADATA_KEY] = {
+        "requested_command": requested,
+        "effective_command": effective,
+        "workspace_ref": str(context.repository),
+        "environment_ref": environment,
+        "termination": "not_started",
+    }
+
+
+def _end_validation(context: ToolContext, **facts: object) -> None:
+    metadata = context.diagnostics[METADATA_KEY]
+    assert isinstance(metadata, dict)
+    metadata.update(facts)
+
+
+def _record_execution_identity(context: ToolContext, completed: SandboxResult) -> None:
+    metadata = context.diagnostics[METADATA_KEY]
+    assert isinstance(metadata, dict)
+    environment = metadata["environment_ref"]
+    environment["backend"] = completed.backend
+    if completed.image_id:
+        environment["image_id"] = completed.image_id
+    if completed.execution_id or completed.managed_command_id:
+        environment["execution"] = {
+            "execution_id": completed.execution_id,
+            "managed_command_id": completed.managed_command_id,
+        }

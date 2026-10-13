@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "server_directory": "/home/glinfen/patchloop-validation-20261013",
+  "source_archive_sha256": "37cb0a3b71bd28fc592816333aece5be7e0ac9b4df6243cfd6ec541642876031",
+  "files": {
+    "acceptance-evidence.tar.gz": "65f943f022e402c29729d2a6c13a8bae4c80fd5b7fe3692329dc492627038dd0",
+    "acceptance.log": "496ae1e913bc979e0f241eb69f2f064327d8bf30977f7a2937f30325f7760d2f",
+    "managed-identities.json": "18355a5f729e5cd95b1556e956bc7b36954cb4527374ba79350c1d3b34907019",
+    "public-checks.json": "6fc09fd48cb73da0e85ac85a5c649b3cb03e29b587235391613ceb9e72c8e78e",
+    "public-preflight.json": "4d3fbecc577aa1984905091fe2e4e82701b1656552cfc3e7172aab2194e8e6bb",
+    "report.json": "261f361aca772ffb5da803a7a9f5d457cd9e353155df22db86dd23adbd221eb2",
+    "source-manifest.json": "fb10e7186a92c533697224219517331274f916ffa6b29cbcc34848fc8fdd2231"
+  }
+}

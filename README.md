@@ -635,6 +635,32 @@ patchloop memory <task-id> \
   `recovery_required`，不会直接开放新的写执行。
 - 本地沙箱不提供系统级隔离。对不可信仓库或命令，应使用 Docker 后端。
 
+## 测试命令与验证结论
+
+`run_tests` 复用现有 Sandbox，支持 pytest、py.test（含 `.exe` 别名）和
+`python -m unittest`。结果中的 `validation` 区分测试、收集、探测与诊断，记录请求 argv、
+Sandbox 入口 argv、退出码、超时/取消/OOM 等终止事实及有界输出来源。
+`--version`、`--help`、`--collect-only` 和 `git status` 成功不表示测试通过。
+不注入 JUnit 参数、不解析日志来推断断言数量，也不增加自动修复或重复测试循环。
+
+任务报告的 `verification_summary` 保留各命令范围和历史引用。写后显示 `needs_recheck`；
+恢复前的结果在恢复后显示 `unknown`，已提交命令不会因此重跑。
+`no_observed_changes` 仅表示没有观测到后续变化，未校验测试自身写入、外部并发修改及完整依赖状态。
+旧结果和未知未来版本保持未知；覆盖充分性与任务正确性须另行审查。
+如修改了测试或共享数据，请核对相关回归；命令结果只描述执行时使用的测试。
+
+SWE-bench runner 可接收 `--public-checks <json>`：顶层为 `schema_version: 1` 和 `entries`，
+每项指定 `instance_id`、`repo`、`base_commit`、`source_paths`，以及至少一个 `collection` 或
+`smoke`（各含 `argv` 和不超过 300 秒的 `timeout_seconds`）。命令沿用 `RunTestsTool` 校验，
+来源文件必须位于经基线核验的公开 checkout。无配置记录 `not_configured`。
+基线 smoke exit=1 可以继续修复；启动失败、超时/OOM、收集失败及 runner 错误在模型调用前停止。
+配置/hash、公开来源和实际镜像身份随本次运行归档；官方 gold/noop 就绪检查与评分保持独立。
+补丁导出后记录 `patch_sha256`，每次评分使用独立目录与 run ID，拒绝复用旧目录评分新补丁。
+
+本模块已完成离线回归，并于 2026-10-13 在 lab-pc 完成限定范围 Linux Docker 真实验收（10/10 项通过）。
+验收使用自包含公开测试仓库，不代表所有 SWE-bench 镜像均已验收；未调用真实模型或运行 benchmark。
+实现与离线测试见[交付记录](docs/PHASE_3_VALIDATION_EVIDENCE_PLAN.md#7-交付记录2026-10-12)，真实环境证据见[验收记录](docs/PHASE_3_VALIDATION_EVIDENCE_PLAN.md#8-linux-docker-真实环境验收2026-10-13)。
+
 ## 常用命令
 
 | 命令 | 用途 |

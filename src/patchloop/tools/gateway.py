@@ -30,6 +30,7 @@ from patchloop.security import (
     PolicyDecision,
     RiskAssessment,
     RiskLevel,
+    SecretRedactor,
     UnresolvedToolArgument,
     assert_executable_tool_arguments,
 )
@@ -49,6 +50,7 @@ from patchloop.tools.contracts import (
     policy_failure,
     validate_arguments,
 )
+from patchloop.verification import METADATA_KEY, brief, command_fact
 
 
 class ToolPolicy:
@@ -929,6 +931,7 @@ class ToolGateway:
         """Record a preparation-time rejection without invoking the tool backend."""
 
         started = perf_counter()
+        self.context.diagnostics = {}
         preparation = None if failure is not None else self.prepare_call(task_id, call)
         if failure is None and preparation is not None:
             failure = preparation.failure
@@ -988,6 +991,7 @@ class ToolGateway:
         """Create the Provider observation for an action whose backend was not called."""
 
         started = perf_counter()
+        self.context.diagnostics = {}
         result = self._unexecuted_result(
             call,
             reason,
@@ -1062,6 +1066,27 @@ class ToolGateway:
         result: ToolResult,
         started: float,
     ) -> ToolResult:
+        if call.name in {"run_tests", "run_command"}:
+            metadata = self.context.diagnostics.pop(METADATA_KEY, {})
+            if not isinstance(metadata, dict):
+                metadata = {}
+            if "requested_command" not in metadata:
+                requested = call.arguments.get("command")
+                if isinstance(requested, list) and all(isinstance(arg, str) for arg in requested):
+                    metadata["requested_command"] = requested
+                metadata["workspace_ref"] = str(self.context.repository)
+            redactor = (
+                self.context.state_store.redactor if self.context.state_store else SecretRedactor()
+            )
+            metadata.setdefault("details", redactor.redact_text(result.output))
+            result.validation = command_fact(result, redactor.redact(metadata))
+            try:
+                payload = json.loads(result.output)
+            except json.JSONDecodeError:
+                payload = None
+            if isinstance(payload, dict):
+                payload["validation"] = brief(result.validation)
+                result.output = json.dumps(payload, ensure_ascii=False)
         if self.context.tool_contract_version == "recovery_v1" and result.failure is not None:
             reference = f"history:{history_id(task_id, f'tool-diagnostic:{call.id}')}"
             result.failure = result.failure.model_copy(update={"diagnostic_ref": reference})

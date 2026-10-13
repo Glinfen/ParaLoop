@@ -114,6 +114,9 @@ class SandboxResult(BaseModel):
     history_stderr: str = ""
     history_missing_bytes: int = Field(default=0, ge=0)
     history_capture_incomplete: bool = False
+    execution_id: str | None = None
+    managed_command_id: str | None = None
+    image_id: str | None = None
 
 
 class CommandSandbox(Protocol):
@@ -821,6 +824,8 @@ class LocalProcessSandbox(_ManagedSandboxBase):
         output = (captured.stdout_tail + captured.stderr_tail)[-max_output_chars:]
         return SandboxResult(
             exit_code=process.returncode,
+            execution_id=identity.execution_id,
+            managed_command_id=identity.id,
             output=output,
             backend=self.name,
             output_truncated=captured.truncated,
@@ -1419,6 +1424,9 @@ class DockerSandbox(_ManagedSandboxBase):
             output = (captured.stdout_tail + captured.stderr_tail)[-max_output_chars:]
             return SandboxResult(
                 exit_code=outcome.exit_code if outcome.exit_code is not None else 1,
+                execution_id=identity.execution_id,
+                managed_command_id=identity.id,
+                image_id=image if image and image.startswith("sha256:") else None,
                 output=output,
                 backend=self.name,
                 output_truncated=captured.truncated,

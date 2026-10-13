@@ -91,6 +91,7 @@ class ToolContext:
         self.raw_history_capture: tuple[str, bool, int] | None = None
         # Invocation-local trace evidence, never part of the model-facing tool output.
         self.diagnostics: dict[str, object] = {}
+        self.restored_validation_call_ids: set[str] = set()
         if workspace is not None and workspace.effective_root.resolve() != self.repository:
             raise ValueError("workspace does not match tool repository")
 

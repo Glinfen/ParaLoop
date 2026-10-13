@@ -28,6 +28,8 @@ class VerificationProjectionV1(BaseModel):
     status: Literal["not_run", "observed", "needs_recheck"] = "not_run"
     evidence_refs: list[str] = Field(default_factory=list)
     assertion_status: str = "not_classified"
+    freshness: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    limitation: str = Field(default="", exclude_if=lambda v: not v)
 
 
 class ExecutionStateV1(BaseModel):
