@@ -309,6 +309,7 @@ class ProviderGateway(ProviderGatewayPort):
                             "total_timeout_seconds": min(
                                 request_timeout,
                                 remaining,
+                                self.binding.transport.attempt_timeout_seconds or request_timeout,
                             )
                         }
                     )
@@ -730,6 +731,20 @@ class ProviderGateway(ProviderGatewayPort):
             raise TransportControlError(action)
 
     def _should_retry(self, error: ProviderError) -> bool:
+        if (
+            self.binding.transport.retry_ambiguous_transport_errors
+            and not self.binding.transport.streaming
+        ):
+            if error.http_status == 408 or (
+                error.http_status is not None and 500 <= error.http_status <= 599
+            ):
+                return True
+            if error.retryable and error.kind in {
+                ProviderErrorKind.CONNECTION,
+                ProviderErrorKind.TIMEOUT,
+                ProviderErrorKind.TRUNCATED,
+            }:
+                return True
         if error.kind is ProviderErrorKind.CANCELLED or error.partial_output:
             return False
         if error.http_status in _RETRIABLE_STATUS_CODES:
@@ -741,6 +756,8 @@ class ProviderGateway(ProviderGatewayPort):
         )
 
     def _retry_delay(self, attempt_number: int, retry_after: float | None) -> float:
+        if self.binding.transport.retry_delay_seconds is not None:
+            return self.binding.transport.retry_delay_seconds
         if retry_after is not None:
             return min(max(retry_after, 0.0), _MAX_RETRY_AFTER_SECONDS)
         base = float(2**attempt_number)

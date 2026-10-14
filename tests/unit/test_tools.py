@@ -796,3 +796,57 @@ def test_execute_tool_fails_closed_when_sandbox_is_missing(tmp_path: Path) -> No
     assert not result.success
     assert result.output == "sandbox_not_configured"
     assert not marker.exists()
+
+
+
+def test_harness_reallocation_preserves_lines_receipts_and_is_idempotent():
+    from patchloop.context.engine import ContextEngine
+    from patchloop.context.tool_batch import bound_tool_batch, rebound_tool_batch
+    from patchloop.domain import ToolResult
+    from patchloop.security import SecretRedactor
+
+    results = [ToolResult(call_id=f"read-{i}", tool_name="read_file", success=True,
+                          output="".join(f"{j}: " + "data " * 20 + "\n" for j in range(1, 301)))
+               for i in range(8)]
+    visible = bound_tool_batch("task", results, per_tool_chars=8000, fits=lambda _: True,
+                               redactor=SecretRedactor(), recoverable_calls=set())
+    def fits(messages):
+        return ContextEngine.estimate_messages(messages) < 2000
+    reduced = rebound_tool_batch(visible, per_tool_chars=8000, fits=fits)
+    assert fits(reduced)
+    assert reduced == rebound_tool_batch(reduced, per_tool_chars=8000, fits=fits)
+    for old, new in zip(visible, reduced, strict=True):
+        before, after = json.loads(old.content), json.loads(new.content)
+        assert before["output"].startswith(after["output"])
+        assert after["output"].endswith("\n")
+        assert after["output_truncated"] and after["success"]
+        assert after["capture_incomplete"] and after["source_recoverable"] is False
+        assert "history_ref" not in after
+        assert after["next_start_line"] == len(after["output"].splitlines()) + 1
+
+
+@pytest.mark.parametrize("tool_name", ["run_tests", "run_command"])
+@pytest.mark.parametrize("source_truncated,trim_body", [(True, False), (True, True),
+                                                       (False, True), (False, False)])
+def test_command_batch_preserves_source_truncation(tool_name, source_truncated, trim_body):
+    from patchloop.context.tool_batch import bound_tool_batch, rebound_tool_batch
+    from patchloop.domain import ToolResult
+    from patchloop.security import SecretRedactor
+
+    result = ToolResult(
+        call_id="command", tool_name=tool_name, success=True,
+        output=json.dumps({"exit_code": 0, "output": "observed line\n" * (800 if trim_body else 1),
+                           "output_truncated": source_truncated, "sandbox": "fake"}),
+    )
+    saved = result.model_dump_json()
+    messages = bound_tool_batch(
+        "task", [result], per_tool_chars=8000, fits=lambda _: True, redactor=SecretRedactor(),
+        recoverable_calls={"command"},
+    )
+    shown = json.loads(messages[0].content)
+    assert shown["output_truncated"] is (source_truncated or trim_body)
+    assert shown["success"] and shown["exit_code"] == 0
+    assert not shown.get("capture_incomplete", False)
+    assert shown["history_ref"].startswith("history:")
+    assert messages == rebound_tool_batch(messages, per_tool_chars=8000, fits=lambda _: True)
+    assert result.model_dump_json() == saved

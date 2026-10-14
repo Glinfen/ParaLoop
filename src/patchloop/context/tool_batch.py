@@ -19,14 +19,33 @@ TOOL_BATCH_MAX_TOKENS = 4000
 TOOL_BATCH_MAX_CHARS = 16000
 
 
-def _shrink(value: object) -> object:
-    if isinstance(value, str):
-        return value[: len(value) // 2]
-    if isinstance(value, list):
-        return value[: len(value) // 2]
-    if isinstance(value, dict):
-        return {key: _shrink(item) for key, item in value.items()}
-    return value
+TOOL_LIMITS = {
+    "read_file": (8000, 2000),
+    "search_text": (4000, 1500),
+    "search_code": (4000, 1500),
+    "list_files": (4000, 1500),
+    "run_tests": (8000, 2500),
+    "run_command": (8000, 2500),
+    "read_history": (8000, 2500),
+}
+
+
+def _history_page_prefix(page: dict[str, Any], length: int) -> dict[str, Any]:
+    """Resize an already visible page, preserving its immutable source identity."""
+    if length >= len(page["content"]):
+        return dict(page)
+    content = page["content"][:length]
+    resized = {
+        **page,
+        "content": content,
+        "next_offset": page["offset"] + len(content),
+        "complete": False,
+        "page_sha256": hashlib.sha256(content.encode()).hexdigest(),
+        "effective_limit": length,
+    }
+    # This derived mapping was verified against the original, larger page.
+    resized.pop("visible_source_output", None)
+    return resized
 
 
 def _verified_evidence(body: dict[str, Any]) -> dict[str, Any]:
@@ -69,17 +88,9 @@ def bound_tool_batch(
     exploration_policy: str = "legacy_v1",
     tool_output_policy: str = "legacy_v1",
     calls: Sequence[ToolCall] = (),
+    recoverable_calls: set[str] | None = None,
 ) -> list[ModelMessage]:
     framework = tool_output_policy == "bounded_evidence_v2"
-    limits = {
-        "read_file": (8000, 2000),
-        "search_text": (4000, 1500),
-        "search_code": (4000, 1500),
-        "list_files": (4000, 1500),
-        "run_tests": (8000, 2500),
-        "run_command": (8000, 2500),
-        "read_history": (8000, 2500),
-    }
     bodies: list[object] = []
     original_omissions: list[bool] = []
     envelopes = []
@@ -95,6 +106,7 @@ def bound_tool_batch(
             and body.get("schema_version") == "patchloop.search-evidence.v1"
         ):
             body = _verified_evidence(body)
+        previous: dict[str, Any] = {}
         critical: dict[str, object] = {}
         if exploration_policy == "bounded_v1":
             call = next((call for call in calls if call.id == result.call_id), None)
@@ -114,10 +126,12 @@ def bound_tool_batch(
                 # Legacy per-result normalization can cut a JSON escape. Rebuild the
                 # final presentation from the durable raw result instead.
                 previous = {}
+            if not isinstance(previous, dict):
+                previous = {}
             critical.update(
                 {
                     key: previous[key]
-                    for key in ("metadata", "verification", "_tool_contract")
+                    for key in ("metadata", "verification", "verification_state", "_tool_contract")
                     if key in previous
                 }
             )
@@ -166,29 +180,105 @@ def bound_tool_batch(
                 "success": result.success,
                 "error_kind": result.error_kind,
                 "history_ref": f"history:{history_id(task_id, f'tool-result:{result.call_id}')}",
-                "output_truncated": True,
+                "output_truncated": False,
                 **critical,
             }
         )
+        if recoverable_calls is not None and result.call_id not in recoverable_calls:
+            envelopes[-1].pop("history_ref", None)
+            envelopes[-1].update(source_recoverable=False, capture_incomplete=True)
         bodies.append(body)
         original_omissions.append(
             bool(body.get("display_omitted")) if isinstance(body, dict) else False
         )
+        if isinstance(body, dict) and result.tool_name in {"run_tests", "run_command"}:
+            envelopes[-1].update({key: value for key, value in body.items() if key != "output"})
+            bodies[-1] = body.get("output", "")
         if framework:
-            chars, units_limit = limits.get(result.tool_name, (8000, 2000))
+            chars, units_limit = TOOL_LIMITS.get(result.tool_name, (8000, 2000))
             envelopes[-1]["presentation_limits"] = {
                 "body_chars": min(chars, per_tool_chars),
                 "message_units": units_limit,
             }
-            if isinstance(body, dict) and result.tool_name in {"run_tests", "run_command"}:
-                envelopes[-1].update({key: value for key, value in body.items() if key != "output"})
-                bodies[-1] = body.get("output", "")
             if isinstance(body, dict) and body.get("schema_version") == (
                 "patchloop.bounded-observation.v2"
             ):
                 envelopes[-1].update({key: value for key, value in body.items() if key != "rows"})
                 envelopes[-1]["display_omitted"] = True
                 bodies[-1] = body["rows"]
+
+    return allocate_tool_bodies(
+        results,
+        envelopes,
+        bodies,
+        original_omissions,
+        per_tool_chars=per_tool_chars,
+        fits=fits,
+        framework=framework,
+    )
+
+
+def rebound_tool_batch(
+    messages: Sequence[ModelMessage],
+    *,
+    per_tool_chars: int,
+    fits: Callable[[list[ModelMessage]], bool],
+) -> list[ModelMessage]:
+    """Reallocate only the currently visible body; never reload omitted raw evidence."""
+    envelopes = [json.loads(message.content) for message in messages]
+    bodies = [envelope.pop("output", None) for envelope in envelopes]
+    for envelope in envelopes:
+        # Cursors describe the visible page, not the durable capture. Reset them
+        # before allocating a smaller contiguous prefix.
+        if "visible_range" in envelope:
+            visible_range = envelope.pop("visible_range")
+            envelope["next_start_line"] = visible_range["start_line"] if visible_range else None
+    results = [
+        ToolResult(
+            call_id=envelope["call_id"],
+            tool_name=envelope["tool_name"],
+            success=envelope["success"],
+            output="",
+        )
+        for envelope in envelopes
+    ]
+    bounded = allocate_tool_bodies(
+        results,
+        envelopes,
+        bodies,
+        [bool(envelope.get("display_omitted")) for envelope in envelopes],
+        per_tool_chars=per_tool_chars,
+        fits=fits,
+        framework=any("presentation_limits" in envelope for envelope in envelopes),
+    )
+    # Re-budgeting cannot enlarge a receipt, including omission/range metadata.
+    return [
+        new if len(new.content) <= len(old.content) else old
+        for old, new in zip(messages, bounded, strict=True)
+    ]
+
+
+def allocate_tool_bodies(
+    results: Sequence[ToolResult],
+    envelopes: list[dict[str, Any]],
+    bodies: list[object],
+    original_omissions: list[bool],
+    *,
+    per_tool_chars: int,
+    fits: Callable[[list[ModelMessage]], bool],
+    framework: bool,
+) -> list[ModelMessage]:
+    """Pure round-robin allocation of complete lines, list items and evidence snippets."""
+    envelopes = deepcopy(envelopes)
+    prior_truncation = [bool(envelope.get("output_truncated")) for envelope in envelopes]
+    history_pages = [
+        result.tool_name == "read_history"
+        and isinstance(body, dict)
+        and isinstance(body.get("content"), str)
+        and isinstance(body.get("offset"), int)
+        and "ref" in body and "hash" in body and "next_offset" in body
+        for result, body in zip(results, bodies, strict=True)
+    ]
 
     def render(values: Sequence[dict[str, object]]) -> list[ModelMessage]:
         return [
@@ -209,15 +299,20 @@ def bound_tool_batch(
                 not framework
                 or all(
                     ContextEngine.estimate_message(message)
-                    <= limits.get(result.tool_name, (8000, 2000))[1]
+                    <= TOOL_LIMITS.get(result.tool_name, (8000, 2000))[1]
                     and len(json.dumps(value.get("output", ""), ensure_ascii=False)) - 2
-                    <= min(per_tool_chars, limits.get(result.tool_name, (8000, 2000))[0])
+                    <= min(per_tool_chars, TOOL_LIMITS.get(result.tool_name, (8000, 2000))[0])
                     for result, message, value in zip(results, messages, values, strict=True)
                 )
             )
             and fits(messages)
         )
 
+    for index, envelope in enumerate(envelopes):
+        envelope["output_truncated"] = True
+        if history_pages[index]:
+            # Even a fully omitted body must retain the original ref and retry cursor.
+            envelope["output"] = _history_page_prefix(cast(dict, bodies[index]), 0)
     minimum = render(envelopes)
     if (
         sum(len(message.content) for message in minimum) > TOOL_BATCH_MAX_CHARS
@@ -227,7 +322,7 @@ def bound_tool_batch(
             framework
             and any(
                 ContextEngine.estimate_message(message)
-                > limits.get(result.tool_name, (8000, 2000))[1]
+                > TOOL_LIMITS.get(result.tool_name, (8000, 2000))[1]
                 for result, message in zip(results, minimum, strict=True)
             )
         )
@@ -241,135 +336,133 @@ def bound_tool_batch(
         # Capacity of mandatory context is handled at the subsequent safe compression boundary.
         # An oversized receipt/diagnostic itself cannot be silently cut.
         return minimum
-    if exploration_policy == "bounded_v1":
-        # Allocate one indivisible evidence unit per tool per round. No recursive
-        # truncation of identity fields or numbered source lines is permitted.
-        units: list[list[Any]] = []
-        bases: list[object] = []
-        for body in bodies:
-            if isinstance(body, dict) and isinstance(body.get("hits"), list):
-                bases.append(
-                    {
-                        **body,
-                        "hits": [],
-                        "omitted_hits": body.get("omitted_hits", 0) + len(body["hits"]),
-                    }
-                )
-                fragments = []
-                for hit in body["hits"]:
-                    if isinstance(hit, dict) and hit.get("snippets"):
-                        for snippet in hit["snippets"]:
-                            fragments.append({**hit, "snippets": [snippet]})
-                    else:
-                        fragments.append(hit)
-                units.append(fragments)
-            elif isinstance(body, list):
-                bases.append([])
-                units.append(body)
-            elif isinstance(body, str):
-                bases.append("")
-                units.append(body.splitlines(keepends=True))
-            else:
-                bases.append(None)
-                units.append([body])
-        for index, base in enumerate(bases):
-            candidate = deepcopy(envelopes)
-            candidate[index]["output"] = base
-            if len(render(candidate)[index].content) <= per_tool_chars and within(candidate):
-                envelopes = candidate
-        stopped = set()
-        for round_index in range(max((len(items) for items in units), default=0)):
-            for index, items in enumerate(units):
-                if round_index >= len(items) or index in stopped:
-                    continue
-                value = deepcopy(envelopes[index].get("output"))
-                unit = items[round_index]
-                if isinstance(value, dict) and "hits" in value:
-                    existing = next(
-                        (
-                            hit
-                            for hit in value["hits"]
-                            if isinstance(hit, dict)
-                            and isinstance(unit, dict)
-                            and hit.get("symbol_id") is not None
-                            and hit.get("symbol_id") == unit.get("symbol_id")
-                        ),
-                        None,
-                    )
-                    if existing is None:
-                        value["hits"].append(deepcopy(unit))
-                        value["omitted_hits"] -= 1
-                    else:
-                        existing["snippets"].extend(unit["snippets"])
-                elif isinstance(value, list):
-                    value.append(unit)
-                elif isinstance(value, str):
-                    value += cast(str, unit)
-                else:
-                    value = unit
-                candidate = deepcopy(envelopes)
-                candidate[index]["output"] = value
-                candidate[index]["output_truncated"] = value != bodies[index]
-                if framework and isinstance(value, list) and value:
-                    row = value[-1]
-                    if isinstance(row, dict):
-                        candidate[index].update(
-                            {
-                                key: row[key]
-                                for key in ("next_offset", "next_start_line", "next_start_offset")
-                                if key in row
-                            }
-                        )
-                    candidate[index]["display_omitted"] = (
-                        value != bodies[index] or original_omissions[index]
-                    )
-                if results[index].tool_name == "read_file" and isinstance(value, str):
-                    numbers = [
-                        int(match[1])
-                        for line in value.splitlines()
-                        if (match := re.match(r"^(\d+): ", line))
-                    ]
-                    candidate[index]["visible_range"] = (
-                        {"start_line": numbers[0], "end_line": numbers[-1]} if numbers else None
-                    )
-                    candidate[index]["next_start_line"] = (
-                        numbers[-1] + 1 if numbers and value != bodies[index] else None
-                    )
-                if len(render(candidate)[index].content) <= per_tool_chars and within(candidate):
-                    envelopes = candidate
-                else:
-                    reduced = deepcopy(candidate)
-                    output = reduced[index].get("output")
-                    hits = output.get("hits", []) if isinstance(output, dict) else output
-                    if isinstance(hits, list):
-                        for hit in hits:
-                            if isinstance(hit, dict):
-                                for key in ("reasons", "features"):
-                                    hit.pop(key, None)
-                        reduced[index]["output_truncated"] = True
-                        if len(render(reduced)[index].content) <= per_tool_chars and within(
-                            reduced
-                        ):
-                            envelopes = reduced
-                        elif results[index].tool_name == "read_file":
-                            # File pages must stay contiguous. A later short line
-                            # must not leap over an omitted condition or branch.
-                            stopped.add(index)
-                    else:
-                        # Numbered output remains a contiguous prefix.
-                        stopped.add(index)
-        return render(envelopes)
+    # Allocate one indivisible evidence unit per tool per round. No recursive
+    # truncation of identity fields or numbered source lines is permitted.
+    units: list[list[Any]] = []
+    bases: list[object] = []
     for index, body in enumerate(bodies):
-        value = body
-        while True:
+        if history_pages[index]:
+            bases.append(_history_page_prefix(cast(dict, body), 0))
+            units.append([body])
+        elif isinstance(body, dict) and isinstance(body.get("hits"), list):
+            bases.append(
+                {
+                    **body,
+                    "hits": [],
+                    "omitted_hits": body.get("omitted_hits", 0) + len(body["hits"]),
+                }
+            )
+            fragments = []
+            for hit in body["hits"]:
+                if isinstance(hit, dict) and hit.get("snippets"):
+                    for snippet in hit["snippets"]:
+                        fragments.append({**hit, "snippets": [snippet]})
+                else:
+                    fragments.append(hit)
+            units.append(fragments)
+        elif isinstance(body, list):
+            bases.append([])
+            units.append(body)
+        elif isinstance(body, str):
+            bases.append("")
+            units.append(body.splitlines(keepends=True))
+        else:
+            bases.append(None)
+            units.append([body])
+    for index, base in enumerate(bases):
+        candidate = deepcopy(envelopes)
+        candidate[index]["output"] = base
+        candidate[index]["output_truncated"] = prior_truncation[index] or base != bodies[index]
+        if len(render(candidate)[index].content) <= per_tool_chars and within(candidate):
+            envelopes = candidate
+    stopped = set()
+    for round_index in range(max((len(items) for items in units), default=0)):
+        for index, items in enumerate(units):
+            if round_index >= len(items) or index in stopped:
+                continue
+            value = deepcopy(envelopes[index].get("output"))
+            unit = items[round_index]
+            if isinstance(value, dict) and "hits" in value:
+                existing = next(
+                    (
+                        hit
+                        for hit in value["hits"]
+                        if isinstance(hit, dict)
+                        and isinstance(unit, dict)
+                        and hit.get("symbol_id") is not None
+                        and hit.get("symbol_id") == unit.get("symbol_id")
+                    ),
+                    None,
+                )
+                if existing is None:
+                    value["hits"].append(deepcopy(unit))
+                    value["omitted_hits"] -= 1
+                else:
+                    existing["snippets"].extend(unit["snippets"])
+            elif isinstance(value, list):
+                value.append(unit)
+            elif isinstance(value, str):
+                value += cast(str, unit)
+            else:
+                value = unit
             candidate = deepcopy(envelopes)
             candidate[index]["output"] = value
-            candidate[index]["output_truncated"] = value != body
+            candidate[index]["output_truncated"] = prior_truncation[index] or value != bodies[index]
+            if history_pages[index]:
+                # Apply the existing adaptive paging rule to the final batch budget too.
+                # Read only the visible prefix, so reallocation never reloads omitted text.
+                while len(value["content"]) > 1 and (
+                    len(render(candidate)[index].content) > per_tool_chars or not within(candidate)
+                ):
+                    value = _history_page_prefix(value, max(1, len(value["content"]) // 2))
+                    candidate[index]["output"] = value
+                    candidate[index]["output_truncated"] = True
+            if framework and isinstance(value, list) and value:
+                row = value[-1]
+                if isinstance(row, dict):
+                    candidate[index].update(
+                        {
+                            key: row[key]
+                            for key in ("next_offset", "next_start_line", "next_start_offset")
+                            if key in row
+                        }
+                    )
+                candidate[index]["display_omitted"] = (
+                    value != bodies[index] or original_omissions[index]
+                )
+            if results[index].tool_name == "read_file" and isinstance(value, str):
+                numbers = [
+                    int(match[1])
+                    for line in value.splitlines()
+                    if (match := re.match(r"^(\d+): ", line))
+                ]
+                candidate[index]["visible_range"] = (
+                    {"start_line": numbers[0], "end_line": numbers[-1]} if numbers else None
+                )
+                candidate[index]["next_start_line"] = (
+                    numbers[-1] + 1
+                    if numbers and (value != bodies[index] or prior_truncation[index])
+                    else None
+                )
             if len(render(candidate)[index].content) <= per_tool_chars and within(candidate):
                 envelopes = candidate
-                break
-            smaller = _shrink(value)
-            if smaller == value:
-                break
-            value = smaller
+            else:
+                reduced = deepcopy(candidate)
+                output = reduced[index].get("output")
+                hits = output.get("hits", []) if isinstance(output, dict) else output
+                if isinstance(hits, list):
+                    for hit in hits:
+                        if isinstance(hit, dict):
+                            for key in ("reasons", "features"):
+                                hit.pop(key, None)
+                    reduced[index]["output_truncated"] = True
+                    if len(render(reduced)[index].content) <= per_tool_chars and within(reduced):
+                        envelopes = reduced
+                    elif results[index].tool_name == "read_file":
+                        # File pages must stay contiguous. A later short line
+                        # must not leap over an omitted condition or branch.
+                        stopped.add(index)
+                else:
+                    # Numbered output remains a contiguous prefix.
+                    stopped.add(index)
     return render(envelopes)

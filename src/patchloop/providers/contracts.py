@@ -120,10 +120,25 @@ class ProviderTransportConfig(BaseModel):
     idle_timeout_seconds: float = Field(default=60.0, gt=0)
     total_timeout_seconds: float = Field(default=120.0, gt=0)
     max_retries: int = Field(default=2, ge=0, le=10)
+    retry_delay_seconds: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    retry_ambiguous_transport_errors: bool = False
+    attempt_timeout_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     max_sse_frame_bytes: int = Field(default=1_048_576, ge=1, le=16_777_216)
     max_response_bytes: int = Field(default=16_777_216, ge=1, le=134_217_728)
     proxy_url: str | None = None
     ca_bundle: str | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_retry_compatibly(self, handler: SerializerFunctionWrapHandler) -> Any:
+        payload = handler(self)
+        for name, default in (
+            ("retry_delay_seconds", None),
+            ("retry_ambiguous_transport_errors", False),
+            ("attempt_timeout_seconds", None),
+        ):
+            if payload.get(name) == default:
+                payload.pop(name, None)
+        return payload
 
     @model_validator(mode="after")
     def validate_deadline(self) -> Self:

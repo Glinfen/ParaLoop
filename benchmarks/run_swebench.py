@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -145,7 +146,9 @@ def load_rows(root: Path, lock: SuiteLock) -> dict[str, dict]:
     return {r["instance_id"]: r for r in pq.read_table(path).to_pylist()}
 
 
-def prepare_agent_image(root: Path, instance, official_id: str) -> tuple[str, str | None]:
+def prepare_agent_image(
+    root: Path, instance, official_id: str, pull_reference: str | None = None,
+) -> tuple[str, str | None]:
     """Add isolated pytest only when missing; the official grader keeps the original image."""
     available = command(
         [
@@ -186,7 +189,7 @@ def prepare_agent_image(root: Path, instance, official_id: str) -> tuple[str, st
             "--tag",
             tag,
             "--build-arg",
-            "BASE_IMAGE=" + instance.image_reference,
+            "BASE_IMAGE=" + (pull_reference or instance.image_reference),
             "--build-arg",
             "TOOLING_SHA=" + signature,
             str(context),
@@ -199,22 +202,62 @@ def prepare_agent_image(root: Path, instance, official_id: str) -> tuple[str, st
     return built["Id"], tag
 
 
-def prepare_workspace(root: Path, instance, workspace: Path) -> tuple[str, str]:
+def image_reference(instance, registry: str | None = None) -> str:
+    if registry is not None and not re.fullmatch(r"[a-zA-Z0-9.-]+(?::[0-9]{1,5})?", registry):
+        raise ValueError("image registry must be a hostname with optional port")
+    return (registry + "/" if registry else "") + instance.image_reference
+
+
+def ensure_pinned_image(reference: str, expected_id: str | None = None) -> dict:
+    """Reuse the exact local digest; only an absent image permits a network pull."""
+    if not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", reference):
+        raise ValueError("image reference must be pinned by digest")
+    result = subprocess.run(
+        ["docker", "image", "inspect", reference],
+        capture_output=True, text=True, timeout=120,
+    )
+    if result.returncode:
+        # A daemon/permission error is not evidence that the image is absent.
+        missing = any(
+            line.strip() in (
+                f"Error response from daemon: No such image: {reference}",
+                f"Error: No such image: {reference}",
+                f"Error: No such object: {reference}",
+            )
+            for line in result.stderr.splitlines()
+        )
+        if not missing:
+            raise RuntimeError(
+                f"docker image inspect exited {result.returncode}: {result.stderr[-2000:]}"
+            )
+        command(["docker", "pull", reference], timeout=1200)
+        info = json.loads(command(["docker", "image", "inspect", reference]))[0]
+    else:
+        info = json.loads(result.stdout)[0]
+    if reference not in (info.get("RepoDigests") or []):
+        raise ValueError("image digest changed")
+    if expected_id is not None and info["Id"] != expected_id:
+        raise ValueError("saved image ID conflicts with local image")
+    return info
+
+
+def prepare_workspace(
+    root: Path, instance, workspace: Path, registry: str | None = None,
+) -> tuple[str, str]:
     """Only official base repository files are copied; gold/test patches stay in evaluator data."""
     image_lock_path = root / "images.lock.json"
     image_locks = json.loads(image_lock_path.read_text()) if image_lock_path.exists() else {}
-    reference = instance.image_reference
+    reference = image_reference(instance, registry)
     if (
         instance.instance_id in image_locks
         and image_locks[instance.instance_id]["digest"] != reference
     ):
         raise ValueError("saved image lock conflicts with suite lock")
-    command(["docker", "pull", reference], timeout=1200)
-    info = json.loads(command(["docker", "image", "inspect", reference]))[0]
-    if reference not in info["RepoDigests"]:
-        raise ValueError("image digest changed")
+    info = ensure_pinned_image(reference, image_locks.get(instance.instance_id, {}).get("id"))
     digest = reference
-    image_locks[instance.instance_id] = {"digest": digest, "id": info["Id"]}
+    image_locks[instance.instance_id] = {
+        "digest": digest, "id": info["Id"], "upstream": instance.image_reference,
+    }
     write_json(image_lock_path, image_locks)
     name = "patchloop-extract-" + uuid4().hex
     command(["docker", "create", "--name", name, digest, "true"])
@@ -241,7 +284,7 @@ def prepare_workspace(root: Path, instance, workspace: Path) -> tuple[str, str]:
     command(["git", "config", "core.autocrlf", "false"], cwd=workspace)
     command(["git", "add", "-A"], cwd=workspace)
     command(["git", "commit", "-qm", "chore:固定评测初始代码"], cwd=workspace)
-    agent_id, agent_tag = prepare_agent_image(root, instance, info["Id"])
+    agent_id, agent_tag = prepare_agent_image(root, instance, info["Id"], reference)
     image_locks[instance.instance_id].update(agent_id=agent_id, agent_tag=agent_tag)
     write_json(image_lock_path, image_locks)
     return digest, agent_id
@@ -270,6 +313,8 @@ def run_agent(
     optimization: str = "balanced_v1",
     context_features: ContextFeaturesV1 | None = None,
     tool_contract_version: str = "legacy_v1",
+    harness_summary_mid_units: int | None = None,
+    python_navigation: str = "disabled",
 ) -> Task:
     state = workspace / ".patchloop"
     trace = EventLogger(state / "trace.jsonl")
@@ -281,7 +326,9 @@ def run_agent(
     gateway = ToolGateway(
         ToolContext(workspace, sandbox),
         _coding_tools(
-            layered=optimization == "layered_v1", recovery=tool_contract_version == "recovery_v1"
+            layered=optimization == "layered_v1",
+            recovery=tool_contract_version == "recovery_v1",
+            jedi_navigation=python_navigation == "jedi_v1",
         ),
         trace,
         ToolPolicy(
@@ -298,6 +345,8 @@ def run_agent(
             append_only_optimization=optimization,
             context_features=context_features,
             tool_contract_version=tool_contract_version,
+            harness_summary_mid_units=harness_summary_mid_units,
+            python_navigation=python_navigation,
             allowed_permissions=["read", "write", "execute"],
             sandbox_image=image,
             provider=binding,
@@ -432,6 +481,49 @@ def record_public_environment(path: Path, instance_id: str, image_id: str, repor
     write_json(path, configuration)
 
 
+def recovered_usage_can_continue(task, binding, trace: Path) -> bool:
+    """Permit explicitly authorized recovered requests, without claiming exact usage."""
+    report = task.report
+    if (
+        task.budget.max_cost_usd is not None
+        or not binding.transport.retry_ambiguous_transport_errors
+        or task.status.value != "completed"
+        or report is None
+        or not report.unknown_usage_attempts
+        or report.unknown_model_usage_calls
+        or report.reserved_cost_usd
+    ):
+        return False
+    events = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()
+              if line.strip()]
+    completed = {e["data"]["request_id"] for e in events
+                 if e["type"] == "provider.request.completed"}
+    unknown = {e["data"]["attempt_id"]: e["data"]["request_id"] for e in events
+               if e["type"] == "provider.attempt.finished" and e["data"].get("usage_unknown")}
+    return len(unknown) == report.unknown_usage_attempts and all(
+        request_id in completed for request_id in unknown.values()
+    )
+
+
+def component_observations(trace: Path) -> dict:
+    events = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines() if line]
+    checkpoints = [e["data"] for e in events if e["type"] == "cache.epoch.rolled_over"]
+    navigation = [e["data"] for e in events if e["type"] == "tool.completed"
+                  and e["data"].get("call", {}).get("name") == "navigate_python"]
+    return {
+        "compression_triggered": any(e["type"] == "cache.compression.requested" for e in events)
+                                 or bool(checkpoints)
+                                 or any(e["type"] == "cache.compression.failed" for e in events),
+        "checkpoints_published": len(checkpoints),
+        "compression_failures": sum(e["type"] == "cache.compression.failed" for e in events),
+        "summary_local_units": [c["summary_estimated_tokens"] for c in checkpoints],
+        "soft_tiers": [c["soft_tier"] for c in checkpoints if "soft_tier" in c],
+        "navigation_calls": len(navigation),
+        "navigation_successes": sum(bool(n.get("result", {}).get("success")) for n in navigation),
+        "navigation_results": navigation,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["plan", "preflight", "environment-check", "run"])
@@ -443,9 +535,22 @@ def main() -> int:
     parser.add_argument("--env-file", type=Path)
     parser.add_argument("--public-checks", type=Path)
     parser.add_argument("--grading-proxy", help="HTTP proxy for official grader containers only")
+    parser.add_argument(
+        "--image-registry", help="Optional pull-through mirror; digest stays pinned"
+    )
     parser.add_argument("--execute-real", action="store_true")
     parser.add_argument("--task-cost-usd", type=float)
     parser.add_argument("--batch-cost-usd", type=float)
+    parser.add_argument("--no-cost-limit", action="store_true")
+    parser.add_argument("--harness-summary-mid-units", type=int)
+    parser.add_argument(
+        "--python-navigation", choices=["disabled", "jedi_v1"], default="disabled"
+    )
+    parser.add_argument("--instance-id", help="One member of the selected fixed split")
+    parser.add_argument("--run-label", help="Unique output directory name; never overwrite")
+    parser.add_argument(
+        "--keep-images", action="store_true", help="Reuse pinned images across arms"
+    )
     parser.add_argument("--max-steps", type=int, default=60)
     parser.add_argument("--max-seconds", type=int, default=1200)
     parser.add_argument("--input-tokens", type=int, default=500_000)
@@ -453,7 +558,7 @@ def main() -> int:
     parser.add_argument("--context-tokens", type=int, default=24_000)
     parser.add_argument(
         "--append-only-optimization",
-        choices=["baseline_v1", "balanced_v1", "layered_v1"],
+        choices=["baseline_v1", "balanced_v1", "layered_v1", "harness_v1"],
         default="balanced_v1",
     )
     parser.add_argument("--context-features", help="JSON object of layered display switches")
@@ -469,13 +574,28 @@ def main() -> int:
         if args.context_features is None
         else ContextFeaturesV1.model_validate_json(args.context_features)
     )
-    TaskExecutionConfig(
+    execution = TaskExecutionConfig(
         append_only_optimization=args.append_only_optimization,
         context_features=selected_features,
         tool_contract_version=args.tool_contract_version,
+        harness_summary_mid_units=args.harness_summary_mid_units,
+        python_navigation=args.python_navigation,
     )
+    if args.no_cost_limit and (args.task_cost_usd is not None or args.batch_cost_usd is not None):
+        raise ValueError("--no-cost-limit cannot be combined with dollar caps")
+    if args.run_label and (
+        not all(c.isalnum() or c in "-_" for c in args.run_label) or len(args.run_label) > 160
+    ):
+        raise ValueError("run label must be a simple directory name")
     lock = SuiteLock.model_validate_json(LOCK_PATH.read_text(encoding="utf-8"))
     instances = lock.selected(args.stage)
+    image_reference(instances[0], args.image_registry)
+    if args.instance_id:
+        instances = [i for i in instances if i.instance_id == args.instance_id]
+        if not instances:
+            raise ValueError("instance is not in the selected split")
+        if args.action == "environment-check":
+            raise ValueError("environment controls require all three smoke instances")
     public_config = (
         PublicChecks.model_validate_json(args.public_checks.read_text(encoding="utf-8"))
         if args.public_checks
@@ -495,6 +615,9 @@ def main() -> int:
                     "optimization": args.append_only_optimization,
                     "context_features": args.context_features,
                     "tool_contract_version": args.tool_contract_version,
+                    "execution": execution.model_dump(mode="json"),
+                    "cost_limit_enabled": not args.no_cost_limit,
+                    "image_registry": args.image_registry,
                     "source_sha256": source_digest(),
                     "model_calls": 0,
                     "public_checks": public_archive or "not_configured",
@@ -534,7 +657,7 @@ def main() -> int:
         for instance in instances:
             print(json.dumps({"phase": "prepare", "instance_id": instance.instance_id}), flush=True)
             workspace = controls_dir / "workspaces" / instance.instance_id
-            digest, image_id = prepare_workspace(root, instance, workspace)
+            digest, image_id = prepare_workspace(root, instance, workspace, args.image_registry)
             public = run_public_checks(
                 public_config.entry_for(instance.instance_id) if public_config else None,
                 workspace,
@@ -586,7 +709,8 @@ def main() -> int:
                     **statuses,
                 }
             )
-            release_image(root, instance)
+            if not args.keep_images:
+                release_image(root, instance)
             write_json(controls_dir / "results.json", controls)
         report = {
             "source_sha256": source_digest(),
@@ -595,6 +719,7 @@ def main() -> int:
             "controls": controls,
             "model_calls": 0,
             "grading_proxy": args.grading_proxy,
+            "image_registry": args.image_registry,
             "passed": all(c["gold"] == "resolved" and c["noop"] == "unresolved" for c in controls),
         }
         write_json(root / "environment-readiness.json", report)
@@ -607,16 +732,17 @@ def main() -> int:
         raise ValueError("public checks must match the validated configuration")
     if readiness.get("grading_proxy") != args.grading_proxy:
         raise ValueError("grading proxy must match the validated environment controls")
-    if (
-        not args.provider
-        or not args.model
-        or args.task_cost_usd is None
-        or args.batch_cost_usd is None
-    ):
-        raise ValueError("real runs require provider, model, task cost and batch cost")
-    if not (0 < args.task_cost_usd <= args.batch_cost_usd < float("inf")):
-        raise ValueError("evaluation budget must cover at least one task cap")
-    ledger = EvaluationBudgetLedger(root / "evaluation-budget.json", args.batch_cost_usd)
+    if readiness.get("image_registry") != args.image_registry:
+        raise ValueError("image registry must match the validated environment controls")
+    if not args.provider or not args.model:
+        raise ValueError("real runs require provider and model")
+    ledger = None
+    if not args.no_cost_limit:
+        if args.task_cost_usd is None or args.batch_cost_usd is None:
+            raise ValueError("real runs require dollar caps or explicit --no-cost-limit")
+        if not (0 < args.task_cost_usd <= args.batch_cost_usd < float("inf")):
+            raise ValueError("evaluation budget must cover at least one task cap")
+        ledger = EvaluationBudgetLedger(root / "evaluation-budget.json", args.batch_cost_usd)
     budget = TaskBudget(
         max_steps=args.max_steps,
         max_seconds=args.max_seconds,
@@ -628,14 +754,19 @@ def main() -> int:
     binding = ProfileResolver().resolve(
         args.provider, args.model, args.provider_config, args.env_file
     )
-    if binding.pricing is None or binding.pricing.input_per_million <= 0:
+    if not args.no_cost_limit and (
+        binding.pricing is None or binding.pricing.input_per_million <= 0
+    ):
         raise ValueError("a nonzero, reviewed Provider pricing configuration is required")
-    run_dir = root / "runs" / (args.stage + "-" + uuid4().hex)
+    run_dir = root / "runs" / (args.run_label or args.stage + "-" + uuid4().hex)
     run_dir.mkdir(parents=True)
     write_json(
         run_dir / "configuration.json",
         {
             "stage": args.stage,
+            "instances": [i.instance_id for i in instances],
+            "execution": execution.model_dump(mode="json"),
+            "cost_limit_enabled": not args.no_cost_limit,
             "public_checks": public_archive,
             "images": json.loads((root / "images.lock.json").read_text()),
             "source_sha256": source_digest(),
@@ -643,8 +774,9 @@ def main() -> int:
             "provider": binding.model_dump(mode="json"),
             "budget": budget.model_dump(),
             "batch_cost_usd": args.batch_cost_usd,
-            "budget_ledger": str(ledger.path),
+            "budget_ledger": str(ledger.path) if ledger else None,
             "grading_proxy": args.grading_proxy,
+            "image_registry": args.image_registry,
             "policy": "existing coding benchmark permissions",
             "sandbox": {"cpus": 4, "memory_mb": 6144, "pids_limit": 512, "network": "none"},
         },
@@ -661,7 +793,7 @@ def main() -> int:
         try:
             if not check_host(root, initial=False)["passed"]:
                 raise RuntimeError("host resources below minimum before next task")
-            digest, image_id = prepare_workspace(root, instance, workspace)
+            digest, image_id = prepare_workspace(root, instance, workspace, args.image_registry)
             result["image_digest"] = digest
             # No credential is resolved until the exact image passes the managed sandbox probe.
             result["agent_image_id"] = image_id
@@ -678,7 +810,8 @@ def main() -> int:
             if public["blocked"]:
                 raise RuntimeError("public preflight blocked: " + json.dumps(public))
             reservation = run_dir.name + ":" + instance.instance_id
-            ledger.reserve(reservation, args.task_cost_usd)
+            if ledger is not None:
+                ledger.reserve(reservation, args.task_cost_usd)
             task = run_agent(
                 instance,
                 rows[instance.instance_id],
@@ -690,22 +823,26 @@ def main() -> int:
                 args.append_only_optimization,
                 selected_features,
                 args.tool_contract_version,
+                args.harness_summary_mid_units,
+                args.python_navigation,
             )
             result["task_id"] = task.id
             result["task_status"] = task.status.value
             result["runtime_condition"] = task.runtime_condition.value
             result["metrics"] = task.report.model_dump(mode="json") if task.report else None
+            result["components"] = component_observations(workspace / ".patchloop/trace.jsonl")
             write_json(run_dir / f"{instance.instance_id}.task.json", task.model_dump(mode="json"))
             usage_known = bool(
                 task.report is not None
-                and task.report.cost_status == "estimated"
+                and (args.no_cost_limit or task.report.cost_status == "estimated")
                 and not task.report.unknown_usage_attempts
                 and not task.report.unknown_model_usage_calls
                 and task.report.reserved_cost_usd == 0
             )
-            ledger.settle(
-                reservation, task.report.cost_usd if task.report else 0, usage_known=usage_known
-            )
+            if ledger is not None:
+                ledger.settle(
+                    reservation, task.report.cost_usd if task.report else 0, usage_known=usage_known
+                )
             write_failure_evidence(
                 run_dir / f"{instance.instance_id}.task.json",
                 workspace / ".patchloop/trace.jsonl",
@@ -739,12 +876,18 @@ def main() -> int:
                 harness_python,
                 args.grading_proxy,
             )
-            if not usage_known:
+            recovered = recovered_usage_can_continue(
+                task, binding, workspace / ".patchloop/trace.jsonl"
+            )
+            result["usage_complete"] = usage_known
+            result["continued_after_recovered_request"] = recovered
+            if not usage_known and not recovered:
                 result["stop_reason"] = "incomplete_usage_or_cost"
                 stop = True
             if result["outcome"] == "evaluation_error":
                 stop = True
-            release_image(root, instance)
+            if not args.keep_images:
+                release_image(root, instance)
         except EvaluationBudgetError as exc:
             result["outcome"] = "not_run"
             result["stop_reason"] = "evaluation_budget_guard"

@@ -263,3 +263,111 @@ def test_report_uses_only_readable_archive_references(tmp_path, monkeypatch, quo
         foreign = runtime.gateway.execute("another-task", call.model_copy(update={"id": "foreign"}))
         assert not foreign.success
         assert "does not exist in this task" in foreign.output
+
+
+@pytest.mark.parametrize("max_steps", [3, 5])
+def test_completed_plan_does_not_finish_or_extend_budget(tmp_path, max_steps):
+    from patchloop.domain import TaskStatus
+    from patchloop.tools import UpdatePlanTool
+
+    runtime, task, provider, _store = setup_runtime(
+        tmp_path,
+        [
+            response("write_file", {"path": "value.py", "content": "VALUE = 2\n"}),
+            response("run_tests"),
+            ModelResponse(
+                content="Premature answer with tools",
+                tool_calls=[
+                    ToolCall(
+                        name="update_plan",
+                        arguments={
+                            "items": [
+                                {
+                                    "description": "Fix and test",
+                                    "status": "completed",
+                                    "evidence": ["pytest"],
+                                }
+                            ]
+                        },
+                    )
+                ],
+            ),
+            response("write_file", {"path": "value.py", "content": "VALUE = 3\n"}),
+            ModelResponse(content="Changed value.py again; it still needs verification."),
+        ],
+    )
+    runtime.gateway._tools["update_plan"] = UpdatePlanTool()
+    (runtime.gateway.context.repository / "value.py").write_text("VALUE = 1\n")
+    task.budget = task.budget.model_copy(update={"max_steps": max_steps})
+    finished = runtime.run(task)
+    completions = [e for e in runtime.event_logger.read() if e.type == "task.completed"]
+    if max_steps == 3:
+        assert finished.status is not TaskStatus.COMPLETED
+        assert not completions
+        assert len(provider.requests) == 3
+    else:
+        assert finished.status is TaskStatus.COMPLETED
+        assert finished.result == "Changed value.py again; it still needs verification."
+        assert len(completions) == 1
+        assert completions[0].data["completion_reason"] == "provider_final"
+        assert finished.report.verification_summary["freshness"] == "needs_recheck"
+        assert finished.report.verification_summary["coverage"] == "not_assessed"
+        assert any("completed" in m.content for m in provider.requests[3][0] if m.role == "tool")
+
+
+@pytest.mark.parametrize(
+    "mode,soft_mid", [("harness_v1", None), ("harness_v1", 128), ("layered_v1", None)]
+)
+def test_large_batch_then_change_test_plan_and_model_final(tmp_path, mode, soft_mid):
+    from patchloop.context.engine import ContextEngine
+    from patchloop.domain import TaskStatus
+    from patchloop.tools import ReadFileTool, UpdatePlanTool
+    from patchloop.tools.history import ReadHistoryTool
+
+    calls = [
+        ToolCall(id=f"large-{i}", name="read_file", arguments={"path": f"{i}.txt"})
+        for i in range(8)
+    ]
+    runtime, task, provider, store = setup_runtime(
+        tmp_path,
+        [
+            ModelResponse(tool_calls=calls),
+            response("write_file", {"path": "value.py", "content": "VALUE = 2\n"}),
+            response("run_tests", call_id="test-archive"),
+            response("update_plan", {"items": [{"description": "Done", "status": "completed"}]}),
+            ModelResponse(content="Updated value.py; the executed test succeeded."),
+        ],
+        mode,
+    )
+    task.execution.tool_contract_version = "recovery_v1"
+    task.execution = task.execution.model_copy(update={"harness_summary_mid_units": soft_mid})
+    for tool in [ReadFileTool(), ReadHistoryTool(), UpdatePlanTool()]:
+        runtime.gateway._tools[tool.name] = tool
+    (runtime.gateway.context.repository / "value.py").write_text("VALUE = 1\n")
+    for i in range(8):
+        (runtime.gateway.context.repository / f"{i}.txt").write_text(
+            "complete line " * 20
+            + "\n"
+            + "".join(f"line {j}: " + "content " * 15 + "\n" for j in range(300))
+        )
+    finished = runtime.run(task)
+    assert finished.status is TaskStatus.COMPLETED, finished.result
+    assert len(provider.requests) == 5
+    tool_messages = [m for m in provider.requests[1][0] if m.role == "tool"]
+    assert [m.tool_call_id for m in tool_messages] == [call.id for call in calls]
+    assert ContextEngine.estimate_messages(tool_messages) <= 4000
+    for message in tool_messages:
+        envelope = json.loads(message.content)
+        assert envelope["output_truncated"]
+        assert store.read_history(task.id, envelope["history_ref"]).content
+    test_entry = next(
+        e
+        for e in store.list_task_history(task.id)
+        if e.call_id == "test-archive" and e.kind == "tool_result"
+    )
+    archived = json.loads(store.read_history(task.id, test_entry.ref).content)
+    assert "capture" in archived
+    completions = [e for e in runtime.event_logger.read() if e.type == "task.completed"]
+    assert len(completions) == 1
+    assert completions[0].data["completion_reason"] == "provider_final"
+    assert finished.report.verification_summary["task_correctness"] == "not_assessed"

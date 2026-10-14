@@ -25,6 +25,7 @@ from patchloop.tools import (
     CreateFileTool,
     GetDiffTool,
     ListFilesTool,
+    NavigatePythonTool,
     PermissionLevel,
     ReadFileTool,
     ReadHistoryTool,
@@ -324,7 +325,9 @@ class CodingBenchmarkRunner:
             shutil.copy2(source, destination)
 
 
-def _coding_tools(*, layered: bool = False, recovery: bool = False) -> list[Tool]:
+def _coding_tools(
+    *, layered: bool = False, recovery: bool = False, jedi_navigation: bool = False,
+) -> list[Tool]:
     plan_tools: list[Tool] = (
         [RewriteTodoListTool(), UpdateTodoStatusTool(), WriteTaskNoteTool(), ReadHistoryTool()]
         if layered
@@ -335,6 +338,7 @@ def _coding_tools(*, layered: bool = False, recovery: bool = False) -> list[Tool
         ReadFileTool(),
         SearchTextTool(),
         SearchCodeTool(),
+        *([NavigatePythonTool()] if jedi_navigation else []),
         *plan_tools,
         CreateFileTool(),
         ApplyPatchTool(),

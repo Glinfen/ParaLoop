@@ -361,7 +361,7 @@ async def _await_supervised[T](
                     "provider request exceeded its total time limit",
                     request_sent=request_sent,
                     partial_output=response is not None,
-                    retryable=False,
+                    retryable=True,
                     usage_unknown=request_sent,
                 )
 
@@ -419,6 +419,7 @@ def _provider_error_for_httpx(exc: httpx.HTTPError, *, request_sent: bool) -> Pr
         return ProviderError(
             kind,
             "provider request could not be sent completely",
+            retryable=True,
             request_sent=True,
             usage_unknown=True,
         )
@@ -431,6 +432,7 @@ def _provider_error_for_httpx(exc: httpx.HTTPError, *, request_sent: bool) -> Pr
         return ProviderError(
             kind,
             "provider response stream ended before it was complete",
+            retryable=True,
             request_sent=True,
             partial_output=True,
             usage_unknown=True,
@@ -439,6 +441,7 @@ def _provider_error_for_httpx(exc: httpx.HTTPError, *, request_sent: bool) -> Pr
         return ProviderError(
             ProviderErrorKind.TRUNCATED,
             "provider closed the response before it was complete",
+            retryable=True,
             request_sent=True,
             partial_output=True,
             usage_unknown=True,

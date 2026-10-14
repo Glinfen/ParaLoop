@@ -85,6 +85,7 @@ class FakeTransport:
         self.scope_count = 0
         self.scope_closed = False
         self.encoded: list[EncodedRequest] = []
+        self.timeouts: list[ProviderTransportConfig] = []
         self.closed_responses: list[FakeResponse] = []
 
     @asynccontextmanager
@@ -103,7 +104,8 @@ class FakeTransport:
         *,
         control: Any = None,
     ) -> AsyncIterator[FakeResponse]:
-        del timeouts, control
+        del control
+        self.timeouts.append(timeouts)
         self.open_count += 1
         self.encoded.append(encoded)
         if not self.responses:
@@ -467,6 +469,53 @@ def test_authentication_error_is_not_retried() -> None:
         make_gateway(transport).complete_request(make_request())
 
     assert error.value.kind is ProviderErrorKind.AUTHENTICATION
+    assert transport.open_count == 1
+
+
+@pytest.mark.parametrize("failure", ["408", "500", "read_timeout", "disconnect"])
+@pytest.mark.parametrize("succeeds", [True, False])
+def test_explicit_retry_waits_one_minute_and_stops_after_three_attempts(failure, succeeds):
+    import httpx
+
+    from patchloop.providers.transport import _provider_error_for_httpx
+
+    clock = FakeClock()
+    binding = make_binding(total_timeout=720).model_copy(update={"transport":
+        ProviderTransportConfig(streaming=False, max_retries=2, total_timeout_seconds=720,
+                                attempt_timeout_seconds=180, retry_delay_seconds=60,
+                                retry_ambiguous_transport_errors=True)})
+
+    def response():
+        if failure.isdigit():
+            return FakeResponse(status_code=int(failure))
+        exc = (httpx.ReadTimeout("test") if failure == "read_timeout"
+               else httpx.RemoteProtocolError("test"))
+        return _provider_error_for_httpx(exc, request_sent=True)
+
+    transport = FakeTransport([response(), response(), FakeResponse() if succeeds else response()])
+    events = []
+    gateway = make_gateway(transport, binding=binding, clock=clock)
+    if succeeds:
+        result = gateway.complete_request(make_request(), on_event=events.append)
+        assert result.content == "complete"
+    else:
+        with pytest.raises(ProviderError):
+            gateway.complete_request(make_request(), on_event=events.append)
+    assert transport.open_count == 3
+    assert clock.value == pytest.approx(120)
+    assert all(config.total_timeout_seconds == 180 for config in transport.timeouts)
+    failures = [e for e in events if e.type is ProviderEventType.ATTEMPT_FAILED]
+    assert len(failures) == (2 if succeeds else 3)
+    assert all(e.usage_unknown for e in failures)
+
+
+@pytest.mark.parametrize("status", [400, 401, 403])
+def test_explicit_retry_does_not_repeat_permanent_errors(status):
+    binding = make_binding().model_copy(update={"transport": ProviderTransportConfig(
+        streaming=False, retry_delay_seconds=60, retry_ambiguous_transport_errors=True)})
+    transport = FakeTransport([FakeResponse(status_code=status)])
+    with pytest.raises(ProviderError):
+        make_gateway(transport, binding=binding).complete_request(make_request())
     assert transport.open_count == 1
 
 

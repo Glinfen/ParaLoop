@@ -429,3 +429,137 @@ def test_history_quota_omission_is_explicit_and_replay_idempotent(
         store.append_history(
             task.id, source_key="new-user", kind="user_input", content="more than five"
         )
+
+
+def test_harness_model_can_page_through_bounded_history(tmp_path):
+    import hashlib
+    import json
+
+    from patchloop.domain import TaskBudget, TaskStatus, ToolCall
+    from patchloop.events import EventLogger
+    from patchloop.providers import FakeProvider, ModelResponse
+    from patchloop.runtime import AgentRuntime
+    from patchloop.tools import ReadFileTool, ReadHistoryTool, ToolContext, ToolGateway
+
+    (tmp_path / "evidence.txt").write_text(
+        ''.join(f'{i}: 证据 "quoted" \\path\\ with details\n' for i in range(300)),
+        encoding="utf-8",
+    )
+    store = SQLiteStore(tmp_path / "state.db")
+    trace = EventLogger(tmp_path / "trace.jsonl")
+    task = Task(
+        goal="Read the archived evidence", repository=str(tmp_path),
+        budget=TaskBudget(max_steps=30, max_context_tokens=64000),
+        execution=TaskExecutionConfig(append_only_optimization="harness_v1",
+                                      tool_contract_version="recovery_v1"),
+    )
+    pages = []
+
+    def responses():
+        yield ModelResponse(tool_calls=[
+            ToolCall(id="original", name="read_file", arguments={"path": "evidence.txt"})
+        ])
+        original = next(m for m in provider.requests[-1][0] if m.tool_call_id == "original")
+        ref = json.loads(original.content)["history_ref"]
+        offset = 0
+        for index in range(25):
+            yield ModelResponse(tool_calls=[ToolCall(
+                id=f"page-{index}", name="read_history",
+                arguments={"ref": ref, "offset": offset, "limit": 8000},
+            )])
+            message = next(m for m in provider.requests[-1][0] if m.tool_call_id == f"page-{index}")
+            shown = json.loads(message.content)
+            page = shown["output"]
+            assert shown["success"] and isinstance(page, dict)
+            assert len(message.content) <= 8000
+            assert page["ref"] == ref and page["offset"] == offset
+            assert page["content"]
+            assert page["page_sha256"] == hashlib.sha256(page["content"].encode()).hexdigest()
+            pages.append(page["content"])
+            if page["next_offset"] is None:
+                assert page["complete"]
+                break
+            assert page["next_offset"] == offset + len(page["content"])
+            offset = page["next_offset"]
+        else:
+            pytest.fail("model-visible paging did not reach EOF")
+        yield ModelResponse(content="Read all archived evidence.")
+
+    provider = FakeProvider(responses())
+    runtime = AgentRuntime(
+        provider, ToolGateway(ToolContext(tmp_path), [ReadFileTool(), ReadHistoryTool()], trace),
+        trace, store,
+    )
+    finished = runtime.run(task)
+    assert finished.status is TaskStatus.COMPLETED, finished.result
+    source = next(e for e in store.list_task_history(task.id) if e.call_id == "original"
+                  and e.kind == "tool_result")
+    assert len(pages) > 1 and "".join(pages) == source.content
+
+
+@pytest.mark.parametrize("output_policy", ["legacy_v1", "bounded_evidence_v2"])
+@pytest.mark.parametrize("source_chars", [2100, 9000])
+def test_history_batch_reallocation_preserves_page_cursors(tmp_path, output_policy, source_chars):
+    import hashlib
+    import json
+
+    from patchloop.context.engine import ContextEngine
+    from patchloop.context.tool_batch import bound_tool_batch, rebound_tool_batch
+    from patchloop.domain import ToolCall
+    from patchloop.security import SecretRedactor
+    from patchloop.tools import ReadHistoryTool, ToolContext, ToolGateway
+
+    store = SQLiteStore(tmp_path / "state.db")
+    task = store.create_task(_task(tmp_path))
+    context = ToolContext(tmp_path)
+    context.state_store, context.task_id = store, task.id
+    context.tool_output_policy = output_policy
+    context.tool_contract_version = "recovery_v1"
+    context.exploration_policy = "bounded_v1"
+    gateway = ToolGateway(context, [ReadHistoryTool()])
+    offset = 17
+    entries, results = [], []
+    for index in range(3):
+        entry = store.append_history(
+            task.id, source_key=f"source-{index}", kind="tool_result",
+            content=('证据 "quoted" \\path\\\n' * source_chars)[:source_chars],
+            capture_incomplete=index == 2,
+        )
+        entries.append(entry)
+        result = gateway.execute(task.id, ToolCall(
+            id=f"page-{index}", name="read_history",
+            arguments={"ref": entry.ref, "offset": offset, "limit": 8000},
+        ))
+        assert result.success
+        results.append(result)
+    saved = [r.model_dump_json() for r in results]
+    messages = bound_tool_batch(
+        task.id, results, per_tool_chars=8000, fits=lambda _: True,
+        redactor=SecretRedactor(), tool_output_policy=output_policy,
+    )
+    def fits(values):
+        return ContextEngine.estimate_messages(values) <= 1800
+
+    reduced = rebound_tool_batch(messages, per_tool_chars=8000, fits=fits)
+    assert fits(reduced)
+    assert reduced == rebound_tool_batch(reduced, per_tool_chars=8000, fits=fits)
+    for group in (messages, reduced):
+        assert ContextEngine.estimate_messages(group) <= 4000
+        for entry, result, message in zip(entries, results, group, strict=True):
+            page = json.loads(message.content)["output"]
+            assert page["ref"] == entry.ref and page["hash"] == entry.content_sha256
+            assert page["content"] and page["offset"] == offset
+            end = offset + len(page["content"])
+            assert page["content"] == entry.content[offset:end]
+            assert page["next_offset"] == (end if end < len(entry.content) else None)
+            assert page["page_sha256"] == hashlib.sha256(page["content"].encode()).hexdigest()
+            assert page["capture_incomplete"] == entry.capture_incomplete
+            assert page["complete"] == (end == len(entry.content) and not entry.capture_incomplete)
+            if len(page["content"]) < len(json.loads(result.output)["content"]):
+                assert "visible_source_output" not in page
+    minimum = rebound_tool_batch(messages, per_tool_chars=8000, fits=lambda _: False)
+    for entry, message in zip(entries, minimum, strict=True):
+        page = json.loads(message.content)["output"]
+        assert page["ref"] == entry.ref and page["offset"] == page["next_offset"] == offset
+        assert page["content"] == "" and page["complete"] is False
+    assert [r.model_dump_json() for r in results] == saved

@@ -312,7 +312,7 @@ def _safe_completed(context: ToolContext, completed: SandboxResult) -> SandboxRe
 
 
 def _record_history_capture(context: ToolContext, completed: SandboxResult) -> None:
-    if not context.layered_context:
+    if not context.layered_context and context.tool_contract_version != "recovery_v1":
         return
     body = json.dumps(
         {
@@ -347,7 +347,9 @@ def _record_timeout_capture(
 ) -> None:
     if error.captured is not None:
         _end_validation(context, details=error.captured.stdout_tail + error.captured.stderr_tail)
-    if not context.layered_context or error.captured is None:
+    if (not context.layered_context and context.tool_contract_version != "recovery_v1") or (
+        error.captured is None
+    ):
         return
     body = json.dumps(
         {

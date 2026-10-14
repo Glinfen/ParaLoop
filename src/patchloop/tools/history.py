@@ -31,45 +31,35 @@ class ReadHistoryTool(Tool):
         request = ReadHistoryInput.model_validate(arguments)
         if context.state_store is None or not context.task_id:
             raise RuntimeError("task history is unavailable")
-        if context.tool_output_policy == "bounded_evidence_v2":
-            # Re-page the immutable source, never slice its serialized JSON shell.
-            limit = min(request.limit, 8000)
-            while True:
-                page = self._read_page(context, request, limit)
-                value = {
-                    **page.model_dump(mode="json"),
-                    "offset": request.offset,
-                    "page_sha256": hashlib.sha256(page.content.encode()).hexdigest(),
-                    "effective_limit": limit,
-                }
-                rendered = json.dumps(value, ensure_ascii=False)
-                # Leave capacity for the program-owned batch receipt and source reference.
-                if (
-                    ContextEngine.estimate_message(
-                        ModelMessage(role="tool", tool_call_id=context.call_id, content=rendered)
-                    )
-                    <= 2000
-                ):
-                    return rendered
-                if limit == 1:
-                    raise ValueError("tool_envelope_unfit")
-                limit = max(1, limit // 2)
-        page = self._read_page(context, request, request.limit)
-        if context.exploration_policy == "bounded_v1":
+        entry = None
+        if (context.exploration_policy == "bounded_v1"
+                and context.tool_output_policy != "bounded_evidence_v2"):
+            entries = context.state_store.list_task_history(context.task_id, kind="tool_result")
+            entry = next((entry for entry in entries if entry.ref == request.ref), None)
+        # Re-page the immutable source for every output policy, never slice its JSON shell.
+        limit = request.limit
+        while True:
+            page = self._read_page(context, request, limit)
             value = {
                 **page.model_dump(mode="json"),
                 "offset": request.offset,
                 "page_sha256": hashlib.sha256(page.content.encode()).hexdigest(),
+                "effective_limit": limit,
             }
-            entries = context.state_store.list_task_history(context.task_id, kind="tool_result")
-            entry = next((entry for entry in entries if entry.ref == request.ref), None)
             if entry is not None and entry.content is not None:
                 value["source_call_id"] = entry.call_id
                 value["visible_source_output"] = visible_source_output(
                     entry.content, request.offset, page.content
                 )
-            return json.dumps(value, ensure_ascii=False)
-        return page.model_dump_json()
+            rendered = json.dumps(value, ensure_ascii=False)
+            # Leave capacity for the program-owned batch receipt and source reference.
+            if ContextEngine.estimate_message(
+                ModelMessage(role="tool", tool_call_id=context.call_id, content=rendered)
+            ) <= 2000:
+                return rendered
+            if limit == 1:
+                raise ValueError("tool_envelope_unfit")
+            limit = max(1, limit // 2)
 
     @staticmethod
     def _read_page(context: ToolContext, request: ReadHistoryInput, limit: int) -> HistoryPage:

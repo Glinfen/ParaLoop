@@ -50,7 +50,8 @@ def fixture(tmp_path, configuration, *, transform_source=None):
                 "name": "source-one",
                 "repeat": 0,
                 "configuration": configuration,
-                "purpose": "reduction_comparison",
+                "purpose": ("uncompressed_control" if configuration.endswith("_uncompressed")
+                            else "reduction_comparison"),
                 "source": ref(tmp_path, tmp_path / "source.json"),
                 "preflight_lock": ref(tmp_path, tmp_path / "preflight.json"),
                 "preflight_lock_sha256": lock["lock_sha256"],
@@ -89,7 +90,8 @@ class FakeGateway:
         self.binding = binding
         state = capture.get("intent", {}).get("tiered_state", {})
         outputs = []
-        if state.get("publication_kind") != "history_reduction":
+        if (state.get("publication_kind") != "history_reduction"
+                and capture.get("branch") != "uncompressed_control"):
             continuation = ProviderContinuation(deepseek_reasoning_content="fixture reasoning")
             if (
                 state["config"].get("generation_mode", "select_then_generate")
@@ -328,6 +330,7 @@ def test_legacy_lock_is_preserved_and_requires_audit_before_resume(tmp_path, mar
     "structured_v1-below_recovery-practical_relations",
     "structured_v1-below_recovery-practical_paths",
     "structured_v1-below_recovery-practical_observations",
+    "structured_v1-below_recovery-practical_uncompressed",
 ])
 def test_task_mode_uses_real_retrieval_runtime_with_frozen_configuration(
     tmp_path, monkeypatch, interrupt, configuration
@@ -340,6 +343,9 @@ def test_task_mode_uses_real_retrieval_runtime_with_frozen_configuration(
     corpus.mkdir()
     (corpus / "example.py").write_text("def add(a, b): return a + b\n", encoding="utf-8")
     manifest["mode"] = "task_continuation"
+    manifest["trials"][0]["capture_context"] = configuration.endswith(
+        ("practical_observations", "practical_uncompressed")
+    )
     manifest["trials"][0]["task"] = {
         "corpus_path": "corpus",
         "corpus_sha256": repository_tree_sha256(corpus),
@@ -355,7 +361,9 @@ def test_task_mode_uses_real_retrieval_runtime_with_frozen_configuration(
         ProviderBinding.model_validate(manifest["binding"]), lock["configurations"][0]["capture"]
     )
     relation_review = configuration.endswith(("practical_relations", "practical_paths"))
-    observation_review = configuration.endswith("practical_observations")
+    observation_review = configuration.endswith(
+        ("practical_observations", "practical_uncompressed")
+    )
     review = observation_review or relation_review or configuration.endswith(
         ("practical_review", "practical_reads", "practical_lookup")
     )
@@ -398,6 +406,15 @@ def test_task_mode_uses_real_retrieval_runtime_with_frozen_configuration(
     parsed = FrameworkManifest.model_validate(manifest)
     identity = trial_identity(parsed, parsed.trials[0])
     saved = SQLiteStore(tmp_path / "results" / identity / "state/state.sqlite").get_task(identity)
+    if configuration.endswith("_uncompressed"):
+        assert saved.execution.context_retention_policy == "uncompressed_v1"
+        assert result["results"][0]["control_outcome"] == "completed"
+        manifest["trials"][0]["purpose"] = "boundary_control"
+        with pytest.raises(ValueError, match="policy and trial purpose"):
+            verify(tmp_path, manifest, None, check_only=True)
+        manifest["trials"][0]["purpose"] = "uncompressed_control"
+    else:
+        assert "context_retention_policy" not in saved.execution.model_dump()
     assert saved.execution.tool_output_policy == "bounded_evidence_v2"
     assert saved.execution.tiered_compaction.generation_mode == "direct"
     if configuration.endswith("practical_reads"):

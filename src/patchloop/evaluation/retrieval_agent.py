@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Literal, cast
@@ -325,8 +326,10 @@ def run_agent_trial(
     ] = "legacy_v1",
     tiered_compaction: TieredCompactionConfig | None = None,
     context_budget_policy: Literal["legacy_v1", "separated_v2"] = "legacy_v1",
+    context_retention_policy: Literal["managed_v1", "uncompressed_v1"] = "managed_v1",
     tool_output_policy: Literal["legacy_v1", "bounded_evidence_v2"] = "legacy_v1",
     resume: bool = False,
+    runtime_factory: Callable[..., AgentRuntime] = AgentRuntime,
 ) -> Task:
     """Run one isolated read-only trial through the production Runtime and Gateway."""
     corpus = corpus.resolve(strict=True)
@@ -359,6 +362,7 @@ def run_agent_trial(
     gateway.logical_call_limit = budget.max_logical_tool_calls or MAX_TOOL_CALLS
     execution = TaskExecutionConfig(
         context_budget_policy=context_budget_policy,
+        context_retention_policy=context_retention_policy,
         exploration_policy=exploration_policy,
         exploration_completion_policy=exploration_completion_policy,
         tool_output_policy=tool_output_policy,
@@ -396,7 +400,7 @@ def run_agent_trial(
         if not callable(getattr(provider, "complete_request", None)):
             raise ValueError("a bound retrieval trial requires a ProviderGateway")
         trial_provider = StopOnUnknownUsageProvider(cast(ProviderGateway, provider), binding)
-    runtime = AgentRuntime(trial_provider, gateway, trace, store)
+    runtime = runtime_factory(trial_provider, gateway, trace, store)
     if resume:
         saved = store.get_task(task_id)
         if (saved.goal, saved.repository, saved.budget, saved.execution) != (

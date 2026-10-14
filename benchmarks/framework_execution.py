@@ -13,6 +13,7 @@ from benchmarks.tiered_compaction_experiment import (
     check_framework,
     framework_completion_policy,
     framework_configurations,
+    framework_retention_policy,
 )
 from patchloop.domain import TaskBudget
 from patchloop.evaluation.manifest import repository_tree_sha256
@@ -67,13 +68,16 @@ class FrameworkTrial(BaseModel):
     name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")
     repeat: int = Field(ge=0)
     configuration: str
-    purpose: Literal["reduction_comparison", "none_baseline", "boundary_control"]
+    purpose: Literal[
+        "reduction_comparison", "none_baseline", "boundary_control", "uncompressed_control"
+    ]
     source: FrozenFile
     preflight_lock: FrozenFile
     preflight_lock_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     budget: TaskBudget
     cap_cny: Decimal = Field(gt=0, allow_inf_nan=False)
     task: RuntimeInput | None = None
+    capture_context: bool = Field(default=False, exclude_if=lambda v: not v)
 
 
 class FrameworkManifest(BaseModel):
@@ -175,7 +179,14 @@ def verify(root: Path, manifest_data: dict, authorization: dict | None, *, check
         if len(rows) != 1:
             raise ValueError("selected configuration is not uniquely frozen")
         captured = rows[0]["capture"]
-        if captured["capacity_gate"] != "passed":
+        uncompressed = framework_retention_policy(trial.configuration) == "uncompressed_v1"
+        if uncompressed != (trial.purpose == "uncompressed_control"):
+            raise ValueError("uncompressed policy and trial purpose must agree")
+        if uncompressed and manifest.mode != "task_continuation":
+            raise ValueError("uncompressed control requires task_continuation mode")
+        if captured["capacity_gate"] != "passed" and not (
+            uncompressed and captured["capacity_gate"] == "not_applicable"
+        ):
             raise ValueError("selected trial capacity gate failed")
         policy = configurations[trial.configuration]
         if trial.purpose == "reduction_comparison" and (
@@ -485,7 +496,13 @@ def run(root, manifest_data, authorization=None, *, check_only=False, resume=Fal
                     )
                 else:
                     from patchloop.evaluation.retrieval_agent import run_agent_trial
+                    from patchloop.runtime import AgentRuntime
 
+                    runtime_factory = AgentRuntime
+                    if trial.capture_context:
+                        from benchmarks.framework_capture import AttributionRuntime
+
+                        runtime_factory = AttributionRuntime
                     task = run_agent_trial(
                         guarded,
                         arm=trial.task.arm,
@@ -504,8 +521,10 @@ def run(root, manifest_data, authorization=None, *, check_only=False, resume=Fal
                         compression_policy="tiered_summary_v1",
                         tiered_compaction=config,
                         context_budget_policy="separated_v2",
+                        context_retention_policy=framework_retention_policy(trial.configuration),
                         tool_output_policy="bounded_evidence_v2",
                         resume=resume and state_dir.exists(),
+                        runtime_factory=runtime_factory,
                     )
                     store = SQLiteStore(state_dir / "state.sqlite")
                     passed = task.status.value == "completed"
@@ -519,6 +538,13 @@ def run(root, manifest_data, authorization=None, *, check_only=False, resume=Fal
                     "task_status": task.status.value,
                     "report": task.report.model_dump(mode="json") if task.report else None,
                 }
+                if framework_retention_policy(trial.configuration) == "uncompressed_v1":
+                    limited = any(e.type == "context.capacity_limited"
+                                  for e in EventLogger(state_dir / "trace.jsonl").read())
+                    result["control_outcome"] = (
+                        "capacity_limited" if limited else "completed" if passed else "other_stop"
+                    )
+                    result["context_retention_policy"] = "uncompressed_v1"
             except LeaseConflict as exc:
                 # The OS lock can be free before the dead worker's durable lease expires.
                 # Keep the trial resumable instead of committing a terminal failed outcome.

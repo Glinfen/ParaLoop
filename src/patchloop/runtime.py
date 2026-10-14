@@ -48,7 +48,7 @@ from patchloop.context.presentation import (
     timestamp_label,
     tool_observation_envelope,
 )
-from patchloop.context.tool_batch import bound_tool_batch
+from patchloop.context.tool_batch import bound_tool_batch, rebound_tool_batch
 from patchloop.domain import (
     AgentStep,
     ContextFeaturesV1,
@@ -143,6 +143,7 @@ from patchloop.prompt_cache.coordinator import (
     compute_prefix_budget,
     decide_append_only_compression,
     observe_append_only_rebase,
+    retained_compression_tail,
 )
 from patchloop.prompt_cache.epoch import validate_compression_summary
 from patchloop.prompt_cache.publication import (
@@ -214,8 +215,10 @@ Call update_plan before any write or execute tool, and keep the plan current as 
 After a failed write or execution, inspect the observation and update the plan before retrying.
 Keep plans concise: use two to four short items, brief evidence, and update only at phase changes,
 failure recovery, or completion. The run_tests tool accepts only pytest or unittest commands;
-never pass python -c or an ad-hoc script. Once the relevant tests pass, avoid speculative or
-duplicate checks: inspect the diff, complete the plan, and answer. Keep the final response concise
+never pass python -c or an ad-hoc script. Test evidence covers only the executed scope.
+Before answering, compare the original request, diff and available verification evidence.
+Check concrete gaps if any; otherwise complete the plan and answer without duplicate checks.
+Keep the final response concise
 and do not paste full source files unless the user asks for them. Avoid duplicate discovery: in a
 small repository, list files and then read the relevant files directly; search only when locations
 are unknown. Treat working memory's read_files list as completed discovery and do not re-read an
@@ -910,9 +913,7 @@ class AgentRuntime:
                                     path = call.get("arguments", {}).get("path")
                                     if path is not None and path not in read_paths:
                                         read_paths.append(path)
-                        review_policy = (
-                            task.execution.exploration_completion_policy != "legacy_v1"
-                        )
+                        review_policy = task.execution.exploration_completion_policy != "legacy_v1"
                         thresholds = (
                             sorted({max(1, (limit * ratio + 99) // 100) for ratio in (75, 90)})
                             if review_policy else (30, 36)
@@ -1193,6 +1194,7 @@ class AgentRuntime:
                 if (
                     task.execution.exploration_policy == "bounded_v1"
                     and not finalizing
+                    and task.budget.max_cost_usd is not None
                     and not replay_prompt
                     and persisted_step is None
                     and not self._provider_request_exists(provider_request_id)
@@ -1724,7 +1726,7 @@ class AgentRuntime:
                     elif task.execution.append_only_optimization == "layered_v1":
                         observation = self._layered_tool_observation(task, result, observation)
                     observation = self._verification_observation(task, result, observation)
-                    if task.execution.append_only_optimization != "layered_v1":
+                    if task.execution.append_only_optimization not in {"layered_v1", "harness_v1"}:
                         self._truncated_tool_outputs += int(truncated)
                     self._append_prompt_messages(
                         task,
@@ -1779,35 +1781,17 @@ class AgentRuntime:
                                 ErrorKind.BUDGET_EXCEEDED,
                                 f"tool failure budget exceeded ({task.budget.max_tool_failures})",
                             )
-                if task.execution.append_only_optimization == "layered_v1":
+                if task.execution.append_only_optimization in {"layered_v1", "harness_v1"}:
                     root = messages[:tool_group_start]
-                    candidate_request = ProviderRequest(
-                        request_id="tool-group-candidate",
-                        task_id=task.id,
-                        purpose=ProviderRequestPurpose.AGENT_STEP,
-                        step_index=step_index,
-                        tools=tuple(specifications),
-                        messages=(),
-                        max_output_tokens=self._ordinary_output_limit(task),
+                    history = (
+                        self.state_store.list_task_history(task.id, kind="tool_result")
+                        if self.state_store is not None else []
                     )
-                    assert self.state_store is not None
-
-                    def fits_tool_group(
-                        incoming: list[ModelMessage],
-                        candidate_request: ProviderRequest = candidate_request,
-                        root: list[ModelMessage] = root,
-                    ) -> bool:
-                        snapshot = self._window_budget(task)
-                        return admit_context(
-                            candidate_request.model_copy(
-                                update={"messages": tuple([*root, *incoming])}
-                            ),
-                            self.provider_binding,
-                            task_input_limit=None if snapshot else task.budget.max_context_tokens,
-                            request_input_limit=snapshot.W if snapshot else None,
-                            safety_units=context_safety_units(self.provider_binding),
-                        ).fits
-
+                    recoverable = {
+                        entry.call_id for entry in history if entry.readable
+                        and entry.call_id is not None
+                        and any(spec.name == "read_history" for spec in specifications)
+                    }
                     bounded_messages = bound_tool_batch(
                         task.id,
                         step.tool_results,
@@ -1818,13 +1802,11 @@ class AgentRuntime:
                         calls=response.tool_calls,
                         presentations=messages[tool_group_start:],
                         capture_missing={
-                            entry.call_id: entry.missing_bytes
-                            for entry in self.state_store.list_task_history(
-                                task.id, kind="tool_result"
-                            )
+                            entry.call_id: entry.missing_bytes for entry in history
                             if entry.capture_incomplete and entry.call_id is not None
                         },
-                        fits=fits_tool_group,
+                        fits=lambda incoming: True,
+                        recoverable_calls=recoverable,
                     )
                     # These complete JSON objects have already been guarded and redacted.
                     self._truncated_tool_outputs += sum(
@@ -1842,9 +1824,14 @@ class AgentRuntime:
                                 len(message.content) for message in bounded_messages
                             ),
                             "presented_tokens": ContextEngine.estimate_messages(bounded_messages),
-                            "presentations": [
-                                message.model_dump(mode="json") for message in bounded_messages
-                            ],
+                            # Existing evidence consumers read the bounded model view here.
+                            "presentations": [m.model_dump(mode="json") for m in bounded_messages],
+                            "strategy": task.execution.append_only_optimization,
+                            "budget_units": 4000,
+                            "budget_chars": 16000,
+                            "original_chars": sum(len(r.output) for r in step.tool_results),
+                            "omitted_calls": sum(json.loads(m.content)["output_truncated"]
+                                                 for m in bounded_messages),
                         },
                     )
                 if self.gateway.context.replan_count > task.budget.max_replans:
@@ -1852,16 +1839,6 @@ class AgentRuntime:
                         task,
                         ErrorKind.BUDGET_EXCEEDED,
                         f"replan budget exceeded ({task.budget.max_replans})",
-                    )
-
-                convergence_summary = self._verified_plan_completion_summary()
-                if convergence_summary is not None:
-                    return self._complete(
-                        task,
-                        step,
-                        step_index,
-                        convergence_summary,
-                        completion_reason="verified_plan",
                     )
 
                 step.status = StepStatus.COMPLETED
@@ -2026,47 +2003,6 @@ class AgentRuntime:
             },
         )
         return task
-
-    def _verified_plan_completion_summary(self) -> str | None:
-        plan = self.gateway.context.plan
-        if (
-            plan is None
-            or self.gateway.context.requires_replan
-            or any(item.status is not StepStatus.COMPLETED for item in plan.items)
-        ):
-            return None
-        changed_paths = self.gateway.context.changes.changed_paths()
-        if not changed_paths:
-            return None
-        last_mutation = max(
-            (
-                index
-                for index, result in enumerate(self.gateway.history)
-                if result.tool_name in _MUTATION_TOOL_NAMES and result.success
-            ),
-            default=-1,
-        )
-        test_results = [
-            (index, result)
-            for index, result in enumerate(self.gateway.history)
-            if result.tool_name == "run_tests"
-        ]
-        if last_mutation < 0 or not test_results:
-            return None
-        last_test_index, last_test = test_results[-1]
-        record = last_test.validation
-        if (
-            last_test_index <= last_mutation
-            or not last_test.success
-            or record is None
-            or record.schema_version != 1
-            or record.command_kind != "test"
-            or record.command_outcome != "succeeded"
-            or last_test.call_id in self.gateway.context.restored_validation_call_ids
-        ):
-            return None
-        paths = ", ".join(changed_paths)
-        return f"Completed the plan; the observed test command succeeded for changes in: {paths}."
 
     def _pending_input_turns(self, task: Task, after_sequence: int) -> list[Turn]:
         if self.state_store is None or task.session_id is None:
@@ -2828,7 +2764,8 @@ class AgentRuntime:
         status = EffectStatus.SUCCEEDED if result.success else EffectStatus.FAILED
         terminal = effect.model_copy(update={"status": status})
         reference = f"tool-result:{effect.task_id}:{call.id}"
-        if self.gateway.context.layered_context:
+        if (self.gateway.context.layered_context
+            or self.gateway.context.tool_contract_version == "recovery_v1"):
             self.state_store.commit_effect(
                 terminal,
                 expected_version=effect.version,
@@ -3396,11 +3333,12 @@ class AgentRuntime:
                 "cost_usd",
                 self._cost_usd + self._reserved_cost_usd,
                 task.budget.max_cost_usd,
-                f"cost budget exceeded (${task.budget.max_cost_usd:.4f})",
+                f"cost budget exceeded (${task.budget.max_cost_usd:.4f})"
+                if task.budget.max_cost_usd is not None else "cost limit disabled",
             ),
         )
         for resource, consumed, limit, message in checks:
-            if consumed > limit:
+            if limit is not None and consumed > limit:
                 self._emit(
                     "budget.exceeded",
                     task,
@@ -3448,6 +3386,15 @@ class AgentRuntime:
     def _admit_request(self, task: Task, request: ProviderRequest) -> ContextAdmission:
         budget = self._window_budget(task)
         if budget is not None:
+            if task.execution.context_retention_policy == "uncompressed_v1":
+                if request.purpose is not ProviderRequestPurpose.AGENT_STEP:
+                    raise ContextBudgetError("uncompressed_v1 forbids compression requests")
+                return admit_context(
+                    request,
+                    self.provider_binding,
+                    request_input_limit=budget.M - budget.G - budget.S,
+                    safety_units=budget.S,
+                )
             return admit_context(
                 request,
                 self.provider_binding,
@@ -3662,6 +3609,7 @@ class AgentRuntime:
                 active_attempt_id = event.attempt_id
                 if (
                     task.execution.append_only_optimization == "layered_v1"
+                    and task.budget.max_cost_usd is not None
                     and self.provider_binding.pricing is None
                     and self._provider_name != "fake"
                 ):
@@ -3680,7 +3628,8 @@ class AgentRuntime:
                         budget_error = exc
                         raise TransportControlError("budget") from None
                 if (
-                    self._cost_usd + self._reserved_cost_usd + reservation
+                    task.budget.max_cost_usd is not None
+                    and self._cost_usd + self._reserved_cost_usd + reservation
                     > task.budget.max_cost_usd
                 ):
                     budget_error = ProviderError(
@@ -4154,6 +4103,9 @@ class AgentRuntime:
             if isinstance(payload, dict):
                 payload["verification_state"] = hint
                 candidate = json.dumps(payload, ensure_ascii=False)
+            elif task.execution.append_only_optimization in {"harness_v1", "layered_v1"}:
+                candidate = json.dumps({"output": rendered, "verification_state": hint},
+                                       ensure_ascii=False)
             else:
                 candidate = rendered + "\nVerification: " + json.dumps(hint, ensure_ascii=False)
             if len(candidate) <= task.budget.max_tool_output_chars:
@@ -4328,10 +4280,22 @@ class AgentRuntime:
             max_output_tokens=self._ordinary_output_limit(task),
             tiered_compaction=task.execution.tiered_compaction,
         )
+        uncompressed = task.execution.context_retention_policy == "uncompressed_v1"
+        if uncompressed:
+            snapshot = budget.window_budget
+            if snapshot is None:
+                raise CheckpointSchemaError("uncompressed_v1 requires a separated window")
+            budget = budget.model_copy(
+                update={
+                    "ordinary_limit": snapshot.M - snapshot.G - snapshot.S,
+                }
+            )
         pending_compression = self._pending_context_compaction is not None or (
             cache.append_only_state is not None
             and (cache.append_only_state.compression_request_id is not None)
         )
+        if uncompressed and pending_compression:
+            raise CheckpointSchemaError("uncompressed_v1 cannot resume a compaction intent")
         if replay and not pending_compression:
             return state, engine.build_append_only(
                 messages, specifications, max_input_tokens=budget.ordinary_limit
@@ -4446,7 +4410,7 @@ class AgentRuntime:
             need_compaction = need_compaction or (
                 result.decision.candidate_input_tokens >= budget.soft_limit
             )
-        if result.decision.action == "rebase":
+        if result.decision.action == "rebase" and not uncompressed:
             if state.pending_effect_ids or state.pending_provider_request_id is not None:
                 raise ContextBudgetError("layered rebase requires a complete tool boundary")
             old_indices = set(
@@ -4552,6 +4516,9 @@ class AgentRuntime:
                     trigger_units=budget.window_budget.C,
                     admission_fits=checked.fits,
                 )
+            would_compact = need_compaction
+            if uncompressed:
+                need_compaction = False
             self._emit(
                 "context.trigger",
                 task,
@@ -4559,6 +4526,15 @@ class AgentRuntime:
                     **checked.model_dump(mode="json"),
                     "input_fingerprint": input_fingerprint(preview),
                     "triggered": need_compaction,
+                    **(
+                        {
+                            "context_retention_policy": "uncompressed_v1",
+                            "would_trigger": would_compact,
+                            "effective_input_limit": budget.ordinary_limit,
+                        }
+                        if uncompressed
+                        else {}
+                    ),
                     "trigger_reason": "hard_admission" if not checked.fits else "C_threshold",
                     "step_index": state.next_step_index,
                     "request_id": self._provider_request_id(
@@ -4586,6 +4562,20 @@ class AgentRuntime:
             consumed_input_sequence=state.consumed_input_sequence,
         )
         self._persist_checkpoint(updated)
+        if uncompressed:
+            if result.decision.action == "pause":
+                raise ContextBudgetError(result.decision.reason)
+            if not checked.fits:
+                self._emit(
+                    "context.capacity_limited",
+                    task,
+                    {
+                        **checked.model_dump(mode="json"),
+                        "context_retention_policy": "uncompressed_v1",
+                        "step_index": state.next_step_index,
+                    },
+                )
+                raise ContextBudgetError("capacity_limited: uncompressed history cannot fit")
         if need_compaction:
             return self._compact_layered_window(
                 task,
@@ -4629,6 +4619,8 @@ class AgentRuntime:
         *,
         hard: bool,
     ) -> tuple[RuntimeCheckpoint, ContextWindow]:
+        if task.execution.context_retention_policy == "uncompressed_v1":
+            raise ContextBudgetError("uncompressed_v1 forbids history compaction")
         if task.execution.compression_policy == "tiered_summary_v1":
             return self._compact_tiered_window(
                 task,
@@ -5029,6 +5021,8 @@ class AgentRuntime:
         hard: bool,
     ) -> tuple[RuntimeCheckpoint, ContextWindow]:
         """Durable, bounded independent dialogue; every call uses the existing receipt ledger."""
+        if task.execution.context_retention_policy == "uncompressed_v1":
+            raise ContextBudgetError("uncompressed_v1 forbids history compaction")
         cache, store = self._prompt_cache, self.state_store
         config = task.execution.tiered_compaction
         if cache is None or cache.append_only_state is None or store is None or config is None:
@@ -6888,6 +6882,12 @@ class AgentRuntime:
         )
         estimated = engine.estimate_messages(messages) + engine.estimate_tools(specifications)
         unsent_suffix = base_messages[prefix.last_submitted_message_count :]
+        retained = (
+            retained_compression_tail(
+                base_messages[cache.prefix_message_count:prefix.last_submitted_message_count],
+                budget.ordinary_limit,
+            ) if prefix.optimization_version == "harness_v1" else []
+        )
         rebase_observation = observe_append_only_rebase(
             root_messages=cache.frozen_prefix[: prefix.root_prefix_message_count],
             unsent_suffix_messages=unsent_suffix,
@@ -6895,6 +6895,7 @@ class AgentRuntime:
             tools=specifications,
             budget=budget,
             candidate_input_tokens=estimated,
+            retained_messages=retained,
         )
         # Preserve the existing scheduler behavior; expose this sentinel only as such.
         mandatory_rebase_tokens = (
@@ -6916,6 +6917,104 @@ class AgentRuntime:
             recovering_compression=recovering_compression,
             oversized_delta=oversized_delta,
         )
+        if (
+            not recovering_compression
+            and task.execution.append_only_optimization == "harness_v1"
+            and task.execution.context_retention_policy != "uncompressed_v1"
+            and decision.reason == "insufficient_rebase_headroom"
+            and "memory_snapshot_limit_exceeded" not in rebase_observation.constraints
+        ):
+            # Map every unsent result by its position, retaining intervening calls/users.
+            positions = [i for i in range(prefix.last_submitted_message_count, len(base_messages))
+                         if base_messages[i].role == "tool"]
+            visible = [base_messages[i] for i in positions]
+            # Older checkpoints may contain pre-envelope presentations. Normalize those
+            # from their saved view, never by re-executing a tool or reloading full bodies.
+            normalized = []
+            for message in visible:
+                try:
+                    envelope = json.loads(message.content)
+                except ValueError:
+                    envelope = None
+                if isinstance(envelope, dict) and envelope.get("call_id") == message.tool_call_id:
+                    normalized.append(message)
+                else:
+                    result = next((r for r in state.tool_history
+                                   if r.call_id == message.tool_call_id), None)
+                    if result is None:
+                        raise ContextBudgetError("unsent_tool_receipt_missing_identity")
+                    normalized.extend(bound_tool_batch(
+                        task.id, [result.model_copy(update={"output": message.content})],
+                        per_tool_chars=min(16000, task.budget.max_tool_output_chars),
+                        fits=lambda incoming: True, redactor=engine.redactor,
+                        presentations=[message], recoverable_calls=set(),
+                    ))
+
+            def replace_visible(incoming: list[ModelMessage]) -> list[ModelMessage]:
+                replacement = dict(zip(positions, incoming, strict=True))
+                return [replacement.get(i, message) for i, message in enumerate(base_messages)]
+
+            def fits_rebase(incoming: list[ModelMessage]) -> bool:
+                candidate = replace_visible(incoming)
+                preview = observe_append_only_rebase(
+                    root_messages=cache.frozen_prefix[:prefix.root_prefix_message_count],
+                    unsent_suffix_messages=candidate[prefix.last_submitted_message_count:],
+                    publication_state=publication, tools=specifications, budget=budget,
+                    candidate_input_tokens=0, retained_messages=retained,
+                )
+                return not preview.constraints
+
+            reduced = rebound_tool_batch(
+                normalized, per_tool_chars=min(16000, task.budget.max_tool_output_chars),
+                fits=fits_rebase,
+            ) if normalized else []
+            if not fits_rebase(reduced):
+                fixed = rebase_observation.root_tokens + rebase_observation.tool_tokens + (
+                    rebase_observation.snapshot_tokens + rebase_observation.retained_tail_tokens
+                    + rebase_observation.summary_wrapper_tokens + budget.summary_limit
+                )
+                non_tools = engine.estimate_messages(
+                    [m for m in unsent_suffix if m.role != "tool"]
+                )
+                reason = ("fixed_root_schema_publication" if fixed >= budget.ordinary_limit
+                          else "tool_arguments_or_non_tool_tail"
+                          if fixed + non_tools >= budget.ordinary_limit
+                          else "minimum_tool_receipts")
+                raise ContextBudgetError("insufficient_rebase_headroom:" + reason)
+            before = sum(len(m.content) for m in visible)
+            after = sum(len(m.content) for m in reduced)
+            if after >= before:
+                raise ContextBudgetError("insufficient_rebase_headroom:no_body_reduction")
+            self._truncated_tool_outputs += sum(
+                bool(json.loads(new.content)["output_truncated"])
+                and not bool(json.loads(old.content).get("output_truncated"))
+                for old, new in zip(normalized, reduced, strict=True)
+            )
+            base_messages = replace_visible(reduced)
+            messages = [*base_messages, *memory_messages]
+            estimated = engine.estimate_messages(messages) + engine.estimate_tools(specifications)
+            rebase_observation = observe_append_only_rebase(
+                root_messages=cache.frozen_prefix[:prefix.root_prefix_message_count],
+                unsent_suffix_messages=base_messages[prefix.last_submitted_message_count:],
+                publication_state=publication, tools=specifications, budget=budget,
+                candidate_input_tokens=estimated, retained_messages=retained,
+            )
+            mandatory_rebase_tokens = rebase_observation.mandatory_rebase_tokens
+            decision = decide_append_only_compression(
+                policy=policy, budget=budget, candidate_input_tokens=estimated,
+                mandatory_rebase_tokens=mandatory_rebase_tokens, step=state.next_step_index,
+                last_compression_attempt_step=prefix.last_compression_attempt_step,
+                has_submitted_source=bool(prefix.last_submitted_request_id),
+                oversized_delta=oversized_delta,
+            )
+            self._emit("context.tool_batch", task, {
+                "strategy": "unsent_reallocation", "original_chars": before,
+                "presented_chars": after, "budget_units": budget.ordinary_limit,
+                "omitted_calls": sum(json.loads(m.content)["output_truncated"] for m in reduced),
+            })
+            # Publication is still a preview. Persist the reduced transcript; the
+            # existing freeze checkpoint commits its publication and request atomically.
+            state = checkpoint(base_messages)
         memory_diagnostics = _append_only_memory_diagnostics(publication)
         cache_diagnostics: dict[str, object] = {
             "optimization_version": prefix.optimization_version,
@@ -7448,6 +7547,8 @@ class AgentRuntime:
         }
         if task.execution.tool_contract_version != "legacy_v1":
             payload["tool_contract_version"] = task.execution.tool_contract_version
+        if task.execution.context_retention_policy != "managed_v1":
+            payload["context_retention_policy"] = task.execution.context_retention_policy
         if task.execution.python_navigation != "disabled":
             payload["python_navigation"] = task.execution.python_navigation
         if task.execution.retrieval_profile != "legacy_v1":
@@ -8207,13 +8308,16 @@ class AgentRuntime:
                     ProviderErrorKind.CONFIGURATION,
                     "runtime provider does not match the task provider binding",
                 )
-            if current.profile_id != "legacy" and current.pricing is None:
+            if (current.profile_id != "legacy" and current.pricing is None
+                    and task.budget.max_cost_usd is not None):
                 raise ProviderError(
                     ProviderErrorKind.PRICING_REQUIRED,
                     "provider pricing is required when a task has a dollar budget",
                 )
             return task
-        if self.provider_binding.profile_id != "legacy" and self.provider_binding.pricing is None:
+        if (self.provider_binding.profile_id != "legacy"
+                and self.provider_binding.pricing is None
+                and task.budget.max_cost_usd is not None):
             raise ProviderError(
                 ProviderErrorKind.PRICING_REQUIRED,
                 "provider pricing is required when a task has a dollar budget",

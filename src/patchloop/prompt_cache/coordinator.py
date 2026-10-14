@@ -416,6 +416,26 @@ def decide_append_only_compression(
     return decision("compress", "soft_limit_exceeded")
 
 
+def retained_compression_tail(
+    source: list[ModelMessage], ordinary_limit: int,
+) -> list[ModelMessage]:
+    """Select complete recent groups from the source after the frozen epoch prefix."""
+    target = math.floor(ordinary_limit * 0.16)
+    units, start = 0, len(source)
+    while start > 0:
+        group_start = start - 1
+        while group_start > 0 and source[group_start].role == "tool":
+            group_start -= 1
+        group_units = ContextEngine.estimate_messages(source[group_start:start])
+        if units + group_units > target:
+            break
+        units += group_units
+        start = group_start
+    tail = source[start:]
+    ContextEngine._validate_tool_groups(tail)
+    return [message.model_copy(deep=True) for message in tail]
+
+
 def estimate_append_only_mandatory_rebase_tokens(
     *,
     root_messages: list[ModelMessage],
@@ -423,6 +443,7 @@ def estimate_append_only_mandatory_rebase_tokens(
     publication_state: MemoryPublicationSnapshot | None,
     tools: list[ToolSpec],
     memory_message_limit: int,
+    retained_messages: list[ModelMessage] | None = None,
 ) -> int:
     """Estimate a summary-free rebuilt epoch using a complete V2 snapshot."""
 
@@ -432,8 +453,10 @@ def estimate_append_only_mandatory_rebase_tokens(
         source_state=publication_state,
     )
     return ContextEngine.estimate_messages(
-        [*root_messages, *unsent_suffix_messages, *rebased.messages]
-    ) + ContextEngine.estimate_tools(tools)
+        [*root_messages, *(retained_messages or []), *unsent_suffix_messages, *rebased.messages]
+    ) + ContextEngine.estimate_tools(tools) + ContextEngine.estimate_message(
+        ModelMessage(role="system", content=SUMMARY_PREFIX)
+    )
 
 
 class RebaseObservation(BaseModel):
@@ -448,6 +471,8 @@ class RebaseObservation(BaseModel):
     unsent_suffix_tokens: int
     tool_tokens: int
     snapshot_tokens: int
+    retained_tail_tokens: int = 0
+    summary_wrapper_tokens: int = 0
     mandatory_rebase_tokens: int
     memory_message_limit: int
     ordinary_limit: int
@@ -472,6 +497,7 @@ def observe_append_only_rebase(
     tools: list[ToolSpec],
     budget: PrefixBudget,
     candidate_input_tokens: int,
+    retained_messages: list[ModelMessage] | None = None,
 ) -> RebaseObservation:
     """Measure a complete candidate even when its independent snapshot limit fails."""
     snapshot = MemoryDeltaPublisher(publication_state).build_rebase_message("r" * 128)
@@ -479,7 +505,9 @@ def observe_append_only_rebase(
     suffix = ContextEngine.estimate_messages(unsent_suffix_messages)
     tool_tokens = ContextEngine.estimate_tools(tools)
     snapshot_tokens = ContextEngine.estimate_message(snapshot)
-    mandatory = root + suffix + tool_tokens + snapshot_tokens
+    retained = ContextEngine.estimate_messages(retained_messages or [])
+    wrapper = ContextEngine.estimate_message(ModelMessage(role="system", content=SUMMARY_PREFIX))
+    mandatory = root + suffix + tool_tokens + snapshot_tokens + retained + wrapper
     constraints = []
     if snapshot_tokens > budget.memory_message_limit:
         constraints.append("memory_snapshot_limit_exceeded")
@@ -492,6 +520,8 @@ def observe_append_only_rebase(
         unsent_suffix_tokens=suffix,
         tool_tokens=tool_tokens,
         snapshot_tokens=snapshot_tokens,
+        retained_tail_tokens=retained,
+        summary_wrapper_tokens=wrapper,
         mandatory_rebase_tokens=mandatory,
         memory_message_limit=budget.memory_message_limit,
         ordinary_limit=budget.ordinary_limit,
@@ -1387,12 +1417,20 @@ class PromptCacheCoordinator:
             max_input_tokens=validation_budget,
         )
         publication_source = candidate_publication_state or self._publication.snapshot
-        mandatory_rebase_tokens = estimate_append_only_mandatory_rebase_tokens(
+        preview = observe_append_only_rebase(
             root_messages=self.frozen_prefix[: state.root_prefix_message_count],
             unsent_suffix_messages=unsent_suffix_messages,
             publication_state=publication_source,
             tools=self._frozen_tools,
-            memory_message_limit=budget.memory_message_limit,
+            budget=budget,
+            candidate_input_tokens=estimated_candidate,
+            retained_messages=(retained_compression_tail(
+                source_messages[self.prefix_message_count:], budget.ordinary_limit
+            ) if state.optimization_version == "harness_v1" else []),
+        )
+        mandatory_rebase_tokens = (
+            budget.ordinary_limit if "memory_snapshot_limit_exceeded" in preview.constraints
+            else preview.mandatory_rebase_tokens
         )
         expected_decision = decide_append_only_compression(
             policy=self._optimization_policy
@@ -1406,7 +1444,8 @@ class PromptCacheCoordinator:
             recovering_compression=state.compression_request_id is not None,
             oversized_delta=boundary is CacheEpochBoundary.EXPLICIT_COMPRESSION,
         )
-        if decision != expected_decision or decision.action != "compress":
+        if ((state.compression_request_id is None and decision != expected_decision)
+                or decision.action != "compress"):
             raise PromptCacheCoordinatorError(
                 "append-only compression decision does not match the candidate"
             )
@@ -1748,21 +1787,7 @@ class PromptCacheCoordinator:
         assert prepared.ordinary_limit is not None
         assert self._epoch is not None
         source = prepared.request.messages[self._epoch.prefix_message_count:-1]
-        target = math.floor(prepared.ordinary_limit * 0.16)
-        units, start = 0, len(source)
-        while start > 0:
-            group_start = start - 1
-            # A parallel tool batch is one indivisible group, including opaque reasoning.
-            while group_start > 0 and source[group_start].role == "tool":
-                group_start -= 1
-            group_units = ContextEngine.estimate_messages(source[group_start:start])
-            if units + group_units > target:
-                break
-            units += group_units
-            start = group_start
-        tail = source[start:]
-        ContextEngine._validate_tool_groups(tail)
-        return [message.model_copy(deep=True) for message in tail]
+        return retained_compression_tail(source, prepared.ordinary_limit)
 
     def next_layered_local_epoch_id(self) -> str:
         """Return the deterministic next epoch identity without changing state."""

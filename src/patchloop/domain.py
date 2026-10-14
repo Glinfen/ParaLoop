@@ -392,7 +392,7 @@ class TaskBudget(BaseModel):
     max_replans: int = Field(default=5, ge=0, le=100)
     max_input_tokens: int = Field(default=500_000, ge=1)
     max_output_tokens: int = Field(default=100_000, ge=1)
-    max_cost_usd: float = Field(default=5.0, gt=0)
+    max_cost_usd: float | None = Field(default=5.0, gt=0)
     max_context_tokens: int = Field(default=32_000, ge=256, le=1_000_000)
     max_working_memory_tokens: int = Field(default=2_000, ge=128, le=128_000)
     max_tool_output_chars: int = Field(default=8_000, ge=128, le=1_000_000)
@@ -411,6 +411,9 @@ class TaskExecutionConfig(BaseModel):
     harness_summary_mid_units: int | None = Field(
         default=None, ge=128, le=32768, strict=True, frozen=True,
         exclude_if=lambda value: value is None,
+    )
+    context_retention_policy: Literal["managed_v1", "uncompressed_v1"] = Field(
+        default="managed_v1", exclude_if=lambda v: v == "managed_v1", frozen=True
     )
     tool_output_policy: Literal["legacy_v1", "bounded_evidence_v2"] = Field(
         default="legacy_v1", exclude_if=lambda v: v == "legacy_v1", frozen=True
@@ -489,6 +492,10 @@ class TaskExecutionConfig(BaseModel):
             self.tiered_compaction is not None
             and self.tiered_compaction.prompt_version == "fragment_compaction_v1"
         )
+        if self.context_retention_policy == "uncompressed_v1" and (
+            not framework or self.context_budget_policy != "separated_v2"
+        ):
+            raise ValueError("uncompressed_v1 requires the separated fragment framework")
         if framework and (
             self.exploration_policy != "bounded_v1"
             or self.tool_output_policy != "bounded_evidence_v2"

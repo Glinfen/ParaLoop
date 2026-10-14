@@ -183,6 +183,55 @@ def test_deployment_package_excludes_secrets_and_state(tmp_path):
     ]
 
 
+@pytest.mark.parametrize("cached", [True, False])
+def test_pinned_image_only_pulls_when_missing(monkeypatch, cached):
+    spec = importlib.util.spec_from_file_location("swe_runner", ROOT / "benchmarks/run_swebench.py")
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+    reference = "127.0.0.1:25413/swebench/test@sha256:" + "a" * 64
+    info = {"Id": "sha256:" + "b" * 64, "RepoDigests": [reference]}
+    calls = []
+
+    def docker(argv, **kwargs):
+        calls.append(argv)
+        if len(calls) == 1 and not cached:
+            return subprocess.CompletedProcess(
+                argv, 1, "[]", f"Error response from daemon: No such image: {reference}\n"
+            )
+        if argv[:2] == ["docker", "pull"]:
+            return subprocess.CompletedProcess(argv, 0, "downloaded", "")
+        return subprocess.CompletedProcess(argv, 0, json.dumps([info]), "")
+
+    monkeypatch.setattr(runner.subprocess, "run", docker)
+    assert runner.ensure_pinned_image(reference, info["Id"]) == info
+    pulls = [call for call in calls if call[:2] == ["docker", "pull"]]
+    assert pulls == ([] if cached else [["docker", "pull", reference]])
+
+
+@pytest.mark.parametrize("failure", ["daemon", "digest", "identity", "unpinned"])
+def test_pinned_image_failures_do_not_trigger_pull(monkeypatch, failure):
+    spec = importlib.util.spec_from_file_location("swe_runner", ROOT / "benchmarks/run_swebench.py")
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+    reference = "swebench/test@sha256:" + "a" * 64
+    info = {"Id": "sha256:" + "b" * 64, "RepoDigests": [reference]}
+    if failure == "digest":
+        info["RepoDigests"] = []
+
+    def docker(argv, **kwargs):
+        assert argv[:3] == ["docker", "image", "inspect"], "must not download on errors"
+        if failure == "daemon":
+            return subprocess.CompletedProcess(argv, 1, "", "Cannot connect to Docker daemon")
+        return subprocess.CompletedProcess(argv, 0, json.dumps([info]), "")
+
+    monkeypatch.setattr(runner.subprocess, "run", docker)
+    with pytest.raises((RuntimeError, ValueError)):
+        runner.ensure_pinned_image(
+            "swebench/test:latest" if failure == "unpinned" else reference,
+            "sha256:" + "c" * 64 if failure == "identity" else info["Id"],
+        )
+
+
 def test_runner_dry_run_needs_neither_credentials_nor_docker():
     import sys
 
@@ -285,7 +334,16 @@ def test_evaluation_budget_rejects_duplicate_or_over_cap_settlement(tmp_path):
         ledger.reserve("task", 20)
 
 
-def test_runner_uses_actual_runtime_and_persists_patch_without_gold(tmp_path, monkeypatch):
+@pytest.mark.parametrize("optimization,mid,navigation,retry", [
+    ("balanced_v1", None, "disabled", False),
+    ("harness_v1", None, "disabled", False),
+    ("harness_v1", 1024, "disabled", False),
+    ("harness_v1", None, "jedi_v1", False),
+    pytest.param("harness_v1", 1024, "disabled", True, id="recovered_408"),
+])
+def test_runner_uses_actual_runtime_and_persists_patch_without_gold(
+    tmp_path, monkeypatch, optimization, mid, navigation, retry,
+):
     from patchloop.domain import TaskBudget, TaskStatus
     from patchloop.providers.contracts import ProviderProtocol
     from tests.e2e.test_provider_session import _binding
@@ -331,6 +389,27 @@ def test_runner_uses_actual_runtime_and_persists_patch_without_gold(tmp_path, mo
             "usage": {"prompt_tokens": 100, "completion_tokens": 10},
         }
         responses.append(FakeResponse(chunks=[json.dumps(body).encode()]))
+    binding = _binding(ProviderProtocol.CHAT_COMPLETIONS)
+    if retry:
+        from patchloop.providers.contracts import ProviderTransportConfig
+        from tests.unit.test_provider_gateway import FakeClock
+
+        binding = binding.model_copy(update={"transport": ProviderTransportConfig(
+            streaming=False, max_retries=2, total_timeout_seconds=720,
+            attempt_timeout_seconds=180, retry_delay_seconds=60,
+            retry_ambiguous_transport_errors=True)})
+        binding = type(binding).model_validate(binding.model_dump(exclude={"fingerprint"}))
+        responses.insert(0, FakeResponse(status_code=408))
+        responses.insert(-1, FakeResponse(status_code=503))
+        clock = FakeClock()
+        create = runner.ProviderFactory.create
+
+        def create_gateway(self, *args, **kwargs):
+            gateway = create(self, *args, **kwargs)
+            gateway.clock, gateway.sleep = clock, clock.sleep
+            return gateway
+
+        monkeypatch.setattr(runner.ProviderFactory, "create", create_gateway)
     transport = FakeTransport(responses)
     monkeypatch.setattr(runner, "HttpxTransport", lambda *a, **kw: transport)
     instance = InstanceLock(
@@ -355,14 +434,40 @@ def test_runner_uses_actual_runtime_and_persists_patch_without_gold(tmp_path, mo
         row,
         workspace,
         "fixture-image",
-        _binding(ProviderProtocol.CHAT_COMPLETIONS),
-        TaskBudget(),
+        binding,
+        TaskBudget(max_cost_usd=None),
         None,
+        optimization=optimization,
+        tool_contract_version="recovery_v1",
+        harness_summary_mid_units=mid,
+        python_navigation=navigation,
     )
     assert task.status is TaskStatus.COMPLETED, task.error
     assert (workspace / "answer.py").read_text() == "ANSWER = 42\n"
-    assert task.execution.append_only_optimization == "balanced_v1"
+    assert task.execution.append_only_optimization == optimization
+    assert task.execution.harness_summary_mid_units == mid
+    assert task.execution.python_navigation == navigation
+    body = transport.encoded[0].body
+    tool_names = {t["function"]["name"] for t in body["tools"]}
+    assert ("navigate_python" in tool_names) == (navigation == "jedi_v1")
+    assert "update_plan" in tool_names
     assert (workspace / ".patchloop/patchloop.db").is_file()
     assert "answer.py" in export_patch(workspace)
     trace = (workspace / ".patchloop/trace.jsonl").read_text(encoding="utf-8")
     assert "GOLD-SENTINEL" not in trace and "HIDDEN-SENTINEL" not in trace
+    if retry:
+        assert task.report.unknown_usage_attempts == 2
+        assert task.report.provider_attempts == 5
+        assert clock.value == pytest.approx(120)
+        trace_path = workspace / ".patchloop/trace.jsonl"
+        assert runner.recovered_usage_can_continue(task, binding, trace_path)
+        assert not runner.recovered_usage_can_continue(
+            task.model_copy(update={"status": TaskStatus.FAILED}), binding, trace_path
+        )
+        incomplete = tmp_path / "incomplete-trace.jsonl"
+        incomplete.write_text("\n".join(line for line in trace.splitlines()
+                                       if json.loads(line)["type"] != "provider.request.completed"),
+                              encoding="utf-8")
+        assert not runner.recovered_usage_can_continue(task, binding, incomplete)
+        task.budget = task.budget.model_copy(update={"max_cost_usd": 100})
+        assert not runner.recovered_usage_can_continue(task, binding, trace_path)

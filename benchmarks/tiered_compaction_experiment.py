@@ -542,11 +542,20 @@ def framework_configurations(*, include_practical=False):
         configurations["structured_v1-below_recovery-practical_observations"] = (
             tiered_experiment_profile("fragment-framework-practical-v7")
         )
+        configurations["structured_v1-below_recovery-practical_uncompressed"] = (
+            tiered_experiment_profile("fragment-framework-practical-v7")
+        )
     return configurations
 
 
+def framework_retention_policy(configuration):
+    return ("uncompressed_v1" if configuration ==
+            "structured_v1-below_recovery-practical_uncompressed" else "managed_v1")
+
+
 def framework_completion_policy(configuration):
-    if configuration == "structured_v1-below_recovery-practical_observations":
+    if configuration in {"structured_v1-below_recovery-practical_observations",
+                         "structured_v1-below_recovery-practical_uncompressed"}:
         return "verify_observations_v3"
     if configuration in {"structured_v1-below_recovery-practical_relations",
                          "structured_v1-below_recovery-practical_paths"}:
@@ -595,12 +604,38 @@ def prepare_framework(source, binding, repository, *, configuration=None):
         configurations = {configuration: configurations[configuration]}
     rows = []
     for key, config in configurations.items():
-        captured = capture_source(
-            source, binding, config, "framework-" + digest(key)[:24], repository
-        )
+        if framework_retention_policy(key) == "uncompressed_v1":
+            from patchloop.providers.base import ProviderRequest
+            from patchloop.providers.context_budget import admit_context
+
+            budget = window_budget(source["task"]["budget"]["max_context_tokens"], binding, config)
+            probe = ProviderRequest(
+                request_id="uncompressed-source-probe", task_id="uncompressed-source-probe",
+                step_index=0, purpose="agent_step", input_estimator_version="request_projection_v3",
+                messages=tuple(ModelMessage.model_validate(m) for m in source["messages"]),
+                tools=tuple(ToolSpec.model_validate(t) for t in source["tools"]),
+                max_output_tokens=budget.G,
+            )
+            captured = {
+                "passed": True, "paid_calls": 0, "branch": "uncompressed_control",
+                "capacity_gate": "not_applicable", "reduction_probe_gate": "not_applicable",
+                "capacity_basis": "initial task and every request checked by Runtime",
+                "effective_input_limit": budget.M - budget.G - budget.S,
+                "historical_source_admission": admit_context(
+                    probe, binding, request_input_limit=budget.M - budget.G - budget.S,
+                    safety_units=budget.S,
+                ).model_dump(mode="json"),
+                "omitted_fragment_count": 0,
+            }
+        else:
+            captured = capture_source(
+                source, binding, config, "framework-" + digest(key)[:24], repository
+            )
         rows.append(
             {
                 "configuration": key,
+                **({"context_retention_policy": "uncompressed_v1"}
+                   if framework_retention_policy(key) == "uncompressed_v1" else {}),
                 **({"exploration_completion_policy": framework_completion_policy(key)}
                    if framework_completion_policy(key) != "legacy_v1" else {}),
                 "policy": config.model_dump(mode="json"),
@@ -677,7 +712,12 @@ def check_framework(lock, source, binding, repository):
     return {
         "passed": all(row["capture"]["passed"] for row in lock["configurations"]),
         "capacity_gate": (
-            "passed"
+            "not_applicable"
+            if all(row["capture"]["capacity_gate"] == "not_applicable"
+                   for row in lock["configurations"])
+            else "passed"
+            if all(row["capture"]["capacity_gate"] == "passed" for row in lock["configurations"])
+            else "mixed"
             if all(row["capture"]["passed"] for row in lock["configurations"])
             else "failed"
         ),

@@ -33,6 +33,7 @@ from patchloop.prompt_cache import (
     decide_append_only_compression,
     estimate_append_only_mandatory_rebase_tokens,
 )
+from patchloop.prompt_cache.coordinator import retained_compression_tail
 from patchloop.providers import ModelMessage, ModelUsage, ToolSpec
 
 
@@ -164,6 +165,10 @@ def _compression_decision(
         publication_state=publication_state,
         tools=coordinator.frozen_tools,
         memory_message_limit=budget.memory_message_limit,
+        retained_messages=(retained_compression_tail(
+            candidate[coordinator.prefix_message_count:state.last_submitted_message_count],
+            budget.ordinary_limit,
+        ) if state.optimization_version == "harness_v1" else []),
     )
     return decide_append_only_compression(
         policy=policy,
@@ -226,6 +231,13 @@ def test_harness_soft_tiers_use_only_existing_hard_publication_guards(failure):
     unsent = [ModelMessage(role="user", content="x" * (suffix_units * 3))] if suffix_units else []
     candidate = [*source, *unsent]
     boundary = CacheEpochBoundary.EXPLICIT_COMPRESSION
+    if failure == "rebuilt_window":
+        decision = _compression_decision(
+            coordinator, candidate, unsent, budget, step=1, boundary=boundary,
+        )
+        assert decision.action == "pause"
+        assert decision.reason == "insufficient_rebase_headroom"
+        return
     prepared = coordinator.prepare_compression(
         1, candidate, boundary=boundary, provider="fake", model="model-1",
         source_messages=source, unsent_suffix_messages=unsent,

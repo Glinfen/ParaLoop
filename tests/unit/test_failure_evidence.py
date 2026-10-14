@@ -84,6 +84,8 @@ def test_saved_checkpoint_fixture_reproduces_independent_snapshot_limit():
         + observation.unsent_suffix_tokens
         + observation.tool_tokens
         + observation.snapshot_tokens
+        + observation.retained_tail_tokens
+        + observation.summary_wrapper_tokens
     )
     with pytest.raises(MemoryDeltaTooLarge, match="2081 tokens"):
         MemoryDeltaPublisher(state).rebase_snapshot("r" * 128, max_message_tokens=2048)
