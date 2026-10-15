@@ -8,8 +8,8 @@ from pathlib import Path
 
 from benchmarks.framework_execution import run
 from benchmarks.post_stability_common import read
-from benchmarks.tiered_compaction_experiment import DiagnosticRuntime
 from patchloop.evaluation import swebench
+from patchloop.execution.model_calls import ModelCallService
 from patchloop.providers.contracts import ProviderBinding
 from tests.integration.test_framework_execution import FakeGateway
 
@@ -20,7 +20,7 @@ def main(root: Path, point: str) -> None:
     provider = FakeGateway(
         ProviderBinding.model_validate(manifest["binding"]), lock["configurations"][0]["capture"]
     )
-    original_commit = DiagnosticRuntime._commit_provider_response
+    original_commit = ModelCallService.commit_response
     original_write = swebench.write_json
 
     def commit(runtime, request_id, response):
@@ -42,7 +42,7 @@ def main(root: Path, point: str) -> None:
         ):
             os._exit(77)  # Both run and ledger OS locks are still held.
 
-    DiagnosticRuntime._commit_provider_response = commit
+    ModelCallService.commit_response = commit
     swebench.write_json = write
     run(root, manifest, read(root / "worker-authorization.json"), provider=provider)
     raise AssertionError("worker did not reach the requested crash boundary")

@@ -144,7 +144,7 @@ def test_eight_reads_rebudget_and_resume_without_reexecution(
 
     monkeypatch.setattr(gateway, "execute", counted)
     if interrupt == "committed":
-        import patchloop.runtime as module
+        import patchloop.context.service as module
 
         bound = module.bound_tool_batch
 
@@ -202,7 +202,7 @@ def test_eight_reads_rebudget_and_resume_without_reexecution(
         task.budget,
         runtime.provider_binding,
         specs,
-        policy=runtime._prompt_cache.optimization_policy,
+        policy=runtime._context_service.optimization_policy,
         harness_summary_mid_units=soft_mid,
     )
     for request_messages, request_tools in provider.requests:

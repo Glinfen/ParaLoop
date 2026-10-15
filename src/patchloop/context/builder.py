@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Sequence
 from typing import Literal
 
@@ -16,7 +17,7 @@ from patchloop.context.models import (
     LayerTokenBill,
 )
 from patchloop.context.presentation import semantic_hash
-from patchloop.memory.notes import TaskNoteContentV1
+from patchloop.memory.notes import TaskNoteContentV1, note_display, note_index_entry
 from patchloop.providers.base import ModelMessage, ProviderRequest, ProviderRequestPurpose, ToolSpec
 from patchloop.providers.context_budget import (
     WindowBudgetSnapshot,
@@ -77,6 +78,8 @@ class ContextBuilder:
         max_output_tokens: int | None = None,
         reserved_guard_units: int = 0,
         window_budget: WindowBudgetSnapshot | None = None,
+        todo_policy: str = "legacy_v1",
+        task_notes_policy: str = "legacy_v1",
     ) -> None:
         if ordinary_limit <= 0 or state_cap < 128 or summary_cap < 128 or not 0 < stale_ratio < 1:
             raise ValueError("invalid layered context budget parameters")
@@ -88,6 +91,8 @@ class ContextBuilder:
         self.provider_binding = provider_binding
         self.max_output_tokens = max_output_tokens
         self.reserved_guard_units = reserved_guard_units
+        self.todo_policy = todo_policy
+        self.task_notes_policy = task_notes_policy
 
     def _fits(self, messages: Sequence[ModelMessage], tools: Sequence[ToolSpec]) -> bool:
         if self.provider_binding is None:
@@ -138,6 +143,14 @@ class ContextBuilder:
         base_tokens = ContextEngine.estimate_messages(base) + tool_tokens
 
         state_payload = state.model_dump(mode="json")
+        if self.todo_policy == "adaptive_v1":
+            state_payload.pop("goal_label", None)
+            state_payload.pop("goal_ref", None)
+            state_payload["verification"] = {
+                key: value
+                for key, value in state_payload["verification"].items()
+                if key in {"status", "freshness", "evidence_refs"}
+            }
         state_message = context_block(
             "execution_state",
             epoch_id,
@@ -163,8 +176,12 @@ class ContextBuilder:
             )
         state_added = False
         if hashes.get("execution_state") != state_hash:
-            new_messages.append(state_message)
-            state_added = True
+            if not (
+                self.todo_policy == "adaptive_v1"
+                and self._state_receipt_visible(base, old, state_payload)
+            ):
+                new_messages.append(state_message)
+                state_added = True
             hashes["execution_state"] = state_hash
             revisions["execution_state"] = revisions.get("execution_state", 0) + 1
 
@@ -172,15 +189,31 @@ class ContextBuilder:
             0, self.ordinary_limit - base_tokens - ContextEngine.estimate_messages(new_messages)
         )
         note_budget = min(2_048, math.floor(self.ordinary_limit * 0.10), optional_budget)
+        on_demand = self.task_notes_policy == "on_demand_v1"
+        if on_demand:
+            read_revisions = self._read_note_revisions(base)
+            for note in notes:
+                revision = read_revisions.get(note.note_id, 0)
+                if exposed.get(note.note_id, 0) < revision <= note.revision:
+                    exposed[note.note_id] = revision
+                    if revision == note.revision:
+                        hashes[f"note:{note.note_id}"] = semantic_hash(note_display(note))
+                        revisions[f"note:{note.note_id}"] = revision
+        catalog_hash = semantic_hash([note_index_entry(note) for note in notes])
+        catalog_changed = hashes.get("note_catalog") != catalog_hash
         note_tokens = 0
         ordered_notes = sorted(
             notes,
             key=lambda note: (
                 0
+                if on_demand and note.note_id in exposed and exposed[note.note_id] != note.revision
+                else 1,
+                0
                 if note.related_todo_ids
                 and any(todo.id in note.related_todo_ids for todo in state.active_todos)
                 else 1,
                 -note.revision,
+                -note.created_at.timestamp() if on_demand else 0,
                 note.note_id,
             ),
         )
@@ -190,18 +223,22 @@ class ContextBuilder:
                 continue
             if old_revision == note.revision:
                 continue
-            payload = note.model_dump(mode="json")
+            payload = note_display(note) if on_demand else note.model_dump(mode="json")
             if self._note_revision_visible(base, note):
                 exposed[note.note_id] = note.revision
                 hashes[f"note:{note.note_id}"] = semantic_hash(payload)
                 revisions[f"note:{note.note_id}"] = note.revision
                 selected.append(note.ref)
                 continue
+            if on_demand and old_revision is None and not catalog_changed:
+                omitted.append(note.ref)
+                continue
             message = context_block("task_notes", epoch_id, note.revision, payload)
             cost = ContextEngine.estimate_message(message)
             if (
                 not note.archived
                 and not omit_note_bodies
+                and (not on_demand or (old is None and old_revision is None and cost <= 360))
                 and note_tokens + cost <= note_budget
                 and self._fits([*base, *new_messages, message], tools)
             ):
@@ -211,7 +248,7 @@ class ContextBuilder:
                 exposed[note.note_id] = note.revision
                 hashes[f"note:{note.note_id}"] = semantic_hash(payload)
                 revisions[f"note:{note.note_id}"] = note.revision
-            elif old_revision is not None or omit_note_bodies:
+            elif old_revision is not None or omit_note_bodies or on_demand:
                 notice_payload: dict[str, object] = {
                     "note_id": note.note_id,
                     "revision": note.revision,
@@ -220,10 +257,22 @@ class ContextBuilder:
                     "ref": note.ref,
                     "body_omitted": True,
                 }
+                if on_demand:
+                    notice_payload.update(note_index_entry(note))
                 notice = context_block("task_notes", epoch_id, note.revision, notice_payload)
                 notice_cost = ContextEngine.estimate_message(notice)
+                if (
+                    on_demand
+                    and old_revision is None
+                    and (
+                        note_tokens + notice_cost + 160 > note_budget
+                        or not self._fits([*base, *new_messages, notice], tools)
+                    )
+                ):
+                    omitted.append(note.ref)
+                    continue
                 if note_tokens + notice_cost > optional_budget:
-                    return self._pause(
+                    stopped = self._pause(
                         epoch_id,
                         base,
                         old,
@@ -231,6 +280,13 @@ class ContextBuilder:
                         base_tokens,
                         "note_invalidation_limit_exceeded",
                     )
+                    if on_demand and old is not None:
+                        return stopped.model_copy(
+                            update={
+                                "decision": stopped.decision.model_copy(update={"action": "rebase"})
+                            }
+                        )
+                    return stopped
                 new_messages.append(notice)
                 note_tokens += notice_cost
                 exposed[note.note_id] = note.revision
@@ -239,6 +295,30 @@ class ContextBuilder:
                 omitted.append(note.ref)
             else:
                 omitted.append(note.ref)
+
+        if on_demand and catalog_changed:
+            hidden_count = sum(
+                not n.archived and exposed.get(n.note_id) != n.revision for n in notes
+            )
+            if hidden_count:
+                catalog_payload: dict[str, object] = {
+                    "ref": "notes:current",
+                    "omitted_count": hidden_count,
+                    "body_omitted": True,
+                    "instruction": "read_history for the current paginated note index",
+                }
+                catalog = context_block(
+                    "task_notes", epoch_id, revisions.get("note_catalog", 0) + 1, catalog_payload
+                )
+                cost = ContextEngine.estimate_message(catalog)
+                if note_tokens + cost <= note_budget and self._fits(
+                    [*base, *new_messages, catalog], tools
+                ):
+                    new_messages.append(catalog)
+                    note_tokens += cost
+                    hashes["note_catalog_message"] = semantic_hash(catalog_payload)
+                    revisions["note_catalog"] = revisions.get("note_catalog", 0) + 1
+            hashes["note_catalog"] = catalog_hash
 
         environment_tokens = 0
         if environment is not None:
@@ -324,6 +404,9 @@ class ContextBuilder:
             layer_revisions=revisions,
             exposed_note_revisions=exposed,
             compaction_cursor=0 if old is None else old.compaction_cursor,
+            selected_tier=None if old is None else old.selected_tier,
+            summary_limit_local_units=None if old is None else old.summary_limit_local_units,
+            accepted_response_ref=None if old is None else old.accepted_response_ref,
         )
         return ContextBuildResult(
             messages=candidate_messages,
@@ -348,6 +431,170 @@ class ContextBuilder:
         )
 
     @staticmethod
+    def _state_receipt_visible(
+        messages: list[ModelMessage],
+        publication: ContextPublicationSnapshot | None,
+        payload: dict[str, object],
+    ) -> bool:
+        if publication is None:
+            return False
+        prior = next(
+            (
+                parse_context_block(messages[i])
+                for i in reversed(publication.message_indices)
+                if (parse_context_block(messages[i]) or {}).get("kind") == "execution_state"
+            ),
+            None,
+        )
+        prior_payload = None if prior is None else prior.get("payload")
+        if not isinstance(prior_payload, dict):
+            return False
+        plan_fields = {
+            "active_todos",
+            "omitted_todo_count",
+            "plan_ref",
+            "plan_revision",
+            "current_step",
+        }
+        if {k: v for k, v in prior_payload.items() if k not in plan_fields} != {
+            k: v for k, v in payload.items() if k not in plan_fields
+        }:
+            return False
+        calls = {
+            c.id
+            for m in messages
+            for c in m.tool_calls
+            if c.name in {"rewrite_todo_list", "update_todo_status"}
+        }
+        for message in reversed(messages):
+            if message.role != "tool" or message.tool_call_id not in calls:
+                continue
+            try:
+                result = json.loads(message.content)
+                result = result.get("result", result)
+                if result.get("success") is False:
+                    continue
+                result = result.get("output", result)
+                if isinstance(result, str):
+                    result = json.loads(result)
+                if result.get("revision") == payload.get("plan_revision") and result.get(
+                    "plan_ref"
+                ) == payload.get("plan_ref"):
+                    return True
+            except (ValueError, TypeError, AttributeError):
+                continue
+        return False
+
+    def build_checkpoint(
+        self,
+        *,
+        epoch_id: str,
+        root: Sequence[ModelMessage],
+        user_messages: Sequence[ModelMessage],
+        recent: Sequence[ModelMessage],
+        suffix: Sequence[ModelMessage],
+        tools: Sequence[ToolSpec],
+        state: ExecutionStateV1,
+        notes: Sequence[TaskNoteContentV1],
+        environment: dict[str, object] | None,
+        summary: str,
+        omit_note_bodies: bool = False,
+    ) -> ContextBuildResult:
+        """Build with the usual selection rules, then place the identified summary."""
+        base = [*root, *user_messages, *recent, *suffix]
+        result = self.build(
+            epoch_id=epoch_id,
+            messages=base,
+            tools=tools,
+            state=state,
+            notes=notes,
+            environment=environment,
+            summary=summary,
+            omit_note_bodies=omit_note_bodies,
+        )
+        indices = result.publication.message_indices
+        summary_index = next(
+            (
+                i
+                for i in indices
+                if (parse_context_block(result.messages[i]) or {}).get("kind") == "summary"
+            ),
+            None,
+        )
+        if summary_index is None:
+            return result
+        order = list(range(len(result.messages)))
+        order.remove(summary_index)
+        order.insert(len(root) + len(user_messages), summary_index)
+        positions = {old: new for new, old in enumerate(order)}
+        messages = [result.messages[i] for i in order]
+        ContextEngine._validate_tool_groups(messages)
+        return result.model_copy(
+            update={
+                "messages": messages,
+                "publication": result.publication.model_copy(
+                    update={
+                        "message_indices": sorted(positions[i] for i in indices),
+                    }
+                ),
+                "token_bill": result.token_bill.model_copy(
+                    update={
+                        "recent_history": ContextEngine.estimate_messages(list(recent)),
+                    }
+                ),
+            }
+        )
+
+    @staticmethod
+    def _read_note_revisions(messages: list[ModelMessage]) -> dict[str, int]:
+        """Nonempty visible pages create notification obligations, not proof of a full read."""
+        calls = {
+            call.id: call
+            for message in messages
+            if message.role == "assistant"
+            for call in message.tool_calls
+            if call.name == "read_history"
+        }
+        revisions: dict[str, int] = {}
+        for message in messages:
+            if message.role != "tool" or message.tool_call_id not in calls:
+                continue
+            ref = calls[message.tool_call_id].arguments.get("ref")
+            match = (
+                re.fullmatch(r"note:([A-Za-z0-9-]+):([0-9]+)", ref)
+                if isinstance(ref, str)
+                else None
+            )
+            if match is None:
+                continue
+            try:
+                envelope = json.loads(message.content)
+                result = envelope.get("result", envelope)
+                if (
+                    not isinstance(result, dict)
+                    or result.get("success") is not True
+                    or result.get("output_truncated") is True
+                ):
+                    continue
+                page = result.get("output")
+                if isinstance(page, str):
+                    page = json.loads(page)
+            except (ValueError, TypeError, AttributeError):
+                continue
+            if (
+                not isinstance(page, dict)
+                or page.get("ref") != ref
+                or page.get("kind") != "note_revision"
+                or not isinstance(page.get("content"), str)
+                or not page["content"]
+            ):
+                continue
+            note_id, revision_text = match.groups()
+            revision = int(revision_text)
+            revisions[note_id] = max(revisions.get(note_id, 0), revision)
+        return revisions
+
+    @staticmethod
     def _note_revision_visible(messages: list[ModelMessage], note: TaskNoteContentV1) -> bool:
         calls = {
             call.id: call
@@ -362,7 +609,7 @@ class ContextBuilder:
             arguments = calls[message.tool_call_id].arguments
             if (
                 arguments.get("text") != note.text
-                or arguments.get("kind") != note.kind
+                or arguments.get("kind", "observation") != note.kind
                 or bool(arguments.get("archive", False)) != note.archived
             ):
                 continue
@@ -401,7 +648,11 @@ class ContextBuilder:
             payload = block.get("payload")
             layer = str(block["kind"])
             if layer == "task_notes" and isinstance(payload, dict):
-                layer = f"note:{payload.get('note_id')}"
+                layer = (
+                    "note_catalog_message"
+                    if payload.get("ref") == "notes:current"
+                    else f"note:{payload.get('note_id')}"
+                )
             if current_hashes.get(layer) != block.get("content_hash"):
                 total += ContextEngine.estimate_message(messages[index])
         return total

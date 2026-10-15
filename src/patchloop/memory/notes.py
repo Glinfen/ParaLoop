@@ -35,3 +35,23 @@ class TaskNoteContentV1(BaseModel):
 
 def file_hash(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def displayed_validity(note: TaskNoteContentV1) -> str:
+    """A source link never attests to the semantics of a model-authored claim."""
+    return "source_referenced" if note.validity == "supported" else note.validity
+
+
+def note_index_entry(note: TaskNoteContentV1) -> dict[str, object]:
+    return {
+        "note_id": note.note_id,
+        "revision": note.revision,
+        "ref": note.ref,
+        "kind": note.kind,
+        "validity": displayed_validity(note),
+        "archived": note.archived,
+    }
+
+
+def note_display(note: TaskNoteContentV1) -> dict[str, object]:
+    return {**note.model_dump(mode="json"), "validity": displayed_validity(note), "ref": note.ref}

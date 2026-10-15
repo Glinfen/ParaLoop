@@ -145,11 +145,11 @@ def preview_file_mutation(
             path.exists() if current_content is _UNSET_FILE_CONTENT else current_content is not None
         )
         if exists:
-            if context.tool_contract_version == "recovery_v1":
+            if context.structured_failures:
                 raise _file_error("file_exists", create_request.path, context)
             raise ValueError(f"file already exists: {create_request.path}")
         if not path.parent.is_dir():
-            if context.tool_contract_version == "recovery_v1":
+            if context.structured_failures:
                 raise _file_error("file_not_found", create_request.path, context)
             raise ValueError(f"parent directory does not exist: {create_request.path}")
         original = None
@@ -158,12 +158,11 @@ def preview_file_mutation(
         write_request = WriteFileInput.model_validate(arguments)
         path = context.resolve_path(
             write_request.path,
-            must_exist=current_content is _UNSET_FILE_CONTENT
-            and context.tool_contract_version != "recovery_v1",
+            must_exist=current_content is _UNSET_FILE_CONTENT and not context.structured_failures,
         )
         if current_content is _UNSET_FILE_CONTENT:
             if not path.is_file():
-                if context.tool_contract_version == "recovery_v1":
+                if context.structured_failures:
                     raise _file_error(
                         "file_not_found" if not path.exists() else "not_a_file",
                         write_request.path,
@@ -172,7 +171,7 @@ def preview_file_mutation(
                 raise ValueError(f"not a file: {write_request.path}")
             original = path.read_text(encoding="utf-8")
         elif current_content is None:
-            if context.tool_contract_version == "recovery_v1":
+            if context.structured_failures:
                 raise _file_error("file_not_found", write_request.path, context)
             raise ValueError(f"not a file: {write_request.path}")
         else:
@@ -182,12 +181,11 @@ def preview_file_mutation(
         replace_request = ReplaceTextInput.model_validate(arguments)
         path = context.resolve_path(
             replace_request.path,
-            must_exist=current_content is _UNSET_FILE_CONTENT
-            and context.tool_contract_version != "recovery_v1",
+            must_exist=current_content is _UNSET_FILE_CONTENT and not context.structured_failures,
         )
         if current_content is _UNSET_FILE_CONTENT:
             if not path.is_file():
-                if context.tool_contract_version == "recovery_v1":
+                if context.structured_failures:
                     raise _file_error(
                         "file_not_found" if not path.exists() else "not_a_file",
                         replace_request.path,
@@ -196,14 +194,14 @@ def preview_file_mutation(
                 raise ValueError(f"not a file: {replace_request.path}")
             original = path.read_text(encoding="utf-8")
         elif current_content is None:
-            if context.tool_contract_version == "recovery_v1":
+            if context.structured_failures:
                 raise _file_error("file_not_found", replace_request.path, context)
             raise ValueError(f"not a file: {replace_request.path}")
         else:
             original = cast(str, current_content)
         occurrences = original.count(replace_request.old_text)
         if occurrences != replace_request.expected_occurrences:
-            if context.tool_contract_version == "recovery_v1":
+            if context.structured_failures:
                 raise _match_error(
                     path=path,
                     original=original,
@@ -231,12 +229,11 @@ def preview_file_mutation(
         patch_request = ApplyPatchInput.model_validate(arguments)
         path = context.resolve_path(
             patch_request.path,
-            must_exist=current_content is _UNSET_FILE_CONTENT
-            and context.tool_contract_version != "recovery_v1",
+            must_exist=current_content is _UNSET_FILE_CONTENT and not context.structured_failures,
         )
         if current_content is _UNSET_FILE_CONTENT:
             if not path.is_file():
-                if context.tool_contract_version == "recovery_v1":
+                if context.structured_failures:
                     raise _file_error(
                         "file_not_found" if not path.exists() else "not_a_file",
                         patch_request.path,
@@ -245,7 +242,7 @@ def preview_file_mutation(
                 raise ValueError(f"not a file: {patch_request.path}")
             original = path.read_text(encoding="utf-8")
         elif current_content is None:
-            if context.tool_contract_version == "recovery_v1":
+            if context.structured_failures:
                 raise _file_error("file_not_found", patch_request.path, context)
             raise ValueError(f"not a file: {patch_request.path}")
         else:
@@ -254,7 +251,7 @@ def preview_file_mutation(
         for index, edit in enumerate(patch_request.edits):
             occurrences = target.count(edit.old_text)
             if occurrences != edit.expected_occurrences:
-                if context.tool_contract_version == "recovery_v1":
+                if context.structured_failures:
                     raise _match_error(
                         path=path,
                         original=original,

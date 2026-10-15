@@ -20,6 +20,7 @@ from patchloop.providers.base import (
     ProviderRequest,
     ToolSpec,
 )
+from patchloop.providers.continuation import ContinuationCodec
 from patchloop.providers.contracts import (
     ChatDialect,
     ProviderAuth,
@@ -328,7 +329,16 @@ def test_response_ready_is_reused_without_another_provider_call(tmp_path: Path) 
         service.resume(session.id)
 
     request_id = first.requests[0].request_id
-    assert store.get_provider_request(request_id).status is ProviderRequestStatus.RESPONSE_READY
+    frozen_request = first.requests[0]
+    receipt = store.get_provider_request(request_id)
+    assert receipt.status is ProviderRequestStatus.RESPONSE_READY
+    assert receipt.binding_fingerprint == binding.fingerprint
+    assert receipt.input_digest == ContinuationCodec.input_digest(
+        frozen_request.model_dump(mode="json", exclude={"request_id", "total_timeout_seconds"})
+    )
+    assert frozen_request.purpose.value == "agent_step"
+    assert frozen_request.tools == ()
+    assert store.get_checkpoint(task.id).pending_provider_request_id == request_id
     replay = _ScriptedGateway(binding, [])
     resumed = AgentRuntime(
         replay,
@@ -340,6 +350,9 @@ def test_response_ready_is_reused_without_another_provider_call(tmp_path: Path) 
     assert resumed.result == "persisted"
     assert replay.requests == []
     assert store.get_provider_request(request_id).status is ProviderRequestStatus.COMPLETED
+    assert store.get_provider_request(request_id).input_digest == receipt.input_digest
+    assert len(store.list_provider_attempts(request_id)) == 1
+    assert store.get_checkpoint(task.id).accounted_provider_request_ids == [request_id]
 
 
 def test_partial_provider_output_pauses_without_persisting_effects(tmp_path: Path) -> None:

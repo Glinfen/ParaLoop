@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -17,12 +17,32 @@ from patchloop.context.models import (
     ExecutionTodoV1,
     VerificationProjectionV1,
 )
-from patchloop.domain import ContextFeaturesV1, StepStatus, Task, ToolResult
+from patchloop.domain import ContextFeaturesV1, Plan, StepStatus, TaskRuntimeCondition, ToolResult
 from patchloop.providers.base import ModelMessage
 from patchloop.verification import LIMITATION, verification_summary
 
 
-def semantic_hash(value: BaseModel | dict[str, object]) -> str:
+class TaskIdentity(Protocol):
+    @property
+    def id(self) -> str: ...
+
+
+class ExecutionTaskProjection(TaskIdentity, Protocol):
+    """Facts needed by execution presentation, without task mutation methods."""
+
+    @property
+    def goal(self) -> str: ...
+
+    @property
+    def plan(self) -> Plan | None: ...
+
+    @property
+    def runtime_condition(self) -> TaskRuntimeCondition: ...
+
+
+def semantic_hash(
+    value: BaseModel | Mapping[str, object] | Sequence[Mapping[str, object]],
+) -> str:
     payload = value.model_dump(mode="json") if isinstance(value, BaseModel) else value
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(encoded.encode()).hexdigest()
@@ -83,7 +103,7 @@ def timestamp_label(value: datetime) -> str:
 
 
 def project_execution_state(
-    task: Task,
+    task: ExecutionTaskProjection,
     *,
     tool_results: Sequence[ToolResult] = (),
     requires_replan: bool = False,
@@ -121,13 +141,15 @@ def project_execution_state(
     verification = VerificationProjectionV1(
         status=summary["status"],
         freshness=summary["freshness"],
-        limitation=LIMITATION + (
+        limitation=LIMITATION
+        + (
             "; bounded_output: readable validation archive unavailable"
             if any(
                 entry["command_kind"] == "test"
                 and entry["call_id"] not in (readable_verification_refs or {})
                 for entry in summary["observations"]
-            ) else ""
+            )
+            else ""
         ),
         evidence_refs=[
             readable_verification_refs[entry["call_id"]]
@@ -152,7 +174,7 @@ def project_execution_state(
 
 
 def project_execution_facts(
-    task: Task,
+    task: ExecutionTaskProjection,
     *,
     tool_results: Sequence[ToolResult] = (),
     requires_replan: bool = False,
@@ -165,19 +187,31 @@ def project_execution_facts(
     Recovery freshness and archive availability are presentation-only inputs.
     """
     state = project_execution_state(
-        task, tool_results=tool_results, requires_replan=requires_replan,
-        include_todos=include_todos, current_workspace=current_workspace,
+        task,
+        tool_results=tool_results,
+        requires_replan=requires_replan,
+        include_todos=include_todos,
+        current_workspace=current_workspace,
     )
     summary = verification_summary(tool_results, current_workspace=current_workspace)
-    return state.model_copy(update={"verification": state.verification.model_copy(update={
-        "limitation": LIMITATION,
-        "evidence_refs": [entry["output_ref"] for entry in summary["observations"]
-                          if entry["command_kind"] == "test"][-3:],
-    })})
+    return state.model_copy(
+        update={
+            "verification": state.verification.model_copy(
+                update={
+                    "limitation": LIMITATION,
+                    "evidence_refs": [
+                        entry["output_ref"]
+                        for entry in summary["observations"]
+                        if entry["command_kind"] == "test"
+                    ][-3:],
+                }
+            )
+        }
+    )
 
 
 def tool_observation_envelope(
-    task: Task,
+    task: TaskIdentity,
     result: ToolResult,
     *,
     compacted_output: str,
@@ -233,7 +267,7 @@ def tool_observation_envelope(
 
 
 def recovery_tool_observation(
-    task: Task,
+    task: TaskIdentity,
     result: ToolResult,
     *,
     diagnostic: ToolDiagnosticV1 | None,

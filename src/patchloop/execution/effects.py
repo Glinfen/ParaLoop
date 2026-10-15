@@ -110,7 +110,7 @@ def persist_model_response_batch(
                 )
             except (OSError, ValueError) as exc:
                 preparation_error = str(exc)
-                if gateway.context.tool_contract_version == "recovery_v1":
+                if gateway.context.structured_failures:
                     preparation_failure = (
                         exc.failure
                         if isinstance(exc, ToolContractError)
@@ -260,7 +260,7 @@ def assert_file_preconditions(effect: Effect, gateway: ToolGateway) -> None:
     for precondition in effect.file_preconditions:
         path = gateway.context.resolve_path(precondition.path, must_exist=False)
         if path.exists() != precondition.existed:
-            if gateway.context.tool_contract_version == "recovery_v1":
+            if gateway.context.structured_failures:
                 raise _changed_file(precondition.path, precondition.original_sha256)
             raise ValueError(f"file precondition changed: {precondition.path}")
         if not precondition.existed:
@@ -270,7 +270,7 @@ def assert_file_preconditions(effect: Effect, gateway: ToolGateway) -> None:
         except OSError as exc:
             raise ValueError(f"cannot verify file precondition: {precondition.path}") from exc
         if _content_fingerprint(current) != precondition.original_sha256:
-            if gateway.context.tool_contract_version == "recovery_v1":
+            if gateway.context.structured_failures:
                 raise _changed_file(precondition.path, precondition.original_sha256)
             raise ValueError(f"file precondition changed: {precondition.path}")
 

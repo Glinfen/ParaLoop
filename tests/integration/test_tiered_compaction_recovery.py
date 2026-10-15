@@ -78,15 +78,22 @@ def test_crash_recovery_keeps_identities_accounting_and_single_epoch(tmp_path, p
     class CrashRuntime(AgentRuntime):
         fired = False
 
-        def _commit_provider_response(self, request_id, response):
-            value = super()._commit_provider_response(request_id, response)
-            match = (point == "select_receipt" and request_id.endswith("tier-select")) or (
-                point == "summary_receipt" and request_id.endswith("summary-1")
-            )
-            if match and not self.fired:
-                self.fired = True
-                raise Crash()
-            return value
+        def _new_model_calls(self):
+            calls = super()._new_model_calls()
+            original_commit_response = calls.commit_response
+
+            def commit_response(request_id, response):
+                value = original_commit_response(request_id, response)
+                match = (point == "select_receipt" and request_id.endswith("tier-select")) or (
+                    point == "summary_receipt" and request_id.endswith("summary-1")
+                )
+                if match and not self.fired:
+                    self.fired = True
+                    raise Crash()
+                return value
+
+            calls.commit_response = commit_response
+            return calls
 
         def _persist_checkpoint(self, checkpoint):
             super()._persist_checkpoint(checkpoint)
@@ -126,16 +133,28 @@ def test_crash_recovery_keeps_identities_accounting_and_single_epoch(tmp_path, p
     )
 
 
-def test_publication_crash_preserves_time_spent_in_compaction(tmp_path):
+def test_publication_crash_preserves_time_spent_in_compaction(tmp_path, monkeypatch):
+    from time import monotonic
+
+    elapsed = [0.0]
+    monkeypatch.setattr("patchloop.runtime.monotonic", lambda: monotonic() + elapsed[0])
+
     class TimedCrashRuntime(AgentRuntime):
         accepted_elapsed = None
 
-        def _commit_provider_response(self, request_id, response):
-            value = super()._commit_provider_response(request_id, response)
-            if request_id.endswith("summary-1"):
-                # Simulate ten seconds spent generating, without a blocking sleep.
-                self._task_deadline_monotonic -= 10
-            return value
+        def _new_model_calls(self):
+            calls = super()._new_model_calls()
+            original_commit_response = calls.commit_response
+
+            def commit_response(request_id, response):
+                value = original_commit_response(request_id, response)
+                if request_id.endswith("summary-1"):
+                    # Simulate ten seconds spent generating, without a blocking sleep.
+                    elapsed[0] += 10
+                return value
+
+            calls.commit_response = commit_response
+            return calls
 
         def _persist_checkpoint(self, checkpoint):
             super()._persist_checkpoint(checkpoint)
@@ -163,10 +182,17 @@ def test_publication_crash_preserves_time_spent_in_compaction(tmp_path):
 
 def test_uncommitted_sent_response_is_not_resent(tmp_path):
     class UncertainRuntime(AgentRuntime):
-        def _commit_provider_response(self, request_id, response):
-            if request_id.endswith("summary-1"):
-                raise Crash()
-            return super()._commit_provider_response(request_id, response)
+        def _new_model_calls(self):
+            calls = super()._new_model_calls()
+            original_commit_response = calls.commit_response
+
+            def commit_response(request_id, response):
+                if request_id.endswith("summary-1"):
+                    raise Crash()
+                return original_commit_response(request_id, response)
+
+            calls.commit_response = commit_response
+            return calls
 
     runtime, task, provider, store = setup_runtime(
         tmp_path, [selected(), summary()], runtime_class=UncertainRuntime
@@ -198,11 +224,18 @@ def test_pending_input_is_not_consumed_or_published(tmp_path, injection):
                 )
             )
 
-        def _commit_provider_response(self, request_id, response):
-            value = super()._commit_provider_response(request_id, response)
-            if injection == "response" and request_id.endswith("summary-1"):
-                self.inject(self._task_scope_id)
-            return value
+        def _new_model_calls(self):
+            calls = super()._new_model_calls()
+            original_commit_response = calls.commit_response
+
+            def commit_response(request_id, response):
+                value = original_commit_response(request_id, response)
+                if injection == "response" and request_id.endswith("summary-1"):
+                    self.inject(self._task_scope_id)
+                return value
+
+            calls.commit_response = commit_response
+            return calls
 
         def _persist_checkpoint(self, checkpoint):
             if injection == "atomic_publish" and checkpoint.last_tiered_compaction is not None:
@@ -348,9 +381,14 @@ def add_verification_before_read(runtime, provider):
         result = complete(messages, tools)
         if result.tool_calls and not inserted:
             inserted = True
-            result = result.model_copy(update={"tool_calls": [
-                ToolCall(id="verify-before-compress", name="run_tests"), *result.tool_calls,
-            ]})
+            result = result.model_copy(
+                update={
+                    "tool_calls": [
+                        ToolCall(id="verify-before-compress", name="run_tests"),
+                        *result.tool_calls,
+                    ]
+                }
+            )
         return result
 
     provider.complete = with_test
@@ -419,7 +457,9 @@ def test_verified_rule_reduction_resumes_once(tmp_path):
                 raise Crash()
 
     runtime, task, provider, store, counts = setup_fragment_runtime(
-        tmp_path, after_reduction="below_trigger", runtime_class=BeforeReduction,
+        tmp_path,
+        after_reduction="below_trigger",
+        runtime_class=BeforeReduction,
     )
     sandbox = add_verification_before_read(runtime, provider)
     with pytest.raises(Crash):

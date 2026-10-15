@@ -79,6 +79,10 @@ class ContractError(RuntimeError):
         self.details = details
 
 
+class CheckpointSchemaError(RuntimeError):
+    """Raised when a persisted checkpoint cannot be safely adapted."""
+
+
 class StateConsistencyError(ContractError):
     """A local snapshot conflicts with authoritative committed task state."""
 
@@ -445,7 +449,58 @@ class SessionStore(Protocol):
     def close_session(self, session_id: str, *, expected_version: int) -> Session: ...
 
 
-class RuntimeStore(Protocol):
+class ModelCallStore(Protocol):
+    """Request/attempt transactions, without task or effect mutation."""
+
+    def begin_provider_request(
+        self, record: ProviderRequestRecord, *, lease_guard: LeaseGuard
+    ) -> ProviderRequestRecord: ...
+
+    def begin_provider_attempt(
+        self, record: ProviderAttemptRecord, *, lease_guard: LeaseGuard
+    ) -> ProviderAttemptRecord: ...
+
+    def finish_provider_attempt(
+        self,
+        attempt_id: str,
+        outcome: ProviderAttemptOutcome,
+        *,
+        lease_guard: LeaseGuard,
+    ) -> ProviderAttemptRecord: ...
+
+    def record_provider_usage(
+        self,
+        attempt_id: str,
+        usage: ModelUsage | None,
+        *,
+        lease_guard: LeaseGuard,
+        diagnostics: dict[str, str] | None = None,
+    ) -> ProviderAttemptRecord: ...
+
+    def commit_provider_response(
+        self,
+        request_id: str,
+        response: ModelResponse,
+        *,
+        lease_guard: LeaseGuard,
+    ) -> ProviderRequestRecord: ...
+
+    def get_provider_request(self, request_id: str) -> ProviderRequestRecord: ...
+
+    def list_provider_attempts(self, request_id: str) -> list[ProviderAttemptRecord]: ...
+
+    def invalidate_provider_request(
+        self, request_id: str, *, lease_guard: LeaseGuard
+    ) -> ProviderRequestRecord: ...
+
+    def list_task_provider_attempts(self, task_id: str) -> list[ProviderAttemptRecord]: ...
+
+    def record_provider_failed_response(
+        self, attempt_id: str, response: ModelResponse, *, lease_guard: LeaseGuard
+    ) -> None: ...
+
+
+class RuntimeStore(ModelCallStore, Protocol):
     def replace_effect_approval(
         self,
         effect_id: str,
@@ -539,47 +594,6 @@ class RuntimeStore(Protocol):
         lease_guard: LeaseGuard | None = None,
         provider_request_id: str | None = None,
     ) -> list[Effect]: ...
-
-    def begin_provider_request(
-        self, record: ProviderRequestRecord, *, lease_guard: LeaseGuard
-    ) -> ProviderRequestRecord: ...
-
-    def begin_provider_attempt(
-        self, record: ProviderAttemptRecord, *, lease_guard: LeaseGuard
-    ) -> ProviderAttemptRecord: ...
-
-    def finish_provider_attempt(
-        self,
-        attempt_id: str,
-        outcome: ProviderAttemptOutcome,
-        *,
-        lease_guard: LeaseGuard,
-    ) -> ProviderAttemptRecord: ...
-
-    def record_provider_usage(
-        self,
-        attempt_id: str,
-        usage: ModelUsage | None,
-        *,
-        lease_guard: LeaseGuard,
-        diagnostics: dict[str, str] | None = None,
-    ) -> ProviderAttemptRecord: ...
-
-    def commit_provider_response(
-        self,
-        request_id: str,
-        response: ModelResponse,
-        *,
-        lease_guard: LeaseGuard,
-    ) -> ProviderRequestRecord: ...
-
-    def get_provider_request(self, request_id: str) -> ProviderRequestRecord: ...
-
-    def list_provider_attempts(self, request_id: str) -> list[ProviderAttemptRecord]: ...
-
-    def invalidate_provider_request(
-        self, request_id: str, *, lease_guard: LeaseGuard
-    ) -> ProviderRequestRecord: ...
 
     def decide_approval(
         self, approval: Approval, *, expected_version: int | None = None
@@ -1027,6 +1041,21 @@ class FakeStore:
         current = self.get_task(task.id)
         self._check_version(task.id, current.version, expected_version)
         self._require_session_guard(current, lease_guard)
+        if current.execution.todo_policy != task.execution.todo_policy:
+            raise ValueError("task TODO policy is immutable")
+        if "harness_v1" in {
+            current.execution.compression_policy,
+            task.execution.compression_policy,
+        } and (
+            current.execution.model_copy(update={"provider": task.execution.provider})
+            != task.execution
+            or current.budget != task.budget
+            or (
+                current.execution.provider is not None
+                and current.execution.provider != task.execution.provider
+            )
+        ):
+            raise ValueError("layered harness configuration is immutable")
         if current.execution.append_only_optimization != task.execution.append_only_optimization:
             raise ValueError("task append_only optimization is immutable")
         if current.session_id != task.session_id:

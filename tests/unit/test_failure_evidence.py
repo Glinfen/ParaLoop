@@ -138,7 +138,9 @@ def test_cumulative_budget_records_accounted_usage_without_model_calls(tmp_path)
     task = Task(
         goal="fixture", repository=str(tmp_path), budget=TaskBudget(max_input_tokens=500000)
     )
-    runtime._input_tokens = 509829
+    accounting = runtime.model_accounting
+    accounting.input_tokens = 509829
+    runtime._model_calls.restore(accounting)
     assert runtime._model_budget_error(task) == "input token budget exceeded (500000)"
     event = trace.read()[0]
     assert event.type == "budget.exceeded"

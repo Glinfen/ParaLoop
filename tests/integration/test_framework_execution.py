@@ -174,8 +174,8 @@ def test_execution_rejects_missing_authorization_before_provider_use(tmp_path):
 
 
 def test_response_checkpoint_crash_resumes_without_resending(tmp_path, monkeypatch):
-    from benchmarks.tiered_compaction_experiment import DiagnosticRuntime
     from benchmarks.window_v2_experiment import run
+    from patchloop.execution.model_calls import ModelCallService
 
     class Crash(BaseException):
         pass
@@ -184,7 +184,7 @@ def test_response_checkpoint_crash_resumes_without_resending(tmp_path, monkeypat
     provider = FakeGateway(
         ProviderBinding.model_validate(manifest["binding"]), lock["configurations"][0]["capture"]
     )
-    original = DiagnosticRuntime._commit_provider_response
+    original = ModelCallService.commit_response
     crashed = False
 
     def interrupt(runtime, request_id, value):
@@ -195,7 +195,7 @@ def test_response_checkpoint_crash_resumes_without_resending(tmp_path, monkeypat
             raise Crash()
         return result
 
-    monkeypatch.setattr(DiagnosticRuntime, "_commit_provider_response", interrupt)
+    monkeypatch.setattr(ModelCallService, "commit_response", interrupt)
     with pytest.raises(Crash):
         run(tmp_path, auth, provider=provider)
     assert len(provider.fake.requests) == 1
@@ -323,15 +323,19 @@ def test_legacy_lock_is_preserved_and_requires_audit_before_resume(tmp_path, mar
 
 
 @pytest.mark.parametrize("interrupt", [False, True])
-@pytest.mark.parametrize("configuration", [
-    "head_tail_v1-always_summarize-direct", "structured_v1-below_recovery-practical_review",
-    "structured_v1-below_recovery-practical_reads",
-    "structured_v1-below_recovery-practical_lookup",
-    "structured_v1-below_recovery-practical_relations",
-    "structured_v1-below_recovery-practical_paths",
-    "structured_v1-below_recovery-practical_observations",
-    "structured_v1-below_recovery-practical_uncompressed",
-])
+@pytest.mark.parametrize(
+    "configuration",
+    [
+        "head_tail_v1-always_summarize-direct",
+        "structured_v1-below_recovery-practical_review",
+        "structured_v1-below_recovery-practical_reads",
+        "structured_v1-below_recovery-practical_lookup",
+        "structured_v1-below_recovery-practical_relations",
+        "structured_v1-below_recovery-practical_paths",
+        "structured_v1-below_recovery-practical_observations",
+        "structured_v1-below_recovery-practical_uncompressed",
+    ],
+)
 def test_task_mode_uses_real_retrieval_runtime_with_frozen_configuration(
     tmp_path, monkeypatch, interrupt, configuration
 ):
@@ -364,42 +368,64 @@ def test_task_mode_uses_real_retrieval_runtime_with_frozen_configuration(
     observation_review = configuration.endswith(
         ("practical_observations", "practical_uncompressed")
     )
-    review = observation_review or relation_review or configuration.endswith(
-        ("practical_review", "practical_reads", "practical_lookup")
+    review = (
+        observation_review
+        or relation_review
+        or configuration.endswith(("practical_review", "practical_reads", "practical_lookup"))
     )
-    review_policy = ("verify_observations_v3" if observation_review else
-                     "verify_relations_v2" if relation_review else "verify_once_v1")
+    review_policy = (
+        "verify_observations_v3"
+        if observation_review
+        else "verify_relations_v2"
+        if relation_review
+        else "verify_once_v1"
+    )
     if review:
         from patchloop.providers.base import ModelUsage
 
-        provider.fake = FakeProvider([
-            response(({"findings": [], "uncertainties": [], "answer_status": text}
-                      if observation_review else {"answer": text}),
-                     continuation=ProviderContinuation(
-                deepseek_reasoning_content="fixture reasoning",
-            )).model_copy(update={"usage": ModelUsage(
-                input_tokens=100, output_tokens=20, input_tokens_reported=True,
-                output_tokens_reported=True, cost_status="estimated",
-            )}) for text in ("draft", "final")
-        ])
+        provider.fake = FakeProvider(
+            [
+                response(
+                    (
+                        {"findings": [], "uncertainties": [], "answer_status": text}
+                        if observation_review
+                        else {"answer": text}
+                    ),
+                    continuation=ProviderContinuation(
+                        deepseek_reasoning_content="fixture reasoning",
+                    ),
+                ).model_copy(
+                    update={
+                        "usage": ModelUsage(
+                            input_tokens=100,
+                            output_tokens=20,
+                            input_tokens_reported=True,
+                            output_tokens_reported=True,
+                            cost_status="estimated",
+                        )
+                    }
+                )
+                for text in ("draft", "final")
+            ]
+        )
         provider.adapter = LegacyProviderAdapter(provider.fake)
         assert lock["configurations"][0]["exploration_completion_policy"] == review_policy
     if interrupt:
-        from patchloop.runtime import AgentRuntime
+        from patchloop.execution.model_calls import ModelCallService
 
         class Crash(BaseException):
             pass
 
-        original = AgentRuntime._commit_provider_response
+        original = ModelCallService.commit_response
 
         def crash(runtime, request_id, value):
             original(runtime, request_id, value)
             raise Crash()
 
-        monkeypatch.setattr(AgentRuntime, "_commit_provider_response", crash)
+        monkeypatch.setattr(ModelCallService, "commit_response", crash)
         with pytest.raises(Crash):
             run(tmp_path, manifest, auth, provider=provider)
-        monkeypatch.setattr(AgentRuntime, "_commit_provider_response", original)
+        monkeypatch.setattr(ModelCallService, "commit_response", original)
     result = run(tmp_path, manifest, auth, provider=provider, resume=interrupt)
     assert result["results"][0]["passed"], result
     assert len(provider.fake.requests) == (2 if review else 1)

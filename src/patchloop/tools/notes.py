@@ -7,7 +7,7 @@ import json
 from pydantic import BaseModel, Field
 
 from patchloop.context.mutations import PreparedTaskMutation
-from patchloop.memory.notes import TaskNoteContentV1, file_hash
+from patchloop.memory.notes import TaskNoteContentV1, displayed_validity, file_hash
 from patchloop.tools.base import Tool, ToolContext, ToolInputModel
 
 
@@ -22,6 +22,13 @@ class WriteTaskNoteInput(ToolInputModel):
     archive: bool = False
 
 
+class OnDemandTaskNoteInput(WriteTaskNoteInput):
+    kind: str = Field(
+        default="observation",
+        pattern=r"^(hypothesis|decision|rejected_option|open_question|observation)$",
+    )
+
+
 class WriteTaskNoteTool(Tool):
     name = "write_task_note"
     description = (
@@ -29,8 +36,15 @@ class WriteTaskNoteTool(Tool):
     )
     input_model = WriteTaskNoteInput
 
+    def input_model_for_context(self, context: ToolContext) -> type[WriteTaskNoteInput]:
+        return (
+            OnDemandTaskNoteInput
+            if context.task_notes_policy == "on_demand_v1"
+            else self.input_model
+        )
+
     def run(self, arguments: BaseModel, context: ToolContext) -> str:
-        request = WriteTaskNoteInput.model_validate(arguments)
+        request = self.input_model_for_context(context).model_validate(arguments)
         store = context.state_store
         if store is None or not context.task_id:
             raise ValueError("task note storage is unavailable")
@@ -98,7 +112,9 @@ class WriteTaskNoteTool(Tool):
                 "note_id": note.note_id,
                 "revision": note.revision,
                 "ref": note.ref,
-                "validity": note.validity,
+                "validity": displayed_validity(note)
+                if context.task_notes_policy == "on_demand_v1"
+                else note.validity,
                 "archived": note.archived,
             },
             ensure_ascii=False,

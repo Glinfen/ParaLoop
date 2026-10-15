@@ -949,6 +949,7 @@ def test_second_task_inherits_session_dialogue_but_resets_task_state(
     )
 
     first_result = service.resume(session.id)
+    first_reservations = set(runtime.model_accounting.attempt_reservations)
     between_tasks = service.append_message(
         session.id,
         "Inspect the existing workspace without changing it.",
@@ -983,6 +984,11 @@ def test_second_task_inherits_session_dialogue_but_resets_task_state(
     second_checkpoint = store.get_checkpoint(second.id)
     assert [result.call_id for result in second_checkpoint.tool_history] == ["second-read"]
     assert second_checkpoint.change_snapshot == {}
+    first_ids = set(store.get_checkpoint(first.id).accounted_provider_request_ids)
+    assert first_ids.isdisjoint(second_checkpoint.accounted_provider_request_ids)
+    assert second_checkpoint.pending_provider_request_id is None
+    assert second_checkpoint.pending_context_compaction is None
+    assert first_reservations.isdisjoint(runtime.model_accounting.attempt_reservations)
     assistant_turns = [
         turn for turn in store.list_turns(session.id) if turn.role is TurnRole.ASSISTANT
     ]

@@ -134,7 +134,17 @@ def test_restore_rejects_task_and_checkpoint_optimization_version_conflict(
         ToolGateway(ToolContext(tmp_path), []),
     )
 
-    restored = runtime._restore_prompt_cache(task, checkpoint)
+    from patchloop.context.runtime_contracts import ContextRuntimeSnapshot
+
+    def restore(task, checkpoint):
+        runtime._context_service.restore(
+            runtime._context_turn_input(task),
+            ContextRuntimeSnapshot.from_checkpoint_fields(checkpoint.model_dump()),
+            [],
+        )
+        return runtime._context_service
+
+    restored = restore(task, checkpoint)
     assert restored.append_only_state.optimization_version == "balanced_v1"
     conflicting = task.model_copy(
         update={
@@ -145,7 +155,7 @@ def test_restore_rejects_task_and_checkpoint_optimization_version_conflict(
         }
     )
     with pytest.raises(CheckpointSchemaError, match="optimization version conflicts"):
-        runtime._restore_prompt_cache(conflicting, checkpoint)
+        restore(conflicting, checkpoint)
     mismatched_generation = checkpoint.model_copy(
         update={
             "append_only_state": checkpoint.append_only_state.model_copy(
@@ -154,7 +164,7 @@ def test_restore_rejects_task_and_checkpoint_optimization_version_conflict(
         }
     )
     with pytest.raises(CheckpointSchemaError, match="cannot be safely restored"):
-        runtime._restore_prompt_cache(task, mismatched_generation)
+        restore(task, mismatched_generation)
 
 
 def test_old_checkpoint_fields_restore_with_v2_publication_and_exact_request(
@@ -260,9 +270,16 @@ def test_recovery_preserves_request_publication_tools_and_usage(
     class ReplayRuntime(AgentRuntime):
         retrievals = 0
 
-        def _retrieve_memory(self, *args, **kwargs):
-            self.retrievals += 1
-            return super()._retrieve_memory(*args, **kwargs)
+        def _new_context_memory(self, task):
+            memory = super()._new_context_memory(task)
+            original = memory.retrieve
+
+            def retrieve(*args, **kwargs):
+                self.retrievals += 1
+                return original(*args, **kwargs)
+
+            memory.retrieve = retrieve
+            return memory
 
     resumed_runtime = ReplayRuntime(
         resumed_provider,
@@ -402,15 +419,22 @@ class _CompressingProvider(FakeProvider):
 class _CompressionCrashRuntime(AgentRuntime):
     fault = "crash"
 
-    def _commit_provider_response(self, request_id, response):
-        response = super()._commit_provider_response(request_id, response)
-        if self.state_store.get_provider_request(request_id).purpose is (
-            ProviderRequestPurpose.EPOCH_COMPRESSION
-        ):
-            if self.fault == "lease":
-                raise LeaseLost("compression lease lost")
-            raise KeyboardInterrupt("compression saved before epoch commit")
-        return response
+    def _new_model_calls(self):
+        calls = super()._new_model_calls()
+        original_commit_response = calls.commit_response
+
+        def commit_response(request_id, response):
+            response = original_commit_response(request_id, response)
+            if self.state_store.get_provider_request(request_id).purpose is (
+                ProviderRequestPurpose.EPOCH_COMPRESSION
+            ):
+                if self.fault == "lease":
+                    raise LeaseLost("compression lease lost")
+                raise KeyboardInterrupt("compression saved before epoch commit")
+            return response
+
+        calls.commit_response = commit_response
+        return calls
 
 
 class _CompressionBoundaryStore(SQLiteStore):
@@ -745,7 +769,7 @@ def test_compression_response_recovery_and_inputs_during_compression(
             if previous is not None:
                 assert messages[: len(previous)] == previous
             previous = messages
-            policy = resumed_runtime._prompt_cache.optimization_policy
+            policy = resumed_runtime._context_service.optimization_policy
             assert policy is not None
             budget = compute_prefix_budget(
                 task.budget,

@@ -97,6 +97,77 @@ class _CrashBeforeToolResultCommit(SQLiteStore):
         return super().commit_effect(effect, **kwargs)
 
 
+@pytest.mark.parametrize(
+    "point",
+    [
+        "intent",
+        "registered",
+        "response",
+        "accepted",
+        "epoch_before",
+        "epoch_after",
+    ],
+)
+def test_layered_harness_recovery_boundaries(tmp_path, point):
+    from tests.integration.test_layered_harness_runtime import CheckpointProvider, setup_runtime
+
+    class CrashStore(_CrashAfterCompressionRegistration):
+        def begin_provider_request(self, request, **kwargs):
+            if point == "registered":
+                return super().begin_provider_request(request, **kwargs)
+            return SQLiteStore.begin_provider_request(self, request, **kwargs)
+
+        def commit_provider_response(self, request_id, response, **kwargs):
+            saved = super().commit_provider_response(request_id, response, **kwargs)
+            if (
+                self.armed
+                and point == "response"
+                and self.get_provider_request(request_id).purpose
+                is ProviderRequestPurpose.EPOCH_COMPRESSION
+            ):
+                self.armed = False
+                raise KeyboardInterrupt(point)
+            return saved
+
+        def save_checkpoint(self, checkpoint, **kwargs):
+            intent = checkpoint.pending_context_compaction
+            matches = intent is not None and (
+                point == "intent" or (point == "accepted" and intent.accepted_response_ref)
+            )
+            matches = matches or (
+                point.startswith("epoch_") and checkpoint.last_harness_compaction is not None
+            )
+            if self.armed and matches:
+                self.armed = False
+                if point != "epoch_before":
+                    super().save_checkpoint(checkpoint, **kwargs)
+                raise KeyboardInterrupt(point)
+            return super().save_checkpoint(checkpoint, **kwargs)
+
+    runtime, task, first, store = setup_runtime(tmp_path, store_class=CrashStore)
+    with pytest.raises(KeyboardInterrupt):
+        runtime.run(task)
+    saved = store.get_checkpoint(task.id)
+    if point == "epoch_before":
+        assert saved.cache_epoch_state.generation == 0
+        assert runtime._context_service.epoch_generation == 0
+        assert runtime._context_commit.checkpoint.cache_epoch_state.generation == 0
+    second = CheckpointProvider()
+    second.steps = 2
+    resumed = AgentRuntime(
+        second, ToolGateway(ToolContext(Path(task.repository)), [ReadFileTool()]), state_store=store
+    )
+    result = resumed.resume(store.get_task(task.id), saved)
+    assert result.status is TaskStatus.COMPLETED, result.report or result.error
+    assert len(first.requests) + len(second.requests) == 4
+    final = store.get_checkpoint(task.id)
+    assert final.input_tokens == 400
+    assert final.output_tokens == 80
+    assert final.cache_epoch_state.generation == 1
+    assert final.pending_context_compaction is None
+    assert len(store.list_task_history(task.id, kind="tool_result")) == 2
+
+
 @pytest.mark.parametrize("crash_before_save", [True, False])
 def test_compression_response_replays_without_duplicate_provider_call(
     tmp_path: Path, crash_before_save: bool
@@ -290,6 +361,173 @@ def test_committed_tool_result_replays_without_reexecuting_after_crash(tmp_path:
     assert len(provider.requests) == 1
 
 
+def test_on_demand_note_restore_rechecks_dependencies_without_rewriting_tool(tmp_path):
+    from patchloop.tools import WriteTaskNoteTool
+    from tests.support.layered_harness_fixtures import bound_fake
+
+    repository = tmp_path / "repo"
+    repository.mkdir()
+    (repository / "api.txt").write_text("before")
+    store = SQLiteStore(tmp_path / "state.db")
+    task = Task(
+        goal="Keep the API",
+        repository=str(repository),
+        budget=TaskBudget(max_steps=3),
+        execution=TaskExecutionConfig.for_new_task(),
+    )
+    first = bound_fake(
+        [
+            ModelResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="read-small",
+                        name="write_task_note",
+                        arguments={"text": "Keep the interface", "dependency_paths": ["api.txt"]},
+                    )
+                ]
+            )
+        ]
+    )
+    with pytest.raises(KeyboardInterrupt, match="after layered tool commit"):
+        _CrashAfterToolCommit(
+            first, ToolGateway(ToolContext(repository), [WriteTaskNoteTool()]), state_store=store
+        ).run(task)
+    note = store.list_task_notes(task.id)[0]
+    (repository / "api.txt").write_text("after")
+    provider = bound_fake([ModelResponse(content="The file changed; the note needs rechecking.")])
+    result = AgentRuntime(
+        provider, ToolGateway(ToolContext(repository), [WriteTaskNoteTool()]), state_store=store
+    ).resume(store.get_task(task.id), store.get_checkpoint(task.id))
+    assert result.status is TaskStatus.COMPLETED, result.error
+    assert len(store.list_task_history(task.id, kind="tool_result")) == 1
+    current = store.get_task_note(task.id, note.note_id)
+    assert current.revision == 2 and current.validity == "needs_recheck"
+    assert "Keep the interface" in store.read_history(task.id, note.ref).content
+    assert any("needs_recheck" in m.content for m in provider.requests[0][0])
+    assert store.get_task(task.id).execution.task_notes_policy == "on_demand_v1"
+
+
+@pytest.mark.parametrize("after_commit", [False, True])
+def test_on_demand_read_exposure_recovers_with_mandatory_invalidation(tmp_path, after_commit):
+    import json
+
+    from patchloop.context.builder import parse_context_block
+    from patchloop.context.mutations import PreparedTaskMutation
+    from patchloop.memory.notes import TaskNoteContentV1, file_hash, note_display
+    from patchloop.persistence import connect_write
+    from patchloop.tools import ReadHistoryTool
+    from tests.support.layered_harness_fixtures import bound_fake
+
+    class CrashAtReadExposure(SQLiteStore):
+        armed = True
+
+        def save_checkpoint(self, checkpoint, **kwargs):
+            publication = checkpoint.context_publication_state
+            if self.armed and publication and publication.exposed_note_revisions.get("target") == 1:
+                self.armed = False
+                if after_commit:
+                    super().save_checkpoint(checkpoint, **kwargs)
+                raise KeyboardInterrupt("note exposure publication")
+            return super().save_checkpoint(checkpoint, **kwargs)
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "api.txt").write_text("before")
+    store = CrashAtReadExposure(tmp_path / "state.db")
+    task = store.create_task(
+        Task(
+            goal="Read the stored decision and report",
+            repository=str(repo),
+            budget=TaskBudget(max_steps=3, max_context_tokens=10000, max_cost_usd=None),
+            execution=TaskExecutionConfig.for_new_task(),
+        )
+    )
+    # Seed existing task-local notes without making their write calls visible in this epoch.
+    target = TaskNoteContentV1(
+        note_id="target",
+        kind="decision",
+        text="Keep the interface. " * 80,
+        dependency_hashes={"api.txt": file_hash(b"before")},
+    )
+    with connect_write(store.path) as connection:
+        for i in range(11):
+            previous = None
+            for revision in range(1, 2 if i == 10 else 4):
+                note = (
+                    target
+                    if i == 10
+                    else TaskNoteContentV1(
+                        note_id=f"optional-{i}",
+                        revision=revision,
+                        kind="decision",
+                        text="detail " * 200,
+                    )
+                )
+                store._apply_note_mutation_tx(
+                    connection,
+                    task,
+                    ToolCall(id=f"seed-{i}-{revision}", name="write_task_note"),
+                    PreparedTaskMutation(
+                        kind="note",
+                        expected_revision=revision - 1,
+                        next_note=note,
+                        history_content="null" if previous is None else previous.model_dump_json(),
+                    ),
+                )
+                previous = note
+    offset = json.dumps(note_display(target), ensure_ascii=False, sort_keys=True).index(target.text)
+    first = bound_fake(
+        [
+            ModelResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="read-page",
+                        name="read_history",
+                        arguments={"ref": target.ref, "offset": offset, "limit": 80},
+                    )
+                ]
+            )
+        ]
+    )
+    runtime = AgentRuntime(
+        first,
+        ToolGateway(ToolContext(repo), [ReadHistoryTool()]),
+        state_store=store,
+    )
+    with pytest.raises(KeyboardInterrupt, match="note exposure publication"):
+        runtime.run(task)
+    saved = store.get_checkpoint(task.id)
+    assert saved.context_publication_state.exposed_note_revisions.get("target") == (
+        1 if after_commit else None
+    )
+    assert any(m.tool_call_id == "read-page" for m in saved.messages)
+    (repo / "api.txt").write_text("after")
+    second = bound_fake([ModelResponse(content="The decision needs rechecking.")])
+    resumed = AgentRuntime(
+        second,
+        ToolGateway(ToolContext(repo), [ReadHistoryTool()]),
+        state_store=store,
+    ).resume(store.get_task(task.id), saved)
+    assert resumed.status is TaskStatus.COMPLETED, resumed.error
+    current = store.get_task_note(task.id, "target")
+    assert current.revision == 2 and current.validity == "needs_recheck"
+    notices = [
+        b["payload"]
+        for m in second.requests[0][0]
+        if (b := parse_context_block(m))
+        and b["kind"] == "task_notes"
+        and b["payload"].get("ref") == current.ref
+    ]
+    assert len(notices) == 1
+    assert notices[0]["body_omitted"] and notices[0]["validity"] == "needs_recheck"
+    assert len(first.requests) + len(second.requests) == 2
+    assert [r.call_id for r in store.list_tool_results(task.id)] == ["read-page"]
+    assert (
+        store.get_checkpoint(task.id).context_publication_state.exposed_note_revisions["target"]
+        == 2
+    )
+
+
 def test_registered_compression_request_is_sent_once_after_recovery(tmp_path: Path) -> None:
     repository = tmp_path / "repository"
     repository.mkdir()
@@ -433,7 +671,8 @@ def test_repair_crash_reuses_frozen_request_and_usage(tmp_path, point):
     store = CrashStore(tmp_path / "state.db")
     repository = tmp_path / "repo"
     repository.mkdir()
-    (repository / "large.txt").write_text("evidence " * 3000)
+    # Keep complete lines available under the existing tool-batch presentation cap.
+    (repository / "large.txt").write_text("evidence\n" * 3000, encoding="utf-8")
     fixture = Path(__file__).parents[1] / "fixtures/context_builder/compression_overflow/A.json"
     overflow = ModelResponse.model_validate_json(fixture.read_bytes())
     usage = ModelUsage(
@@ -456,7 +695,7 @@ def test_repair_crash_reuses_frozen_request_and_usage(tmp_path, point):
                         ToolCall(
                             id=f"read-{i}",
                             name="read_file",
-                            arguments={"path": "large.txt", "max_chars": 15000},
+                            arguments={"path": "large.txt", "max_chars": 6000},
                         )
                     ],
                     usage=usage,
@@ -497,12 +736,7 @@ def test_repair_crash_reuses_frozen_request_and_usage(tmp_path, point):
     assert len(repairs) == 1
     assert store.get_checkpoint(task.id).cache_epoch_state.generation == 1
     assert len(store.list_task_history(task.id, kind="tool_result")) == 2
-    assert result.report.output_tokens == sum(
-        (
-            overflow.usage.output_tokens
-            if any("PATCHLOOP_COMPRESSION_LOCAL_UNITS_V1" in m.content for m in messages)
-            and not any("PATCHLOOP_SUMMARY_REPAIR_V1" in m.content for m in messages)
-            else 20
-        )
-        for messages, _ in all_calls
-    )
+    # Only the third scripted response has overflow usage. Later requests can
+    # retain the instruction in their prefix, which does not make them overflows.
+    assert len(first.requests) >= 3
+    assert result.report.output_tokens == overflow.usage.output_tokens + 20 * (len(all_calls) - 1)

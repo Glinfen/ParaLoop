@@ -139,6 +139,7 @@ class CodingBenchmarkRunner:
         *,
         repeats: int = 1,
         tool_contract_version: ToolContractVersion = "legacy_v1",
+        execution: TaskExecutionConfig | None = None,
     ) -> None:
         if repeats < 1:
             raise ValueError("coding benchmark repeats must be positive")
@@ -148,6 +149,10 @@ class CodingBenchmarkRunner:
         self.sandbox_factory = sandbox_factory
         self.repeats = repeats
         self.tool_contract_version = tool_contract_version
+        self.execution = (
+            TaskExecutionConfig.for_new_task(tool_contract_version=tool_contract_version)
+            if execution is None else execution.model_copy(deep=True)
+        )
 
     def run(self, manifest: CodingTaskManifest) -> CodingBenchmarkReport:
         first_provider = self.provider_factory()
@@ -216,7 +221,11 @@ class CodingBenchmarkRunner:
         context = ToolContext(workspace, self.sandbox_factory())
         gateway = ToolGateway(
             context,
-            _coding_tools(recovery=self.tool_contract_version == "recovery_v1"),
+            _coding_tools(
+                layered=self.execution.append_only_optimization == "layered_v1",
+                recovery=self.execution.tool_contract_version == "recovery_v1",
+                jedi_navigation=self.execution.python_navigation == "jedi_v1",
+            ),
             trace,
             ToolPolicy(
                 frozenset({PermissionLevel.READ, PermissionLevel.WRITE, PermissionLevel.EXECUTE})
@@ -229,7 +238,7 @@ class CodingBenchmarkRunner:
                 max_steps=definition.max_steps,
                 max_cost_usd=definition.max_cost_usd,
             ),
-            execution=TaskExecutionConfig(tool_contract_version=self.tool_contract_version),
+            execution=self.execution.model_copy(deep=True),
         )
         started = perf_counter()
         result = AgentRuntime(provider, gateway, trace, store).run(task)

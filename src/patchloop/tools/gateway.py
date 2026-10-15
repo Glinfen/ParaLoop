@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import traceback
 from collections.abc import Callable
 from contextlib import suppress
@@ -21,6 +22,7 @@ from patchloop.execution.policy import (
     PolicyEvaluation,
     PolicyNormalizationError,
     PolicyRule,
+    ResourceKind,
     digest,
 )
 from patchloop.providers.base import ToolSpec
@@ -77,6 +79,7 @@ class ToolPolicy:
         self.rules = rules
         self.configuration_fingerprint = configuration_fingerprint
         self.contract_version = "legacy_v1"
+        self.todo_policy = "legacy_v1"
         self.rule_loader: Callable[[str], list[PolicyRule]] | None = None
         self.engine = PolicyEngine()
 
@@ -98,10 +101,62 @@ class ToolPolicy:
             payload["configuration_fingerprint"] = self.configuration_fingerprint
         if self.contract_version != "legacy_v1":
             payload["tool_contract_version"] = self.contract_version
+        if self.todo_policy != "legacy_v1":
+            payload["todo_policy"] = self.todo_policy
         digest = hashlib.sha256(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
         return f"tool-policy-v1:{digest}"
+
+    def plan_required(self, tool: Tool, call: ToolCall, context: ToolContext) -> bool:
+        if not self.require_plan_for_mutations or tool.permission is PermissionLevel.READ:
+            return False
+        if context.todo_policy == "legacy_v1":
+            return True
+        changed = {p.casefold() if os.name == "nt" else p for p in context.changes.changed_paths()}
+        if tool.name == "run_tests":
+            return len(changed) > 1
+        try:
+            parsed = tool.input_model_for_context(context).model_validate(call.arguments)
+            descriptor = tool.policy_descriptor(parsed, context, include_state=False)
+        except (ValueError, OSError):
+            return True
+        paths = {r.value for r in descriptor.resources if r.kind is ResourceKind.PATH}
+        return (
+            tool.permission is not PermissionLevel.WRITE
+            or not paths
+            or len(paths) != len(descriptor.resources)
+            or len(paths | changed) > 1
+        )
+
+    @staticmethod
+    def failure_requires_replan(result: ToolResult, context: ToolContext) -> bool:
+        if result.success:
+            return False
+        failure = result.failure
+        if context.todo_policy == "adaptive_v1" and failure is not None:
+            local_codes = {
+                "unknown_tool",
+                "invalid_arguments",
+                "revision_conflict",
+                "unknown_todo_id",
+                "invalid_evidence_ref",
+                "empty_path",
+                "invalid_line_range",
+                "file_not_found",
+                "not_a_file",
+                "file_exists",
+                "edit_match_missing",
+                "edit_match_ambiguous",
+            }
+            if (
+                failure.code in local_codes
+                and failure.category in {"input", "precondition"}
+                and failure.phase in {"arguments", "precondition"}
+                and failure.effect_certainty != "unknown"
+            ):
+                return False
+        return True
 
     def assess(
         self,
@@ -156,10 +211,7 @@ class ToolPolicy:
             config_version=context.config_version,
         )
         legacy = self._legacy_assess(task_id, call, tool, context)
-        if (
-            context.tool_contract_version == "recovery_v1"
-            and evaluation.decision is PolicyDecision.DENY
-        ):
+        if context.structured_failures and evaluation.decision is PolicyDecision.DENY:
             return evaluation
         reason: str | None = None
         if not self.allows(tool):
@@ -167,7 +219,7 @@ class ToolPolicy:
         elif legacy.decision is PolicyDecision.DENY:
             reason = legacy.reason
         elif self.require_plan_for_mutations and tool.permission != PermissionLevel.READ:
-            if context.plan is None:
+            if context.plan is None and self.plan_required(tool, call, context):
                 reason = f"an execution plan is required before using {call.name}"
             elif context.requires_replan:
                 plan_tool = (
@@ -192,7 +244,7 @@ class ToolPolicy:
     def _assess(
         self, task_id: str, call: ToolCall, tool: Tool, context: ToolContext
     ) -> RiskAssessment:
-        if context.tool_contract_version == "recovery_v1":
+        if context.structured_failures:
             risk = {
                 PermissionLevel.READ: RiskLevel.LOW,
                 PermissionLevel.WRITE: RiskLevel.MEDIUM,
@@ -365,6 +417,7 @@ class ToolGateway:
 
     def specifications(self) -> list[ToolSpec]:
         self.policy.contract_version = self.context.tool_contract_version
+        self.policy.todo_policy = self.context.todo_policy
         return [
             tool.specification(self.context.tool_contract_version, context=self.context)
             for tool in self._tools.values()
@@ -374,7 +427,8 @@ class ToolGateway:
         """Validate and normalize a call without invoking a tool or approval callback."""
 
         self.policy.contract_version = self.context.tool_contract_version
-        if self.context.tool_contract_version == "recovery_v1":
+        self.policy.todo_policy = self.context.todo_policy
+        if self.context.structured_failures:
             return self._prepare_recovery(task_id, call)
 
         tool = self._tools.get(call.name)
@@ -412,7 +466,7 @@ class ToolGateway:
         else:
             try:
                 assert_executable_tool_arguments(call.arguments)
-                parsed = tool.input_model.model_validate(call.arguments)
+                parsed = tool.input_model_for_context(self.context).model_validate(call.arguments)
                 normalized = parsed.model_dump(mode="json")
             except (UnresolvedToolArgument, ValidationError) as exc:
                 error = str(exc)
@@ -421,6 +475,7 @@ class ToolGateway:
             and self.policy.require_plan_for_mutations
             and tool.permission in {PermissionLevel.WRITE, PermissionLevel.EXECUTE}
             and self.context.plan is None
+            and self.policy.plan_required(tool, call, self.context)
         ):
             error = f"an execution plan is required before using {call.name}"
         if (
@@ -577,7 +632,8 @@ class ToolGateway:
 
     def execute(self, task_id: str, call: ToolCall) -> ToolResult:
         self.policy.contract_version = self.context.tool_contract_version
-        if self.context.tool_contract_version == "recovery_v1":
+        self.policy.todo_policy = self.context.todo_policy
+        if self.context.structured_failures:
             return self._execute_recovery(task_id, call)
         started = perf_counter()
         self.context.diagnostics = {}
@@ -611,7 +667,7 @@ class ToolGateway:
             return self._finish(task_id, call, result, started)
         try:
             assert_executable_tool_arguments(call.arguments)
-            tool.input_model.model_validate(call.arguments)
+            tool.input_model_for_context(self.context).model_validate(call.arguments)
         except (UnresolvedToolArgument, ValidationError) as exc:
             result = ToolResult(
                 call_id=call.id,
@@ -625,6 +681,7 @@ class ToolGateway:
             self.policy.require_plan_for_mutations
             and tool.permission in {PermissionLevel.WRITE, PermissionLevel.EXECUTE}
             and self.context.plan is None
+            and self.policy.plan_required(tool, call, self.context)
         ):
             result = ToolResult(
                 call_id=call.id,
@@ -678,7 +735,7 @@ class ToolGateway:
         if self.ownership_assertion is not None:
             self.ownership_assertion(tool.permission)
         try:
-            arguments = tool.input_model.model_validate(call.arguments)
+            arguments = tool.input_model_for_context(self.context).model_validate(call.arguments)
             self.context.call_id = call.id
             try:
                 output = self.context._run_policy_checked(tool, arguments)
@@ -733,10 +790,15 @@ class ToolGateway:
                 error_kind=ErrorKind.EXECUTION_ERROR,
                 output=str(exc),
             )
-        if not result.success and tool.permission in {
-            PermissionLevel.WRITE,
-            PermissionLevel.EXECUTE,
-        }:
+        if (
+            not result.success
+            and tool.permission
+            in {
+                PermissionLevel.WRITE,
+                PermissionLevel.EXECUTE,
+            }
+            and self.policy.failure_requires_replan(result, self.context)
+        ):
             self.context.requires_replan = True
         return self._finish(task_id, call, result, started)
 
@@ -886,10 +948,15 @@ class ToolGateway:
                 failure=failure,
             )
             result._captured_stack = traceback.format_exc()
-        if not result.success and tool.permission in {
-            PermissionLevel.WRITE,
-            PermissionLevel.EXECUTE,
-        }:
+        if (
+            not result.success
+            and tool.permission
+            in {
+                PermissionLevel.WRITE,
+                PermissionLevel.EXECUTE,
+            }
+            and self.policy.failure_requires_replan(result, self.context)
+        ):
             self.context.requires_replan = True
         return self._finish(task_id, call, result, started)
 
@@ -973,7 +1040,7 @@ class ToolGateway:
         if action_kind in {
             PermissionLevel.WRITE.value,
             PermissionLevel.EXECUTE.value,
-        }:
+        } and self.policy.failure_requires_replan(result, self.context):
             self.context.requires_replan = True
         return self._finish(task_id, call, result, started)
 
@@ -1001,10 +1068,15 @@ class ToolGateway:
             failure=failure,
         )
         tool = self._tools.get(call.name)
-        if tool is not None and tool.permission in {
-            PermissionLevel.WRITE,
-            PermissionLevel.EXECUTE,
-        }:
+        if (
+            tool is not None
+            and tool.permission
+            in {
+                PermissionLevel.WRITE,
+                PermissionLevel.EXECUTE,
+            }
+            and self.policy.failure_requires_replan(result, self.context)
+        ):
             self.context.requires_replan = True
         return self._finish(task_id, call, result, started)
 
@@ -1087,7 +1159,7 @@ class ToolGateway:
             if isinstance(payload, dict):
                 payload["validation"] = brief(result.validation)
                 result.output = json.dumps(payload, ensure_ascii=False)
-        if self.context.tool_contract_version == "recovery_v1" and result.failure is not None:
+        if self.context.structured_failures and result.failure is not None:
             reference = f"history:{history_id(task_id, f'tool-diagnostic:{call.id}')}"
             result.failure = result.failure.model_copy(update={"diagnostic_ref": reference})
             result._available_tools = set(self._tools)

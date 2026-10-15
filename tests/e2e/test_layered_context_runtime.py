@@ -290,7 +290,10 @@ def test_layered_nonfake_provider_requires_pricing_before_call(tmp_path: Path) -
     assert provider.requests == []
 
 
-def test_changed_note_dependency_is_invalidated_before_next_request(tmp_path: Path) -> None:
+@pytest.mark.parametrize("notes_policy", ["legacy_v1", "on_demand_v1"])
+def test_changed_note_dependency_is_invalidated_before_next_request(
+    tmp_path: Path, notes_policy: str
+) -> None:
     class ChangeAfterNoteRuntime(AgentRuntime):
         def _execute_or_replay(self, task, call, **kwargs):
             result = super()._execute_or_replay(task, call, **kwargs)
@@ -324,7 +327,9 @@ def test_changed_note_dependency_is_invalidated_before_next_request(tmp_path: Pa
         goal="Record and recheck a file assumption.",
         repository=str(repository),
         budget=TaskBudget(max_steps=2),
-        execution=TaskExecutionConfig(append_only_optimization="layered_v1"),
+        execution=TaskExecutionConfig(
+            append_only_optimization="layered_v1", task_notes_policy=notes_policy
+        ),
     )
     result = ChangeAfterNoteRuntime(
         provider,
@@ -335,6 +340,84 @@ def test_changed_note_dependency_is_invalidated_before_next_request(tmp_path: Pa
     note = store.list_task_notes(task.id)[0]
     assert note.revision == 2 and note.validity == "needs_recheck"
     assert store.get_task_note(task.id, note.note_id, 1).validity == "unverified"
+
+
+def test_on_demand_notes_check_dependencies_at_changes_and_read_boundaries(tmp_path):
+    import json
+
+    from patchloop.tools import PermissionLevel, ToolPolicy, WriteFileTool
+    from tests.support.layered_harness_fixtures import bound_fake
+
+    class CountRuntime(AgentRuntime):
+        checks = 0
+
+        def _context_dependency_matches(self, path, digest):
+            self.checks += 1
+            return super()._context_dependency_matches(path, digest)
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "file.txt").write_text("before")
+    store = SQLiteStore(tmp_path / "state.db")
+    provider = bound_fake([])
+    task = Task(
+        goal="Keep the interface",
+        repository=str(repo),
+        budget=TaskBudget(max_steps=7, max_cost_usd=None),
+        execution=TaskExecutionConfig.for_new_task(),
+    )
+    tools = [WriteTaskNoteTool(), ReadHistoryTool(), ReadFileTool(), WriteFileTool()]
+    runtime = CountRuntime(
+        provider,
+        ToolGateway(
+            ToolContext(repo),
+            tools,
+            policy=ToolPolicy(frozenset({PermissionLevel.READ, PermissionLevel.WRITE})),
+        ),
+        state_store=store,
+    )
+    step, observations = 0, []
+
+    def complete(messages, specifications):
+        nonlocal step
+        provider.requests.append((list(messages), list(specifications)))
+        step += 1
+        observations.append(runtime.checks)
+        if step == 1:
+            name, args = (
+                "write_task_note",
+                {"text": "Preserve API", "dependency_paths": ["file.txt"]},
+            )
+        elif step in {2, 3}:
+            name, args = "read_file", {"path": "file.txt"}
+        elif step == 4:
+            name, args = "write_file", {"path": "file.txt", "content": "after"}
+        elif step == 5:
+            name, args = "read_history", {"ref": store.list_task_notes(task.id)[0].ref}
+        else:
+            return ModelResponse(content="Done")
+        return ModelResponse(
+            tool_calls=[ToolCall(id=f"note-flow-{step}", name=name, arguments=args)]
+        )
+
+    provider.complete = complete
+    result = runtime.run(task)
+    assert result.status is TaskStatus.COMPLETED, result.error
+    assert observations == [0, 1, 1, 1, 2, 2]
+    note = store.list_task_notes(task.id)[0]
+    assert note.revision == 2 and note.validity == "needs_recheck"
+    assert (
+        len(
+            [
+                m
+                for m in provider.requests[-1][0]
+                if '"body_omitted":true' in m.content and note.ref in m.content
+            ]
+        )
+        == 1
+    )
+    read = store.get_tool_result(task.id, "note-flow-5")
+    assert json.loads(read.output)["evidence_metadata"]["current_validity"] == "needs_recheck"
 
 
 @pytest.mark.parametrize("arm", ["A", "B0"])
@@ -364,7 +447,7 @@ def test_real_overflow_repairs_once_or_pauses(tmp_path, arm, exhausted, hard):
     )
     repository = tmp_path / "repo"
     repository.mkdir()
-    (repository / "large.txt").write_text("evidence " * 3000)
+    (repository / "large.txt").write_text("evidence\n" * 3000)
     provider = FakeProvider(
         [
             ModelResponse(
@@ -372,7 +455,7 @@ def test_real_overflow_repairs_once_or_pauses(tmp_path, arm, exhausted, hard):
                     ToolCall(
                         id="large",
                         name="read_file",
-                        arguments={"path": "large.txt", "max_chars": 15000},
+                        arguments={"path": "large.txt", "max_chars": 4700},
                     )
                 ],
                 usage=usage,
@@ -382,7 +465,7 @@ def test_real_overflow_repairs_once_or_pauses(tmp_path, arm, exhausted, hard):
                     ToolCall(
                         id="large2",
                         name="read_file",
-                        arguments={"path": "large.txt", "max_chars": 15000},
+                        arguments={"path": "large.txt", "max_chars": 4700},
                     )
                 ],
                 usage=usage,
@@ -404,8 +487,15 @@ def test_real_overflow_repairs_once_or_pauses(tmp_path, arm, exhausted, hard):
     )
 
     class ForceHardRuntime(AgentRuntime):
-        def _compact_layered_window(self, *args, **kwargs):
-            return super()._compact_layered_window(*args, **{**kwargs, "hard": hard})
+        def _new_context_service(self):
+            service = super()._new_context_service()
+            original = service._compact_layered_window
+
+            def _compact_layered_window(*args, **kwargs):
+                return original(*args, **{**kwargs, "hard": hard})
+
+            service._compact_layered_window = _compact_layered_window
+            return service
 
     result = ForceHardRuntime(
         provider,

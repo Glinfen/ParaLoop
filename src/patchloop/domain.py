@@ -268,13 +268,9 @@ class ValidationRecord(BaseModel):
     call_id: str | None = Field(default=None, exclude_if=lambda v: v is None)
     requested_command: list[str] | None = Field(default=None, exclude_if=lambda v: v is None)
     effective_command: list[str] | None = Field(default=None, exclude_if=lambda v: v is None)
-    command_kind: str = Field(
-        default="unknown", exclude_if=lambda v: v == "unknown"
-    )
+    command_kind: str = Field(default="unknown", exclude_if=lambda v: v == "unknown")
     termination: str = Field(default="unknown", exclude_if=lambda v: v == "unknown")
-    command_outcome: str = Field(
-        default="unknown", exclude_if=lambda v: v == "unknown"
-    )
+    command_outcome: str = Field(default="unknown", exclude_if=lambda v: v == "unknown")
     reason_code: str = Field(default="legacy_unknown", exclude_if=lambda v: v == "legacy_unknown")
     workspace_ref: str | None = Field(default=None, exclude_if=lambda v: v is None)
     environment_ref: dict[str, Any] | None = Field(default=None, exclude_if=lambda v: v is None)
@@ -286,13 +282,31 @@ class ValidationRecord(BaseModel):
         if self.schema_version == 1:
             allowed = {
                 "command_kind": {"test", "collection", "probe", "diagnostic", "unknown"},
-                "termination": {"exited", "timeout", "cancelled", "oom", "backend_error",
-                                "not_started", "unknown"},
+                "termination": {
+                    "exited",
+                    "timeout",
+                    "cancelled",
+                    "oom",
+                    "backend_error",
+                    "not_started",
+                    "unknown",
+                },
                 "command_outcome": {"succeeded", "failed", "not_run", "unknown"},
-                "reason_code": {"legacy_unknown", "unknown", "no_tests", "usage_error",
-                                "runner_error", "interrupted_or_collection_error", "nonzero_exit",
-                                "command_succeeded", "timeout", "cancelled", "oom",
-                                "backend_error", "not_started"},
+                "reason_code": {
+                    "legacy_unknown",
+                    "unknown",
+                    "no_tests",
+                    "usage_error",
+                    "runner_error",
+                    "interrupted_or_collection_error",
+                    "nonzero_exit",
+                    "command_succeeded",
+                    "timeout",
+                    "cancelled",
+                    "oom",
+                    "backend_error",
+                    "not_started",
+                },
             }
             for name, values in allowed.items():
                 if getattr(self, name) not in values:
@@ -405,11 +419,23 @@ class TaskBudget(BaseModel):
 
 
 class TaskExecutionConfig(BaseModel):
+    task_notes_policy: Literal["legacy_v1", "on_demand_v1"] = Field(
+        default="legacy_v1", frozen=True, exclude_if=lambda v: v == "legacy_v1"
+    )
+    todo_policy: Literal["legacy_v1", "adaptive_v1"] = Field(
+        default="legacy_v1", frozen=True, exclude_if=lambda v: v == "legacy_v1"
+    )
     python_navigation: Literal["disabled", "jedi_v1"] = Field(
-        default="disabled", frozen=True, exclude_if=lambda value: value == "disabled",
+        default="disabled",
+        frozen=True,
+        exclude_if=lambda value: value == "disabled",
     )
     harness_summary_mid_units: int | None = Field(
-        default=None, ge=128, le=32768, strict=True, frozen=True,
+        default=None,
+        ge=128,
+        le=32768,
+        strict=True,
+        frozen=True,
         exclude_if=lambda value: value is None,
     )
     context_retention_policy: Literal["managed_v1", "uncompressed_v1"] = Field(
@@ -421,9 +447,9 @@ class TaskExecutionConfig(BaseModel):
     context_budget_policy: Literal["legacy_v1", "separated_v2"] = Field(
         default="legacy_v1", exclude_if=lambda v: v == "legacy_v1", frozen=True
     )
-    compression_policy: Literal["legacy_v1", "summary_repair_v1", "tiered_summary_v1"] = Field(
-        default="legacy_v1", exclude_if=lambda value: value == "legacy_v1", frozen=True
-    )
+    compression_policy: Literal[
+        "legacy_v1", "summary_repair_v1", "tiered_summary_v1", "harness_v1"
+    ] = Field(default="legacy_v1", exclude_if=lambda value: value == "legacy_v1", frozen=True)
     tiered_compaction: TieredCompactionConfig | None = Field(
         default=None, exclude_if=lambda value: value is None, frozen=True
     )
@@ -435,9 +461,7 @@ class TaskExecutionConfig(BaseModel):
     )
     exploration_completion_policy: Literal[
         "legacy_v1", "verify_once_v1", "verify_relations_v2", "verify_observations_v3"
-    ] = Field(
-        default="legacy_v1", exclude_if=lambda value: value == "legacy_v1", frozen=True
-    )
+    ] = Field(default="legacy_v1", exclude_if=lambda value: value == "legacy_v1", frozen=True)
     tool_contract_version: ToolContractVersion = Field(
         default="legacy_v1", exclude_if=lambda value: value == "legacy_v1"
     )
@@ -461,12 +485,36 @@ class TaskExecutionConfig(BaseModel):
     cache_epoch: str = Field(default="initial", min_length=1, max_length=128)
     provider: ProviderBinding | None = None
 
+    @classmethod
+    def for_new_task(cls, **values: Any) -> Self:
+        """Product defaults, deliberately separate from historical JSON defaults."""
+        values = {
+            key: value
+            for key, value in values.items()
+            if value is not None or key not in {"append_only_optimization", "compression_policy"}
+        }
+        layout = PromptCacheLayout(values.get("prompt_cache_layout", DEFAULT_PROMPT_CACHE_LAYOUT))
+        if layout is PromptCacheLayout.APPEND_ONLY and "append_only_optimization" not in values:
+            values["append_only_optimization"] = "layered_v1"
+            values.setdefault("compression_policy", "harness_v1")
+        if values.get("compression_policy") == "harness_v1":
+            values.setdefault("todo_policy", "adaptive_v1")
+            values.setdefault("task_notes_policy", "on_demand_v1")
+        return cls.model_validate(values)
+
     @model_validator(mode="after")
     def validate_append_only_optimization(self) -> Self:
+        if self.task_notes_policy != "legacy_v1" and self.append_only_optimization != "layered_v1":
+            raise ValueError("on-demand task notes require layered_v1")
+        if self.todo_policy != "legacy_v1" and self.append_only_optimization != "layered_v1":
+            raise ValueError("adaptive TODO policy requires layered_v1")
         if self.python_navigation != "disabled" and self.exploration_policy != "legacy_v1":
             raise ValueError("Python navigation is not supported by bounded exploration yet")
         if self.harness_summary_mid_units is not None and (
-            self.append_only_optimization != "harness_v1"
+            not (
+                self.append_only_optimization == "harness_v1"
+                or self.compression_policy == "harness_v1"
+            )
             or self.prompt_cache_layout is not PromptCacheLayout.APPEND_ONLY
         ):
             raise ValueError("harness_summary_mid_units requires append_only/harness_v1")
@@ -475,7 +523,7 @@ class TaskExecutionConfig(BaseModel):
             and self.exploration_policy != "bounded_v1"
         ):
             raise ValueError("exploration completion review requires bounded_v1")
-        if self.compression_policy in {"summary_repair_v1", "tiered_summary_v1"} and (
+        if self.compression_policy in {"summary_repair_v1", "tiered_summary_v1", "harness_v1"} and (
             self.append_only_optimization != "layered_v1"
             or self.prompt_cache_layout is not PromptCacheLayout.APPEND_ONLY
         ):

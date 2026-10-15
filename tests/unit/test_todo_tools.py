@@ -1,8 +1,10 @@
+import json
 from pathlib import Path
 
 import pytest
 
 from patchloop.domain import Plan, PlanItem, StepStatus, ToolCall
+from patchloop.tools import CreateFileTool, PermissionLevel, ToolPolicy, WriteFileTool
 from patchloop.tools.base import ToolContext
 from patchloop.tools.gateway import ToolGateway
 from patchloop.tools.plan import (
@@ -14,6 +16,106 @@ from patchloop.tools.plan import (
     UpdateTodoStatusInput,
     UpdateTodoStatusTool,
 )
+
+
+def test_adaptive_todo_single_file_scope_and_permission_are_independent(tmp_path):
+    context = ToolContext(tmp_path)
+    context.todo_policy = "adaptive_v1"
+    gateway = ToolGateway(
+        context,
+        [CreateFileTool(), WriteFileTool()],
+        policy=ToolPolicy(frozenset({PermissionLevel.READ, PermissionLevel.WRITE})),
+    )
+    first = gateway.execute(
+        "task", ToolCall(name="create_file", arguments={"path": "a.py", "content": "a"})
+    )
+    assert first.success, first
+    assert context.plan is None
+    second = gateway.prepare_call(
+        "task", ToolCall(name="create_file", arguments={"path": "b.py", "content": "b"})
+    )
+    assert second.failure.code == "plan_required"
+    assert not (tmp_path / "b.py").exists()
+    context.plan = Plan(items=[PlanItem(description="Edit both files")])
+    assert (
+        gateway.prepare_call(
+            "task", ToolCall(name="create_file", arguments={"path": "b.py", "content": "b"})
+        ).error
+        is None
+    )
+    denied = ToolGateway(context, [WriteFileTool()]).execute(
+        "task", ToolCall(name="write_file", arguments={"path": "a.py", "content": "c"})
+    )
+    assert not denied.success
+    assert (tmp_path / "a.py").read_text() == "a"
+
+
+def test_adaptive_local_path_correction_does_not_require_plan(tmp_path):
+    context = ToolContext(tmp_path)
+    context.todo_policy = "adaptive_v1"
+    context.layered_context = True
+    gateway = ToolGateway(
+        context,
+        [WriteFileTool()],
+        policy=ToolPolicy(frozenset({PermissionLevel.READ, PermissionLevel.WRITE})),
+    )
+    missing = gateway.execute(
+        "task", ToolCall(name="write_file", arguments={"path": "missing.py", "content": "x"})
+    )
+    assert not missing.success
+    assert missing.failure.code == "file_not_found"
+    assert not context.requires_replan
+    (tmp_path / "a.py").write_text("old")
+    fixed = gateway.execute(
+        "task", ToolCall(name="write_file", arguments={"path": "a.py", "content": "new"})
+    )
+    assert fixed.success, fixed
+    assert context.plan is None
+
+
+def test_adaptive_backend_failure_still_requires_replanning(tmp_path):
+    from patchloop.domain import ErrorKind, ToolResult
+    from patchloop.tools.contracts import backend_failure
+
+    context = ToolContext(tmp_path)
+    context.todo_policy = "adaptive_v1"
+    result = ToolResult(
+        call_id="test",
+        tool_name="run_tests",
+        success=False,
+        error_kind=ErrorKind.TEST_FAILURE,
+        output="failed",
+        failure=backend_failure("test_failure", "failed", invoked=True),
+    )
+    assert ToolPolicy.failure_requires_replan(result, context)
+    context.requires_replan = True
+    gateway = ToolGateway(
+        context,
+        [CreateFileTool()],
+        policy=ToolPolicy(frozenset({PermissionLevel.READ, PermissionLevel.WRITE})),
+    )
+    blocked = gateway.prepare_call(
+        "task", ToolCall(name="create_file", arguments={"path": "a.py", "content": "x"})
+    )
+    assert blocked.failure.code == "replan_required"
+
+
+def test_adaptive_todo_receipt_omits_repeated_descriptions(tmp_path):
+    context = ToolContext(tmp_path)
+    context.todo_policy = "adaptive_v1"
+    mutation, output = PlanRevisionService.rewrite(
+        context,
+        RewriteTodoListInput(
+            expected_revision=0,
+            items=[
+                RewriteTodoItemInput(description="A detailed instruction", status="in_progress")
+            ],
+        ),
+    )
+    receipt = json.loads(output)
+    assert receipt["items"] == [{"id": mutation.next_plan.items[0].id, "status": "in_progress"}]
+    assert receipt["revision"] == 1
+    assert "A detailed instruction" not in output
 
 
 def test_rewrite_preserves_item_identity_and_requires_explicit_removal(tmp_path: Path) -> None:
@@ -260,8 +362,17 @@ def test_custom_new_id_is_rejected_and_noop_keeps_revision(tmp_path):
 
 
 @pytest.mark.parametrize("contract", ["legacy_v1", "recovery_v1"])
-@pytest.mark.parametrize("case", ["duplicates", "replacement", "rewrite_reopen",
-                                  "missing_plan", "reopen_reason", "cancel_reason"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "duplicates",
+        "replacement",
+        "rewrite_reopen",
+        "missing_plan",
+        "reopen_reason",
+        "cancel_reason",
+    ],
+)
 def test_todo_preconditions_return_bounded_repair_and_can_be_corrected(tmp_path, contract, case):
     import json
 
@@ -271,10 +382,16 @@ def test_todo_preconditions_return_bounded_repair_and_can_be_corrected(tmp_path,
     context = ToolContext(tmp_path)
     context.layered_context = True
     context.tool_contract_version = contract
-    context.plan = Plan(items=[
-        PlanItem(id="keep", description="Inspect", status=StepStatus.COMPLETED),
-        PlanItem(id="remove", description="Optional"),
-    ]) if case != "missing_plan" else None
+    context.plan = (
+        Plan(
+            items=[
+                PlanItem(id="keep", description="Inspect", status=StepStatus.COMPLETED),
+                PlanItem(id="remove", description="Optional"),
+            ]
+        )
+        if case != "missing_plan"
+        else None
+    )
     original = context.plan.model_copy(deep=True) if context.plan else None
     revision = 1 if original else 0
     name = "update_todo_status"
@@ -289,9 +406,11 @@ def test_todo_preconditions_return_bounded_repair_and_can_be_corrected(tmp_path,
         args["status"] = fixed["status"] = "cancelled"
     elif case in {"duplicates", "replacement", "rewrite_reopen"}:
         name = fixed_name = "rewrite_todo_list"
-        args = {"expected_revision": 1,
-                "items": [{"id": "keep", "description": "Inspect", "status": "completed"}],
-                "removed_items": [{"id": "remove", "reason": "not needed"}]}
+        args = {
+            "expected_revision": 1,
+            "items": [{"id": "keep", "description": "Inspect", "status": "completed"}],
+            "removed_items": [{"id": "remove", "reason": "not needed"}],
+        }
         fixed = json.loads(json.dumps(args))
         if case == "duplicates":
             args["removed_items"] *= 2
@@ -301,8 +420,12 @@ def test_todo_preconditions_return_bounded_repair_and_can_be_corrected(tmp_path,
         else:
             args["items"][0]["status"] = "pending"
             fixed_name = "update_todo_status"
-            fixed = {"expected_revision": 1, "item_id": "keep", "status": "pending",
-                     "reason": "new evidence"}
+            fixed = {
+                "expected_revision": 1,
+                "item_id": "keep",
+                "status": "pending",
+                "reason": "new evidence",
+            }
     task = Task(goal="Inspect", repository=str(tmp_path))
     gateway = ToolGateway(context, [RewriteTodoListTool(), UpdateTodoStatusTool()])
     result = gateway.execute(task.id, ToolCall(id="bad", name=name, arguments=args))
@@ -313,10 +436,18 @@ def test_todo_preconditions_return_bounded_repair_and_can_be_corrected(tmp_path,
     assert not result.failure.backend_invoked
     assert result.failure.effect_certainty == "not_started"
     assert context.prepared_mutation is None and context.plan == original
-    shown = json.loads(recovery_tool_observation(
-        task, result, diagnostic=None, capture_status="captured", features=ContextFeaturesV1(),
-        ordinal=1, event_time=utc_now(), max_chars=6000,
-    ))["result"]["diagnostic"]
+    shown = json.loads(
+        recovery_tool_observation(
+            task,
+            result,
+            diagnostic=None,
+            capture_status="captured",
+            features=ContextFeaturesV1(),
+            ordinal=1,
+            event_time=utc_now(),
+            max_chars=6000,
+        )
+    )["result"]["diagnostic"]
     assert shown["next_action"]
     if case != "missing_plan":
         assert result.failure.field_paths
@@ -337,12 +468,19 @@ def test_corrupt_plan_is_not_classified_as_model_input(tmp_path):
     context = ToolContext(tmp_path)
     context.layered_context = True
     context.tool_contract_version = "recovery_v1"
-    context.plan = Plan(items=[PlanItem(id="same", description="A"),
-                               PlanItem(id="same", description="B")])
+    context.plan = Plan(
+        items=[PlanItem(id="same", description="A"), PlanItem(id="same", description="B")]
+    )
     result = ToolGateway(context, [RewriteTodoListTool()]).execute(
-        "task", ToolCall(id="bad", name="rewrite_todo_list", arguments={
-            "expected_revision": 1, "items": [{"description": "New"}],
-        }),
+        "task",
+        ToolCall(
+            id="bad",
+            name="rewrite_todo_list",
+            arguments={
+                "expected_revision": 1,
+                "items": [{"description": "New"}],
+            },
+        ),
     )
     assert not result.success and result.failure.code == "execution_error"
     assert context.prepared_mutation is None

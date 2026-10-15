@@ -63,7 +63,9 @@ def setup_runtime(tmp_path: Path, candidates, *, runtime_class=None, tier_config
 
     repo = tmp_path / "repo"
     repo.mkdir(exist_ok=True)
-    (repo / "large.txt").write_text("source evidence " * 1500, encoding="utf-8")
+    # Whole-line presentation must retain enough evidence to reach the trigger.
+    # A single 24 KB line is omitted by the existing static tool-batch limit.
+    (repo / "large.txt").write_text("source evidence\n" * 1500, encoding="utf-8")
     read = ModelResponse(
         tool_calls=[
             ToolCall(

@@ -12,6 +12,7 @@ from patchloop.context.reduction import ContextReductionState, ReductionPlan
 from patchloop.context.summary_evidence import EvidenceState
 from patchloop.providers.base import ModelMessage, ProviderRequest
 from patchloop.providers.context_budget import WindowBudgetSnapshot
+from patchloop.providers.contracts import ProviderBinding
 
 
 class ExecutionTodoV1(BaseModel):
@@ -64,6 +65,70 @@ class ContextPublicationSnapshot(BaseModel):
     )
 
 
+class HarnessBudget(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    input_limit: int = Field(gt=0)
+    ordinary_limit: int = Field(gt=0)
+    soft_limit: int = Field(gt=0)
+    summary_limit: int = Field(ge=128)
+    output_limit: int = Field(gt=0)
+    safety_units: int = Field(ge=0)
+    single_window_limit: int = Field(gt=0)
+    instruction: str
+
+
+class HarnessCompactionState(BaseModel):
+    """Serializable inputs for rebuilding a checkpoint from the paid receipt."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    request: ProviderRequest
+    request_hash: str
+    source_request_id: str
+    source_message_count: int = Field(ge=2)
+    messages: tuple[ModelMessage, ...]
+    root_count: int = Field(ge=2)
+    publication: ContextPublicationSnapshot | None
+    user_refs: dict[int, str]
+    recent_indices: list[int]
+    execution_state: ExecutionStateV1
+    notes: list[dict[str, Any]]
+    environment: dict[str, object] | None
+    plan_hash: str
+    facts_hash: str
+    config_hash: str
+    task_budget_hash: str
+    template_hash: str
+    authority_hash: str
+    binding: ProviderBinding
+    budget: HarnessBudget
+    omit_note_bodies: bool = False
+    todo_policy: Literal["legacy_v1", "adaptive_v1"] = Field(
+        default="legacy_v1", exclude_if=lambda v: v == "legacy_v1"
+    )
+    task_notes_policy: Literal["legacy_v1", "on_demand_v1"] = Field(
+        default="legacy_v1", exclude_if=lambda v: v == "legacy_v1"
+    )
+    normalized_summary: str | None = None
+    observation: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_partition(self) -> HarnessCompactionState:
+        if not self.root_count <= self.source_message_count <= len(self.messages):
+            raise ValueError("invalid harness source/suffix boundary")
+        if len(self.request.messages) != self.source_message_count + 1:
+            raise ValueError("harness request must contain the source and one instruction")
+        if self.recent_indices != sorted(set(self.recent_indices)) or any(
+            not self.root_count <= i < self.source_message_count
+            for i in [*self.recent_indices, *self.user_refs]
+        ):
+            raise ValueError("invalid harness retained indices")
+        if len(set(self.user_refs.values())) != len(self.user_refs):
+            raise ValueError("harness user references must preserve source identity")
+        return self
+
+
 class ContextCompactionIntent(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -75,15 +140,17 @@ class ContextCompactionIntent(BaseModel):
     selected_refs: list[str] = Field(default_factory=list)
     target_epoch_id: str
     hard: bool
-    mode: Literal["full_source_v1", "bounded_history_v1", "tiered_dialogue_v1"] = "full_source_v1"
+    mode: Literal[
+        "full_source_v1", "bounded_history_v1", "tiered_dialogue_v1", "harness_checkpoint_v1"
+    ] = "full_source_v1"
     segment_requests: list[ProviderRequest] = Field(default_factory=list, max_length=4)
     segment_fingerprints: list[str] = Field(default_factory=list)
     segment_source_ranges: list[tuple[int, int]] = Field(default_factory=list)
     response_refs: list[str] = Field(default_factory=list)
     merge_request: ProviderRequest | None = None
-    compression_policy: Literal["legacy_v1", "summary_repair_v1", "tiered_summary_v1"] = Field(
-        default="legacy_v1", exclude_if=lambda value: value == "legacy_v1"
-    )
+    compression_policy: Literal[
+        "legacy_v1", "summary_repair_v1", "tiered_summary_v1", "harness_v1"
+    ] = Field(default="legacy_v1", exclude_if=lambda value: value == "legacy_v1")
     repair_state: Literal["unused", "prepared", "committed", "failed"] = Field(
         default="unused", exclude_if=lambda value: value == "unused"
     )
@@ -94,9 +161,31 @@ class ContextCompactionIntent(BaseModel):
     repair_stage: str | None = Field(default=None, exclude_if=lambda v: v is None)
     accepted_response_ref: str | None = Field(default=None, exclude_if=lambda v: v is None)
     tiered_state: TieredCompactionState | None = Field(default=None, exclude_if=lambda v: v is None)
+    harness_state: HarnessCompactionState | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
     @model_validator(mode="after")
     def validate_tiered(self) -> ContextCompactionIntent:
+        if (self.compression_policy == "harness_v1") != (self.harness_state is not None):
+            raise ValueError("harness intent requires its independent state")
+        if (self.mode == "harness_checkpoint_v1") != (self.harness_state is not None):
+            raise ValueError("harness intent requires checkpoint mode")
+        if self.harness_state is not None and (
+            self.tiered_state is not None
+            or self.repair_state != "unused"
+            or self.repair_request is not None
+            or self.repair_original_ref is not None
+            or self.repair_input_fingerprint is not None
+            or self.repair_measurement is not None
+            or self.repair_stage is not None
+            or self.segment_requests
+            or self.segment_fingerprints
+            or self.segment_source_ranges
+            or self.response_refs
+            or self.merge_request is not None
+        ):
+            raise ValueError("harness intent cannot contain tiered/repair/segment state")
         if (self.compression_policy == "tiered_summary_v1") != (self.tiered_state is not None):
             raise ValueError("tiered intent requires its independent state")
         if self.tiered_state is not None and (

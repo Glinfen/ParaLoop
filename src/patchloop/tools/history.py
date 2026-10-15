@@ -9,8 +9,9 @@ import re
 from pydantic import BaseModel, Field
 
 from patchloop.context.engine import ContextEngine
-from patchloop.context.history import READ_HISTORY_MAX_CHARS, HistoryPage
+from patchloop.context.history import READ_HISTORY_MAX_CHARS, HistoryPage, content_hash
 from patchloop.domain import ArgumentFailureDetails, ToolFailureV1
+from patchloop.memory.notes import displayed_validity, file_hash, note_display, note_index_entry
 from patchloop.providers.base import ModelMessage
 from patchloop.tools.base import Tool, ToolContext, ToolInputModel
 from patchloop.tools.contracts import ToolContractError
@@ -22,18 +23,33 @@ class ReadHistoryInput(ToolInputModel):
     limit: int = Field(default=4_000, ge=1, le=READ_HISTORY_MAX_CHARS)
 
 
+class ReadNotesHistoryInput(ReadHistoryInput):
+    ref: str = Field(
+        pattern=r"^(?:history:h-[0-9a-f]{64}|plan:[0-9]+|note:[A-Za-z0-9-]+:[0-9]+|notes:current)$"
+    )
+
+
 class ReadHistoryTool(Tool):
     name = "read_history"
     description = "Read one page of a historical reference belonging to this task."
     input_model = ReadHistoryInput
 
+    def input_model_for_context(self, context: ToolContext) -> type[ReadHistoryInput]:
+        return (
+            ReadNotesHistoryInput
+            if context.task_notes_policy == "on_demand_v1"
+            else ReadHistoryInput
+        )
+
     def run(self, arguments: BaseModel, context: ToolContext) -> str:
-        request = ReadHistoryInput.model_validate(arguments)
+        request = self.input_model_for_context(context).model_validate(arguments)
         if context.state_store is None or not context.task_id:
             raise RuntimeError("task history is unavailable")
         entry = None
-        if (context.exploration_policy == "bounded_v1"
-                and context.tool_output_policy != "bounded_evidence_v2"):
+        if (
+            context.exploration_policy == "bounded_v1"
+            and context.tool_output_policy != "bounded_evidence_v2"
+        ):
             entries = context.state_store.list_task_history(context.task_id, kind="tool_result")
             entry = next((entry for entry in entries if entry.ref == request.ref), None)
         # Re-page the immutable source for every output policy, never slice its JSON shell.
@@ -53,9 +69,12 @@ class ReadHistoryTool(Tool):
                 )
             rendered = json.dumps(value, ensure_ascii=False)
             # Leave capacity for the program-owned batch receipt and source reference.
-            if ContextEngine.estimate_message(
-                ModelMessage(role="tool", tool_call_id=context.call_id, content=rendered)
-            ) <= 2000:
+            if (
+                ContextEngine.estimate_message(
+                    ModelMessage(role="tool", tool_call_id=context.call_id, content=rendered)
+                )
+                <= 2000
+            ):
                 return rendered
             if limit == 1:
                 raise ValueError("tool_envelope_unfit")
@@ -63,29 +82,92 @@ class ReadHistoryTool(Tool):
 
     @staticmethod
     def _read_page(context: ToolContext, request: ReadHistoryInput, limit: int) -> HistoryPage:
+        assert context.state_store is not None
         try:
+            if context.task_notes_policy == "on_demand_v1" and request.ref.startswith(
+                ("note:", "notes:")
+            ):
+                return ReadHistoryTool._note_page(context, request, limit)
             return context.state_store.read_history(
                 context.task_id, request.ref, offset=request.offset, limit=limit
             )
         except KeyError as exc:
             # The store's lookup-miss contract is a correctable reference error.
             # Do not mask unavailable/corrupt content (ValueError) as a missing ref.
-            raise ToolContractError(ToolFailureV1(
-                code="invalid_evidence_ref",
-                phase="precondition",
-                category="input",
-                message="Historical reference does not exist in this task.",
-                field_paths=["ref"],
-                resource_key="task_history",
-                backend_invoked=True,
-                effect_certainty="confirmed",
-                details=ArgumentFailureDetails(next_action=(
-                    "Use an exact reference returned by this task's tools or context; "
-                    "do not invent references or retry the same missing ref. "
-                    "If no plan exists, create one with rewrite_todo_list using "
-                    "expected_revision=0 and omit new item IDs; then use its returned plan_ref."
-                )),
-            )) from exc
+            raise ToolContractError(
+                ToolFailureV1(
+                    code="invalid_evidence_ref",
+                    phase="precondition",
+                    category="input",
+                    message="Historical reference does not exist in this task.",
+                    field_paths=["ref"],
+                    resource_key="task_history",
+                    backend_invoked=True,
+                    effect_certainty="confirmed",
+                    details=ArgumentFailureDetails(
+                        next_action=(
+                            "Use an exact reference returned by this task's tools or context; "
+                            "do not invent references or retry the same missing ref. "
+                            "If no plan exists, create one with rewrite_todo_list using "
+                            "expected_revision=0 and omit new item IDs; "
+                            "then use its returned plan_ref."
+                        )
+                    ),
+                )
+            ) from exc
+
+    @staticmethod
+    def _note_page(context: ToolContext, request: ReadHistoryInput, limit: int) -> HistoryPage:
+        store = context.state_store
+        assert store is not None
+        metadata: dict[str, object]
+        if request.ref == "notes:current":
+            notes = store.list_task_notes(context.task_id, include_archived=True)
+            content = json.dumps(
+                [note_index_entry(n) for n in notes], ensure_ascii=False, sort_keys=True
+            )
+            timestamp = max(
+                (n.created_at for n in notes), default=store.get_task(context.task_id).created_at
+            )
+            metadata = {
+                "current_index": True,
+                "note_count": len(notes),
+                "validity_semantics": "source links are not semantic verification",
+            }
+        else:
+            _, note_id, revision = request.ref.split(":")
+            note = store.get_task_note(context.task_id, note_id, int(revision))
+            current = store.get_task_note(context.task_id, note_id)
+            validity = displayed_validity(current)
+            for path_text, digest in current.dependency_hashes.items():
+                try:
+                    if file_hash(context.resolve_path(path_text).read_bytes()) == digest:
+                        continue
+                except (OSError, ValueError):
+                    pass
+                validity = "needs_recheck"
+                break
+            content = json.dumps(note_display(note), ensure_ascii=False, sort_keys=True)
+            timestamp = note.created_at
+            metadata = {
+                "current_ref": current.ref,
+                "current_validity": validity,
+                "current_archived": current.archived,
+                "historical_revision": current.revision != note.revision,
+                "validity_semantics": "source links are not semantic verification",
+            }
+        end = min(len(content), request.offset + limit)
+        return HistoryPage(
+            ref=request.ref,
+            kind="note_revision",
+            timestamp=timestamp,
+            hash=content_hash(content),
+            content=content[request.offset : end],
+            next_offset=end if end < len(content) else None,
+            complete=end == len(content),
+            capture_incomplete=False,
+            evidence_metadata=metadata,
+        )
 
 
 def visible_source_output(content: str, offset: int, page: str) -> str:

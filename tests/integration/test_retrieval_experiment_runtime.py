@@ -521,9 +521,10 @@ def test_bounded_frozen_limits_and_reminder_cursors(tmp_path, batch_sizes, expec
 
 
 def test_bounded_cost_reserve_uses_last_affordable_request_to_finalize(tmp_path, monkeypatch):
-    from patchloop.runtime import AgentRuntime
 
-    monkeypatch.setattr(AgentRuntime, "_provider_reservation", lambda *_: 1.0)
+    monkeypatch.setattr(
+        "patchloop.execution.model_calls.ModelCallService.reservation", lambda *_: 1.0
+    )
     corpus = tmp_path / "corpus"
     corpus.mkdir()
     provider = FakeProvider([ModelResponse(content="Insufficient evidence; no more budget")])

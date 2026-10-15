@@ -48,7 +48,7 @@ def test_balanced_append_only_runtime_publishes_structured_working_memory(
     result = runtime.run(task)
 
     assert result.status is TaskStatus.COMPLETED, result.error
-    snapshot = runtime._prompt_cache.publication_snapshot
+    snapshot = runtime._context_service.publication_snapshot
     assert snapshot is not None
     working = MemoryDeltaPublisher.replay(snapshot)["working_state"]
     assert working
@@ -59,12 +59,18 @@ def test_balanced_append_only_runtime_publishes_structured_working_memory(
 
 def test_balanced_projection_budget_error_pauses_before_provider_request(tmp_path: Path) -> None:
     class ProjectionOverflowRuntime(AgentRuntime):
-        def _retrieve_memory(self, *args, **kwargs):
-            raise MemoryProjectionBudgetError(
-                required_tokens=400,
-                available_tokens=128,
-                required_keys=["constraint:required"],
-            )
+        def _new_context_memory(self, task):
+            memory = super()._new_context_memory(task)
+
+            def retrieve(*args, **kwargs):
+                raise MemoryProjectionBudgetError(
+                    required_tokens=400,
+                    available_tokens=128,
+                    required_keys=["constraint:required"],
+                )
+
+            memory.retrieve = retrieve
+            return memory
 
     repository = tmp_path / "repository"
     repository.mkdir()

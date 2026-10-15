@@ -66,28 +66,45 @@ def test_practical_digest_completes_three_cycles_and_keeps_history_readable(
                    for source in frozen.fragment_state.sources)
 
 
-@pytest.mark.parametrize("instruction,key", [
-    ("Finalization required now. Answer using existing evidence, cite actual sources and "
-     "state gaps. Do not call tools.", "finalization_pending"),
-    ("Completion review (one review, within the existing budget): check missing links.",
-     "completion_review_done"),
-    ("Completion review (observed evidence, within the existing budget): check references.",
-     "completion_review_done"),
-])
+@pytest.mark.parametrize(
+    "instruction,key",
+    [
+        (
+            "Finalization required now. Answer using existing evidence, cite actual sources and "
+            "state gaps. Do not call tools.",
+            "finalization_pending",
+        ),
+        (
+            "Completion review (one review, within the existing budget): check missing links.",
+            "completion_review_done",
+        ),
+        (
+            "Completion review (observed evidence, within the existing budget): check references.",
+            "completion_review_done",
+        ),
+    ],
+)
 def test_active_exploration_control_survives_epoch_compaction(tmp_path, instruction, key):
     from patchloop.providers.base import ModelMessage
     from patchloop.runtime import AgentRuntime
 
     class AtControlBoundary(AgentRuntime):
-        def _compact_tiered_window(self, task, state, messages, *args, **kwargs):
-            self._exploration_state[key] = True
-            messages = [*messages, ModelMessage(role="user", content=instruction)]
-            result, window = super()._compact_tiered_window(
-                task, state, messages, *args, **kwargs
-            )
-            assert any(m.content == instruction for m in window.messages)
-            self.observed = True
-            return result, window
+        def _new_context_service(self):
+            service = super()._new_context_service()
+            original = service._compact_tiered_window
+
+            def _compact_tiered_window(task, state, messages, *args, **kwargs):
+                state = state.model_copy(
+                    update={"exploration_state": {**state.exploration_state, key: True}}
+                )
+                messages = [*messages, ModelMessage(role="user", content=instruction)]
+                result, window = original(task, state, messages, *args, **kwargs)
+                assert any(m.content == instruction for m in window.messages)
+                self.observed = True
+                return result, window
+
+            service._compact_tiered_window = _compact_tiered_window
+            return service
 
     runtime, task, provider, _store, _counts = setup_fragment_runtime(
         tmp_path, runtime_class=AtControlBoundary, publication_policy="task_digest_v2"
@@ -96,8 +113,11 @@ def test_active_exploration_control_survives_epoch_compaction(tmp_path, instruct
     # The program instruction must still be retained independently of that tail.
     runtime.run(task)
     assert runtime.observed
-    assert any(any(m.content == instruction for m in messages)
-               for messages, tools in provider.requests if tools)
+    assert any(
+        any(m.content == instruction for m in messages)
+        for messages, tools in provider.requests
+        if tools
+    )
 
 
 @pytest.mark.parametrize("gate", ["below_trigger", "always_summarize"])
@@ -190,11 +210,21 @@ def test_three_fragment_compactions_with_middle_receipt_crash(tmp_path):
     from patchloop.runtime import AgentRuntime
 
     class CrashSecond(AgentRuntime):
-        def _commit_provider_response(self, request_id, value):
-            result = super()._commit_provider_response(request_id, value)
-            if request_id.endswith("summary-1") and self._context_compactions == 1:
-                raise Crash()
-            return result
+        def _new_model_calls(self):
+            calls = super()._new_model_calls()
+            original_commit_response = calls.commit_response
+
+            def commit_response(request_id, value):
+                result = original_commit_response(request_id, value)
+                if (
+                    request_id.endswith("summary-1")
+                    and self._context_service.counters["context_compactions"] == 1
+                ):
+                    raise Crash()
+                return result
+
+            calls.commit_response = commit_response
+            return calls
 
     runtime, task, provider, store, counts = setup_fragment_runtime(
         tmp_path, cycles=3, runtime_class=CrashSecond
@@ -229,9 +259,16 @@ def test_same_epoch_without_ordinary_progress_pauses_before_second_publication(t
     from patchloop.runtime import AgentRuntime
 
     class RepeatPublication(AgentRuntime):
-        def _compact_tiered_window(self, task, state, messages, *args, **kwargs):
-            updated, _ = super()._compact_tiered_window(task, state, messages, *args, **kwargs)
-            return super()._compact_tiered_window(task, updated, updated.messages, *args, **kwargs)
+        def _new_context_service(self):
+            service = super()._new_context_service()
+            original = service._compact_tiered_window
+
+            def _compact_tiered_window(task, state, messages, *args, **kwargs):
+                updated, _ = original(task, state, messages, *args, **kwargs)
+                return original(task, updated, updated.messages, *args, **kwargs)
+
+            service._compact_tiered_window = _compact_tiered_window
+            return service
 
     runtime, task, _provider, store, counts = setup_fragment_runtime(
         tmp_path, runtime_class=RepeatPublication, after_reduction=gate
@@ -330,11 +367,18 @@ def test_new_input_race_never_publishes_stale_framework_view(tmp_path, point):
                 )
             )
 
-        def _commit_provider_response(self, request_id, response):
-            result = super()._commit_provider_response(request_id, response)
-            if point == "response" and request_id.endswith("summary-1"):
-                self.inject(self._task_scope_id)
-            return result
+        def _new_model_calls(self):
+            calls = super()._new_model_calls()
+            original_commit_response = calls.commit_response
+
+            def commit_response(request_id, response):
+                result = original_commit_response(request_id, response)
+                if point == "response" and request_id.endswith("summary-1"):
+                    self.inject(self._task_scope_id)
+                return result
+
+            calls.commit_response = commit_response
+            return calls
 
         def _persist_checkpoint(self, checkpoint):
             if (point == "summary_publish" and checkpoint.last_tiered_compaction is not None) or (
@@ -433,9 +477,8 @@ def test_fragment_production_dialogue_publish_read_and_continue(tmp_path, mode, 
 
 @pytest.mark.parametrize("point", ["catalog", "receipt", "accepted", "published"])
 @pytest.mark.parametrize(
-    "render_version", [
-        "full_metadata_v1", "sparse_metadata_v2", "shared_provenance_v3", "compact_links_v4"
-    ]
+    "render_version",
+    ["full_metadata_v1", "sparse_metadata_v2", "shared_provenance_v3", "compact_links_v4"],
 )
 def test_fragment_resume_reuses_frozen_catalog_and_paid_response(
     tmp_path, point, monkeypatch, render_version
@@ -446,11 +489,18 @@ def test_fragment_resume_reuses_frozen_catalog_and_paid_response(
     monkeypatch.setattr(fragments, "SUMMARY_RENDER_VERSION", render_version)
 
     class CrashRuntime(AgentRuntime):
-        def _commit_provider_response(self, request_id, value):
-            committed = super()._commit_provider_response(request_id, value)
-            if point == "receipt" and request_id.endswith("summary-1"):
-                raise Crash()
-            return committed
+        def _new_model_calls(self):
+            calls = super()._new_model_calls()
+            original_commit_response = calls.commit_response
+
+            def commit_response(request_id, value):
+                committed = original_commit_response(request_id, value)
+                if point == "receipt" and request_id.endswith("summary-1"):
+                    raise Crash()
+                return committed
+
+            calls.commit_response = commit_response
+            return calls
 
         def _persist_checkpoint(self, checkpoint):
             super()._persist_checkpoint(checkpoint)

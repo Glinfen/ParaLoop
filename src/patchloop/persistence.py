@@ -92,6 +92,7 @@ from patchloop.memory.store import SQLiteMemoryStore, initialize_memory_schema
 from patchloop.memory.working import WorkingMemorySnapshot
 from patchloop.persistence_contracts import (
     ApprovalConflict,
+    CheckpointSchemaError,
     ControlRequested,
     EffectIdentityConflict,
     InputRevisionConflict,
@@ -117,7 +118,13 @@ from patchloop.prompt_cache import (
     CacheEpochSnapshot,
     MemoryPublicationSnapshot,
 )
-from patchloop.providers.base import ModelMessage, ModelResponse, ModelUsage, ToolSpec
+from patchloop.providers.base import (
+    ModelMessage,
+    ModelResponse,
+    ModelUsage,
+    ProviderRequestPurpose,
+    ToolSpec,
+)
 from patchloop.providers.continuation import (
     ContinuationCodec,
     ContinuationUnavailable,
@@ -985,6 +992,9 @@ class RuntimeCheckpoint(BaseModel):
     last_tiered_compaction: ContextCompactionIntent | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
+    last_harness_compaction: ContextCompactionIntent | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     context_config_hash: str | None = Field(
         default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None
     )
@@ -1055,10 +1065,6 @@ class RuntimeCheckpoint(BaseModel):
         ):
             raise ValueError("accounted provider attempt IDs must be unique")
         return self
-
-
-class CheckpointSchemaError(RuntimeError):
-    """Raised when a persisted checkpoint cannot be safely adapted."""
 
 
 def _provider_request_identity(record: ProviderRequestRecord) -> tuple[object, ...]:
@@ -2167,12 +2173,215 @@ class SQLiteStore(SQLiteWorkspaceMixin):
         except (ValueError, KeyError) as exc:
             raise TieredPublicationConflict("state_consistency", checkpoint.task_id) from exc
 
+    def _verify_harness_checkpoint_tx(
+        self,
+        connection: sqlite3.Connection,
+        checkpoint: RuntimeCheckpoint,
+        current: Task,
+    ) -> None:
+        """Validate both freeze and publication inside the existing checkpoint transaction."""
+        from patchloop.context import harness_compaction as harness
+        from patchloop.context.presentation import semantic_hash
+
+        row = connection.execute(
+            "SELECT payload_json FROM checkpoints WHERE task_id=?", (current.id,)
+        ).fetchone()
+        old = RuntimeCheckpoint.model_validate_json(row[0]) if row else None
+        completed = checkpoint.last_harness_compaction
+        publishing = completed is not None and (
+            old is None or old.last_harness_compaction != completed
+        )
+        intent = completed if publishing else checkpoint.pending_context_compaction
+        if intent is None or intent.harness_state is None:
+            if old is not None and old.last_harness_compaction != completed:
+                raise StateConsistencyError(
+                    "harness publication journal changed", task_id=current.id
+                )
+            return
+        try:
+            frozen = intent.harness_state
+            if old is None or old.append_only_state is None or old.cache_epoch_state is None:
+                raise ValueError("missing committed harness source")
+            prefix = old.append_only_state
+            request = frozen.request
+            budget = harness.compute_harness_budget(
+                current.budget,
+                frozen.binding,
+                frozen.budget.output_limit,
+                current.execution.harness_summary_mid_units,
+            )
+            if (
+                current.execution.compression_policy != "harness_v1"
+                or frozen.todo_policy != current.execution.todo_policy
+                or frozen.task_notes_policy != current.execution.task_notes_policy
+                or current.execution.provider != frozen.binding
+                or frozen.config_hash != semantic_hash(current.execution)
+                or frozen.task_budget_hash != semantic_hash(current.budget)
+                or frozen.template_hash
+                != harness.template_hash(current.execution.harness_summary_mid_units)
+                or frozen.request_hash != semantic_hash(request)
+                or request.request_id != intent.request_id
+                or request.task_id != current.id
+                or request.purpose is not ProviderRequestPurpose.EPOCH_COMPRESSION
+                or request.input_revision != old.consumed_input_sequence
+                or request.epoch_generation != old.cache_epoch_state.generation
+                or frozen.messages != tuple(old.messages)
+                or request.tools != tuple(old.tool_specifications or ())
+                or checkpoint.tool_specifications != old.tool_specifications
+                or intent.source_epoch_id != old.cache_epoch_state.epoch_id
+                or intent.source_message_count != frozen.source_message_count
+                or frozen.source_message_count != prefix.last_submitted_message_count
+                or frozen.source_request_id != prefix.last_submitted_request_id
+                or frozen.root_count != prefix.root_prefix_message_count
+                or intent.source_fingerprint
+                != harness.source_hash(intent.source_epoch_id, old.messages, request)
+                or frozen.publication != old.context_publication_state
+                or request.messages
+                != (
+                    *frozen.messages[: frozen.source_message_count],
+                    ModelMessage(role="user", content=budget.instruction),
+                )
+                or request.max_output_tokens != budget.output_limit
+                or not harness.admission(request, frozen, ordinary=False).fits
+                or frozen.plan_hash
+                != semantic_hash(
+                    {"plan": None if current.plan is None else current.plan.model_dump(mode="json")}
+                )
+                or frozen.facts_hash
+                != semantic_hash({"results": [r.model_dump(mode="json") for r in old.tool_history]})
+            ):
+                raise ValueError("harness source/configuration/authority changed")
+            source = self._provider_request_row(connection, frozen.source_request_id)
+            if (
+                source is None
+                or source.task_id != current.id
+                or source.purpose is not ProviderRequestPurpose.AGENT_STEP
+                or source.response is None
+                or source.binding_fingerprint != frozen.binding.fingerprint
+            ):
+                raise ValueError("harness source request is not committed")
+            if [
+                semantic_hash(m) for m in request.messages[:-1]
+            ] != prefix.last_submitted_message_fingerprints:
+                raise ValueError("harness submitted prefix changed")
+            note_rows = connection.execute(
+                "SELECT n.payload_json FROM task_note_revisions n JOIN "
+                "(SELECT note_id,MAX(revision) revision FROM task_note_revisions WHERE task_id=? "
+                "GROUP BY note_id) l ON n.note_id=l.note_id AND n.revision=l.revision "
+                "WHERE n.task_id=? ORDER BY n.note_id",
+                (current.id, current.id),
+            ).fetchall()
+            if frozen.notes != [
+                TaskNoteContentV1.model_validate_json(n[0]).model_dump(mode="json")
+                for n in note_rows
+            ]:
+                raise ValueError("harness note revisions changed")
+            user_rows = connection.execute(
+                "SELECT * FROM task_history WHERE task_id=? AND kind='user_input' AND sequence<=? "
+                "ORDER BY sequence",
+                (current.id, intent.history_cursor),
+            ).fetchall()
+            if frozen.user_refs != harness.user_message_refs(
+                old.messages,
+                [HistoryEntry.model_validate(dict(r)) for r in user_rows],
+                root_count=frozen.root_count,
+                source_count=frozen.source_message_count,
+                publication_indices=set(
+                    frozen.publication.message_indices if frozen.publication else ()
+                ),
+                timestamps=bool(
+                    current.execution.context_features
+                    and current.execution.context_features.message_timestamps
+                ),
+            ):
+                raise ValueError("harness user identity changed")
+            initial = intent.model_copy(
+                update={
+                    "accepted_response_ref": None,
+                    "harness_state": frozen.model_copy(
+                        update={
+                            "budget": budget,
+                            "normalized_summary": None,
+                            "observation": {},
+                            "recent_indices": [],
+                            "omit_note_bodies": False,
+                        }
+                    ),
+                }
+            )
+            prepared = harness.prepare_candidate(initial)
+            if old.pending_context_compaction is not None:
+                prior = old.pending_context_compaction
+                if prior.harness_state is None:
+                    raise ValueError("harness replaced a different intent")
+                if (
+                    prior.model_copy(
+                        update={
+                            "accepted_response_ref": None,
+                            "harness_state": prior.harness_state.model_copy(
+                                update={"normalized_summary": None, "observation": {}}
+                            ),
+                        }
+                    )
+                    != prepared
+                ):
+                    raise ValueError("harness frozen intent changed")
+            expected = prepared
+            result = None
+            if intent.accepted_response_ref is not None:
+                receipt = self._provider_request_row(connection, intent.request_id)
+                if (
+                    receipt is None
+                    or receipt.task_id != current.id
+                    or receipt.response is None
+                    or receipt.binding_fingerprint != frozen.binding.fingerprint
+                    or receipt.input_digest
+                    != ContinuationCodec.input_digest(
+                        request.model_dump(
+                            mode="json", exclude={"request_id", "total_timeout_seconds"}
+                        )
+                    )
+                    or receipt.request_id not in checkpoint.accounted_provider_request_ids
+                    or receipt.response.usage.input_tokens_reported is not True
+                    or receipt.response.usage.output_tokens_reported is not True
+                ):
+                    raise ValueError("harness receipt missing or changed")
+                expected, result = harness.accept_response(prepared, receipt.response)
+            if expected != intent:
+                raise ValueError("harness candidate authority cannot be reconstructed")
+            if publishing:
+                control = connection.execute(
+                    "SELECT id FROM control_requests WHERE task_id=? AND status IN (?,?) LIMIT 1",
+                    (current.id, ControlStatus.REQUESTED.value, ControlStatus.ACKNOWLEDGED.value),
+                ).fetchone()
+                if control is not None:
+                    raise ControlRequested(current.id, control["id"])
+                if (
+                    old.pending_context_compaction != completed
+                    or result is None
+                    or checkpoint.pending_context_compaction is not None
+                    or checkpoint.messages != result.messages
+                    or checkpoint.context_publication_state != result.publication
+                    or checkpoint.cache_epoch_state is None
+                    or checkpoint.cache_epoch_state.epoch_id != intent.target_epoch_id
+                    or checkpoint.cache_epoch_state.generation
+                    != old.cache_epoch_state.generation + 1
+                    or checkpoint.consumed_input_sequence != old.consumed_input_sequence
+                    or checkpoint.context_compactions != old.context_compactions + 1
+                ):
+                    raise ValueError("harness publication CAS mismatch")
+        except (ValueError, KeyError) as exc:
+            raise StateConsistencyError(
+                "harness publication consistency conflict", task_id=current.id
+            ) from exc
+
     def save_checkpoint(
         self, checkpoint: RuntimeCheckpoint, *, lease_guard: LeaseGuard | None = None
     ) -> None:
         with connect_write(self.path) as connection:
             self._assert_legacy_write_guard(connection, checkpoint.task_id, lease_guard)
             current = self._require_task(connection, checkpoint.task_id)
+            self._verify_harness_checkpoint_tx(connection, checkpoint, current)
             self._verify_reduction_publication_tx(connection, checkpoint, current)
             completed = checkpoint.last_tiered_compaction
             if completed is not None:
@@ -5781,6 +5990,23 @@ class SQLiteStore(SQLiteWorkspaceMixin):
 
     @staticmethod
     def _validate_task_optimization(current: Task, requested: Task) -> None:
+        if current.execution.task_notes_policy != requested.execution.task_notes_policy:
+            raise ValueError("task notes policy is immutable")
+        if current.execution.todo_policy != requested.execution.todo_policy:
+            raise ValueError("task TODO policy is immutable")
+        if "harness_v1" in {
+            current.execution.compression_policy,
+            requested.execution.compression_policy,
+        } and (
+            current.execution.model_copy(update={"provider": requested.execution.provider})
+            != requested.execution
+            or current.budget != requested.budget
+            or (
+                current.execution.provider is not None
+                and current.execution.provider != requested.execution.provider
+            )
+        ):
+            raise ValueError("layered harness configuration is immutable")
         if (
             current.execution.append_only_optimization
             != requested.execution.append_only_optimization

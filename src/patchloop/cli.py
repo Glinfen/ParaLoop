@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from enum import IntEnum
 from functools import cached_property
 from pathlib import Path
-from typing import Annotated, Literal, Never, Optional, cast
+from typing import Annotated, Any, Literal, Never, Optional, cast
 from uuid import uuid4
 
 import typer
@@ -342,9 +342,9 @@ def _command_error(exc: Exception) -> Never:
 def _parse_append_only_optimization(
     value: str | None,
     layout: PromptCacheLayout,
-) -> AppendOnlyOptimizationVersion:
+) -> AppendOnlyOptimizationVersion | None:
     if value is None:
-        return TaskExecutionConfig(prompt_cache_layout=layout).append_only_optimization
+        return None
     if value not in {"baseline_v1", "balanced_v1", "layered_v1", "harness_v1"}:
         raise CliUsageError(
             "append_only_optimization must be baseline_v1, balanced_v1, layered_v1 or harness_v1"
@@ -356,6 +356,14 @@ def _parse_append_only_optimization(
     ):
         raise CliUsageError(f"{optimization} optimization requires append_only prompt layout")
     return optimization
+
+
+def _new_task_execution(**values: Any) -> TaskExecutionConfig:
+    try:
+        return TaskExecutionConfig.for_new_task(**values)
+    except ValueError as exc:
+        _command_error(exc)
+        raise AssertionError("unreachable") from exc
 
 
 def _parse_context_features(value: str | None) -> ContextFeaturesV1 | None:
@@ -689,6 +697,9 @@ def _execution_projection(services: WorkspaceServices, task: Task) -> dict[str, 
         "generation": execution.generation,
         "prompt_cache_layout": task.execution.prompt_cache_layout.value,
         "append_only_optimization": task.execution.append_only_optimization,
+        "compression_policy": task.execution.compression_policy,
+        "information_mode": task.execution.append_only_optimization,
+        "legacy_harness_baseline": task.execution.append_only_optimization == "harness_v1",
         **(
             {"tool_contract_version": task.execution.tool_contract_version}
             if task.execution.tool_contract_version != "legacy_v1"
@@ -1141,7 +1152,14 @@ def start_session_task(
         str | None,
         typer.Option(
             "--append-only-optimization",
-            help="Optimization: harness_v1 by default for append_only; baseline_v1 otherwise.",
+            help="Information mode: layered_v1 by default; harness_v1 selects the legacy baseline.",
+        ),
+    ] = None,
+    compression_policy: Annotated[
+        str | None,
+        typer.Option(
+            "--compression-policy",
+            help="History compression: harness_v1 (new default), legacy_v1 or summary_repair_v1.",
         ),
     ] = None,
     jedi_navigation: Annotated[
@@ -1149,8 +1167,12 @@ def start_session_task(
     ] = False,
     harness_summary_mid_units: Annotated[
         int | None,
-        typer.Option("--harness-summary-mid-units", min=128, max=32768,
-                     help="Enable single-response soft tiers with a calibrated mid (local units)."),
+        typer.Option(
+            "--harness-summary-mid-units",
+            min=128,
+            max=32768,
+            help="Enable single-response soft tiers with a calibrated mid (local units).",
+        ),
     ] = None,
     context_features: Annotated[
         str | None,
@@ -1217,9 +1239,10 @@ def start_session_task(
         task = services.session.start_task(
             session_id,
             goal,
-            execution=TaskExecutionConfig(
+            execution=_new_task_execution(
                 prompt_cache_layout=cache_layout,
                 append_only_optimization=optimization,
+                compression_policy=compression_policy,
                 harness_summary_mid_units=harness_summary_mid_units,
                 python_navigation="jedi_v1" if jedi_navigation else "disabled",
                 context_features=_parse_context_features(context_features),
@@ -1852,7 +1875,10 @@ def explain_policy(context: typer.Context, identifier: Annotated[str, typer.Argu
 
 
 def _all_tools(
-    *, layered: bool = False, recovery: bool = False, retrieval_profile: str = "legacy_v1",
+    *,
+    layered: bool = False,
+    recovery: bool = False,
+    retrieval_profile: str = "legacy_v1",
     jedi_navigation: bool = False,
 ) -> list[Tool]:
     plan_tools: list[Tool] = (
@@ -2819,7 +2845,14 @@ def run_task(
         str | None,
         typer.Option(
             "--append-only-optimization",
-            help="Optimization: harness_v1 by default for append_only; baseline_v1 otherwise.",
+            help="Information mode: layered_v1 by default; harness_v1 selects the legacy baseline.",
+        ),
+    ] = None,
+    compression_policy: Annotated[
+        str | None,
+        typer.Option(
+            "--compression-policy",
+            help="History compression: harness_v1 (new default), legacy_v1 or summary_repair_v1.",
         ),
     ] = None,
     jedi_navigation: Annotated[
@@ -2827,8 +2860,12 @@ def run_task(
     ] = False,
     harness_summary_mid_units: Annotated[
         int | None,
-        typer.Option("--harness-summary-mid-units", min=128, max=32768,
-                     help="Enable single-response soft tiers with a calibrated mid (local units)."),
+        typer.Option(
+            "--harness-summary-mid-units",
+            min=128,
+            max=32768,
+            help="Enable single-response soft tiers with a calibrated mid (local units).",
+        ),
     ] = None,
     context_features: Annotated[
         str | None,
@@ -2894,7 +2931,7 @@ def run_task(
         max_cost_usd=max_cost_usd,
         max_tool_failures=max_tool_failures,
     )
-    execution = TaskExecutionConfig(
+    execution = _new_task_execution(
         allowed_permissions=sorted(permission.value for permission in permissions),
         non_interactive=non_interactive,
         sandbox_backend=sandbox,
@@ -2903,6 +2940,7 @@ def run_task(
         sandbox_workspace_inode_limit=sandbox_workspace_inode_limit,
         prompt_cache_layout=cache_layout,
         append_only_optimization=optimization,
+        compression_policy=compression_policy,
         harness_summary_mid_units=harness_summary_mid_units,
         python_navigation="jedi_v1" if jedi_navigation else "disabled",
         context_features=_parse_context_features(context_features),

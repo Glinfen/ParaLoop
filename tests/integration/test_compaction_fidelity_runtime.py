@@ -84,11 +84,18 @@ def test_evidence_stop_and_resume_never_reset_attempts(tmp_path, kind):
 @pytest.mark.parametrize("point", ["receipt", "accepted", "after_publish"])
 def test_evidence_crash_recovery_reuses_candidate_and_receipt(tmp_path, point):
     class CrashRuntime(AgentRuntime):
-        def _commit_provider_response(self, request_id, response):
-            result = super()._commit_provider_response(request_id, response)
-            if point == "receipt" and request_id.endswith("summary-1"):
-                raise Crash()
-            return result
+        def _new_model_calls(self):
+            calls = super()._new_model_calls()
+            original_commit_response = calls.commit_response
+
+            def commit_response(request_id, response):
+                result = original_commit_response(request_id, response)
+                if point == "receipt" and request_id.endswith("summary-1"):
+                    raise Crash()
+                return result
+
+            calls.commit_response = commit_response
+            return calls
 
         def _persist_checkpoint(self, checkpoint):
             super()._persist_checkpoint(checkpoint)
@@ -201,11 +208,18 @@ def test_authority_and_note_conflicts_do_not_advance_epoch(tmp_path, change):
     from patchloop.persistence import connect_write
 
     class ConflictRuntime(AgentRuntime):
-        def _commit_provider_response(self, request_id, response):
-            result = super()._commit_provider_response(request_id, response)
-            if change == "policy" and request_id.endswith("summary-1"):
-                self.gateway.policy.allowed_permissions = frozenset()
-            return result
+        def _new_model_calls(self):
+            calls = super()._new_model_calls()
+            original_commit_response = calls.commit_response
+
+            def commit_response(request_id, response):
+                result = original_commit_response(request_id, response)
+                if change == "policy" and request_id.endswith("summary-1"):
+                    self.gateway.policy.allowed_permissions = frozenset()
+                return result
+
+            calls.commit_response = commit_response
+            return calls
 
         def _persist_checkpoint(self, checkpoint):
             if change == "history_atomic" and checkpoint.last_tiered_compaction is not None:
@@ -265,7 +279,7 @@ def setup_window_runtime(tmp_path, candidates, runtime_class=AgentRuntime):
         return ModelResponse(
             tool_calls=[
                 ToolCall(
-                    id=call, name="read_file", arguments={"path": f"{call}.txt", "max_chars": 16000}
+                    id=call, name="read_file", arguments={"path": f"{call}.txt", "max_chars": 9000}
                 )
             ],
             usage=USAGE,
@@ -450,13 +464,20 @@ def test_window_v2_reasoning_exceeds_W_before_repair_trace(tmp_path):
 @pytest.mark.parametrize("point", ["selection", "receipt", "accepted", "published"])
 def test_window_v2_recovery_freezes_budget_and_publishes_once(tmp_path, point, monkeypatch):
     class CrashWindow(AgentRuntime):
-        def _commit_provider_response(self, request_id, value):
-            result = super()._commit_provider_response(request_id, value)
-            if (point == "receipt" and request_id.endswith("summary-1")) or (
-                point == "selection" and request_id.endswith("tier-select")
-            ):
-                raise Crash()
-            return result
+        def _new_model_calls(self):
+            calls = super()._new_model_calls()
+            original_commit_response = calls.commit_response
+
+            def commit_response(request_id, value):
+                result = original_commit_response(request_id, value)
+                if (point == "receipt" and request_id.endswith("summary-1")) or (
+                    point == "selection" and request_id.endswith("tier-select")
+                ):
+                    raise Crash()
+                return result
+
+            calls.commit_response = commit_response
+            return calls
 
         def _persist_checkpoint(self, checkpoint):
             super()._persist_checkpoint(checkpoint)
@@ -495,18 +516,27 @@ def test_window_v2_new_user_message_after_initial_check_cannot_bypass_trigger(tm
     class IncomingUser(AgentRuntime):
         injected = False
 
-        def _prepare_layered_window(self, task, state, messages, specifications, engine, *, replay):
-            updated, window = super()._prepare_layered_window(
-                task, state, messages, specifications, engine, replay=replay
-            )
-            if not self.injected:
-                self.injected = True
-                incoming = list(window.messages)
-                self._append_prompt_messages(
-                    task, incoming, [ModelMessage(role="user", content="new constraint " * 4000)]
+        def _new_context_service(self):
+            service = super()._new_context_service()
+            original = service._prepare_layered_window
+
+            def _prepare_layered_window(task, state, messages, specifications, engine, *, replay):
+                updated, window = yield from original(
+                    task, state, messages, specifications, engine, replay=replay
                 )
-                return updated, window.model_copy(update={"messages": incoming})
-            return updated, window
+                if not self.injected:
+                    self.injected = True
+                    incoming = list(window.messages)
+                    self._append_prompt_messages(
+                        task,
+                        incoming,
+                        [ModelMessage(role="user", content="new constraint " * 4000)],
+                    )
+                    return updated, window.model_copy(update={"messages": incoming})
+                return updated, window
+
+            service._prepare_layered_window = _prepare_layered_window
+            return service
 
     runtime, task, provider, store = setup_window_runtime(tmp_path, [], runtime_class=IncomingUser)
     result = runtime.run(task)

@@ -1,5 +1,5 @@
 from patchloop.context.builder import ContextBuilder, parse_context_block
-from patchloop.context.models import ExecutionStateV1
+from patchloop.context.models import ExecutionStateV1, ExecutionTodoV1
 from patchloop.domain import ToolCall
 from patchloop.memory.notes import TaskNoteContentV1
 from patchloop.providers import ModelMessage
@@ -10,6 +10,86 @@ def _root() -> list[ModelMessage]:
         ModelMessage(role="system", content="Protocol."),
         ModelMessage(role="user", content="Preserve the exact original requirement."),
     ]
+
+
+def test_adaptive_plan_receipt_suppresses_duplicate_but_checkpoint_restores_state() -> None:
+    import json
+
+    builder = ContextBuilder(ordinary_limit=8_000, todo_policy="adaptive_v1")
+    initial = ExecutionStateV1(goal_ref="history:h-" + "a" * 64)
+    first = builder.build(epoch_id="old", messages=_root(), tools=[], state=initial)
+    state = initial.model_copy(
+        update={
+            "plan_revision": 1,
+            "plan_ref": "plan:1",
+            "active_todos": [ExecutionTodoV1(id="todo", description="Repair", status="pending")],
+        }
+    )
+    calls = [
+        ModelMessage(
+            role="assistant",
+            content="",
+            tool_calls=[
+                ToolCall(
+                    id="plan",
+                    name="rewrite_todo_list",
+                    arguments={"expected_revision": 0, "items": [{"description": "Repair"}]},
+                )
+            ],
+        ),
+        ModelMessage(
+            role="tool",
+            tool_call_id="plan",
+            content=json.dumps(
+                {
+                    "success": True,
+                    "output": json.dumps(
+                        {
+                            "revision": 1,
+                            "plan_ref": "plan:1",
+                            "items": [{"id": "todo", "status": "pending"}],
+                        }
+                    ),
+                }
+            ),
+        ),
+    ]
+    ordinary = builder.build(
+        epoch_id="old",
+        messages=[*first.messages, *calls],
+        tools=[],
+        state=state,
+        publication=first.publication,
+    )
+    assert ordinary.messages == [*first.messages, *calls]
+    assert ordinary.token_bill.execution_state == 0
+    failed = calls[-1].model_copy(update={"content": json.dumps({"success": False})})
+    retry = builder.build(
+        epoch_id="old",
+        messages=[*first.messages, calls[0], failed],
+        tools=[],
+        state=state,
+        publication=first.publication,
+    )
+    assert retry.token_bill.execution_state > 0
+    rebuilt = builder.build_checkpoint(
+        epoch_id="new",
+        root=_root(),
+        user_messages=[],
+        recent=[],
+        suffix=calls,
+        tools=[],
+        state=state,
+        notes=[],
+        environment=None,
+        summary="Earlier",
+    )
+    blocks = [parse_context_block(m) for m in rebuilt.messages]
+    shown = [b["payload"] for b in blocks if b and b["kind"] == "execution_state"]
+    assert len(shown) == 1
+    assert shown[0]["plan_ref"] == "plan:1"
+    assert "goal_label" not in shown[0] and "goal_ref" not in shown[0]
+    assert shown[0]["verification"]["status"] != "passed"
 
 
 def test_unchanged_state_is_not_republished_when_note_changes() -> None:

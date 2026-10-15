@@ -195,8 +195,8 @@ class SessionService:
         if budget is not None:
             values["budget"] = budget
         runtime_binding = getattr(self.runtime, "provider_binding", None)
-        if execution is None and runtime_binding is not None:
-            execution = TaskExecutionConfig(provider=runtime_binding)
+        if execution is None:
+            execution = TaskExecutionConfig.for_new_task(provider=runtime_binding)
         elif execution is not None and execution.provider is None and runtime_binding is not None:
             execution = execution.model_copy(update={"provider": runtime_binding})
         if execution is not None:

@@ -24,6 +24,7 @@ from patchloop.runtime import AgentRuntime
 from patchloop.security import PolicyDecision
 from patchloop.session import SessionService
 from patchloop.tools import ListFilesTool, ToolContext, ToolGateway
+from tests.support.layered_harness_fixtures import bound_fake
 
 runner = CliRunner()
 
@@ -33,7 +34,7 @@ def test_session_start_persists_sandbox_capacity_configuration(
 ) -> None:
     monkeypatch.setattr(
         "patchloop.cli._provider_from_env",
-        lambda: FakeProvider([ModelResponse(content="Done")]),
+        lambda: bound_fake([ModelResponse(content="Done")]),
     )
     prefix = ["session", "--repo", str(tmp_path)]
     created = runner.invoke(app, [*prefix, "create"])

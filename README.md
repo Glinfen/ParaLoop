@@ -251,24 +251,26 @@ python -m patchloop.evaluation.provider \
 ## Prompt 前缀稳定性（PPS）
 
 `run` 和 `session start` 都支持 `--prompt-cache-layout legacy|stable|append_only`。
-2026-10-12 起，新任务默认使用 `append_only + harness_v1`，两个 CLI 入口与 Task 配置一致。这是基于既有压缩链路的常规 baseline，参考 DeepSeek harness 的提前触发和近期原文保留机制，不使用实验选档／分片框架。显式选择 `legacy` 或 `stable` 时，优化版本仍默认使用 `baseline_v1`；使用 `--append-only-optimization balanced_v1` 可回退此前默认行为。
+2026-10-15 起，CLI、Session 自然语言新建和默认 coding evaluation 使用 `append_only + layered_v1 + compression_policy=harness_v1`：Layered 管理 TODO、执行事实和笔记，Harness 单独负责摘要压缩。程序新建入口为 `TaskExecutionConfig.for_new_task()`；直接构造配置或恢复历史 JSON 保留兼容默认。显式选择 `legacy` 或 `stable` 时，优化版本仍默认使用 `baseline_v1`；`--append-only-optimization harness_v1` 可选择旧 harness baseline。
 此前修订 `a21862e` 的 L2 十二项任务完成，其余检查通过，warm 命中率为 69.17%，比 70% 门槛低 0.83 个百分点。本次默认切换是项目决策，不代表正式收益门禁全部通过；70% 检查及原始报告保留，后续继续提高缓存命中率并验证真实任务的 token 与费用收益，70% 不是最终优化目标。
-已有任务恢复沿用保存的布局与优化版本；旧记录缺失字段时保留历史 `legacy` / `baseline_v1` 默认值，不迁移运行中的任务。
+已有任务恢复沿用保存的布局、优化版本和压缩策略；旧记录缺失新字段时使用兼容默认，不套用新建工厂或迁移已发送上下文。
 `append_only` 在同一 epoch 内保持已发送消息及工具顺序，新输入和记忆增量只追加到末尾；
 预算压缩会显式创建新 epoch，保留固定根前缀和最新摘要。
 
-`harness_v1` 的默认整理过程：
+新组合 `compression_policy=harness_v1` 的整理过程：
 
 1. 工具结果首次进入消息列表时沿用已有首尾裁剪与脱敏，默认正文上限 8000 字符；已发送历史不在每轮重新裁剪。
 2. 输入超过普通请求可用预算的 80% 时尝试生成 checkpoint。普通预算已扣除压缩指令空间，发送前仍检查模型容量、输出预留和安全余量；不是模型标称容量的固定 80%。
 3. 向同一 Provider 发送原已提交前缀及工具声明，末尾追加简短摘要请求。直接生成，不选档、不要求逐条证据编号，也不要求模型精确计数。沿用七字段 JSON 契约，要求跟随用户语言。
-4. 本地摘要发布上限为普通预算的 25%，最高 8192 个估算单位；默认 32000 窗口下约 7900。API 生成额度沿用普通单次调用额度，由 Provider 配置和剩余任务预算约束，不用摘要单位硬限推理／输出额度。
-5. 新上下文保留根指令、一个合并后的摘要、最近完整消息组、尚未发送的后缀及重建后的记忆发布。近期原文最多使用普通预算的 16%，不拆 assistant/tool 配对；单组超过额度时不保留该组，也不把孤立的工具响应塞入新上下文。摘要请求仍携带完整原历史。
+4. 本地摘要发布上限为普通预算的 25%，最高 8192 个估算单位，并受候选剩余空间限制。API 生成额度沿用普通单次调用额度，由 Provider 配置和剩余任务预算约束，不用摘要单位硬限推理／输出额度。
+5. 新上下文依次保留根指令、已消费用户原文、摘要、最近完整消息组、尚未发送后缀和程序状态。相同文字的不同用户输入按历史引用分别保留。Layered 重建当前 TODO、验证状态及笔记，不创建旧 MemoryManager。近期原文最多使用普通预算的 16%，不拆 assistant/tool 配对；单组超过额度时不保留该组，也不把孤立的工具响应塞入新上下文。摘要请求仍携带完整原历史。
 6. 仅在响应完整、摘要有效、新上下文实际变短且仍能发送时提交新 epoch。失败保留旧历史；尚可发送时继续，硬上限时暂停。同一失败来源不重复提交，软触发沿用三步退避，不新增多轮修复对话。恢复沿用持久化请求身份和既有响应，避免重复计费或工具执行。
 
 参考本地 `deepseek-harness/packages/compaction/compaction-basic/src/config.ts`、`region.ts`、`summarizer.ts`，以及 `compaction-tool-result-pruner/src/config.ts`。这里复用其机制并适配已有 Python Runtime／Coordinator，未引入 TypeScript 服务或复制其实现。与参考实现的区别包括：裁剪只发生在新工具观察入场时；保留预算是硬上限；摘要使用现有 JSON 契约；容量采用 PatchLoop 自身估算与准入检查。该 baseline 的压缩、恢复和旧版本兼容性用离线测试验证，尚不宣称真实模型质量或缓存收益。
 
-底层 `compression_policy="legacy_v1"` 仍表示普通 epoch 压缩分支，具体默认行为由 `append_only_optimization="harness_v1"` 版本冻结；显式 `layered_v1`／`tiered_summary_v1` 实验配置不因默认切换改变。
+`--compression-policy` 独立选择压缩策略。显式 `--append-only-optimization layered_v1 --compression-policy harness_v1` 等于新组合；只显式指定 `layered_v1` 时保留其旧 `legacy_v1` 压缩策略。旧 `append_only_optimization=harness_v1` 及已命名实验保持原配置。新组合不接受 tiered、separated 或 uncompressed 参数混用。
+
+新建工厂同时启用 `todo_policy=adaptive_v1` 和 `task_notes_policy=on_demand_v1`。单文件修改及其测试可跳过计划，多文件修改仍要求计划；局部参数、路径、匹配错误可直接纠正，验证失败仍要求重规划。权限、审批、Effect 和完成判定沿用原流程。笔记按需写入，类型可省略；正文不重复发布，压缩后只恢复少量短笔记，其余经 `read_history` 的 `notes:current` 索引和 `note:ID:revision` 引用读取。展示值 `source_referenced` 表示有来源引用，不表示语义已验证；旧存储枚举及引用保持可读。详见[开发与验收记录](docs/PHASE_3_LAYERED_HARNESS_DECOUPLING_PLAN.md)。
 
 可显式启用第二种策略：同一次响应中先声明五档之一，再生成摘要。`run` 和 `session start` 增加 `--harness-summary-mid-units`，输入事先用 harness_v1 校准的摘要发布长度，例如：
 
@@ -277,11 +279,11 @@ patchloop run "检查仓库" --repo /path/to/repo --harness-summary-mid-units 10
 patchloop session --repo /path/to/repo start SESSION_ID "检查仓库" --harness-summary-mid-units 1024
 ```
 
-对应冻结配置为 `TaskExecutionConfig.harness_summary_mid_units`，仅适用于 `append_only + harness_v1`。未设置时仍直接摘要；设置后使用 mid 的 0.5、0.75、1、1.25、1.5 倍作为 low、mid_low、mid、mid_high、high，向上取整。mid 是本地估算单位，不是 API 输出 token；Runtime 不为校准额外调用模型，也不会在任务中自动调整 mid。
+对应冻结配置为 `TaskExecutionConfig.harness_summary_mid_units`，适用于新组合及旧 harness baseline。未设置时仍直接摘要；设置后使用 mid 的 0.5、0.75、1、1.25、1.5 倍作为 low、mid_low、mid、mid_high、high，向上取整。mid 是本地估算单位，不是 API 输出 token；Runtime 不为校准额外调用模型，也不会在任务中自动调整 mid。
 
-五档全部是软目标：无论超出所选档位多少，都不因此重试。移除选档外包装后，摘要必须通过上面的同一套 harness 硬校验；硬约束失败时仍保留旧历史并按既有规则继续或暂停，不承诺必定发布。新增提示预留实际长度，所以两种策略采用相同预算规则，但实际可用空间可能略有不同。发布成功的 `cache.epoch.rolled_over.soft_tier` 记录所选档位、容量、实际发布长度、超出量及硬上限。软目标按含发布封装的长度观测；既有摘要正文硬上限按规范化 JSON 消息估算，重建窗口检查另外覆盖完整封装。此接入已做离线回归，后续 benchmark 再比较收益。
+五档全部是软目标：无论超出所选档位多少，都不因此重试。移除选档外包装后，摘要必须通过上面的同一套 harness 硬校验；硬约束失败时仍保留旧历史并按既有规则继续或暂停，不承诺必定发布。新增提示预留实际长度，所以两种策略采用相同预算规则，但实际可用空间可能略有不同。新组合的 `context.layered_harness.completed`（旧 baseline 的 `cache.epoch.rolled_over.soft_tier`）记录所选档位、容量、实际发布长度、超出量及硬上限。软目标按含发布封装的长度观测；既有摘要正文硬上限按规范化 JSON 消息估算，重建窗口检查另外覆盖完整封装。此接入已做离线回归，后续 benchmark 再比较收益。
 
-默认 harness 新任务的记忆策略为 `task_local_v1`：保留有预算的工作记录、任务内 episode 和原始审计，不再自动从工具输出抽取语义事实、提升验证/计划为语义记忆或回灌失效旧值清单。策略持久化在 `memory_manager.memory_policy`；旧 checkpoint 缺少该字段时仍按 `legacy_v1` 恢复，不迁移其已发送上下文。显式 baseline/balanced 保持旧记忆路径，layered 原本就不创建该管理器。此处的工作记录仍是旧发布协议下的有界任务记录，不等同于 layered 状态栏。设计、兼容边界和验证见 [任务内记忆简化方案](docs/PHASE_3_TASK_LOCAL_MEMORY_SIMPLIFICATION_PLAN.md)。
+旧 harness baseline 新任务的记忆策略为 `task_local_v1`：保留有预算的工作记录、任务内 episode 和原始审计，不再自动从工具输出抽取语义事实、提升验证/计划为语义记忆或回灌失效旧值清单。策略持久化在 `memory_manager.memory_policy`；旧 checkpoint 缺少该字段时仍按 `legacy_v1` 恢复，不迁移其已发送上下文。显式 baseline/balanced 保持旧记忆路径，layered 原本就不创建该管理器。此处的工作记录仍是旧发布协议下的有界任务记录，不等同于 layered 状态栏。设计、兼容边界和验证见 [任务内记忆简化方案](docs/PHASE_3_TASK_LOCAL_MEMORY_SIMPLIFICATION_PLAN.md)。
 
 长度预算分离使用显式 `context_budget_policy="separated_v2"`，只允许
 `append_only + layered_v1 + tiered_summary_v1`，并搭配
@@ -301,13 +303,13 @@ uv run --frozen python -m benchmarks.prepare_post_stability_experiment --revisio
 当前 `providers.toml` 声明的最大输出仍为 8,192，因此该配置尚不能启用；即使能力校验通过，
 也只生成 `pending-configuration.json`，真实端点验收和实验调用仍需另行明确授权。
 
-P3-02 的分层上下文策略可在新任务上显式启用。它提供 TODO 修订、任务笔记、按引用读取历史及有界状态发布；需要 SQLite 持久化与 `append_only` 布局。五项展示开关默认开启，可通过 `--context-features` 的 JSON 对象分别设置 `message_timestamps`、`tool_call_counter`、`todo_reminders`、`detailed_errors`、`execution_environment`。已保存任务的配置在恢复时保持不变。实现和离线验证见[交付记录](docs/PHASE_3_CONTEXT_BUILDER_DELIVERY.md)。
+P3-02 的分层上下文策略现用于产品默认新任务，也可显式选择其旧压缩组合。它提供 TODO 修订、任务笔记、按引用读取历史及有界状态发布；需要 SQLite 持久化与 `append_only` 布局。五项展示开关默认开启，可通过 `--context-features` 的 JSON 对象分别设置 `message_timestamps`、`tool_call_counter`、`todo_reminders`、`detailed_errors`、`execution_environment`。已保存任务的配置在恢复时保持不变。实现和离线验证见[交付记录](docs/PHASE_3_CONTEXT_BUILDER_DELIVERY.md)。
 
 ```bash
 patchloop run "检查仓库" --repo /path/to/repo --prompt-cache-layout append_only
 patchloop session --repo /path/to/repo start SESSION_ID "检查仓库" --prompt-cache-layout append_only
 
-# 显式选择 P3-02 分层策略。
+# 显式选择 P3-02 分层策略及旧压缩行为。
 patchloop run "检查仓库" --repo /path/to/repo --prompt-cache-layout append_only --append-only-optimization layered_v1
 
 # 回退通过新建任务选择 legacy；已有任务 resume 使用保存的布局与 Provider 配置。

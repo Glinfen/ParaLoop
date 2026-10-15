@@ -24,6 +24,8 @@ from benchmarks.post_stability_common import (
 from benchmarks.run_retrieval_improvement_agent import compression_protocol
 from patchloop.context.compaction import check_publication
 from patchloop.context.engine import ContextEngine
+from patchloop.context.layered_workflow import LayeredWorkflow
+from patchloop.context.runtime_contracts import ContextRuntimeSnapshot
 from patchloop.evaluation.retrieval_agent import build_gateway
 from patchloop.evaluation.retrieval_cny import CNY_RATES
 from patchloop.evaluation.retrieval_improvement import draft_schedule
@@ -50,7 +52,7 @@ class RecordingProvider:
 
 
 def capture_repair(runtime, task, intent, original, response, builder, kwargs):
-    runtime._pending_context_compaction = intent.model_copy(
+    runtime._context_service._pending_context_compaction = intent.model_copy(
         update={
             "repair_state": "unused",
             "repair_request": None,
@@ -67,10 +69,10 @@ def capture_repair(runtime, task, intent, original, response, builder, kwargs):
         captured.append(request)
         raise Captured()
 
-    runtime._request_model = record
+    runtime._context_service._request_model = record
     with suppress(Captured):
-        runtime._validate_or_repair_summary(
-            task,
+        runtime._context_service._validate_or_repair_summary(
+            runtime._context_turn_input(task),
             response,
             original,
             "publication_capacity",
@@ -116,18 +118,20 @@ def rebuild(root):
         gateway.context.requires_replan = checkpoint.requires_replan
         gateway.history = list(checkpoint.tool_history)
         runtime = AgentRuntime(RecordingProvider(binding), gateway, state_store=store)
-        runtime._prompt_cache = runtime._restore_prompt_cache(task, checkpoint)
-        runtime._context_publication = checkpoint.context_publication_state
-        runtime._checkpoint = lambda *a, **kw: checkpoint
+        runtime._context_service.restore(
+            runtime._context_turn_input(task),
+            ContextRuntimeSnapshot.from_checkpoint_fields(checkpoint.model_dump()),
+            gateway.specifications(),
+        )
         runtime._persist_checkpoint = lambda *a, **kw: None
-        runtime._commit_provider_response = lambda _id, value: value
-        runtime._account_provider_attempts = lambda *a: None
+        runtime._model_calls.commit_response = lambda _id, value: value
         runtime._emit = lambda *a, **kw: None
+        runtime._bind_context_preparation(task, checkpoint)
         intent = checkpoint.pending_context_compaction
         if intent is None or intent.request_id != HISTORICAL_ID or intent.mode != "full_source_v1":
             raise ValueError("historical source identity mismatch")
         # Clear the old pending identity in the temporary coordinator, never in old state.
-        runtime._prompt_cache.fail_layered_compression("0" * 64)
+        runtime._context_service._require_cache().fail_layered_compression("0" * 64)
         requests = []
         captured = {}
 
@@ -137,14 +141,16 @@ def rebuild(root):
 
         def record_publication(_task, value, request, stage, builder, kwargs, limit, persist):
             captured.update(
-                builder=builder, kwargs=kwargs, intent=runtime._pending_context_compaction
+                builder=builder,
+                kwargs=kwargs,
+                intent=runtime._context_service._pending_context_compaction,
             )
             raise Captured()
 
-        runtime._request_model = record_full
-        runtime._validate_or_repair_summary = record_publication
+        runtime._context_service._request_model = record_full
+        runtime._context_service._validate_or_repair_summary = record_publication
         with suppress(Captured):
-            runtime._prepare_layered_window(
+            runtime._prepare_append_only_window(
                 task,
                 checkpoint,
                 list(checkpoint.messages),
@@ -169,8 +175,8 @@ def rebuild(root):
         )
         builder, kwargs = captured["builder"], captured["kwargs"]
         new_intent = captured["intent"].model_copy(update={"request_id": full.request_id})
-        runtime._validate_or_repair_summary = AgentRuntime._validate_or_repair_summary.__get__(
-            runtime
+        runtime._context_service._validate_or_repair_summary = (
+            LayeredWorkflow._validate_or_repair_summary.__get__(runtime._context_service)
         )
         repair = capture_repair(runtime, task, new_intent, full, response, builder, kwargs)
         repair = repair.model_copy(

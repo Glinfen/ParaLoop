@@ -1,0 +1,781 @@
+"""Durable provider calls shared by agent steps and context compression."""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Callable
+from dataclasses import asdict
+from time import monotonic
+
+from patchloop.context.engine import ContextEngine
+from patchloop.execution.model_accounting import ModelAccountingState
+from patchloop.execution.model_call_contracts import (
+    ModelCallEvents,
+    ModelCallPolicy,
+    RequestAdmissionPolicy,
+)
+from patchloop.persistence_contracts import (
+    LeaseGuard,
+    LeaseLost,
+    ModelCallStore,
+    ProviderAttemptOutcome,
+    ProviderAttemptRecord,
+    ProviderAttemptStatus,
+    ProviderRequestRecord,
+    ProviderRequestStatus,
+    ProviderUsageStatus,
+)
+from patchloop.providers.base import (
+    ControlAction,
+    EncodedRequest,
+    ModelResponse,
+    ProviderEvent,
+    ProviderEventObserver,
+    ProviderEventType,
+    ProviderGateway,
+    ProviderRequest,
+    ProviderRequestPurpose,
+)
+from patchloop.providers.context_budget import (
+    admit_context,
+    context_safety_units,
+    input_fingerprint,
+    projection_units,
+)
+from patchloop.providers.continuation import ContinuationCodec
+from patchloop.providers.contracts import (
+    ProviderBinding,
+    ProviderError,
+    ProviderErrorKind,
+    termination_details,
+)
+from patchloop.providers.transport import TransportControlError
+from patchloop.providers.usage import UsageNormalizer
+
+
+class ModelCallService:
+    def __init__(
+        self,
+        gateway: ProviderGateway,
+        binding: ProviderBinding,
+        *,
+        store: ModelCallStore | None,
+        provider_name: str,
+        lease_guard: Callable[[], LeaseGuard | None],
+        assert_ownership: Callable[[], None],
+        control: Callable[[], ControlAction | None],
+        observer: ProviderEventObserver | None = None,
+        clock: Callable[[], float] = monotonic,
+    ) -> None:
+        self._provider_gateway = gateway
+        self.provider_binding = binding
+        self.state_store = store
+        self._provider_name = provider_name
+        self._lease_guard = lease_guard
+        self._assert_ownership = assert_ownership
+        self._provider_request_control = control
+        self._provider_event_observer = observer
+        self._clock = clock
+        self._accounting = ModelAccountingState()
+
+    def snapshot(self) -> ModelAccountingState:
+        return self._accounting.model_copy(deep=True)
+
+    def restore(self, snapshot: ModelAccountingState) -> None:
+        self._accounting = snapshot.model_copy(deep=True)
+
+    def get_request(self, request_id: str) -> ProviderRequestRecord:
+        if self.state_store is None:
+            raise KeyError(request_id)
+        return self.state_store.get_provider_request(request_id)
+
+    def list_attempts(self, request_id: str) -> list[ProviderAttemptRecord]:
+        return (
+            [] if self.state_store is None else self.state_store.list_provider_attempts(request_id)
+        )
+
+    def account_response(
+        self,
+        request_id: str,
+        response: ModelResponse,
+        *,
+        step_index: int | None = None,
+        ordinary: bool = False,
+    ) -> bool:
+        state = self._accounting
+        if request_id in state.accounted_provider_request_ids:
+            return False
+        if (
+            ordinary
+            and not state.accounted_provider_request_ids
+            and step_index in state.accounted_model_response_steps
+        ):
+            return False
+        state.record_usage(response.usage)
+        if step_index is not None:
+            if (
+                response.usage.input_tokens_reported is False
+                or response.usage.output_tokens_reported is False
+            ) and step_index not in state.unknown_model_usage_steps:
+                state.unknown_model_usage_steps.append(step_index)
+            if ordinary:
+                state.accounted_model_response_steps.append(step_index)
+        if not ordinary or self.request_exists(request_id):
+            state.accounted_provider_request_ids.append(request_id)
+            self.account_attempts(request_id)
+        return True
+
+    def execute(
+        self,
+        policy: ModelCallPolicy,
+        request: ProviderRequest,
+        admission_policy: RequestAdmissionPolicy | None,
+        *,
+        emit: ModelCallEvents,
+    ) -> ModelResponse:
+        """Run or recover one logical provider request without committing partial output."""
+
+        if not self.request_exists(request.request_id):
+            if admission_policy is None:
+                raise ValueError("a new request requires an admission policy")
+            admission = admit_context(request, self.provider_binding, **asdict(admission_policy))
+            emit(
+                "context.admission",
+                {
+                    **admission.model_dump(mode="json"),
+                    "purpose": request.purpose.value,
+                    "generation_purpose": "finalization"
+                    if request.purpose is ProviderRequestPurpose.AGENT_STEP
+                    and policy.finalization_pending
+                    else request.purpose.value,
+                    "input_fingerprint": input_fingerprint(request),
+                    "request_sent": False,
+                    "request_id": request.request_id,
+                    "window_source": "separated_v2"
+                    if policy.context_budget_policy == "separated_v2"
+                    else "task_context_plus_fixed_reserve",
+                },
+            )
+            if not admission.fits:
+                raise ProviderError(
+                    ProviderErrorKind.CONTEXT_LIMIT,
+                    "request cannot fit before freezing or usage reservation",
+                    details=admission.model_dump(mode="json"),
+                )
+
+        if policy.append_only_optimization == "layered_v1":
+            deadline = policy.deadline_monotonic
+            remaining = policy.budget.max_seconds if deadline is None else deadline - self._clock()
+            if remaining <= 0:
+                raise ProviderError(
+                    ProviderErrorKind.BUDGET_EXCEEDED,
+                    "task time budget is exhausted before provider request",
+                )
+            request = request.model_copy(
+                update={
+                    "total_timeout_seconds": min(
+                        remaining, self.provider_binding.transport.total_timeout_seconds
+                    )
+                }
+            )
+
+        if policy.task_binding is None:
+            raise ProviderError(
+                ProviderErrorKind.CONFIGURATION,
+                "task has no provider binding",
+            )
+        if policy.task_binding.fingerprint != self.provider_binding.fingerprint:
+            raise ProviderError(
+                ProviderErrorKind.CONFIGURATION,
+                "runtime provider does not match the task provider binding",
+            )
+
+        record = ProviderRequestRecord(
+            request_id=request.request_id,
+            task_id=request.task_id,
+            purpose=request.purpose,
+            step_index=request.step_index,
+            epoch_generation=request.epoch_generation,
+            input_revision=request.input_revision,
+            compression_part=request.compression_part,
+            binding_fingerprint=self.provider_binding.fingerprint,
+            input_digest=ContinuationCodec.input_digest(
+                request.model_dump(mode="json", exclude={"request_id", "total_timeout_seconds"})
+            ),
+        )
+        request_existed = self.request_exists(request.request_id)
+        if policy.exploration_policy == "bounded_v1":
+            emit(
+                "retrieval.request_projection",
+                {
+                    "request_id": request.request_id,
+                    "input_fingerprint": record.input_digest,
+                    "stage": "prepared",
+                    "presentations": [
+                        message.model_dump(mode="json")
+                        for message in request.messages
+                        if message.role == "tool"
+                    ],
+                },
+            )
+        if not request_existed or (
+            request.request_id not in self._accounting.accounted_provider_request_ids
+            and self._accounting.provider_requests
+            <= len(self._accounting.accounted_provider_request_ids)
+        ):
+            self._accounting.provider_requests += 1
+        if not request_existed:
+            emit(
+                "provider.request.started",
+                {
+                    "request_id": request.request_id,
+                    "purpose": request.purpose.value,
+                    "model": self.provider_binding.model,
+                    "binding_fingerprint": self.provider_binding.fingerprint,
+                    "endpoint_fingerprint": hashlib.sha256(
+                        self.provider_binding.base_url.encode("utf-8")
+                    ).hexdigest(),
+                    "input_budget": policy.budget.max_context_tokens,
+                    "pricing_version": (
+                        self.provider_binding.pricing.version
+                        if self.provider_binding.pricing
+                        else None
+                    ),
+                    "step": request.step_index,
+                    "epoch_generation": request.epoch_generation,
+                    "input_revision": request.input_revision,
+                },
+            )
+        if self.state_store is not None:
+            guard = self._lease_guard()
+            if guard is None:
+                raise LeaseLost(policy.task_id)
+            if self.request_exists(request.request_id):
+                prior = self.state_store.get_provider_request(request.request_id)
+                prior_attempts = self.state_store.list_provider_attempts(request.request_id)
+                if (
+                    prior.response is None
+                    and prior.input_digest == record.input_digest
+                    and prior.binding_fingerprint == record.binding_fingerprint
+                    and any(
+                        attempt.execution_id != guard.execution_id
+                        and attempt.request_sent is not False
+                        for attempt in prior_attempts
+                    )
+                ):
+                    self.state_store.invalidate_provider_request(
+                        request.request_id, lease_guard=guard
+                    )
+                    self.account_attempts(request.request_id)
+                    raise ProviderError(
+                        ProviderErrorKind.TRUNCATED,
+                        "prior provider request has no committed response; reconciliation required",
+                        request_sent=False,
+                        usage_unknown=any(
+                            attempt.usage is None or attempt.usage.cost_status == "unknown"
+                            for attempt in prior_attempts
+                        ),
+                    )
+            stored = self.state_store.begin_provider_request(record, lease_guard=guard)
+            if stored.status in {
+                ProviderRequestStatus.RESPONSE_READY,
+                ProviderRequestStatus.COMPLETED,
+            }:
+                if stored.response is None:
+                    raise RuntimeError("completed provider request has no response")
+                self._release_succeeded_reservations(request.request_id)
+                return ContinuationCodec().validate_for_replay(
+                    stored.response,
+                    binding=self.provider_binding,
+                    binding_fingerprint=stored.binding_fingerprint,
+                    response_sha256=stored.response_sha256,
+                )
+
+        active_attempt_id: str | None = None
+        budget_error: ProviderError | None = None
+
+        def observe(event: ProviderEvent) -> None:
+            nonlocal active_attempt_id, budget_error
+            if event.type is ProviderEventType.ATTEMPT_STARTED:
+                if event.attempt_id is None:
+                    raise RuntimeError("attempt_started event has no attempt ID")
+                active_attempt_id = event.attempt_id
+                if (
+                    policy.append_only_optimization == "layered_v1"
+                    and policy.budget.max_cost_usd is not None
+                    and self.provider_binding.pricing is None
+                    and self._provider_name != "fake"
+                ):
+                    self._accounting.cost_status = "unknown"
+                    budget_error = ProviderError(
+                        ProviderErrorKind.BUDGET_EXCEEDED,
+                        "provider pricing is unavailable; cost cap cannot be reserved",
+                    )
+                    raise TransportControlError("budget")
+                reservation = self.reservation(request)
+                token_reservation: tuple[int, int] | None = None
+                if policy.append_only_optimization == "layered_v1":
+                    try:
+                        token_reservation = self._layered_token_reservation(policy, request, emit)
+                    except ProviderError as exc:
+                        budget_error = exc
+                        raise TransportControlError("budget") from None
+                if (
+                    policy.budget.max_cost_usd is not None
+                    and self._accounting.cost_usd + self._accounting.reserved_cost_usd + reservation
+                    > policy.budget.max_cost_usd
+                ):
+                    budget_error = ProviderError(
+                        ProviderErrorKind.BUDGET_EXCEEDED,
+                        f"provider cost reservation exceeds task budget "
+                        f"(${policy.budget.max_cost_usd:.4f})",
+                    )
+                    raise TransportControlError("budget")
+                self._accounting.provider_attempts += 1
+                self._accounting.reserved_cost_usd += reservation
+                self._accounting.attempt_reservations[event.attempt_id] = reservation
+                emit(
+                    "provider.attempt.started",
+                    {
+                        "request_id": request.request_id,
+                        "attempt_id": event.attempt_id,
+                        "budget_reservation_usd": reservation,
+                    },
+                )
+                if self.state_store is not None:
+                    try:
+                        self._assert_ownership()
+                        guard = self._lease_guard()
+                        if guard is None:
+                            raise LeaseLost(policy.task_id)
+                        ordinal = (
+                            len(self.state_store.list_provider_attempts(request.request_id)) + 1
+                        )
+                        self.state_store.begin_provider_attempt(
+                            ProviderAttemptRecord(
+                                attempt_id=event.attempt_id,
+                                request_id=request.request_id,
+                                execution_id=guard.execution_id,
+                                ordinal=ordinal,
+                                budget_reservation_usd=reservation,
+                                input_reservation_tokens=(
+                                    None if token_reservation is None else token_reservation[0]
+                                ),
+                                output_reservation_tokens=(
+                                    None if token_reservation is None else token_reservation[1]
+                                ),
+                            ),
+                            lease_guard=guard,
+                        )
+                    except LeaseLost:
+                        raise TransportControlError("lease_lost") from None
+            elif event.type is ProviderEventType.ATTEMPT_FAILED:
+                if active_attempt_id is not None:
+                    if event.failed_response is not None and self.state_store is not None:
+                        failed_guard = self._lease_guard()
+                        if failed_guard is None:
+                            raise TransportControlError("lease_lost")
+                        self.state_store.record_provider_failed_response(
+                            active_attempt_id, event.failed_response, lease_guard=failed_guard
+                        )
+                    emit(
+                        "provider.attempt.finished",
+                        {
+                            "request_id": request.request_id,
+                            "attempt_id": active_attempt_id,
+                            "status": "failed",
+                            "request_sent": event.request_sent,
+                            "usage_unknown": event.usage_unknown,
+                            "finish_reason": event.finish_reason,
+                            "response_status": event.response_status,
+                            "incomplete_reason": event.incomplete_reason,
+                        },
+                    )
+                    self._finish_provider_attempt(
+                        active_attempt_id,
+                        ProviderError(
+                            event.error_kind or ProviderErrorKind.CONNECTION,
+                            event.safe_message or "provider attempt failed",
+                            request_sent=event.request_sent is True,
+                            usage_unknown=event.usage_unknown is True,
+                            details={
+                                key: value
+                                for key, value in {
+                                    "finish_reason": event.finish_reason,
+                                    "response_status": event.response_status,
+                                    "incomplete_reason": event.incomplete_reason,
+                                }.items()
+                                if value is not None
+                            },
+                        ),
+                    )
+                    active_attempt_id = None
+            elif event.type is ProviderEventType.USAGE and event.attempt_id is not None:
+                if event.attempt_id != active_attempt_id or event.request_id != request.request_id:
+                    raise TransportControlError("lease_lost")
+                usage = event.usage
+                if event.usage_conflict:
+                    self._accounting.attempt_usages.pop(event.attempt_id, None)
+                    usage = None
+                elif not (
+                    event.usage_final
+                    and usage is not None
+                    and usage.input_tokens_reported is True
+                    and usage.output_tokens_reported is True
+                    and usage.usage_consistent
+                ):
+                    usage = None
+                else:
+                    self._accounting.attempt_usages[event.attempt_id] = usage
+                if (event.usage_conflict or usage is not None) and self.state_store is not None:
+                    guard = self._lease_guard()
+                    if guard is None:
+                        raise TransportControlError("lease_lost")
+                    try:
+                        self.state_store.record_provider_usage(
+                            event.attempt_id,
+                            usage,
+                            lease_guard=guard,
+                            diagnostics=termination_details(
+                                finish_reason=event.finish_reason,
+                                response_status=event.response_status,
+                                incomplete_reason=event.incomplete_reason,
+                            ),
+                        )
+                    except LeaseLost:
+                        raise TransportControlError("lease_lost") from None
+            if self._provider_event_observer is not None:
+                self._provider_event_observer(event)
+
+        try:
+            self._assert_ownership()
+            response = self._provider_gateway.complete_request(
+                request,
+                control=self._provider_request_control,
+                on_event=observe,
+            )
+            self._assert_ownership()
+            emit(
+                "provider.request.completed",
+                {
+                    "request_id": request.request_id,
+                    "attempt_id": active_attempt_id,
+                    "purpose": request.purpose.value,
+                    "input_fingerprint": record.input_digest,
+                    "usage": response.usage.model_dump(mode="json"),
+                },
+            )
+            if policy.exploration_policy == "bounded_v1":
+                emit(
+                    "retrieval.request_sent",
+                    {
+                        "request_id": request.request_id,
+                        "input_fingerprint": record.input_digest,
+                        "basis": "response_received",
+                        "attempt_id": active_attempt_id,
+                    },
+                )
+            if self.state_store is None and active_attempt_id is not None:
+                if response.usage.cost_status == "unknown":
+                    self._accounting.unknown_usage_attempts += 1
+                    self._accounting.cost_status = "unknown"
+                else:
+                    reservation = self._accounting.attempt_reservations.pop(active_attempt_id, 0.0)
+                    self._accounting.reserved_cost_usd = max(
+                        0.0, self._accounting.reserved_cost_usd - reservation
+                    )
+            if self.provider_binding.profile_id == "legacy":
+                response = response.model_copy(update={"request_id": None})
+            return response
+        except ProviderError as exc:
+            if isinstance(exc, TransportControlError) and exc.action == "budget":
+                assert budget_error is not None
+                raise budget_error from None
+            if not (isinstance(exc, TransportControlError) and exc.action == "lease_lost"):
+                self._finish_provider_attempt(active_attempt_id, exc)
+                if active_attempt_id is not None:
+                    emit(
+                        "provider.attempt.finished",
+                        {
+                            "request_id": request.request_id,
+                            "attempt_id": active_attempt_id,
+                            "status": "failed",
+                            "request_sent": exc.request_sent,
+                            "usage_unknown": exc.usage_unknown,
+                        },
+                    )
+            raise
+
+    def commit_response(self, request_id: str, response: ModelResponse) -> ModelResponse:
+        if self.state_store is None:
+            return response
+        guard = self._lease_guard()
+        if guard is None:
+            raise LeaseLost(request_id)
+        self._assert_ownership()
+        committed = self.state_store.commit_provider_response(
+            request_id,
+            response,
+            lease_guard=guard,
+        )
+        if committed.response is None:
+            raise RuntimeError("committed provider response is missing")
+        self._release_succeeded_reservations(request_id)
+        return committed.response
+
+    def _finish_provider_attempt(
+        self,
+        attempt_id: str | None,
+        error: ProviderError,
+    ) -> None:
+        if attempt_id is None:
+            return
+        reservation = self._accounting.attempt_reservations.pop(attempt_id, 0.0)
+        usage = self._accounting.attempt_usages.pop(attempt_id, None)
+        diagnostics = termination_details(**error.details)
+        if self.state_store is not None and (guard := self._lease_guard()) is not None:
+            status = (
+                ProviderAttemptStatus.CANCELLED
+                if error.kind is ProviderErrorKind.CANCELLED
+                else ProviderAttemptStatus.FAILED
+            )
+            usage_status = (
+                ProviderUsageStatus.REPORTED
+                if usage is not None
+                else ProviderUsageStatus.UNKNOWN
+                if error.request_sent
+                else ProviderUsageStatus.UNREPORTED
+            )
+            finished = self.state_store.finish_provider_attempt(
+                attempt_id,
+                ProviderAttemptOutcome(
+                    status=status,
+                    error_kind=error.kind.value,
+                    safe_message=error.safe_message,
+                    usage_status=usage_status,
+                    request_sent=error.request_sent,
+                    usage=usage,
+                    finish_reason=diagnostics.get("finish_reason"),
+                    response_status=diagnostics.get("response_status"),
+                    incomplete_reason=diagnostics.get("incomplete_reason"),
+                ),
+                lease_guard=guard,
+            )
+            reservation = max(reservation, finished.budget_reservation_usd)
+        if usage is not None and attempt_id not in self._accounting.accounted_provider_attempt_ids:
+            self._accounting.record_usage(usage)
+            self._accounting.accounted_provider_attempt_ids.append(attempt_id)
+        if error.request_sent and (usage is None or usage.cost_status == "unknown"):
+            self._accounting.attempt_reservations[attempt_id] = reservation
+            self._accounting.unknown_usage_attempts += 1
+            self._accounting.cost_status = "unknown"
+        else:
+            self._accounting.reserved_cost_usd = max(
+                0.0, self._accounting.reserved_cost_usd - reservation
+            )
+        if attempt_id not in self._accounting.accounted_provider_attempt_ids:
+            self._accounting.accounted_provider_attempt_ids.append(attempt_id)
+
+    def account_attempts(self, request_id: str) -> None:
+        if self.state_store is None:
+            return
+        for attempt in self.state_store.list_provider_attempts(request_id):
+            if (
+                attempt.status is not ProviderAttemptStatus.RUNNING
+                and attempt.attempt_id not in self._accounting.accounted_provider_attempt_ids
+            ):
+                if self._accounting.provider_attempts <= len(
+                    self._accounting.accounted_provider_attempt_ids
+                ):
+                    self._accounting.provider_attempts += 1
+                if (
+                    attempt.status
+                    in {
+                        ProviderAttemptStatus.FAILED,
+                        ProviderAttemptStatus.CANCELLED,
+                        ProviderAttemptStatus.INTERRUPTED,
+                    }
+                    and attempt.usage is not None
+                ):
+                    self._accounting.record_usage(attempt.usage)
+                if (
+                    attempt.status
+                    in {
+                        ProviderAttemptStatus.FAILED,
+                        ProviderAttemptStatus.CANCELLED,
+                        ProviderAttemptStatus.INTERRUPTED,
+                    }
+                    and attempt.request_sent is not False
+                    and (attempt.usage is None or attempt.usage.cost_status == "unknown")
+                ):
+                    self._accounting.unknown_usage_attempts += 1
+                    self._accounting.cost_status = "unknown"
+                    self._accounting.reserved_cost_usd += attempt.budget_reservation_usd
+                    self._accounting.attempt_reservations[attempt.attempt_id] = (
+                        attempt.budget_reservation_usd
+                    )
+                self._accounting.accounted_provider_attempt_ids.append(attempt.attempt_id)
+
+    def _release_succeeded_reservations(self, request_id: str) -> None:
+        if self.state_store is None:
+            return
+        for attempt in self.state_store.list_provider_attempts(request_id):
+            usage_unknown = attempt.usage_status is ProviderUsageStatus.UNKNOWN or (
+                attempt.status is ProviderAttemptStatus.SUCCEEDED
+                and (attempt.usage is None or attempt.usage.cost_status == "unknown")
+            )
+            if usage_unknown:
+                if (
+                    attempt.attempt_id not in self._accounting.attempt_reservations
+                    and attempt.attempt_id not in self._accounting.accounted_provider_attempt_ids
+                ):
+                    self._accounting.reserved_cost_usd += attempt.budget_reservation_usd
+                    self._accounting.attempt_reservations[attempt.attempt_id] = (
+                        attempt.budget_reservation_usd
+                    )
+                    self._accounting.unknown_usage_attempts += 1
+                self._accounting.cost_status = "unknown"
+                continue
+            if attempt.status is not ProviderAttemptStatus.SUCCEEDED:
+                continue
+            reservation = self._accounting.attempt_reservations.pop(
+                attempt.attempt_id, attempt.budget_reservation_usd
+            )
+            self._accounting.reserved_cost_usd = max(
+                0.0, self._accounting.reserved_cost_usd - reservation
+            )
+
+    def reservation(self, request: ProviderRequest) -> float:
+        pricing = self.provider_binding.pricing
+        if pricing is None:
+            return 0.0
+        body = request.model_dump(mode="json", exclude={"request_id"})
+        body["max_output_tokens"] = (
+            request.max_output_tokens or self.provider_binding.generation.max_output_tokens
+        )
+        encoded = EncodedRequest(path="/budget-reservation", body=body)
+        return UsageNormalizer.reserve(encoded, body["max_output_tokens"], pricing)
+
+    def _layered_token_reservation(
+        self, policy: ModelCallPolicy, request: ProviderRequest, emit: ModelCallEvents
+    ) -> tuple[int, int]:
+        if policy.context_budget_policy == "separated_v2":
+            input_tokens = projection_units(request, version="request_projection_v3")[0]
+        else:
+            input_tokens = ContextEngine.estimate_messages(list(request.messages))
+            input_tokens += ContextEngine.estimate_tools(list(request.tools))
+        output_tokens = (
+            request.max_output_tokens or self.provider_binding.generation.max_output_tokens
+        )
+        pending_input = 0
+        pending_output = 0
+        if self.state_store is not None:
+            for prior in self.state_store.list_task_provider_attempts(policy.task_id):
+                if prior.status is ProviderAttemptStatus.RUNNING:
+                    pending_input += prior.input_reservation_tokens or 0
+                    pending_output += prior.output_reservation_tokens or 0
+                elif (
+                    prior.usage_status is ProviderUsageStatus.UNKNOWN
+                    and (prior.request_sent is not False)
+                    and (
+                        self._provider_name != "fake"
+                        or (
+                            prior.usage is not None
+                            and (
+                                prior.usage.input_tokens_reported is False
+                                or prior.usage.output_tokens_reported is False
+                            )
+                        )
+                    )
+                ):
+                    raise ProviderError(
+                        ProviderErrorKind.BUDGET_EXCEEDED,
+                        "provider usage is unknown; automatic continuation is paused",
+                    )
+        if (
+            self._accounting.input_tokens + pending_input + input_tokens
+            > policy.budget.max_input_tokens
+        ):
+            raise ProviderError(
+                ProviderErrorKind.BUDGET_EXCEEDED,
+                f"input token reservation exceeds task budget ({policy.budget.max_input_tokens})",
+            )
+        if (
+            self._accounting.output_tokens + pending_output + output_tokens
+            > policy.budget.max_output_tokens
+        ):
+            raise ProviderError(
+                ProviderErrorKind.BUDGET_EXCEEDED,
+                f"output token reservation exceeds task budget ({policy.budget.max_output_tokens})",
+            )
+        emit(
+            "provider.token_reservation",
+            {
+                "request_id": request.request_id,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "pending_input_tokens": pending_input,
+                "pending_output_tokens": pending_output,
+            },
+        )
+        return input_tokens, output_tokens
+
+    def request_exists(self, request_id: str) -> bool:
+        if self.state_store is None:
+            return False
+        try:
+            self.state_store.get_provider_request(request_id)
+        except KeyError:
+            return False
+        return True
+
+    @staticmethod
+    def request_id(
+        task_id: str,
+        *,
+        purpose: ProviderRequestPurpose,
+        step_index: int,
+        epoch_generation: int,
+        input_revision: int,
+    ) -> str:
+        identity = "\0".join(
+            (
+                task_id,
+                purpose.value,
+                str(step_index),
+                str(epoch_generation),
+                str(input_revision),
+            )
+        )
+        return f"provider-request-{hashlib.sha256(identity.encode('utf-8')).hexdigest()}"
+
+    def final_output_reserve(self, policy: ModelCallPolicy) -> int:
+        return min(
+            8192,
+            self.provider_binding.generation.max_output_tokens,
+            policy.budget.max_output_tokens,
+        )
+
+    def ordinary_output_limit(self, policy: ModelCallPolicy) -> int | None:
+        if policy.context_budget_policy == "separated_v2":
+            if policy.finalization_pending:
+                return min(
+                    self.final_output_reserve(policy),
+                    max(1, policy.budget.max_output_tokens - self._accounting.output_tokens),
+                )
+            return self.provider_binding.generation.max_output_tokens
+        remaining = policy.budget.max_output_tokens - self._accounting.output_tokens
+        if policy.exploration_policy == "bounded_v1":
+            if policy.finalization_pending:
+                remaining = min(remaining, self.final_output_reserve(policy))
+            else:
+                remaining -= self.final_output_reserve(policy)
+        if policy.compression_policy == "harness_v1":
+            return min(self.provider_binding.generation.max_output_tokens, max(1, remaining))
+        return min(
+            self.provider_binding.generation.max_output_tokens,
+            max(1, remaining),
+            policy.budget.single_window_tokens
+            - policy.budget.max_context_tokens
+            - context_safety_units(self.provider_binding),
+        )

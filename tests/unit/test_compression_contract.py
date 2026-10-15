@@ -97,10 +97,10 @@ def test_invalid_or_unknown_response_never_enters_repair(case):
     from types import SimpleNamespace
 
     from patchloop.context.compaction import CompressionFailure
+    from patchloop.context.layered_workflow import LayeredWorkflow
     from patchloop.context.models import ContextCompactionIntent
     from patchloop.domain import ToolCall
     from patchloop.providers.base import ModelUsage, ProviderRequest
-    from patchloop.runtime import AgentRuntime
 
     response = ModelResponse.model_validate_json((FIXTURES / "A.json").read_bytes())
     if case == "json":
@@ -133,7 +133,7 @@ def test_invalid_or_unknown_response_never_enters_repair(case):
     )
     reason = "compression_usage_unknown" if case == "unknown" else "summary_schema_invalid"
     with pytest.raises(CompressionFailure, match=reason):
-        AgentRuntime._validate_or_repair_summary(
+        LayeredWorkflow._validate_or_repair_summary(
             runtime,
             None,
             response,

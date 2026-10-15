@@ -18,11 +18,21 @@ class SimulatedCrash(BaseException):
 
 
 class CrashSecondReceipt(AgentRuntime):
-    def _commit_provider_response(self, request_id, value):
-        result = super()._commit_provider_response(request_id, value)
-        if request_id.endswith("summary-1") and self._context_compactions == 1:
-            raise SimulatedCrash()
-        return result
+    def _new_model_calls(self):
+        calls = super()._new_model_calls()
+        original_commit_response = calls.commit_response
+
+        def commit_response(request_id, value):
+            result = original_commit_response(request_id, value)
+            if (
+                request_id.endswith("summary-1")
+                and self._context_service.counters["context_compactions"] == 1
+            ):
+                raise SimulatedCrash()
+            return result
+
+        calls.commit_response = commit_response
+        return calls
 
 
 def export(output: Path, *, deepseek: bool = False) -> dict:

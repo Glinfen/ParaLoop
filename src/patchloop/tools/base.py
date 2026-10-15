@@ -85,6 +85,8 @@ class ToolContext:
         self.exploration_policy = "legacy_v1"
         self.tool_output_policy = "legacy_v1"
         self.tool_contract_version = "legacy_v1"
+        self.todo_policy = "legacy_v1"
+        self.task_notes_policy = "legacy_v1"
         self.diagnostic_read_allowed = False
         self.prepared_mutation: PreparedTaskMutation | None = None
         self.call_id: str | None = None
@@ -94,6 +96,10 @@ class ToolContext:
         self.restored_validation_call_ids: set[str] = set()
         if workspace is not None and workspace.effective_root.resolve() != self.repository:
             raise ValueError("workspace does not match tool repository")
+
+    @property
+    def structured_failures(self) -> bool:
+        return self.tool_contract_version == "recovery_v1" or self.todo_policy == "adaptive_v1"
 
     def _run_policy_checked(self, tool: Tool, arguments: BaseModel) -> str:
         """Gateway-only dispatch; this is an API guard, not Python process isolation."""
@@ -165,11 +171,7 @@ class Tool(ABC):
                 resources.append(resource)
                 if include_state and self.permission is PermissionLevel.WRITE:
                     path = context.resolve_path(value, must_exist=False)
-                    if (
-                        context.tool_contract_version == "recovery_v1"
-                        and path.exists()
-                        and not path.is_file()
-                    ):
+                    if context.structured_failures and path.exists() and not path.is_file():
                         from patchloop.tools.contracts import ToolContractError, file_failure
 
                         code = "file_exists" if self.name == "create_file" else "not_a_file"

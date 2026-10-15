@@ -35,6 +35,8 @@ from patchloop.context.engine import ContextBudgetError, ContextEngine
 from patchloop.context.history import HistoryEntry
 from patchloop.context.models import ContextPublicationSnapshot, ExecutionStateV1
 from patchloop.context.presentation import semantic_hash
+from patchloop.context.runtime_contracts import ContextPreparationState, ContextRuntimeSnapshot
+from patchloop.context.service import ContextService
 from patchloop.domain import Task, TaskExecutionConfig, TaskRuntimeCondition
 from patchloop.evaluation.swebench import write_json
 from patchloop.events import EventLogger
@@ -59,17 +61,10 @@ class RecordingProvider:
         raise AssertionError("offline preparation cannot send")
 
 
-class DiagnosticRuntime(AgentRuntime):
-    """Run the same compaction once with frozen source projections, without an Agent step.
-
-    The frozen state/notes are independent diagnostic data, not mutations to live task state.
-    An accepted candidate commits a diagnostic epoch; this does not prove Agent continuation.
-    """
-
-    def __init__(self, *args, source, capture=False, **kwargs):
+class DiagnosticContextService(ContextService):
+    def __init__(self, *args, source, **kwargs):
         super().__init__(*args, **kwargs)
         self.source = source
-        self.capture = capture
 
     def _tiered_source_history(self, task):
         if task.execution.tiered_compaction.prompt_version in {
@@ -79,7 +74,7 @@ class DiagnosticRuntime(AgentRuntime):
         }:
             return [
                 e
-                for e in self.state_store.list_task_history(task.id)
+                for e in self._history.list_task_history(task.id)
                 if e.source_key.startswith("diagnostic-source:")
             ]
         return [HistoryEntry.model_validate(e) for e in self.source["history"]]
@@ -107,10 +102,40 @@ class DiagnosticRuntime(AgentRuntime):
             }
         )
 
-    def _request_model(self, task, request):
-        if self.capture:
-            raise Captured()
-        return super()._request_model(task, request)
+
+class DiagnosticRuntime(AgentRuntime):
+    """Run the same compaction once with frozen source projections, without an Agent step.
+
+    The frozen state/notes are independent diagnostic data, not mutations to live task state.
+    An accepted candidate commits a diagnostic epoch; this does not prove Agent continuation.
+    """
+
+    def __init__(self, *args, source, capture=False, **kwargs):
+        self.source = source
+        self.capture = capture
+        super().__init__(*args, **kwargs)
+
+    def _new_context_service(self):
+        return DiagnosticContextService(
+            binding=self.provider_binding,
+            provider_name=self._provider_name,
+            history=self.state_store,
+            notes=self.state_store,
+            clock=monotonic,
+            source=self.source,
+        )
+
+    def _new_model_calls(self):
+        calls = super()._new_model_calls()
+        original = calls.execute
+
+        def execute(policy, request, admission_policy, *, emit):
+            if self.capture:
+                raise Captured()
+            return original(policy, request, admission_policy, emit=emit)
+
+        calls.execute = execute
+        return calls
 
     def _execute(self, task, state):
         self._task_deadline_monotonic = monotonic() + max(
@@ -126,7 +151,7 @@ class DiagnosticRuntime(AgentRuntime):
             install_diagnostic_evidence(self.state_store, task, self.source)
         messages = [ModelMessage.model_validate(m) for m in self.source["messages"]]
         tools = [ToolSpec.model_validate(t) for t in self.source["tools"]]
-        self._prompt_cache = PromptCacheCoordinator.bootstrap(
+        cache = PromptCacheCoordinator.bootstrap(
             messages,
             tools,
             layout=task.execution.prompt_cache_layout,
@@ -134,7 +159,7 @@ class DiagnosticRuntime(AgentRuntime):
             prefix_message_count=self.source["root_count"],
             optimization_version="layered_v1",
         )
-        self._context_publication = (
+        publication = (
             ContextPublicationSnapshot.model_validate(self.source["publication"])
             if self.source.get("publication")
             else None
@@ -143,12 +168,18 @@ class DiagnosticRuntime(AgentRuntime):
             update={
                 "messages": messages,
                 "tool_specifications": tools,
-                **self._prompt_cache.checkpoint_fields(),
+                **cache.checkpoint_fields(),
                 "context_config_hash": self._context_identity(task, tools),
-                "context_publication_state": self._context_publication,
+                "context_publication_state": publication,
             }
         )
+        self._context_service.restore(
+            self._context_turn_input(task),
+            ContextRuntimeSnapshot.from_checkpoint_fields(state.model_dump()),
+            tools,
+        )
         self._persist_checkpoint(state)
+        self._bind_context_preparation(task, state)
         budget = compute_prefix_budget(
             task.budget,
             self.provider_binding,
@@ -164,9 +195,9 @@ class DiagnosticRuntime(AgentRuntime):
             max_output_tokens=self._ordinary_output_limit(task),
         )
         try:
-            self._compact_tiered_window(
-                task,
-                state,
+            self._context_service._compact_tiered_window(
+                self._context_turn_input(task),
+                ContextPreparationState.from_checkpoint_fields(state.model_dump()),
                 messages,
                 tools,
                 ContextEngine(

@@ -92,34 +92,44 @@ class CaptureRuntime(AgentRuntime):
     capture_directory: Path
     interrupt_after_summary = False
 
-    def _request_model(self, task, request):
-        path = self.capture_directory / f"{request.request_id}.json"
-        value = request.model_dump(mode="json")
-        if path.exists():
-            if json.loads(path.read_text()) != value:
-                raise ValueError("resume changed the frozen request")
-        else:
-            write_new(path, value)
-        return super()._request_model(task, request)
+    def _new_model_calls(self):
+        calls = super()._new_model_calls()
+        original_commit_response = calls.commit_response
 
-    def _commit_provider_response(self, request_id, response):
-        response = super()._commit_provider_response(request_id, response)
-        saved = self.state_store.get_provider_request(request_id)
-        if (
-            self.interrupt_after_summary
-            and saved.purpose is ProviderRequestPurpose.EPOCH_COMPRESSION
-        ):
-            self.interrupt_after_summary = False
-            write_new(
-                self.capture_directory.parent / "injected-interruption.json",
-                {
-                    "request_id": request_id,
-                    "response_sha256": saved.response_sha256,
-                    "point": "response durable, before epoch commit",
-                },
-            )
-            raise KeyboardInterrupt("baseline smoke injected interruption")
-        return response
+        def commit_response(request_id, response):
+            response = original_commit_response(request_id, response)
+            saved = self.state_store.get_provider_request(request_id)
+            if (
+                self.interrupt_after_summary
+                and saved.purpose is ProviderRequestPurpose.EPOCH_COMPRESSION
+            ):
+                self.interrupt_after_summary = False
+                write_new(
+                    self.capture_directory.parent / "injected-interruption.json",
+                    {
+                        "request_id": request_id,
+                        "response_sha256": saved.response_sha256,
+                        "point": "response durable, before epoch commit",
+                    },
+                )
+                raise KeyboardInterrupt("baseline smoke injected interruption")
+            return response
+
+        calls.commit_response = commit_response
+        original_execute = calls.execute
+
+        def execute(policy, request, admission_policy, *, emit):
+            path = self.capture_directory / f"{request.request_id}.json"
+            value = request.model_dump(mode="json")
+            if path.exists():
+                if json.loads(path.read_text()) != value:
+                    raise ValueError("resume changed the frozen request")
+            else:
+                write_new(path, value)
+            return original_execute(policy, request, admission_policy, emit=emit)
+
+        calls.execute = execute
+        return calls
 
 
 def inspect(

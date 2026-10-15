@@ -6,7 +6,7 @@ import json
 import re
 from collections.abc import Sequence
 from itertools import pairwise
-from typing import Any, Literal
+from typing import Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -22,7 +22,7 @@ from patchloop.context.summary_evidence import (
 from patchloop.providers.base import ModelMessage
 
 SEGMENTER_VERSION = "structure_lines_v1"
-SUMMARY_RENDER_VERSION = "shared_provenance_v3"
+SUMMARY_RENDER_VERSION: Final = "shared_provenance_v3"
 MAX_CATALOG_ENTRIES = 4096
 MAX_CATALOG_BYTES = 2 * 1024 * 1024
 
