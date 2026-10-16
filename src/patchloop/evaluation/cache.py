@@ -520,11 +520,14 @@ class CacheBenchmarkRunner:
                     *,
                     projection_mode: Literal["legacy", "structured_v1"] = "legacy",
                 ) -> ManagedMemoryRetrieval:
-                    retrieved = super()._retrieve_memory(
-                        task,
-                        total_context_tokens,
-                        retrieval_token_cap,
-                        projection_mode=projection_mode,
+                    retrieved = (
+                        super()
+                        ._new_context_memory(task)
+                        .retrieve(
+                            total_context_tokens,
+                            retrieval_token_cap,
+                            projection_mode=projection_mode,
+                        )
                     )
                     if not prefix_suite or retrieved.context is None:
                         return retrieved
@@ -586,12 +589,6 @@ class CacheBenchmarkRunner:
                         ),
                     )
 
-                def _persist_checkpoint(self, checkpoint: RuntimeCheckpoint) -> None:
-                    super()._persist_checkpoint(checkpoint)
-                    if restore and checkpoint.next_step_index == 3 and not restored[0]:
-                        restored[0] = True
-                        raise KeyboardInterrupt("fixture checkpoint restore boundary")
-
             restored = [False]
             store = SQLiteStore(Path(temporary) / "runtime.db") if restore else None
             root = Path(repository).resolve(strict=True)
@@ -611,8 +608,19 @@ class CacheBenchmarkRunner:
                 ),
             )
             runtime = FixtureRuntime(provider, gateway, trace, state_store=store)
+            save = runtime._writer.save_checkpoint
+
+            def save_checkpoint(checkpoint: RuntimeCheckpoint) -> None:
+                save(checkpoint)
+                if restore and checkpoint.next_step_index == 3 and not restored[0]:
+                    restored[0] = True
+                    raise KeyboardInterrupt("fixture checkpoint restore boundary")
+
             try:
-                result = runtime.run(task)
+                from unittest.mock import patch
+
+                with patch.object(runtime._writer, "save_checkpoint", save_checkpoint):
+                    result = runtime.run(task)
             except KeyboardInterrupt:
                 if store is None or not restored[0]:
                     raise

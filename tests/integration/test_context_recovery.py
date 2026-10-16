@@ -69,12 +69,18 @@ class _CrashBeforeFirstPublication(SQLiteStore):
 class _CrashAfterToolCommit(AgentRuntime):
     armed: bool = True
 
-    def _execute_or_replay(self, task, call, **kwargs):
-        result = super()._execute_or_replay(task, call, **kwargs)
-        if self.armed and call.id == "read-small":
-            self.armed = False
-            raise KeyboardInterrupt("after layered tool commit")
-        return result
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        execute = self._tools.execute_or_replay
+
+        def observe(task, call, **kwargs):
+            receipt = execute(task, call, **kwargs)
+            if self.armed and call.id == "read-small":
+                self.armed = False
+                raise KeyboardInterrupt("after layered tool commit")
+            return receipt
+
+        self._tools.execute_or_replay = observe
 
 
 class _CrashAfterCompressionRegistration(SQLiteStore):
@@ -152,7 +158,7 @@ def test_layered_harness_recovery_boundaries(tmp_path, point):
     if point == "epoch_before":
         assert saved.cache_epoch_state.generation == 0
         assert runtime._context_service.epoch_generation == 0
-        assert runtime._context_commit.checkpoint.cache_epoch_state.generation == 0
+        assert runtime._bridge.commit.checkpoint.cache_epoch_state.generation == 0
     second = CheckpointProvider()
     second.steps = 2
     resumed = AgentRuntime(

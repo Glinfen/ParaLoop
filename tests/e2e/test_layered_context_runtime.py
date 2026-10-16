@@ -22,6 +22,7 @@ from patchloop.tools import (
     WriteTaskNoteTool,
 )
 from patchloop.tools.readonly import ReadFileTool
+from tests.support.runtime_hooks import WriterHookRuntime
 
 
 def test_evidence_two_compactions_keep_user_revision_and_refs(tmp_path):
@@ -29,7 +30,7 @@ def test_evidence_two_compactions_keep_user_revision_and_refs(tmp_path):
     from tests.support.compaction_fidelity_fixtures import evidence_response, setup_evidence_runtime
     from tests.support.tiered_fixtures import USAGE, selected
 
-    class InputRuntime(AgentRuntime):
+    class InputRuntime(WriterHookRuntime):
         injected = False
 
         def _persist_checkpoint(self, checkpoint):
@@ -295,11 +296,17 @@ def test_changed_note_dependency_is_invalidated_before_next_request(
     tmp_path: Path, notes_policy: str
 ) -> None:
     class ChangeAfterNoteRuntime(AgentRuntime):
-        def _execute_or_replay(self, task, call, **kwargs):
-            result = super()._execute_or_replay(task, call, **kwargs)
-            if call.name == "write_task_note":
-                (Path(task.repository) / "dependent.txt").write_text("after", encoding="utf-8")
-            return result
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            execute = self._tools.execute_or_replay
+
+            def observe(task, call, **kwargs):
+                receipt = execute(task, call, **kwargs)
+                if call.name == "write_task_note":
+                    (Path(task.repository) / "dependent.txt").write_text("after", encoding="utf-8")
+                return receipt
+
+            self._tools.execute_or_replay = observe
 
     repository = tmp_path / "repository"
     repository.mkdir()
@@ -351,9 +358,15 @@ def test_on_demand_notes_check_dependencies_at_changes_and_read_boundaries(tmp_p
     class CountRuntime(AgentRuntime):
         checks = 0
 
-        def _context_dependency_matches(self, path, digest):
-            self.checks += 1
-            return super()._context_dependency_matches(path, digest)
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            matches = self._bridge.dependency_matches
+
+            def dependency_matches(path, digest):
+                self.checks += 1
+                return matches(path, digest)
+
+            self._bridge.dependency_matches = dependency_matches
 
     repo = tmp_path / "repo"
     repo.mkdir()

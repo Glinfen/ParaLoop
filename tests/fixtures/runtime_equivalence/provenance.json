@@ -1,0 +1,21 @@
+{
+  "baseline_commit": "fd172de8490958b7b77a584ca03da0ef8be746af",
+  "runtime_source_sha256": "e41a08b821bfdb52e4f5304fe5ef5e02c2c3e90abf239ae99cc52efa7e832f7f",
+  "generation": "Load baseline src/patchloop/runtime.py as patchloop._baseline_runtime; use freeze_runtime_sources, freeze_boundary_environment and boundary_trace with that AgentRuntime. Never regenerate against the implementation under test.",
+  "normalization": [
+    "UUID4 sequence and production UTC/performance sources fixed at source.",
+    "Wall-clock duration fields and fixture root paths normalized.",
+    "Workspace/environment presentation fixed at source for bounded/context fixtures.",
+    "Approval IDs and effect fingerprints are validated against the original effect, then recomputed only with the normalized fixture-root path.",
+    "Independent fsynced external-action audit retains ordered actions; only the test-harness timestamp is omitted."
+  ],
+  "scenarios": [
+    "ordinary",
+    "layered_harness",
+    "transaction_before",
+    "transaction_after",
+    "input_supersede",
+    "approval_resume",
+    "bounded_review"
+  ]
+}

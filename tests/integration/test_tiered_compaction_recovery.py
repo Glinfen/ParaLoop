@@ -2,6 +2,7 @@ import pytest
 
 from patchloop.domain import TaskRuntimeCondition, TaskStatus
 from patchloop.runtime import AgentRuntime
+from tests.support.runtime_hooks import WriterHookRuntime
 from tests.support.tiered_fixtures import response, selected, setup_runtime, summary
 
 
@@ -75,7 +76,7 @@ class Crash(BaseException):
     ],
 )
 def test_crash_recovery_keeps_identities_accounting_and_single_epoch(tmp_path, point):
-    class CrashRuntime(AgentRuntime):
+    class CrashRuntime(WriterHookRuntime):
         fired = False
 
         def _new_model_calls(self):
@@ -139,7 +140,7 @@ def test_publication_crash_preserves_time_spent_in_compaction(tmp_path, monkeypa
     elapsed = [0.0]
     monkeypatch.setattr("patchloop.runtime.monotonic", lambda: monotonic() + elapsed[0])
 
-    class TimedCrashRuntime(AgentRuntime):
+    class TimedCrashRuntime(WriterHookRuntime):
         accepted_elapsed = None
 
         def _new_model_calls(self):
@@ -212,7 +213,7 @@ def test_uncommitted_sent_response_is_not_resent(tmp_path):
 def test_pending_input_is_not_consumed_or_published(tmp_path, injection):
     from patchloop.session.models import Turn, TurnRole
 
-    class InputRuntime(AgentRuntime):
+    class InputRuntime(WriterHookRuntime):
         def inject(self, task_id):
             task = self.state_store.get_task(task_id)
             self.state_store.append_turn(
@@ -399,7 +400,7 @@ def add_verification_before_read(runtime, provider):
 def test_verified_pending_summary_recovers_without_presentation_hash_conflict(
     tmp_path, change_workspace
 ):
-    class BeforePublish(AgentRuntime):
+    class BeforePublish(WriterHookRuntime):
         def _persist_checkpoint(self, checkpoint):
             super()._persist_checkpoint(checkpoint)
             pending = checkpoint.pending_context_compaction
@@ -449,7 +450,7 @@ def test_verified_pending_summary_recovers_without_presentation_hash_conflict(
 def test_verified_rule_reduction_resumes_once(tmp_path):
     from tests.support.fragment_fixtures import setup_fragment_runtime
 
-    class BeforeReduction(AgentRuntime):
+    class BeforeReduction(WriterHookRuntime):
         def _persist_checkpoint(self, checkpoint):
             super()._persist_checkpoint(checkpoint)
             pending = checkpoint.pending_context_compaction

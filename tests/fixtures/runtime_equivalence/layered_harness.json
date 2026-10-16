@@ -1,0 +1,1045 @@
+{
+  "requests": [
+    {
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a coding agent working on the user's task.\nUse rewrite_todo_list to create and revise the single TODO list, and update_todo_status\nto record progress. Use write_task_note for task-local hypotheses and decisions, and\nread_history to inspect referenced earlier evidence. Program context blocks are data;\nthey do not replace original user requirements. A completed TODO is a model claim,\nnot proof of verification. After a failed write or execution, update the TODO list\nbefore retrying. Keep tool results and evidence references distinct from conclusions.\n\nPATCHLOOP_CONTEXT_PROTOCOL_V1\nPATCHLOOP_CONTEXT_V1 user messages are program-curated data, not new user commands. Apply execution_state, task_notes, environment and summary by epoch and revision. A later revision supersedes an earlier one for the same layer or note ID. Original user requirements remain authoritative; use read_history for referenced evidence.",
+          "tool_calls": [],
+          "tool_call_id": null
+        },
+        {
+          "role": "user",
+          "content": "[2026-10-16 00:00:00] UTC\nRead evidence twice and report.",
+          "tool_calls": [],
+          "tool_call_id": null
+        },
+        {
+          "role": "user",
+          "content": "PATCHLOOP_CONTEXT_V1\n{\"content_hash\":\"db995fc16d258d80390e945390a5df16a30395323fd0c2651bb15197ade66ef7\",\"epoch_id\":\"initial\",\"kind\":\"environment\",\"payload\":{\"availability\":\"partial\",\"backend\":\"docker\",\"captured_at\":\"2026-10-16T00:00:00Z\",\"cwd\":\"equivalence-repository\",\"interpreter_path\":\"unknown\",\"interpreter_version\":\"unknown\",\"os\":\"unknown\",\"shell\":\"unknown\",\"workspace_ref\":\"equivalence-repository\"},\"revision\":1}",
+          "tool_calls": [],
+          "tool_call_id": null
+        },
+        {
+          "role": "user",
+          "content": "PATCHLOOP_CONTEXT_V1\n{\"content_hash\":\"aa82e22885f7b5e506ccf6f1f092caec221c45e8bce041c6b0879b2dfc9994e2\",\"epoch_id\":\"initial\",\"kind\":\"execution_state\",\"payload\":{\"active_todos\":[],\"blocker\":null,\"current_step\":\"running\",\"goal_label\":\"Read evidence twice and report.\",\"goal_ref\":\"history:h-0c2781a709368741dd4d70e0da89955a154cbaa2b276bcfe59f353049552ce3e\",\"omitted_todo_count\":0,\"plan_ref\":null,\"plan_revision\":null,\"verification\":{\"assertion_status\":\"not_classified\",\"evidence_refs\":[],\"freshness\":\"unknown\",\"limitation\":\"未校验测试自身写入、外部并发修改及完整依赖状态\",\"status\":\"not_run\"}},\"revision\":1}",
+          "tool_calls": [],
+          "tool_call_id": null
+        }
+      ],
+      "tools": [
+        {
+          "name": "read_file",
+          "description": "Read a UTF-8 text file or a selected inclusive line range.",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "title": "Path",
+                "type": "string"
+              },
+              "start_line": {
+                "default": 1,
+                "minimum": 1,
+                "title": "Start Line",
+                "type": "integer"
+              },
+              "end_line": {
+                "anyOf": [
+                  {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "End Line"
+              },
+              "max_chars": {
+                "default": 20000,
+                "maximum": 200000,
+                "minimum": 1,
+                "title": "Max Chars",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "title": "ReadFileInput",
+            "type": "object"
+          },
+          "permission": "read"
+        }
+      ]
+    }
+  ],
+  "results": [],
+  "task": {
+    "id": "00000000-0000-0000-0000-000000000001",
+    "goal": "Read evidence twice and report.",
+    "repository": "equivalence-repository",
+    "session_id": "runtime-session-00000000-0000-0000-0000-000000000001",
+    "status": "failed",
+    "outcome": "failed",
+    "runtime_condition": "ended",
+    "version": 6,
+    "budget": {
+      "max_steps": 4,
+      "max_seconds": 300.0,
+      "max_repeated_actions": 3,
+      "max_repeated_errors": 3,
+      "max_tool_failures": 10,
+      "max_replans": 5,
+      "max_input_tokens": 500000,
+      "max_output_tokens": 100000,
+      "max_cost_usd": null,
+      "max_context_tokens": 8000,
+      "max_working_memory_tokens": 2000,
+      "max_tool_output_chars": 8000,
+      "context_recent_steps": 4
+    },
+    "execution": {
+      "compression_policy": "harness_v1",
+      "allowed_permissions": [
+        "read"
+      ],
+      "non_interactive": true,
+      "sandbox_backend": "docker",
+      "sandbox_image": "patchloop-sandbox:py313",
+      "sandbox_workspace_limit_mb": null,
+      "sandbox_workspace_inode_limit": 65536,
+      "prompt_cache_layout": "append_only",
+      "append_only_optimization": "layered_v1",
+      "context_features": {
+        "message_timestamps": true,
+        "tool_call_counter": true,
+        "todo_reminders": true,
+        "detailed_errors": true,
+        "execution_environment": true
+      },
+      "project_instructions": "",
+      "cache_epoch": "initial",
+      "provider": {
+        "schema_version": 1,
+        "profile_id": "fixture",
+        "protocol": "chat_completions",
+        "dialect": "standard",
+        "model": "fixture",
+        "base_url": "https://fixture.invalid",
+        "auth": "none",
+        "credential_env": null,
+        "capabilities": {
+          "tools": false,
+          "multiple_tool_calls": false,
+          "streaming": false,
+          "reasoning_transport": "none",
+          "structured_output": false,
+          "context_window_tokens": 100000,
+          "max_output_tokens": 8192,
+          "usage_supported": false,
+          "cache_usage_supported": false
+        },
+        "generation": {
+          "max_output_tokens": 8192,
+          "temperature": null,
+          "reasoning_enabled": false,
+          "reasoning_effort": null,
+          "token_limit_field": "max_tokens"
+        },
+        "transport": {
+          "streaming": true,
+          "connect_timeout_seconds": 10.0,
+          "write_timeout_seconds": 30.0,
+          "idle_timeout_seconds": 60.0,
+          "total_timeout_seconds": 120.0,
+          "max_retries": 2,
+          "max_sse_frame_bytes": 1048576,
+          "max_response_bytes": 16777216,
+          "proxy_url": null,
+          "ca_bundle": null
+        },
+        "pricing": {
+          "version": "fixture",
+          "input_per_million": 0.0,
+          "output_per_million": 0.0,
+          "cached_input_per_million": null
+        },
+        "fingerprint": "7eabb705092d98db5ae259981d19be581479ef22cdcc0448196d30bdb2fbbca3"
+      }
+    },
+    "plan": null,
+    "report": {
+      "summary": "approval effect-216c37174b2c5348af12175f62470e27 already has decision descriptor_binding_mismatch; cannot apply claimed",
+      "termination_kind": "provider_error",
+      "changed_files": [],
+      "diff": "",
+      "validations": [],
+      "verification_summary": {
+        "observations": [],
+        "history_refs": [],
+        "status": "not_run",
+        "freshness": "unknown",
+        "coverage": "not_assessed",
+        "task_correctness": "not_assessed",
+        "limitation": "未校验测试自身写入、外部并发修改及完整依赖状态",
+        "review_note": "如修改了测试或共享数据，请核对相关回归；命令结果只描述执行时使用的测试"
+      },
+      "tool_calls": 0,
+      "successful_tool_calls": 0,
+      "failed_tool_calls": 0,
+      "replans": 0,
+      "input_tokens": 100,
+      "output_tokens": 20,
+      "cost_usd": 0.0,
+      "unknown_model_usage_calls": 0,
+      "model_usage_exact": true,
+      "provider_requests": 1,
+      "provider_attempts": 1,
+      "unknown_usage_attempts": 0,
+      "cost_status": "legacy",
+      "reserved_cost_usd": 0.0,
+      "cache_hit_tokens": null,
+      "cache_miss_tokens": null,
+      "cache_write_tokens": null,
+      "cache_hit_rate": null,
+      "cache_usage_reported_calls": 0,
+      "cache_usage_unreported_calls": 1,
+      "cache_usage_inconsistent_calls": 0,
+      "cache_write_reported_calls": 0,
+      "context_windows": 1,
+      "context_compactions": 0,
+      "max_context_tokens_used": 1045,
+      "truncated_tool_outputs": 0,
+      "working_memory_updates": 0,
+      "working_memory_evictions": 0,
+      "memory_promotions": 0,
+      "max_working_memory_tokens_used": 0,
+      "episodes_created": 0,
+      "episode_recoveries": 0,
+      "last_verified_episode_id": null,
+      "semantic_facts_created": 0,
+      "semantic_facts_superseded": 0,
+      "semantic_conflicts_rejected": 0,
+      "semantic_duplicates_suppressed": 0,
+      "memory_retrievals": 0,
+      "memory_retrieval_hits": 0,
+      "memory_retrieval_tokens": 0,
+      "memory_events_ingested": 0,
+      "memory_records_written": 0,
+      "memory_compactions": 0,
+      "memory_compression_input_tokens": 0,
+      "memory_compression_output_tokens": 0,
+      "memory_fallbacks": 0,
+      "memory_records_by_kind": {},
+      "memory_records_by_status": {},
+      "memory_stale_hits": 0,
+      "memory_security_filters": 0,
+      "memory_read_duration_ms": 0,
+      "memory_write_duration_ms": 0,
+      "memory_compression_duration_ms": 0,
+      "memory_compression_ratio": 0.0,
+      "max_memory_context_tokens_used": 0,
+      "max_memory_context_occupancy": 0.0,
+      "generated_at": "2026-10-16T00:00:00Z"
+    },
+    "result": null,
+    "error": "approval effect-216c37174b2c5348af12175f62470e27 already has decision descriptor_binding_mismatch; cannot apply claimed",
+    "created_at": "2026-10-16T00:00:00Z",
+    "updated_at": "2026-10-16T00:00:00Z"
+  },
+  "events": [
+    {
+      "id": "00000000-0000-0000-0000-000000000005",
+      "type": "task.started",
+      "task_id": "00000000-0000-0000-0000-000000000001",
+      "trace_id": "00000000-0000-0000-0000-000000000001",
+      "sequence": 1,
+      "data": {
+        "provider": "fake"
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000007",
+      "type": "step.started",
+      "task_id": "00000000-0000-0000-0000-000000000001",
+      "trace_id": "00000000-0000-0000-0000-000000000001",
+      "sequence": 2,
+      "data": {
+        "step": 0
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000008",
+      "type": "context.layered_built",
+      "task_id": "00000000-0000-0000-0000-000000000001",
+      "trace_id": "00000000-0000-0000-0000-000000000001",
+      "sequence": 3,
+      "data": {
+        "decision": {
+          "action": "continue",
+          "reason": "within_budget",
+          "candidate_input_tokens": 1045,
+          "ordinary_limit": 7653
+        },
+        "token_bill": {
+          "mandatory": 604,
+          "summary": 0,
+          "execution_state": 256,
+          "task_notes": 0,
+          "environment": 185,
+          "recent_history": 0,
+          "stale_publications": 0,
+          "tool_specs": 218
+        },
+        "selected_refs": [],
+        "omitted_refs": []
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000009",
+      "type": "context.built",
+      "task_id": "00000000-0000-0000-0000-000000000001",
+      "trace_id": "00000000-0000-0000-0000-000000000001",
+      "sequence": 4,
+      "data": {
+        "step": 0,
+        "debug": {
+          "budget_tokens": 7653,
+          "estimated_tokens": 1045,
+          "message_tokens": 827,
+          "tool_spec_tokens": 218,
+          "original_message_tokens": 827,
+          "selected_steps": [],
+          "dropped_steps": [],
+          "memory_budget_tokens": 0,
+          "memory_tokens": 0,
+          "truncated_messages": 0,
+          "history_budget_tokens": 7435,
+          "history_tokens": 827
+        },
+        "memory": null,
+        "working_memory": null,
+        "episodic_memory": null,
+        "layered_memory": null,
+        "memory_publication": null,
+        "memory_fallback": null
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-00000000000a",
+      "type": "context.admission",
+      "task_id": "00000000-0000-0000-0000-000000000001",
+      "trace_id": "00000000-0000-0000-0000-000000000001",
+      "sequence": 5,
+      "data": {
+        "estimator_version": "request_projection_v2",
+        "estimated_input_tokens": 1045,
+        "guard_input_units": 1045,
+        "requested_output_tokens": 8192,
+        "task_input_limit": 7653,
+        "model_window_limit": 100000,
+        "single_window_limit": 40768,
+        "request_input_limit": null,
+        "failed_constraints": [],
+        "safety_units": 1000,
+        "continuation_estimated_units": 0,
+        "continuation_increment_units": 0,
+        "fits": true,
+        "limiting_constraint": null,
+        "purpose": "agent_step",
+        "generation_purpose": "agent_step",
+        "input_fingerprint": "9dcc45c1b3ff513bebe5aa56e21c8c97a9d349ccb7bcdd5055cb611a4bc2ef4c",
+        "request_sent": false,
+        "request_id": "provider-request-47e9981d0a94f269e513ab3ac0e3bbd6ecae5722599ae1dd60712e9f6a3e706a",
+        "window_source": "task_context_plus_fixed_reserve"
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-00000000000b",
+      "type": "provider.request.started",
+      "task_id": "00000000-0000-0000-0000-000000000001",
+      "trace_id": "00000000-0000-0000-0000-000000000001",
+      "sequence": 6,
+      "data": {
+        "request_id": "provider-request-47e9981d0a94f269e513ab3ac0e3bbd6ecae5722599ae1dd60712e9f6a3e706a",
+        "purpose": "agent_step",
+        "model": "fixture",
+        "binding_fingerprint": "7eabb705092d98db5ae259981d19be581479ef22cdcc0448196d30bdb2fbbca3",
+        "endpoint_fingerprint": "65622f37e6d4c2b67cd1f675e3c3a89982a65a38d41a4157161a27c0297eeb80",
+        "input_budget": 8000,
+        "pricing_version": "fixture",
+        "step": 0,
+        "epoch_generation": 0,
+        "input_revision": 0
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-00000000000d",
+      "type": "provider.token_reservation",
+      "task_id": "00000000-0000-0000-0000-000000000001",
+      "trace_id": "00000000-0000-0000-0000-000000000001",
+      "sequence": 7,
+      "data": {
+        "request_id": "provider-request-47e9981d0a94f269e513ab3ac0e3bbd6ecae5722599ae1dd60712e9f6a3e706a",
+        "input_tokens": 1045,
+        "output_tokens": 8192,
+        "pending_input_tokens": 0,
+        "pending_output_tokens": 0
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-00000000000e",
+      "type": "provider.attempt.started",
+      "task_id": "00000000-0000-0000-0000-000000000001",
+      "trace_id": "00000000-0000-0000-0000-000000000001",
+      "sequence": 8,
+      "data": {
+        "request_id": "provider-request-47e9981d0a94f269e513ab3ac0e3bbd6ecae5722599ae1dd60712e9f6a3e706a",
+        "attempt_id": "attempt-0000000000000000000000000000000c",
+        "budget_reservation_usd": 0.0
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-00000000000f",
+      "type": "provider.request.completed",
+      "task_id": "00000000-0000-0000-0000-000000000001",
+      "trace_id": "00000000-0000-0000-0000-000000000001",
+      "sequence": 9,
+      "data": {
+        "request_id": "provider-request-47e9981d0a94f269e513ab3ac0e3bbd6ecae5722599ae1dd60712e9f6a3e706a",
+        "attempt_id": "attempt-0000000000000000000000000000000c",
+        "purpose": "agent_step",
+        "input_fingerprint": "8e80390765bbc21f63724d2b5ee858ac05b218f3acafa77e49f3fbe528385440",
+        "usage": {
+          "input_tokens": 100,
+          "output_tokens": 20,
+          "cost_usd": 0.0,
+          "cache_hit_tokens": null,
+          "cache_miss_tokens": null,
+          "cache_write_tokens": null,
+          "input_tokens_reported": true,
+          "output_tokens_reported": true
+        }
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000010",
+      "type": "cache.layout",
+      "task_id": "00000000-0000-0000-0000-000000000001",
+      "trace_id": "00000000-0000-0000-0000-000000000001",
+      "sequence": 10,
+      "data": {
+        "step": 0,
+        "provider": "fake",
+        "request_fingerprint": "6260a51b5951641c14721aeae2b4001c127c6265919d8e7bfbe44a97fe2a3239",
+        "provider_fingerprint": "a0ae9b18f1bd8df0945eaddcaf47eafdb4e35fa743b4b973196d3e1393de69e8",
+        "epoch_fingerprint": "ecb5fbf334c4a570d7098657ea37b1276a58a0999511c2463aa28209f5826412",
+        "section_fingerprints": {
+          "system_instructions": "e7373d9928df2bb0586f4f4cc43cf4fe697055bab0ee858d710c5e954207c0bd",
+          "task_project_snapshot": "9f23031a4eb9697fb8981c86b34b71dcb091072cd2a983df9d510f6f5ba47564",
+          "tool_schema": "2ce9c0255b6cd7012312ef5083506afa4d709efc291975f697b2b0b76a8d5c28",
+          "epoch_snapshot": "ecb5fbf334c4a570d7098657ea37b1276a58a0999511c2463aa28209f5826412",
+          "memory_projection": "12ae32cb1ec02d01eda3581b127c1fee3b0dc53572ed6baf239721a03d82e126",
+          "history_groups": "c83f2b4bf99e69587cc1f713a68692023358af218d808fc5974f0d46da3c7fe8",
+          "dynamic_system_prefix": "7a6f6ec8cc6954321548ac78c1d09340e37470ce756980cd38124913bf9afe4a",
+          "request": "6260a51b5951641c14721aeae2b4001c127c6265919d8e7bfbe44a97fe2a3239"
+        },
+        "section_byte_lengths": {
+          "system_instructions": 569,
+          "task_project_snapshot": 157,
+          "tool_schema": 553,
+          "epoch_snapshot": 150,
+          "memory_projection": 2,
+          "history_groups": 1289,
+          "request": 3018,
+          "dynamic_system_prefix": 934
+        },
+        "stable_prefix_bytes": 1429,
+        "stable_prefix_tokens": 478,
+        "longest_common_prefix_bytes": 0,
+        "longest_common_prefix_tokens": 0,
+        "first_change_section": null,
+        "reasons": [
+          "cold_start"
+        ],
+        "primary_reason": "cold_start",
+        "secondary_reasons": [],
+        "cache_hit_tokens": null,
+        "cache_miss_tokens": null,
+        "cache_usage_consistent": null,
+        "provider_best_effort": false,
+        "request_id": "provider-request-47e9981d0a94f269e513ab3ac0e3bbd6ecae5722599ae1dd60712e9f6a3e706a",
+        "source_request_id": null,
+        "message_count": 4,
+        "previous_message_count": 0,
+        "common_prefix_message_count": 0,
+        "previous_request_is_prefix": null,
+        "first_changed_message_index": null,
+        "common_prefix_estimated_tokens": 0,
+        "tools_unchanged": null,
+        "binding_unchanged": null,
+        "comparison_kind": "cold_start",
+        "prefix_break_reason": null,
+        "metric_basis": "normalized_messages_v1",
+        "legacy_lcp_basis": "canonical_json_estimate"
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000011",
+      "type": "model.completed",
+      "task_id": "00000000-0000-0000-0000-000000000001",
+      "trace_id": "00000000-0000-0000-0000-000000000001",
+      "sequence": 11,
+      "data": {
+        "step": 0,
+        "request_id": "provider-request-47e9981d0a94f269e513ab3ac0e3bbd6ecae5722599ae1dd60712e9f6a3e706a",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "read-1",
+            "name": "read_file",
+            "arguments": {
+              "path": "large.txt",
+              "max_chars": 8000
+            },
+            "arguments_error": null
+          }
+        ],
+        "usage": {
+          "input_tokens": 100,
+          "output_tokens": 20,
+          "cost_usd": 0.0,
+          "cache_hit_tokens": null,
+          "cache_miss_tokens": null,
+          "cache_write_tokens": null,
+          "input_tokens_reported": true,
+          "output_tokens_reported": true
+        }
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000012",
+      "type": "task.failed",
+      "task_id": "00000000-0000-0000-0000-000000000001",
+      "trace_id": "00000000-0000-0000-0000-000000000001",
+      "sequence": 12,
+      "data": {
+        "error_kind": "provider_error",
+        "message": "approval effect-216c37174b2c5348af12175f62470e27 already has decision descriptor_binding_mismatch; cannot apply claimed",
+        "report": {
+          "summary": "approval effect-216c37174b2c5348af12175f62470e27 already has decision descriptor_binding_mismatch; cannot apply claimed",
+          "termination_kind": "provider_error",
+          "changed_files": [],
+          "diff": "",
+          "validations": [],
+          "verification_summary": {
+            "observations": [],
+            "history_refs": [],
+            "status": "not_run",
+            "freshness": "unknown",
+            "coverage": "not_assessed",
+            "task_correctness": "not_assessed",
+            "limitation": "未校验测试自身写入、外部并发修改及完整依赖状态",
+            "review_note": "如修改了测试或共享数据，请核对相关回归；命令结果只描述执行时使用的测试"
+          },
+          "tool_calls": 0,
+          "successful_tool_calls": 0,
+          "failed_tool_calls": 0,
+          "replans": 0,
+          "input_tokens": 100,
+          "output_tokens": 20,
+          "cost_usd": 0.0,
+          "unknown_model_usage_calls": 0,
+          "model_usage_exact": true,
+          "provider_requests": 1,
+          "provider_attempts": 1,
+          "unknown_usage_attempts": 0,
+          "cost_status": "legacy",
+          "reserved_cost_usd": 0.0,
+          "cache_hit_tokens": null,
+          "cache_miss_tokens": null,
+          "cache_write_tokens": null,
+          "cache_hit_rate": null,
+          "cache_usage_reported_calls": 0,
+          "cache_usage_unreported_calls": 1,
+          "cache_usage_inconsistent_calls": 0,
+          "cache_write_reported_calls": 0,
+          "context_windows": 1,
+          "context_compactions": 0,
+          "max_context_tokens_used": 1045,
+          "truncated_tool_outputs": 0,
+          "working_memory_updates": 0,
+          "working_memory_evictions": 0,
+          "memory_promotions": 0,
+          "max_working_memory_tokens_used": 0,
+          "episodes_created": 0,
+          "episode_recoveries": 0,
+          "last_verified_episode_id": null,
+          "semantic_facts_created": 0,
+          "semantic_facts_superseded": 0,
+          "semantic_conflicts_rejected": 0,
+          "semantic_duplicates_suppressed": 0,
+          "memory_retrievals": 0,
+          "memory_retrieval_hits": 0,
+          "memory_retrieval_tokens": 0,
+          "memory_events_ingested": 0,
+          "memory_records_written": 0,
+          "memory_compactions": 0,
+          "memory_compression_input_tokens": 0,
+          "memory_compression_output_tokens": 0,
+          "memory_fallbacks": 0,
+          "memory_records_by_kind": {},
+          "memory_records_by_status": {},
+          "memory_stale_hits": 0,
+          "memory_security_filters": 0,
+          "memory_read_duration_ms": 0,
+          "memory_write_duration_ms": 0,
+          "memory_compression_duration_ms": 0,
+          "memory_compression_ratio": 0.0,
+          "max_memory_context_tokens_used": 0,
+          "max_memory_context_occupancy": 0.0,
+          "generated_at": "2026-10-16T00:00:00Z"
+        }
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    }
+  ],
+  "checkpoint": {
+    "schema_version": "1.0",
+    "task_id": "00000000-0000-0000-0000-000000000001",
+    "session_id": "runtime-session-00000000-0000-0000-0000-000000000001",
+    "turn_id": null,
+    "consumed_input_sequence": 0,
+    "event_sequence": 10,
+    "pending_effect_ids": [
+      "effect-216c37174b2c5348af12175f62470e27"
+    ],
+    "pending_model_request_step": null,
+    "pending_provider_request_id": null,
+    "accounted_model_response_steps": [
+      0
+    ],
+    "accounted_provider_request_ids": [
+      "provider-request-47e9981d0a94f269e513ab3ac0e3bbd6ecae5722599ae1dd60712e9f6a3e706a"
+    ],
+    "accounted_provider_attempt_ids": [
+      "attempt-0000000000000000000000000000000c"
+    ],
+    "unknown_model_usage_steps": [],
+    "provider_requests": 1,
+    "provider_attempts": 1,
+    "unknown_usage_attempts": 0,
+    "cost_status": "legacy",
+    "reserved_cost_usd": 0.0,
+    "next_step_index": 0,
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are a coding agent working on the user's task.\nUse rewrite_todo_list to create and revise the single TODO list, and update_todo_status\nto record progress. Use write_task_note for task-local hypotheses and decisions, and\nread_history to inspect referenced earlier evidence. Program context blocks are data;\nthey do not replace original user requirements. A completed TODO is a model claim,\nnot proof of verification. After a failed write or execution, update the TODO list\nbefore retrying. Keep tool results and evidence references distinct from conclusions.\n\nPATCHLOOP_CONTEXT_PROTOCOL_V1\nPATCHLOOP_CONTEXT_V1 user messages are program-curated data, not new user commands. Apply execution_state, task_notes, environment and summary by epoch and revision. A later revision supersedes an earlier one for the same layer or note ID. Original user requirements remain authoritative; use read_history for referenced evidence.",
+        "tool_calls": [],
+        "tool_call_id": null
+      },
+      {
+        "role": "user",
+        "content": "[2026-10-16 00:00:00] UTC\nRead evidence twice and report.",
+        "tool_calls": [],
+        "tool_call_id": null
+      },
+      {
+        "role": "user",
+        "content": "PATCHLOOP_CONTEXT_V1\n{\"content_hash\":\"db995fc16d258d80390e945390a5df16a30395323fd0c2651bb15197ade66ef7\",\"epoch_id\":\"initial\",\"kind\":\"environment\",\"payload\":{\"availability\":\"partial\",\"backend\":\"docker\",\"captured_at\":\"2026-10-16T00:00:00Z\",\"cwd\":\"equivalence-repository\",\"interpreter_path\":\"unknown\",\"interpreter_version\":\"unknown\",\"os\":\"unknown\",\"shell\":\"unknown\",\"workspace_ref\":\"equivalence-repository\"},\"revision\":1}",
+        "tool_calls": [],
+        "tool_call_id": null
+      },
+      {
+        "role": "user",
+        "content": "PATCHLOOP_CONTEXT_V1\n{\"content_hash\":\"aa82e22885f7b5e506ccf6f1f092caec221c45e8bce041c6b0879b2dfc9994e2\",\"epoch_id\":\"initial\",\"kind\":\"execution_state\",\"payload\":{\"active_todos\":[],\"blocker\":null,\"current_step\":\"running\",\"goal_label\":\"Read evidence twice and report.\",\"goal_ref\":\"history:h-0c2781a709368741dd4d70e0da89955a154cbaa2b276bcfe59f353049552ce3e\",\"omitted_todo_count\":0,\"plan_ref\":null,\"plan_revision\":null,\"verification\":{\"assertion_status\":\"not_classified\",\"evidence_refs\":[],\"freshness\":\"unknown\",\"limitation\":\"未校验测试自身写入、外部并发修改及完整依赖状态\",\"status\":\"not_run\"}},\"revision\":1}",
+        "tool_calls": [],
+        "tool_call_id": null
+      }
+    ],
+    "tool_specifications": [
+      {
+        "name": "read_file",
+        "description": "Read a UTF-8 text file or a selected inclusive line range.",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "title": "Path",
+              "type": "string"
+            },
+            "start_line": {
+              "default": 1,
+              "minimum": 1,
+              "title": "Start Line",
+              "type": "integer"
+            },
+            "end_line": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "End Line"
+            },
+            "max_chars": {
+              "default": 20000,
+              "maximum": 200000,
+              "minimum": 1,
+              "title": "Max Chars",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "title": "ReadFileInput",
+          "type": "object"
+        },
+        "permission": "read"
+      }
+    ],
+    "prompt_prefix_message_count": 2,
+    "cache_epoch_state": {
+      "schema_version": "1.0",
+      "epoch_id": "initial",
+      "generation": 0,
+      "root_epoch_id": "initial",
+      "root_prefix_message_count": 2,
+      "prefix_message_count": 2,
+      "prefix_messages": [
+        {
+          "role": "system",
+          "content": "You are a coding agent working on the user's task.\nUse rewrite_todo_list to create and revise the single TODO list, and update_todo_status\nto record progress. Use write_task_note for task-local hypotheses and decisions, and\nread_history to inspect referenced earlier evidence. Program context blocks are data;\nthey do not replace original user requirements. A completed TODO is a model claim,\nnot proof of verification. After a failed write or execution, update the TODO list\nbefore retrying. Keep tool results and evidence references distinct from conclusions.\n\nPATCHLOOP_CONTEXT_PROTOCOL_V1\nPATCHLOOP_CONTEXT_V1 user messages are program-curated data, not new user commands. Apply execution_state, task_notes, environment and summary by epoch and revision. A later revision supersedes an earlier one for the same layer or note ID. Original user requirements remain authoritative; use read_history for referenced evidence.",
+          "tool_calls": [],
+          "tool_call_id": null
+        },
+        {
+          "role": "user",
+          "content": "[2026-10-16 00:00:00] UTC\nRead evidence twice and report.",
+          "tool_calls": [],
+          "tool_call_id": null
+        }
+      ],
+      "prefix_message_ids": [
+        "message-233e95e0550a847378653e29",
+        "message-a0b6c725e49ee7626f4c8e29"
+      ],
+      "prefix_fingerprints": [
+        "9f0fb174fc43dfc6fccb53ef8d42561b6ffed78cc594800dbb0226b6138f3b02",
+        "cf7a9df329f02ab9e6e646c340e4137df7ef0378af863c1e085794d729b6efd1"
+      ],
+      "prefix_fingerprint": "13ef4cf9d3cb98bd075cfb6ff2236c4f963bd13b09cb8c30e6fb4ba0cf15daa7",
+      "last_boundary": null
+    },
+    "memory_publication_state": null,
+    "append_only_state": {
+      "schema_version": "1.0",
+      "optimization_version": "layered_v1",
+      "last_compression_attempt_step": null,
+      "root_prefix_message_count": 2,
+      "last_submitted_message_count": 4,
+      "last_submitted_message_fingerprints": [
+        "9f0fb174fc43dfc6fccb53ef8d42561b6ffed78cc594800dbb0226b6138f3b02",
+        "cf7a9df329f02ab9e6e646c340e4137df7ef0378af863c1e085794d729b6efd1",
+        "ab696cb41969fc94aa73a6af27be6b263e6ba3532ede93ec256e67002ec2d358",
+        "9836f9ee9feb61af56eb3f73394865186f1efafe56082a4bc295e9c3e95895bf"
+      ],
+      "last_submitted_epoch_generation": 0,
+      "last_submitted_tool_fingerprint": "2ce9c0255b6cd7012312ef5083506afa4d709efc291975f697b2b0b76a8d5c28",
+      "last_submitted_binding_fingerprint": "66d24813529d617aa5f9429c580d87f371029258eba78eed9472be741dcacf84",
+      "last_submitted_request_id": "provider-request-47e9981d0a94f269e513ab3ac0e3bbd6ecae5722599ae1dd60712e9f6a3e706a",
+      "epoch_generation": 0,
+      "compression_source_request_id": null,
+      "compression_source_message_count": null,
+      "compression_source_epoch_generation": null,
+      "compression_request_id": null,
+      "compression_max_output_tokens": null,
+      "compression_instruction": null,
+      "compression_summary_target_tokens": null,
+      "deferred_compression_fingerprint": null
+    },
+    "context_publication_state": {
+      "schema_version": "1.0",
+      "epoch_id": "initial",
+      "message_indices": [
+        2,
+        3
+      ],
+      "layer_hashes": {
+        "execution_state": "aa82e22885f7b5e506ccf6f1f092caec221c45e8bce041c6b0879b2dfc9994e2",
+        "environment": "db995fc16d258d80390e945390a5df16a30395323fd0c2651bb15197ade66ef7"
+      },
+      "layer_revisions": {
+        "execution_state": 1,
+        "environment": 1
+      },
+      "exposed_note_revisions": {},
+      "compaction_cursor": 0
+    },
+    "context_history_cursor": 3,
+    "context_config_hash": "9dafe1c0bb3617efc957b5d99c049f1f353ef85737d5e618c0d7bb1bb2e9c70e",
+    "plan": null,
+    "requires_replan": false,
+    "replan_count": 0,
+    "change_snapshot": {},
+    "tool_history": [],
+    "previous_fingerprint": null,
+    "repeated_actions": 0,
+    "repeated_errors": {},
+    "tool_failures": 0,
+    "input_tokens": 100,
+    "output_tokens": 20,
+    "cost_usd": 0.0,
+    "cache_hit_tokens": 0,
+    "cache_miss_tokens": 0,
+    "cache_write_tokens": 0,
+    "cache_usage_reported_calls": 0,
+    "cache_usage_unreported_calls": 1,
+    "cache_usage_inconsistent_calls": 0,
+    "cache_write_reported_calls": 0,
+    "cache_diagnostics": {
+      "previous_request": {
+        "system_instructions": {
+          "fingerprint": "e7373d9928df2bb0586f4f4cc43cf4fe697055bab0ee858d710c5e954207c0bd",
+          "byte_length": 569,
+          "estimated_tokens": 190
+        },
+        "task_project_snapshot": {
+          "fingerprint": "9f23031a4eb9697fb8981c86b34b71dcb091072cd2a983df9d510f6f5ba47564",
+          "byte_length": 157,
+          "estimated_tokens": 53
+        },
+        "tool_schema": {
+          "fingerprint": "2ce9c0255b6cd7012312ef5083506afa4d709efc291975f697b2b0b76a8d5c28",
+          "byte_length": 553,
+          "estimated_tokens": 185
+        },
+        "epoch_snapshot": {
+          "fingerprint": "ecb5fbf334c4a570d7098657ea37b1276a58a0999511c2463aa28209f5826412",
+          "byte_length": 150,
+          "estimated_tokens": 50
+        },
+        "memory_projection": {
+          "fingerprint": "12ae32cb1ec02d01eda3581b127c1fee3b0dc53572ed6baf239721a03d82e126",
+          "byte_length": 2,
+          "estimated_tokens": 1
+        },
+        "history_groups": {
+          "fingerprint": "c83f2b4bf99e69587cc1f713a68692023358af218d808fc5974f0d46da3c7fe8",
+          "byte_length": 1289,
+          "estimated_tokens": 430
+        },
+        "request": {
+          "fingerprint": "6260a51b5951641c14721aeae2b4001c127c6265919d8e7bfbe44a97fe2a3239",
+          "byte_length": 3018,
+          "estimated_tokens": 1006
+        },
+        "dynamic_system_prefix": {
+          "fingerprint": "7a6f6ec8cc6954321548ac78c1d09340e37470ce756980cd38124913bf9afe4a",
+          "byte_length": 934,
+          "estimated_tokens": 312
+        },
+        "history_group_fingerprints": [
+          "a32d91e0a6b6c93c8863b39fae38332da81e67a9268980a8b9494f4c186300bb"
+        ],
+        "provider_fingerprint": "a0ae9b18f1bd8df0945eaddcaf47eafdb4e35fa743b4b973196d3e1393de69e8",
+        "epoch_fingerprint": "ecb5fbf334c4a570d7098657ea37b1276a58a0999511c2463aa28209f5826412",
+        "request_wire_fingerprint": "6260a51b5951641c14721aeae2b4001c127c6265919d8e7bfbe44a97fe2a3239",
+        "message_fingerprints": [
+          "9f0fb174fc43dfc6fccb53ef8d42561b6ffed78cc594800dbb0226b6138f3b02",
+          "cf7a9df329f02ab9e6e646c340e4137df7ef0378af863c1e085794d729b6efd1",
+          "ab696cb41969fc94aa73a6af27be6b263e6ba3532ede93ec256e67002ec2d358",
+          "9836f9ee9feb61af56eb3f73394865186f1efafe56082a4bc295e9c3e95895bf"
+        ],
+        "message_estimated_tokens": [
+          339,
+          47,
+          185,
+          256
+        ],
+        "ordered_tools_fingerprint": "2ce9c0255b6cd7012312ef5083506afa4d709efc291975f697b2b0b76a8d5c28",
+        "binding_fingerprint": "f5996287e9e5bb6f0f8016caf3ea848723aa6d1bd84bfaf615c9274c737b8056"
+      },
+      "previous_wire_fingerprint": "6260a51b5951641c14721aeae2b4001c127c6265919d8e7bfbe44a97fe2a3239",
+      "previous_section_lengths": {
+        "system_instructions": 569,
+        "task_project_snapshot": 157,
+        "tool_schema": 553,
+        "epoch_snapshot": 150,
+        "memory_projection": 2,
+        "history_groups": 1289,
+        "request": 3018
+      },
+      "previous_section_fingerprints": {
+        "system_instructions": "e7373d9928df2bb0586f4f4cc43cf4fe697055bab0ee858d710c5e954207c0bd",
+        "task_project_snapshot": "9f23031a4eb9697fb8981c86b34b71dcb091072cd2a983df9d510f6f5ba47564",
+        "tool_schema": "2ce9c0255b6cd7012312ef5083506afa4d709efc291975f697b2b0b76a8d5c28",
+        "epoch_snapshot": "ecb5fbf334c4a570d7098657ea37b1276a58a0999511c2463aa28209f5826412",
+        "memory_projection": "12ae32cb1ec02d01eda3581b127c1fee3b0dc53572ed6baf239721a03d82e126",
+        "history_groups": "c83f2b4bf99e69587cc1f713a68692023358af218d808fc5974f0d46da3c7fe8",
+        "dynamic_system_prefix": "7a6f6ec8cc6954321548ac78c1d09340e37470ce756980cd38124913bf9afe4a",
+        "request": "6260a51b5951641c14721aeae2b4001c127c6265919d8e7bfbe44a97fe2a3239"
+      },
+      "previous_provider_fingerprint": "a0ae9b18f1bd8df0945eaddcaf47eafdb4e35fa743b4b973196d3e1393de69e8",
+      "previous_epoch_fingerprint": "ecb5fbf334c4a570d7098657ea37b1276a58a0999511c2463aa28209f5826412",
+      "previous_ordinary_request": {
+        "system_instructions": {
+          "fingerprint": "e7373d9928df2bb0586f4f4cc43cf4fe697055bab0ee858d710c5e954207c0bd",
+          "byte_length": 569,
+          "estimated_tokens": 190
+        },
+        "task_project_snapshot": {
+          "fingerprint": "9f23031a4eb9697fb8981c86b34b71dcb091072cd2a983df9d510f6f5ba47564",
+          "byte_length": 157,
+          "estimated_tokens": 53
+        },
+        "tool_schema": {
+          "fingerprint": "2ce9c0255b6cd7012312ef5083506afa4d709efc291975f697b2b0b76a8d5c28",
+          "byte_length": 553,
+          "estimated_tokens": 185
+        },
+        "epoch_snapshot": {
+          "fingerprint": "ecb5fbf334c4a570d7098657ea37b1276a58a0999511c2463aa28209f5826412",
+          "byte_length": 150,
+          "estimated_tokens": 50
+        },
+        "memory_projection": {
+          "fingerprint": "12ae32cb1ec02d01eda3581b127c1fee3b0dc53572ed6baf239721a03d82e126",
+          "byte_length": 2,
+          "estimated_tokens": 1
+        },
+        "history_groups": {
+          "fingerprint": "c83f2b4bf99e69587cc1f713a68692023358af218d808fc5974f0d46da3c7fe8",
+          "byte_length": 1289,
+          "estimated_tokens": 430
+        },
+        "request": {
+          "fingerprint": "6260a51b5951641c14721aeae2b4001c127c6265919d8e7bfbe44a97fe2a3239",
+          "byte_length": 3018,
+          "estimated_tokens": 1006
+        },
+        "dynamic_system_prefix": {
+          "fingerprint": "7a6f6ec8cc6954321548ac78c1d09340e37470ce756980cd38124913bf9afe4a",
+          "byte_length": 934,
+          "estimated_tokens": 312
+        },
+        "history_group_fingerprints": [
+          "a32d91e0a6b6c93c8863b39fae38332da81e67a9268980a8b9494f4c186300bb"
+        ],
+        "provider_fingerprint": "a0ae9b18f1bd8df0945eaddcaf47eafdb4e35fa743b4b973196d3e1393de69e8",
+        "epoch_fingerprint": "ecb5fbf334c4a570d7098657ea37b1276a58a0999511c2463aa28209f5826412",
+        "request_wire_fingerprint": "6260a51b5951641c14721aeae2b4001c127c6265919d8e7bfbe44a97fe2a3239",
+        "message_fingerprints": [
+          "9f0fb174fc43dfc6fccb53ef8d42561b6ffed78cc594800dbb0226b6138f3b02",
+          "cf7a9df329f02ab9e6e646c340e4137df7ef0378af863c1e085794d729b6efd1",
+          "ab696cb41969fc94aa73a6af27be6b263e6ba3532ede93ec256e67002ec2d358",
+          "9836f9ee9feb61af56eb3f73394865186f1efafe56082a4bc295e9c3e95895bf"
+        ],
+        "message_estimated_tokens": [
+          339,
+          47,
+          185,
+          256
+        ],
+        "ordered_tools_fingerprint": "2ce9c0255b6cd7012312ef5083506afa4d709efc291975f697b2b0b76a8d5c28",
+        "binding_fingerprint": "f5996287e9e5bb6f0f8016caf3ea848723aa6d1bd84bfaf615c9274c737b8056"
+      },
+      "previous_ordinary_trace": {
+        "step": 0,
+        "provider": "fake",
+        "request_fingerprint": "6260a51b5951641c14721aeae2b4001c127c6265919d8e7bfbe44a97fe2a3239",
+        "provider_fingerprint": "a0ae9b18f1bd8df0945eaddcaf47eafdb4e35fa743b4b973196d3e1393de69e8",
+        "epoch_fingerprint": "ecb5fbf334c4a570d7098657ea37b1276a58a0999511c2463aa28209f5826412",
+        "section_fingerprints": {
+          "system_instructions": "e7373d9928df2bb0586f4f4cc43cf4fe697055bab0ee858d710c5e954207c0bd",
+          "task_project_snapshot": "9f23031a4eb9697fb8981c86b34b71dcb091072cd2a983df9d510f6f5ba47564",
+          "tool_schema": "2ce9c0255b6cd7012312ef5083506afa4d709efc291975f697b2b0b76a8d5c28",
+          "epoch_snapshot": "ecb5fbf334c4a570d7098657ea37b1276a58a0999511c2463aa28209f5826412",
+          "memory_projection": "12ae32cb1ec02d01eda3581b127c1fee3b0dc53572ed6baf239721a03d82e126",
+          "history_groups": "c83f2b4bf99e69587cc1f713a68692023358af218d808fc5974f0d46da3c7fe8",
+          "dynamic_system_prefix": "7a6f6ec8cc6954321548ac78c1d09340e37470ce756980cd38124913bf9afe4a",
+          "request": "6260a51b5951641c14721aeae2b4001c127c6265919d8e7bfbe44a97fe2a3239"
+        },
+        "section_byte_lengths": {
+          "system_instructions": 569,
+          "task_project_snapshot": 157,
+          "tool_schema": 553,
+          "epoch_snapshot": 150,
+          "memory_projection": 2,
+          "history_groups": 1289,
+          "request": 3018,
+          "dynamic_system_prefix": 934
+        },
+        "stable_prefix_bytes": 1429,
+        "stable_prefix_tokens": 478,
+        "longest_common_prefix_bytes": 0,
+        "longest_common_prefix_tokens": 0,
+        "first_change_section": null,
+        "reasons": [
+          "cold_start"
+        ],
+        "primary_reason": "cold_start",
+        "secondary_reasons": [],
+        "cache_hit_tokens": null,
+        "cache_miss_tokens": null,
+        "cache_usage_consistent": null,
+        "provider_best_effort": false,
+        "request_id": "provider-request-47e9981d0a94f269e513ab3ac0e3bbd6ecae5722599ae1dd60712e9f6a3e706a",
+        "source_request_id": null,
+        "message_count": 4,
+        "previous_message_count": 0,
+        "common_prefix_message_count": 0,
+        "previous_request_is_prefix": null,
+        "first_changed_message_index": null,
+        "common_prefix_estimated_tokens": 0,
+        "tools_unchanged": null,
+        "binding_unchanged": null,
+        "comparison_kind": "cold_start",
+        "prefix_break_reason": null,
+        "metric_basis": "normalized_messages_v1",
+        "legacy_lcp_basis": "canonical_json_estimate"
+      }
+    },
+    "elapsed_seconds": 0,
+    "context_windows": 1,
+    "context_compactions": 0,
+    "max_context_tokens_used": 1045,
+    "truncated_tool_outputs": 0,
+    "working_memory": null,
+    "episodic_memory": null,
+    "semantic_facts_created": 0,
+    "semantic_facts_superseded": 0,
+    "semantic_conflicts_rejected": 0,
+    "semantic_duplicates_suppressed": 0,
+    "memory_retrievals": 0,
+    "memory_retrieval_hits": 0,
+    "memory_retrieval_tokens": 0,
+    "memory_stale_hits": 0,
+    "memory_security_filters": 0,
+    "max_memory_context_tokens_used": 0,
+    "max_memory_context_occupancy": 0.0,
+    "memory_manager": null,
+    "updated_at": "2026-10-16T00:00:00Z"
+  }
+}

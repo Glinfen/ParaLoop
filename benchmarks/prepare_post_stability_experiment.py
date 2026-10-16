@@ -72,7 +72,7 @@ def capture_repair(runtime, task, intent, original, response, builder, kwargs):
     runtime._context_service._request_model = record
     with suppress(Captured):
         runtime._context_service._validate_or_repair_summary(
-            runtime._context_turn_input(task),
+            runtime._bridge.turn_input(task),
             response,
             original,
             "publication_capacity",
@@ -119,11 +119,11 @@ def rebuild(root):
         gateway.history = list(checkpoint.tool_history)
         runtime = AgentRuntime(RecordingProvider(binding), gateway, state_store=store)
         runtime._context_service.restore(
-            runtime._context_turn_input(task),
+            runtime._bridge.turn_input(task),
             ContextRuntimeSnapshot.from_checkpoint_fields(checkpoint.model_dump()),
             gateway.specifications(),
         )
-        runtime._persist_checkpoint = lambda *a, **kw: None
+        runtime._writer.save_checkpoint = lambda *a, **kw: None
         runtime._model_calls.commit_response = lambda _id, value: value
         runtime._emit = lambda *a, **kw: None
         runtime._bind_context_preparation(task, checkpoint)

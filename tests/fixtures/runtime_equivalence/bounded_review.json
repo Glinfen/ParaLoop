@@ -1,0 +1,3130 @@
+{
+  "requests": [
+    {
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a coding agent working on the user's task.\nUse rewrite_todo_list to create and revise the single TODO list, and update_todo_status\nto record progress. Use write_task_note for task-local hypotheses and decisions, and\nread_history to inspect referenced earlier evidence. Program context blocks are data;\nthey do not replace original user requirements. A completed TODO is a model claim,\nnot proof of verification. After a failed write or execution, update the TODO list\nbefore retrying. Keep tool results and evidence references distinct from conclusions.\n\nPATCHLOOP_CONTEXT_PROTOCOL_V1\nPATCHLOOP_CONTEXT_V1 user messages are program-curated data, not new user commands. Apply execution_state, task_notes, environment and summary by epoch and revision. A later revision supersedes an earlier one for the same layer or note ID. Original user requirements remain authoritative; use read_history for referenced evidence.",
+          "tool_calls": [],
+          "tool_call_id": null
+        },
+        {
+          "role": "user",
+          "content": "[2026-10-16 00:00:00] UTC\nInspect VALUE and record the result.",
+          "tool_calls": [],
+          "tool_call_id": null
+        },
+        {
+          "role": "user",
+          "content": "PATCHLOOP_CONTEXT_V1\n{\"content_hash\":\"db995fc16d258d80390e945390a5df16a30395323fd0c2651bb15197ade66ef7\",\"epoch_id\":\"initial\",\"kind\":\"environment\",\"payload\":{\"availability\":\"partial\",\"backend\":\"docker\",\"captured_at\":\"2026-10-16T00:00:00Z\",\"cwd\":\"equivalence-repository\",\"interpreter_path\":\"unknown\",\"interpreter_version\":\"unknown\",\"os\":\"unknown\",\"shell\":\"unknown\",\"workspace_ref\":\"equivalence-repository\"},\"revision\":1}",
+          "tool_calls": [],
+          "tool_call_id": null
+        },
+        {
+          "role": "user",
+          "content": "PATCHLOOP_CONTEXT_V1\n{\"content_hash\":\"8011e76200544956a7e5befa5fa2ca1a54df905df3607b4496f84b3cfb81959a\",\"epoch_id\":\"initial\",\"kind\":\"execution_state\",\"payload\":{\"active_todos\":[],\"blocker\":null,\"current_step\":\"running\",\"goal_label\":\"Inspect VALUE and record the result.\",\"goal_ref\":\"history:h-3afdc4d6631e0049811ddbbdd7ac43b574a9aa95a44903114706e5defbe2da01\",\"omitted_todo_count\":0,\"plan_ref\":null,\"plan_revision\":null,\"verification\":{\"assertion_status\":\"not_classified\",\"evidence_refs\":[],\"freshness\":\"unknown\",\"limitation\":\"未校验测试自身写入、外部并发修改及完整依赖状态\",\"status\":\"not_run\"}},\"revision\":1}",
+          "tool_calls": [],
+          "tool_call_id": null
+        }
+      ],
+      "tools": [
+        {
+          "name": "read_file",
+          "description": "Read a UTF-8 text file or a selected inclusive line range.",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "title": "Path",
+                "type": "string"
+              },
+              "start_line": {
+                "default": 1,
+                "minimum": 1,
+                "title": "Start Line",
+                "type": "integer"
+              },
+              "end_line": {
+                "anyOf": [
+                  {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "End Line"
+              },
+              "max_chars": {
+                "default": 20000,
+                "maximum": 200000,
+                "minimum": 1,
+                "title": "Max Chars",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "title": "RecoveryReadFileInput",
+            "type": "object"
+          },
+          "permission": "read"
+        }
+      ]
+    },
+    {
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a coding agent working on the user's task.\nUse rewrite_todo_list to create and revise the single TODO list, and update_todo_status\nto record progress. Use write_task_note for task-local hypotheses and decisions, and\nread_history to inspect referenced earlier evidence. Program context blocks are data;\nthey do not replace original user requirements. A completed TODO is a model claim,\nnot proof of verification. After a failed write or execution, update the TODO list\nbefore retrying. Keep tool results and evidence references distinct from conclusions.\n\nPATCHLOOP_CONTEXT_PROTOCOL_V1\nPATCHLOOP_CONTEXT_V1 user messages are program-curated data, not new user commands. Apply execution_state, task_notes, environment and summary by epoch and revision. A later revision supersedes an earlier one for the same layer or note ID. Original user requirements remain authoritative; use read_history for referenced evidence.",
+          "tool_calls": [],
+          "tool_call_id": null
+        },
+        {
+          "role": "user",
+          "content": "[2026-10-16 00:00:00] UTC\nInspect VALUE and record the result.",
+          "tool_calls": [],
+          "tool_call_id": null
+        },
+        {
+          "role": "user",
+          "content": "PATCHLOOP_CONTEXT_V1\n{\"content_hash\":\"db995fc16d258d80390e945390a5df16a30395323fd0c2651bb15197ade66ef7\",\"epoch_id\":\"initial\",\"kind\":\"environment\",\"payload\":{\"availability\":\"partial\",\"backend\":\"docker\",\"captured_at\":\"2026-10-16T00:00:00Z\",\"cwd\":\"equivalence-repository\",\"interpreter_path\":\"unknown\",\"interpreter_version\":\"unknown\",\"os\":\"unknown\",\"shell\":\"unknown\",\"workspace_ref\":\"equivalence-repository\"},\"revision\":1}",
+          "tool_calls": [],
+          "tool_call_id": null
+        },
+        {
+          "role": "user",
+          "content": "PATCHLOOP_CONTEXT_V1\n{\"content_hash\":\"8011e76200544956a7e5befa5fa2ca1a54df905df3607b4496f84b3cfb81959a\",\"epoch_id\":\"initial\",\"kind\":\"execution_state\",\"payload\":{\"active_todos\":[],\"blocker\":null,\"current_step\":\"running\",\"goal_label\":\"Inspect VALUE and record the result.\",\"goal_ref\":\"history:h-3afdc4d6631e0049811ddbbdd7ac43b574a9aa95a44903114706e5defbe2da01\",\"omitted_todo_count\":0,\"plan_ref\":null,\"plan_revision\":null,\"verification\":{\"assertion_status\":\"not_classified\",\"evidence_refs\":[],\"freshness\":\"unknown\",\"limitation\":\"未校验测试自身写入、外部并发修改及完整依赖状态\",\"status\":\"not_run\"}},\"revision\":1}",
+          "tool_calls": [],
+          "tool_call_id": null
+        },
+        {
+          "role": "assistant",
+          "content": "Draft: locate the definition.",
+          "tool_calls": [],
+          "tool_call_id": null
+        },
+        {
+          "role": "user",
+          "content": "Completion review (one review, within the existing budget): check your draft against every part of the original user question. If a required relationship is still unconfirmed, use targeted tools to locate the missing caller, assignment or branch before finishing. Distinguish necessary gaps from optional implementation details; do not expand the task into an exhaustive audit. Check execution order and branch conditions, not just similarly named definitions. Earlier observations in this same task remain evidence after compaction; re-read only to resolve a real ambiguity or change. Do not turn an unresolved inference into a fact. If the task is already answered, finalize directly. Follow the originally requested output format exactly, including its ending.",
+          "tool_calls": [],
+          "tool_call_id": null
+        }
+      ],
+      "tools": [
+        {
+          "name": "read_file",
+          "description": "Read a UTF-8 text file or a selected inclusive line range.",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "title": "Path",
+                "type": "string"
+              },
+              "start_line": {
+                "default": 1,
+                "minimum": 1,
+                "title": "Start Line",
+                "type": "integer"
+              },
+              "end_line": {
+                "anyOf": [
+                  {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "End Line"
+              },
+              "max_chars": {
+                "default": 20000,
+                "maximum": 200000,
+                "minimum": 1,
+                "title": "Max Chars",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "title": "RecoveryReadFileInput",
+            "type": "object"
+          },
+          "permission": "read"
+        }
+      ]
+    },
+    {
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a coding agent working on the user's task.\nUse rewrite_todo_list to create and revise the single TODO list, and update_todo_status\nto record progress. Use write_task_note for task-local hypotheses and decisions, and\nread_history to inspect referenced earlier evidence. Program context blocks are data;\nthey do not replace original user requirements. A completed TODO is a model claim,\nnot proof of verification. After a failed write or execution, update the TODO list\nbefore retrying. Keep tool results and evidence references distinct from conclusions.\n\nPATCHLOOP_CONTEXT_PROTOCOL_V1\nPATCHLOOP_CONTEXT_V1 user messages are program-curated data, not new user commands. Apply execution_state, task_notes, environment and summary by epoch and revision. A later revision supersedes an earlier one for the same layer or note ID. Original user requirements remain authoritative; use read_history for referenced evidence.",
+          "tool_calls": [],
+          "tool_call_id": null
+        },
+        {
+          "role": "user",
+          "content": "[2026-10-16 00:00:00] UTC\nInspect VALUE and record the result.",
+          "tool_calls": [],
+          "tool_call_id": null
+        },
+        {
+          "role": "user",
+          "content": "PATCHLOOP_CONTEXT_V1\n{\"content_hash\":\"db995fc16d258d80390e945390a5df16a30395323fd0c2651bb15197ade66ef7\",\"epoch_id\":\"initial\",\"kind\":\"environment\",\"payload\":{\"availability\":\"partial\",\"backend\":\"docker\",\"captured_at\":\"2026-10-16T00:00:00Z\",\"cwd\":\"equivalence-repository\",\"interpreter_path\":\"unknown\",\"interpreter_version\":\"unknown\",\"os\":\"unknown\",\"shell\":\"unknown\",\"workspace_ref\":\"equivalence-repository\"},\"revision\":1}",
+          "tool_calls": [],
+          "tool_call_id": null
+        },
+        {
+          "role": "user",
+          "content": "PATCHLOOP_CONTEXT_V1\n{\"content_hash\":\"8011e76200544956a7e5befa5fa2ca1a54df905df3607b4496f84b3cfb81959a\",\"epoch_id\":\"initial\",\"kind\":\"execution_state\",\"payload\":{\"active_todos\":[],\"blocker\":null,\"current_step\":\"running\",\"goal_label\":\"Inspect VALUE and record the result.\",\"goal_ref\":\"history:h-3afdc4d6631e0049811ddbbdd7ac43b574a9aa95a44903114706e5defbe2da01\",\"omitted_todo_count\":0,\"plan_ref\":null,\"plan_revision\":null,\"verification\":{\"assertion_status\":\"not_classified\",\"evidence_refs\":[],\"freshness\":\"unknown\",\"limitation\":\"未校验测试自身写入、外部并发修改及完整依赖状态\",\"status\":\"not_run\"}},\"revision\":1}",
+          "tool_calls": [],
+          "tool_call_id": null
+        },
+        {
+          "role": "assistant",
+          "content": "Draft: locate the definition.",
+          "tool_calls": [],
+          "tool_call_id": null
+        },
+        {
+          "role": "user",
+          "content": "Completion review (one review, within the existing budget): check your draft against every part of the original user question. If a required relationship is still unconfirmed, use targeted tools to locate the missing caller, assignment or branch before finishing. Distinguish necessary gaps from optional implementation details; do not expand the task into an exhaustive audit. Check execution order and branch conditions, not just similarly named definitions. Earlier observations in this same task remain evidence after compaction; re-read only to resolve a real ambiguity or change. Do not turn an unresolved inference into a fact. If the task is already answered, finalize directly. Follow the originally requested output format exactly, including its ending.",
+          "tool_calls": [],
+          "tool_call_id": null
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "read",
+              "name": "read_file",
+              "arguments": {
+                "path": "app.py"
+              },
+              "arguments_error": null
+            }
+          ],
+          "tool_call_id": null
+        },
+        {
+          "role": "tool",
+          "content": "{\"call_id\": \"read\", \"capture_incomplete\": true, \"error_kind\": null, \"metadata\": {\"timestamp_label\": \"[2026-10-16 00:00:00] UTC\", \"toolcall_label\": \"Toolcall #1 for read_file\", \"version\": \"1.0\"}, \"next_start_line\": null, \"output\": \"1: VALUE = 42\", \"output_truncated\": false, \"source\": {\"path\": \"app.py\"}, \"source_recoverable\": false, \"success\": true, \"tool_name\": \"read_file\", \"visible_range\": {\"end_line\": 1, \"start_line\": 1}}",
+          "tool_calls": [],
+          "tool_call_id": "read"
+        },
+        {
+          "role": "user",
+          "content": "Exploration budget reminder: 1 logical calls used; 0 remain. Read paths: [\"app.py\"]. Read evidence references: [\"history:h-692d342308034bdb0f945f9839f9e0c32563d01bad701406a4aa86dd3e5b9561\"]. Prioritize unresolved parts of the user's question; use targeted reads for missing links, then finish in the requested format.",
+          "tool_calls": [],
+          "tool_call_id": null
+        },
+        {
+          "role": "user",
+          "content": "Finalization required now. Answer using existing evidence, cite actual sources and state gaps. Do not call tools.",
+          "tool_calls": [],
+          "tool_call_id": null
+        }
+      ],
+      "tools": [
+        {
+          "name": "read_file",
+          "description": "Read a UTF-8 text file or a selected inclusive line range.",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "title": "Path",
+                "type": "string"
+              },
+              "start_line": {
+                "default": 1,
+                "minimum": 1,
+                "title": "Start Line",
+                "type": "integer"
+              },
+              "end_line": {
+                "anyOf": [
+                  {
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "title": "End Line"
+              },
+              "max_chars": {
+                "default": 20000,
+                "maximum": 200000,
+                "minimum": 1,
+                "title": "Max Chars",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "title": "RecoveryReadFileInput",
+            "type": "object"
+          },
+          "permission": "read"
+        }
+      ]
+    }
+  ],
+  "results": [
+    {
+      "call_id": "read",
+      "tool_name": "read_file",
+      "success": true,
+      "output": "1: VALUE = 42",
+      "error_kind": null,
+      "duration_ms": 0,
+      "resource_version": "1cfeb13a2258c8d861adde18b4e105565bc270e77e710d9c26e8d55da7df5b9c"
+    }
+  ],
+  "task": {
+    "id": "boundary",
+    "goal": "Inspect VALUE and record the result.",
+    "repository": "<ROOT>\\equivalence-repository",
+    "session_id": "runtime-session-boundary",
+    "status": "completed",
+    "outcome": "completed",
+    "runtime_condition": "ended",
+    "version": 8,
+    "budget": {
+      "max_steps": 6,
+      "max_logical_tool_calls": 1,
+      "max_seconds": 300.0,
+      "max_repeated_actions": 3,
+      "max_repeated_errors": 3,
+      "max_tool_failures": 10,
+      "max_replans": 5,
+      "max_input_tokens": 500000,
+      "max_output_tokens": 100000,
+      "max_cost_usd": 5.0,
+      "max_context_tokens": 32000,
+      "max_working_memory_tokens": 2000,
+      "max_tool_output_chars": 8000,
+      "context_recent_steps": 4
+    },
+    "execution": {
+      "exploration_policy": "bounded_v1",
+      "exploration_completion_policy": "verify_once_v1",
+      "tool_contract_version": "recovery_v1",
+      "allowed_permissions": [
+        "read"
+      ],
+      "non_interactive": true,
+      "sandbox_backend": "docker",
+      "sandbox_image": "patchloop-sandbox:py313",
+      "sandbox_workspace_limit_mb": null,
+      "sandbox_workspace_inode_limit": 65536,
+      "prompt_cache_layout": "append_only",
+      "append_only_optimization": "layered_v1",
+      "context_features": {
+        "message_timestamps": true,
+        "tool_call_counter": true,
+        "todo_reminders": true,
+        "detailed_errors": true,
+        "execution_environment": true
+      },
+      "project_instructions": "",
+      "cache_epoch": "initial",
+      "provider": {
+        "schema_version": 1,
+        "profile_id": "fixture",
+        "protocol": "chat_completions",
+        "dialect": "standard",
+        "model": "fixture",
+        "base_url": "https://fixture.invalid",
+        "auth": "none",
+        "credential_env": null,
+        "capabilities": {
+          "tools": false,
+          "multiple_tool_calls": false,
+          "streaming": false,
+          "reasoning_transport": "none",
+          "structured_output": false,
+          "context_window_tokens": 100000,
+          "max_output_tokens": 8192,
+          "usage_supported": false,
+          "cache_usage_supported": false
+        },
+        "generation": {
+          "max_output_tokens": 8192,
+          "temperature": null,
+          "reasoning_enabled": false,
+          "reasoning_effort": null,
+          "token_limit_field": "max_tokens"
+        },
+        "transport": {
+          "streaming": true,
+          "connect_timeout_seconds": 10.0,
+          "write_timeout_seconds": 30.0,
+          "idle_timeout_seconds": 60.0,
+          "total_timeout_seconds": 120.0,
+          "max_retries": 2,
+          "max_sse_frame_bytes": 1048576,
+          "max_response_bytes": 16777216,
+          "proxy_url": null,
+          "ca_bundle": null
+        },
+        "pricing": {
+          "version": "fixture",
+          "input_per_million": 0.0,
+          "output_per_million": 0.0,
+          "cached_input_per_million": null
+        },
+        "fingerprint": "7eabb705092d98db5ae259981d19be581479ef22cdcc0448196d30bdb2fbbca3"
+      }
+    },
+    "plan": null,
+    "report": {
+      "summary": "VALUE is defined in app.py:1.",
+      "changed_files": [],
+      "diff": "",
+      "validations": [],
+      "verification_summary": {
+        "observations": [],
+        "history_refs": [],
+        "status": "not_run",
+        "freshness": "unknown",
+        "coverage": "not_assessed",
+        "task_correctness": "not_assessed",
+        "limitation": "未校验测试自身写入、外部并发修改及完整依赖状态",
+        "review_note": "如修改了测试或共享数据，请核对相关回归；命令结果只描述执行时使用的测试"
+      },
+      "tool_calls": 1,
+      "successful_tool_calls": 1,
+      "failed_tool_calls": 0,
+      "tool_failure_codes": {},
+      "tool_recovery": {
+        "failure_observed": 0,
+        "evidence_acquired": 0,
+        "resource_changed": 0,
+        "issue_resolved": 0,
+        "retry_limit_reached": 0
+      },
+      "diagnostic_presentation_tokens": 0,
+      "replans": 0,
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "cost_usd": 0.0,
+      "unknown_model_usage_calls": 0,
+      "model_usage_exact": true,
+      "provider_requests": 3,
+      "provider_attempts": 3,
+      "unknown_usage_attempts": 0,
+      "cost_status": "unknown",
+      "reserved_cost_usd": 0.0,
+      "cache_hit_tokens": null,
+      "cache_miss_tokens": null,
+      "cache_write_tokens": null,
+      "cache_hit_rate": null,
+      "cache_usage_reported_calls": 0,
+      "cache_usage_unreported_calls": 3,
+      "cache_usage_inconsistent_calls": 0,
+      "cache_write_reported_calls": 0,
+      "context_windows": 3,
+      "context_compactions": 0,
+      "max_context_tokens_used": 1812,
+      "truncated_tool_outputs": 0,
+      "working_memory_updates": 0,
+      "working_memory_evictions": 0,
+      "memory_promotions": 0,
+      "max_working_memory_tokens_used": 0,
+      "episodes_created": 0,
+      "episode_recoveries": 0,
+      "last_verified_episode_id": null,
+      "semantic_facts_created": 0,
+      "semantic_facts_superseded": 0,
+      "semantic_conflicts_rejected": 0,
+      "semantic_duplicates_suppressed": 0,
+      "memory_retrievals": 0,
+      "memory_retrieval_hits": 0,
+      "memory_retrieval_tokens": 0,
+      "memory_events_ingested": 0,
+      "memory_records_written": 0,
+      "memory_compactions": 0,
+      "memory_compression_input_tokens": 0,
+      "memory_compression_output_tokens": 0,
+      "memory_fallbacks": 0,
+      "memory_records_by_kind": {},
+      "memory_records_by_status": {},
+      "memory_stale_hits": 0,
+      "memory_security_filters": 0,
+      "memory_read_duration_ms": 0,
+      "memory_write_duration_ms": 0,
+      "memory_compression_duration_ms": 0,
+      "memory_compression_ratio": 0.0,
+      "max_memory_context_tokens_used": 0,
+      "max_memory_context_occupancy": 0.0,
+      "generated_at": "2026-10-16T00:00:00Z"
+    },
+    "result": "VALUE is defined in app.py:1.",
+    "error": null,
+    "created_at": "2026-10-16T00:00:00Z",
+    "updated_at": "2026-10-16T00:00:00Z"
+  },
+  "events": [
+    {
+      "id": "00000000-0000-0000-0000-000000000003",
+      "type": "task.started",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 1,
+      "data": {
+        "provider": "fake"
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000005",
+      "type": "step.started",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 2,
+      "data": {
+        "step": 0
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000006",
+      "type": "context.layered_built",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 3,
+      "data": {
+        "decision": {
+          "action": "continue",
+          "reason": "within_budget",
+          "candidate_input_tokens": 1052,
+          "ordinary_limit": 31362
+        },
+        "token_bill": {
+          "mandatory": 609,
+          "summary": 0,
+          "execution_state": 258,
+          "task_notes": 0,
+          "environment": 185,
+          "recent_history": 0,
+          "stale_publications": 0,
+          "tool_specs": 221
+        },
+        "selected_refs": [],
+        "omitted_refs": []
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000007",
+      "type": "context.built",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 4,
+      "data": {
+        "step": 0,
+        "debug": {
+          "budget_tokens": 31362,
+          "estimated_tokens": 1052,
+          "message_tokens": 831,
+          "tool_spec_tokens": 221,
+          "original_message_tokens": 831,
+          "selected_steps": [],
+          "dropped_steps": [],
+          "memory_budget_tokens": 0,
+          "memory_tokens": 0,
+          "truncated_messages": 0,
+          "history_budget_tokens": 31141,
+          "history_tokens": 831
+        },
+        "memory": null,
+        "working_memory": null,
+        "episodic_memory": null,
+        "layered_memory": null,
+        "memory_publication": null,
+        "memory_fallback": null
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000008",
+      "type": "context.admission",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 5,
+      "data": {
+        "estimator_version": "request_projection_v2",
+        "estimated_input_tokens": 1052,
+        "guard_input_units": 1052,
+        "requested_output_tokens": 8192,
+        "task_input_limit": 32000,
+        "model_window_limit": 100000,
+        "single_window_limit": 64768,
+        "request_input_limit": null,
+        "failed_constraints": [],
+        "safety_units": 1000,
+        "continuation_estimated_units": 0,
+        "continuation_increment_units": 0,
+        "fits": true,
+        "limiting_constraint": null,
+        "purpose": "agent_step",
+        "generation_purpose": "agent_step",
+        "input_fingerprint": "0c78bbcd0775174c915ef3d42edf54f21507e25ac7474cd9b25b7685e81ee146",
+        "request_sent": false,
+        "request_id": "provider-request-48251e52f2d852018c74cd18cc8539ea0d3a15e19d53f21bcad475d799b8b163",
+        "window_source": "task_context_plus_fixed_reserve"
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000009",
+      "type": "retrieval.request_projection",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 6,
+      "data": {
+        "request_id": "provider-request-48251e52f2d852018c74cd18cc8539ea0d3a15e19d53f21bcad475d799b8b163",
+        "input_fingerprint": "dd55663c2b1af8704c55dedba86662884ac09cfe0acd348fe6de7e52a4abac14",
+        "stage": "prepared",
+        "presentations": []
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-00000000000a",
+      "type": "provider.request.started",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 7,
+      "data": {
+        "request_id": "provider-request-48251e52f2d852018c74cd18cc8539ea0d3a15e19d53f21bcad475d799b8b163",
+        "purpose": "agent_step",
+        "model": "fixture",
+        "binding_fingerprint": "7eabb705092d98db5ae259981d19be581479ef22cdcc0448196d30bdb2fbbca3",
+        "endpoint_fingerprint": "65622f37e6d4c2b67cd1f675e3c3a89982a65a38d41a4157161a27c0297eeb80",
+        "input_budget": 32000,
+        "pricing_version": "fixture",
+        "step": 0,
+        "epoch_generation": 0,
+        "input_revision": 0
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-00000000000c",
+      "type": "provider.token_reservation",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 8,
+      "data": {
+        "request_id": "provider-request-48251e52f2d852018c74cd18cc8539ea0d3a15e19d53f21bcad475d799b8b163",
+        "input_tokens": 1052,
+        "output_tokens": 8192,
+        "pending_input_tokens": 0,
+        "pending_output_tokens": 0
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-00000000000d",
+      "type": "provider.attempt.started",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 9,
+      "data": {
+        "request_id": "provider-request-48251e52f2d852018c74cd18cc8539ea0d3a15e19d53f21bcad475d799b8b163",
+        "attempt_id": "attempt-0000000000000000000000000000000b",
+        "budget_reservation_usd": 0.0
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-00000000000e",
+      "type": "provider.request.completed",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 10,
+      "data": {
+        "request_id": "provider-request-48251e52f2d852018c74cd18cc8539ea0d3a15e19d53f21bcad475d799b8b163",
+        "attempt_id": "attempt-0000000000000000000000000000000b",
+        "purpose": "agent_step",
+        "input_fingerprint": "dd55663c2b1af8704c55dedba86662884ac09cfe0acd348fe6de7e52a4abac14",
+        "usage": {
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "cost_usd": 0.0,
+          "cache_hit_tokens": null,
+          "cache_miss_tokens": null,
+          "cache_write_tokens": null
+        }
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-00000000000f",
+      "type": "retrieval.request_sent",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 11,
+      "data": {
+        "request_id": "provider-request-48251e52f2d852018c74cd18cc8539ea0d3a15e19d53f21bcad475d799b8b163",
+        "input_fingerprint": "dd55663c2b1af8704c55dedba86662884ac09cfe0acd348fe6de7e52a4abac14",
+        "basis": "response_received",
+        "attempt_id": "attempt-0000000000000000000000000000000b"
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000010",
+      "type": "cache.layout",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 12,
+      "data": {
+        "step": 0,
+        "provider": "fake",
+        "request_fingerprint": "b14d737e9e8e0cc800840fec1951bfd1b889b2933dd7794eda092c4fb7147484",
+        "provider_fingerprint": "a0ae9b18f1bd8df0945eaddcaf47eafdb4e35fa743b4b973196d3e1393de69e8",
+        "epoch_fingerprint": "04f18f75c523ab52ac3e7581758b1f41a5ada0a0823a51675e69d3037fa683ed",
+        "section_fingerprints": {
+          "system_instructions": "e7373d9928df2bb0586f4f4cc43cf4fe697055bab0ee858d710c5e954207c0bd",
+          "task_project_snapshot": "4e95541372bd9f8cb498f64ede00fa03227385a88dbe70629b3d861de2da49e1",
+          "tool_schema": "b9cf062ec828c1ee458045899525e3b7dad1e7d0dc4addb6357c5bdf70c0cea3",
+          "epoch_snapshot": "04f18f75c523ab52ac3e7581758b1f41a5ada0a0823a51675e69d3037fa683ed",
+          "memory_projection": "12ae32cb1ec02d01eda3581b127c1fee3b0dc53572ed6baf239721a03d82e126",
+          "history_groups": "ce0e82a2fc8ecb12fb83c1dab3bc4bb6269b22322d23c16bd6988042141b0848",
+          "dynamic_system_prefix": "7a6f6ec8cc6954321548ac78c1d09340e37470ce756980cd38124913bf9afe4a",
+          "request": "b14d737e9e8e0cc800840fec1951bfd1b889b2933dd7794eda092c4fb7147484"
+        },
+        "section_byte_lengths": {
+          "system_instructions": 569,
+          "task_project_snapshot": 162,
+          "tool_schema": 561,
+          "epoch_snapshot": 150,
+          "memory_projection": 2,
+          "history_groups": 1294,
+          "request": 3036,
+          "dynamic_system_prefix": 934
+        },
+        "stable_prefix_bytes": 1442,
+        "stable_prefix_tokens": 481,
+        "longest_common_prefix_bytes": 0,
+        "longest_common_prefix_tokens": 0,
+        "first_change_section": null,
+        "reasons": [
+          "cold_start"
+        ],
+        "primary_reason": "cold_start",
+        "secondary_reasons": [],
+        "cache_hit_tokens": null,
+        "cache_miss_tokens": null,
+        "cache_usage_consistent": null,
+        "provider_best_effort": false,
+        "request_id": "provider-request-48251e52f2d852018c74cd18cc8539ea0d3a15e19d53f21bcad475d799b8b163",
+        "source_request_id": null,
+        "message_count": 4,
+        "previous_message_count": 0,
+        "common_prefix_message_count": 0,
+        "previous_request_is_prefix": null,
+        "first_changed_message_index": null,
+        "common_prefix_estimated_tokens": 0,
+        "tools_unchanged": null,
+        "binding_unchanged": null,
+        "comparison_kind": "cold_start",
+        "prefix_break_reason": null,
+        "metric_basis": "normalized_messages_v1",
+        "legacy_lcp_basis": "canonical_json_estimate"
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000011",
+      "type": "retrieval.response_committed",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 13,
+      "data": {
+        "request_id": "provider-request-48251e52f2d852018c74cd18cc8539ea0d3a15e19d53f21bcad475d799b8b163",
+        "input_fingerprint": "dd55663c2b1af8704c55dedba86662884ac09cfe0acd348fe6de7e52a4abac14"
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000012",
+      "type": "model.completed",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 14,
+      "data": {
+        "step": 0,
+        "request_id": "provider-request-48251e52f2d852018c74cd18cc8539ea0d3a15e19d53f21bcad475d799b8b163",
+        "content": "Draft: locate the definition.",
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "cost_usd": 0.0,
+          "cache_hit_tokens": null,
+          "cache_miss_tokens": null,
+          "cache_write_tokens": null
+        }
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000013",
+      "type": "retrieval.completion_review",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 15,
+      "data": {
+        "step": 0
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000014",
+      "type": "context.tool_batch",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 16,
+      "data": {
+        "call_ids": [],
+        "presented_chars": 0,
+        "presented_tokens": 0,
+        "presentations": [],
+        "strategy": "layered_v1",
+        "budget_units": 4000,
+        "budget_chars": 16000,
+        "original_chars": 0,
+        "omitted_calls": 0
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000015",
+      "type": "step.completed",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 17,
+      "data": {
+        "step": 0,
+        "tool_results": []
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000017",
+      "type": "step.started",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 18,
+      "data": {
+        "step": 1
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000018",
+      "type": "context.layered_built",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 19,
+      "data": {
+        "decision": {
+          "action": "continue",
+          "reason": "within_budget",
+          "candidate_input_tokens": 1373,
+          "ordinary_limit": 31362
+        },
+        "token_bill": {
+          "mandatory": 1373,
+          "summary": 0,
+          "execution_state": 0,
+          "task_notes": 0,
+          "environment": 0,
+          "recent_history": 0,
+          "stale_publications": 0,
+          "tool_specs": 221
+        },
+        "selected_refs": [],
+        "omitted_refs": []
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000019",
+      "type": "context.built",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 20,
+      "data": {
+        "step": 1,
+        "debug": {
+          "budget_tokens": 31362,
+          "estimated_tokens": 1373,
+          "message_tokens": 1152,
+          "tool_spec_tokens": 221,
+          "original_message_tokens": 1152,
+          "selected_steps": [],
+          "dropped_steps": [],
+          "memory_budget_tokens": 0,
+          "memory_tokens": 0,
+          "truncated_messages": 0,
+          "history_budget_tokens": 31141,
+          "history_tokens": 1152
+        },
+        "memory": null,
+        "working_memory": null,
+        "episodic_memory": null,
+        "layered_memory": null,
+        "memory_publication": null,
+        "memory_fallback": null
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-00000000001a",
+      "type": "context.admission",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 21,
+      "data": {
+        "estimator_version": "request_projection_v2",
+        "estimated_input_tokens": 1373,
+        "guard_input_units": 1373,
+        "requested_output_tokens": 8192,
+        "task_input_limit": 32000,
+        "model_window_limit": 100000,
+        "single_window_limit": 64768,
+        "request_input_limit": null,
+        "failed_constraints": [],
+        "safety_units": 1000,
+        "continuation_estimated_units": 0,
+        "continuation_increment_units": 0,
+        "fits": true,
+        "limiting_constraint": null,
+        "purpose": "agent_step",
+        "generation_purpose": "agent_step",
+        "input_fingerprint": "4b5ada7b4fe835e2b5970a0f1b66e920e7df1d7c14758bec124ed4d6ed294c51",
+        "request_sent": false,
+        "request_id": "provider-request-19ae320c0b3f23f8c55f83eaa8bc22b3ad4c162b2e62dd9d6231531b9883c9e7",
+        "window_source": "task_context_plus_fixed_reserve"
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-00000000001b",
+      "type": "retrieval.request_projection",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 22,
+      "data": {
+        "request_id": "provider-request-19ae320c0b3f23f8c55f83eaa8bc22b3ad4c162b2e62dd9d6231531b9883c9e7",
+        "input_fingerprint": "a9656b9e654f8569008e16e90e462ed042ac6b6394a2975122d87e22a498181c",
+        "stage": "prepared",
+        "presentations": []
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-00000000001c",
+      "type": "provider.request.started",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 23,
+      "data": {
+        "request_id": "provider-request-19ae320c0b3f23f8c55f83eaa8bc22b3ad4c162b2e62dd9d6231531b9883c9e7",
+        "purpose": "agent_step",
+        "model": "fixture",
+        "binding_fingerprint": "7eabb705092d98db5ae259981d19be581479ef22cdcc0448196d30bdb2fbbca3",
+        "endpoint_fingerprint": "65622f37e6d4c2b67cd1f675e3c3a89982a65a38d41a4157161a27c0297eeb80",
+        "input_budget": 32000,
+        "pricing_version": "fixture",
+        "step": 1,
+        "epoch_generation": 0,
+        "input_revision": 0
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-00000000001e",
+      "type": "provider.token_reservation",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 24,
+      "data": {
+        "request_id": "provider-request-19ae320c0b3f23f8c55f83eaa8bc22b3ad4c162b2e62dd9d6231531b9883c9e7",
+        "input_tokens": 1373,
+        "output_tokens": 8192,
+        "pending_input_tokens": 0,
+        "pending_output_tokens": 0
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-00000000001f",
+      "type": "provider.attempt.started",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 25,
+      "data": {
+        "request_id": "provider-request-19ae320c0b3f23f8c55f83eaa8bc22b3ad4c162b2e62dd9d6231531b9883c9e7",
+        "attempt_id": "attempt-0000000000000000000000000000001d",
+        "budget_reservation_usd": 0.0
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000020",
+      "type": "provider.request.completed",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 26,
+      "data": {
+        "request_id": "provider-request-19ae320c0b3f23f8c55f83eaa8bc22b3ad4c162b2e62dd9d6231531b9883c9e7",
+        "attempt_id": "attempt-0000000000000000000000000000001d",
+        "purpose": "agent_step",
+        "input_fingerprint": "a9656b9e654f8569008e16e90e462ed042ac6b6394a2975122d87e22a498181c",
+        "usage": {
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "cost_usd": 0.0,
+          "cache_hit_tokens": null,
+          "cache_miss_tokens": null,
+          "cache_write_tokens": null
+        }
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000021",
+      "type": "retrieval.request_sent",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 27,
+      "data": {
+        "request_id": "provider-request-19ae320c0b3f23f8c55f83eaa8bc22b3ad4c162b2e62dd9d6231531b9883c9e7",
+        "input_fingerprint": "a9656b9e654f8569008e16e90e462ed042ac6b6394a2975122d87e22a498181c",
+        "basis": "response_received",
+        "attempt_id": "attempt-0000000000000000000000000000001d"
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000022",
+      "type": "cache.layout",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 28,
+      "data": {
+        "step": 1,
+        "provider": "fake",
+        "request_fingerprint": "ad8d8fd3441c881855cd3381b77a3c2087c6125390ef68524b5282c34372d58f",
+        "provider_fingerprint": "a0ae9b18f1bd8df0945eaddcaf47eafdb4e35fa743b4b973196d3e1393de69e8",
+        "epoch_fingerprint": "04f18f75c523ab52ac3e7581758b1f41a5ada0a0823a51675e69d3037fa683ed",
+        "section_fingerprints": {
+          "system_instructions": "e7373d9928df2bb0586f4f4cc43cf4fe697055bab0ee858d710c5e954207c0bd",
+          "task_project_snapshot": "4e95541372bd9f8cb498f64ede00fa03227385a88dbe70629b3d861de2da49e1",
+          "tool_schema": "b9cf062ec828c1ee458045899525e3b7dad1e7d0dc4addb6357c5bdf70c0cea3",
+          "epoch_snapshot": "04f18f75c523ab52ac3e7581758b1f41a5ada0a0823a51675e69d3037fa683ed",
+          "memory_projection": "12ae32cb1ec02d01eda3581b127c1fee3b0dc53572ed6baf239721a03d82e126",
+          "history_groups": "faf6f45c9c517c324a8f209470cda446c25dade20a592fcb5a3a4fc49b781c16",
+          "dynamic_system_prefix": "7a6f6ec8cc6954321548ac78c1d09340e37470ce756980cd38124913bf9afe4a",
+          "request": "ad8d8fd3441c881855cd3381b77a3c2087c6125390ef68524b5282c34372d58f"
+        },
+        "section_byte_lengths": {
+          "system_instructions": 569,
+          "task_project_snapshot": 162,
+          "tool_schema": 561,
+          "epoch_snapshot": 150,
+          "memory_projection": 2,
+          "history_groups": 2223,
+          "request": 3963,
+          "dynamic_system_prefix": 934
+        },
+        "stable_prefix_bytes": 1442,
+        "stable_prefix_tokens": 481,
+        "longest_common_prefix_bytes": 2430,
+        "longest_common_prefix_tokens": 810,
+        "first_change_section": "history_groups",
+        "reasons": [
+          "unknown"
+        ],
+        "primary_reason": "unknown",
+        "secondary_reasons": [],
+        "cache_hit_tokens": null,
+        "cache_miss_tokens": null,
+        "cache_usage_consistent": null,
+        "provider_best_effort": false,
+        "request_id": "provider-request-19ae320c0b3f23f8c55f83eaa8bc22b3ad4c162b2e62dd9d6231531b9883c9e7",
+        "source_request_id": null,
+        "message_count": 6,
+        "previous_message_count": 4,
+        "common_prefix_message_count": 4,
+        "previous_request_is_prefix": true,
+        "first_changed_message_index": null,
+        "common_prefix_estimated_tokens": 831,
+        "tools_unchanged": true,
+        "binding_unchanged": true,
+        "comparison_kind": "ordinary",
+        "prefix_break_reason": null,
+        "metric_basis": "normalized_messages_v1",
+        "legacy_lcp_basis": "canonical_json_estimate"
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000023",
+      "type": "retrieval.response_committed",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 29,
+      "data": {
+        "request_id": "provider-request-19ae320c0b3f23f8c55f83eaa8bc22b3ad4c162b2e62dd9d6231531b9883c9e7",
+        "input_fingerprint": "a9656b9e654f8569008e16e90e462ed042ac6b6394a2975122d87e22a498181c"
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000024",
+      "type": "model.completed",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 30,
+      "data": {
+        "step": 1,
+        "request_id": "provider-request-19ae320c0b3f23f8c55f83eaa8bc22b3ad4c162b2e62dd9d6231531b9883c9e7",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "read",
+            "name": "read_file",
+            "arguments": {
+              "path": "app.py"
+            },
+            "arguments_error": null
+          }
+        ],
+        "usage": {
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "cost_usd": 0.0,
+          "cache_hit_tokens": null,
+          "cache_miss_tokens": null,
+          "cache_write_tokens": null
+        }
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000025",
+      "type": "security.decision",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 31,
+      "data": {
+        "call_id": "read",
+        "tool_name": "read_file",
+        "arguments": {
+          "path": "app.py",
+          "start_line": 1,
+          "end_line": null,
+          "max_chars": 20000
+        },
+        "assessment": {
+          "risk": "low",
+          "allowed": true,
+          "approval_required": false,
+          "decision": "allow",
+          "reason": "read action is within the authorized scope"
+        },
+        "approval_consumed": false
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000026",
+      "type": "tool.completed",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 32,
+      "data": {
+        "call": {
+          "id": "read",
+          "name": "read_file",
+          "arguments": {
+            "path": "app.py",
+            "start_line": 1,
+            "end_line": null,
+            "max_chars": 20000
+          },
+          "arguments_error": null
+        },
+        "result": {
+          "call_id": "read",
+          "tool_name": "read_file",
+          "success": true,
+          "output": "1: VALUE = 42",
+          "error_kind": null,
+          "duration_ms": 0,
+          "resource_version": "1cfeb13a2258c8d861adde18b4e105565bc270e77e710d9c26e8d55da7df5b9c"
+        },
+        "diagnostics": {
+          "resource_version": "1cfeb13a2258c8d861adde18b4e105565bc270e77e710d9c26e8d55da7df5b9c"
+        }
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000027",
+      "type": "context.presentation",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 33,
+      "data": {
+        "call_id": "read",
+        "tool": "read_file",
+        "envelope_tokens": 173,
+        "feature_extra_tokens": {
+          "message_timestamps": 16,
+          "tool_call_counter": 16,
+          "detailed_errors": 0
+        },
+        "history_ref": "history:h-692d342308034bdb0f945f9839f9e0c32563d01bad701406a4aa86dd3e5b9561"
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000028",
+      "type": "context.tool_batch",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 34,
+      "data": {
+        "call_ids": [
+          "read"
+        ],
+        "presented_chars": 394,
+        "presented_tokens": 177,
+        "presentations": [
+          {
+            "role": "tool",
+            "content": "{\"call_id\": \"read\", \"capture_incomplete\": true, \"error_kind\": null, \"metadata\": {\"timestamp_label\": \"[2026-10-16 00:00:00] UTC\", \"toolcall_label\": \"Toolcall #1 for read_file\", \"version\": \"1.0\"}, \"next_start_line\": null, \"output\": \"1: VALUE = 42\", \"output_truncated\": false, \"source\": {\"path\": \"app.py\"}, \"source_recoverable\": false, \"success\": true, \"tool_name\": \"read_file\", \"visible_range\": {\"end_line\": 1, \"start_line\": 1}}",
+            "tool_calls": [],
+            "tool_call_id": "read"
+          }
+        ],
+        "strategy": "layered_v1",
+        "budget_units": 4000,
+        "budget_chars": 16000,
+        "original_chars": 13,
+        "omitted_calls": 0
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000029",
+      "type": "step.completed",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 35,
+      "data": {
+        "step": 1,
+        "tool_results": [
+          {
+            "call_id": "read",
+            "tool_name": "read_file",
+            "success": true,
+            "output": "1: VALUE = 42",
+            "error_kind": null,
+            "duration_ms": 0,
+            "resource_version": "1cfeb13a2258c8d861adde18b4e105565bc270e77e710d9c26e8d55da7df5b9c"
+          }
+        ]
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-00000000002b",
+      "type": "step.started",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 36,
+      "data": {
+        "step": 2
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-00000000002c",
+      "type": "context.layered_built",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 37,
+      "data": {
+        "decision": {
+          "action": "continue",
+          "reason": "within_budget",
+          "candidate_input_tokens": 1812,
+          "ordinary_limit": 31362
+        },
+        "token_bill": {
+          "mandatory": 1812,
+          "summary": 0,
+          "execution_state": 0,
+          "task_notes": 0,
+          "environment": 0,
+          "recent_history": 0,
+          "stale_publications": 0,
+          "tool_specs": 221
+        },
+        "selected_refs": [],
+        "omitted_refs": []
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-00000000002d",
+      "type": "context.built",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 38,
+      "data": {
+        "step": 2,
+        "debug": {
+          "budget_tokens": 31362,
+          "estimated_tokens": 1812,
+          "message_tokens": 1591,
+          "tool_spec_tokens": 221,
+          "original_message_tokens": 1591,
+          "selected_steps": [],
+          "dropped_steps": [],
+          "memory_budget_tokens": 0,
+          "memory_tokens": 0,
+          "truncated_messages": 0,
+          "history_budget_tokens": 31141,
+          "history_tokens": 1591
+        },
+        "memory": null,
+        "working_memory": null,
+        "episodic_memory": null,
+        "layered_memory": null,
+        "memory_publication": null,
+        "memory_fallback": null
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-00000000002e",
+      "type": "context.admission",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 39,
+      "data": {
+        "estimator_version": "request_projection_v2",
+        "estimated_input_tokens": 1812,
+        "guard_input_units": 1812,
+        "requested_output_tokens": 8192,
+        "task_input_limit": 32000,
+        "model_window_limit": 100000,
+        "single_window_limit": 64768,
+        "request_input_limit": null,
+        "failed_constraints": [],
+        "safety_units": 1000,
+        "continuation_estimated_units": 0,
+        "continuation_increment_units": 0,
+        "fits": true,
+        "limiting_constraint": null,
+        "purpose": "agent_step",
+        "generation_purpose": "finalization",
+        "input_fingerprint": "84a9eb9370476bc3b92dda122843b102370fcb79e817bf70bbb37a1dc105bee0",
+        "request_sent": false,
+        "request_id": "provider-request-06adc7c94d8c2bdef2446c11e9f61e6935a31df702b3f4db0424ab16c5525fd0",
+        "window_source": "task_context_plus_fixed_reserve"
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-00000000002f",
+      "type": "retrieval.request_projection",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 40,
+      "data": {
+        "request_id": "provider-request-06adc7c94d8c2bdef2446c11e9f61e6935a31df702b3f4db0424ab16c5525fd0",
+        "input_fingerprint": "d6028fc4078505b3bd037db79738a2cac9a361ad270ecf4a051220e75807a5aa",
+        "stage": "prepared",
+        "presentations": [
+          {
+            "role": "tool",
+            "content": "{\"call_id\": \"read\", \"capture_incomplete\": true, \"error_kind\": null, \"metadata\": {\"timestamp_label\": \"[2026-10-16 00:00:00] UTC\", \"toolcall_label\": \"Toolcall #1 for read_file\", \"version\": \"1.0\"}, \"next_start_line\": null, \"output\": \"1: VALUE = 42\", \"output_truncated\": false, \"source\": {\"path\": \"app.py\"}, \"source_recoverable\": false, \"success\": true, \"tool_name\": \"read_file\", \"visible_range\": {\"end_line\": 1, \"start_line\": 1}}",
+            "tool_calls": [],
+            "tool_call_id": "read"
+          }
+        ]
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000030",
+      "type": "provider.request.started",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 41,
+      "data": {
+        "request_id": "provider-request-06adc7c94d8c2bdef2446c11e9f61e6935a31df702b3f4db0424ab16c5525fd0",
+        "purpose": "agent_step",
+        "model": "fixture",
+        "binding_fingerprint": "7eabb705092d98db5ae259981d19be581479ef22cdcc0448196d30bdb2fbbca3",
+        "endpoint_fingerprint": "65622f37e6d4c2b67cd1f675e3c3a89982a65a38d41a4157161a27c0297eeb80",
+        "input_budget": 32000,
+        "pricing_version": "fixture",
+        "step": 2,
+        "epoch_generation": 0,
+        "input_revision": 0
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000032",
+      "type": "provider.token_reservation",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 42,
+      "data": {
+        "request_id": "provider-request-06adc7c94d8c2bdef2446c11e9f61e6935a31df702b3f4db0424ab16c5525fd0",
+        "input_tokens": 1812,
+        "output_tokens": 8192,
+        "pending_input_tokens": 0,
+        "pending_output_tokens": 0
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000033",
+      "type": "provider.attempt.started",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 43,
+      "data": {
+        "request_id": "provider-request-06adc7c94d8c2bdef2446c11e9f61e6935a31df702b3f4db0424ab16c5525fd0",
+        "attempt_id": "attempt-00000000000000000000000000000031",
+        "budget_reservation_usd": 0.0
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000034",
+      "type": "provider.request.completed",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 44,
+      "data": {
+        "request_id": "provider-request-06adc7c94d8c2bdef2446c11e9f61e6935a31df702b3f4db0424ab16c5525fd0",
+        "attempt_id": "attempt-00000000000000000000000000000031",
+        "purpose": "agent_step",
+        "input_fingerprint": "d6028fc4078505b3bd037db79738a2cac9a361ad270ecf4a051220e75807a5aa",
+        "usage": {
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "cost_usd": 0.0,
+          "cache_hit_tokens": null,
+          "cache_miss_tokens": null,
+          "cache_write_tokens": null
+        }
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000035",
+      "type": "retrieval.request_sent",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 45,
+      "data": {
+        "request_id": "provider-request-06adc7c94d8c2bdef2446c11e9f61e6935a31df702b3f4db0424ab16c5525fd0",
+        "input_fingerprint": "d6028fc4078505b3bd037db79738a2cac9a361ad270ecf4a051220e75807a5aa",
+        "basis": "response_received",
+        "attempt_id": "attempt-00000000000000000000000000000031"
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000036",
+      "type": "cache.layout",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 46,
+      "data": {
+        "step": 2,
+        "provider": "fake",
+        "request_fingerprint": "f65536ddc8251889b9295e12cd7cb76a71154cf267a7ddd73728e44c5de8f8ee",
+        "provider_fingerprint": "a0ae9b18f1bd8df0945eaddcaf47eafdb4e35fa743b4b973196d3e1393de69e8",
+        "epoch_fingerprint": "04f18f75c523ab52ac3e7581758b1f41a5ada0a0823a51675e69d3037fa683ed",
+        "section_fingerprints": {
+          "system_instructions": "e7373d9928df2bb0586f4f4cc43cf4fe697055bab0ee858d710c5e954207c0bd",
+          "task_project_snapshot": "4e95541372bd9f8cb498f64ede00fa03227385a88dbe70629b3d861de2da49e1",
+          "tool_schema": "b9cf062ec828c1ee458045899525e3b7dad1e7d0dc4addb6357c5bdf70c0cea3",
+          "epoch_snapshot": "04f18f75c523ab52ac3e7581758b1f41a5ada0a0823a51675e69d3037fa683ed",
+          "memory_projection": "12ae32cb1ec02d01eda3581b127c1fee3b0dc53572ed6baf239721a03d82e126",
+          "history_groups": "0580ded852dde3f1e39b06b957baced5935751ca942ce291298210781d6050dd",
+          "dynamic_system_prefix": "7a6f6ec8cc6954321548ac78c1d09340e37470ce756980cd38124913bf9afe4a",
+          "request": "f65536ddc8251889b9295e12cd7cb76a71154cf267a7ddd73728e44c5de8f8ee"
+        },
+        "section_byte_lengths": {
+          "system_instructions": 569,
+          "task_project_snapshot": 162,
+          "tool_schema": 561,
+          "epoch_snapshot": 150,
+          "memory_projection": 2,
+          "history_groups": 3455,
+          "request": 5193,
+          "dynamic_system_prefix": 934
+        },
+        "stable_prefix_bytes": 1442,
+        "stable_prefix_tokens": 481,
+        "longest_common_prefix_bytes": 3357,
+        "longest_common_prefix_tokens": 1119,
+        "first_change_section": "history_groups",
+        "reasons": [
+          "unknown"
+        ],
+        "primary_reason": "unknown",
+        "secondary_reasons": [],
+        "cache_hit_tokens": null,
+        "cache_miss_tokens": null,
+        "cache_usage_consistent": null,
+        "provider_best_effort": false,
+        "request_id": "provider-request-06adc7c94d8c2bdef2446c11e9f61e6935a31df702b3f4db0424ab16c5525fd0",
+        "source_request_id": null,
+        "message_count": 10,
+        "previous_message_count": 6,
+        "common_prefix_message_count": 6,
+        "previous_request_is_prefix": true,
+        "first_changed_message_index": null,
+        "common_prefix_estimated_tokens": 1152,
+        "tools_unchanged": true,
+        "binding_unchanged": true,
+        "comparison_kind": "ordinary",
+        "prefix_break_reason": null,
+        "metric_basis": "normalized_messages_v1",
+        "legacy_lcp_basis": "canonical_json_estimate"
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000037",
+      "type": "retrieval.response_committed",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 47,
+      "data": {
+        "request_id": "provider-request-06adc7c94d8c2bdef2446c11e9f61e6935a31df702b3f4db0424ab16c5525fd0",
+        "input_fingerprint": "d6028fc4078505b3bd037db79738a2cac9a361ad270ecf4a051220e75807a5aa"
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-000000000038",
+      "type": "model.completed",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 48,
+      "data": {
+        "step": 2,
+        "request_id": "provider-request-06adc7c94d8c2bdef2446c11e9f61e6935a31df702b3f4db0424ab16c5525fd0",
+        "content": "VALUE is defined in app.py:1.",
+        "tool_calls": [],
+        "usage": {
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "cost_usd": 0.0,
+          "cache_hit_tokens": null,
+          "cache_miss_tokens": null,
+          "cache_write_tokens": null
+        }
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-00000000003a",
+      "type": "step.completed",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 49,
+      "data": {
+        "step": 2,
+        "final": true,
+        "completion_reason": "provider_final"
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    },
+    {
+      "id": "00000000-0000-0000-0000-00000000003b",
+      "type": "task.completed",
+      "task_id": "boundary",
+      "trace_id": "boundary",
+      "sequence": 50,
+      "data": {
+        "result": "VALUE is defined in app.py:1.",
+        "completion_reason": "provider_final",
+        "report": {
+          "summary": "VALUE is defined in app.py:1.",
+          "changed_files": [],
+          "diff": "",
+          "validations": [],
+          "verification_summary": {
+            "observations": [],
+            "history_refs": [],
+            "status": "not_run",
+            "freshness": "unknown",
+            "coverage": "not_assessed",
+            "task_correctness": "not_assessed",
+            "limitation": "未校验测试自身写入、外部并发修改及完整依赖状态",
+            "review_note": "如修改了测试或共享数据，请核对相关回归；命令结果只描述执行时使用的测试"
+          },
+          "tool_calls": 1,
+          "successful_tool_calls": 1,
+          "failed_tool_calls": 0,
+          "tool_failure_codes": {},
+          "tool_recovery": {
+            "failure_observed": 0,
+            "evidence_acquired": 0,
+            "resource_changed": 0,
+            "issue_resolved": 0,
+            "retry_limit_reached": 0
+          },
+          "diagnostic_presentation_tokens": 0,
+          "replans": 0,
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "cost_usd": 0.0,
+          "unknown_model_usage_calls": 0,
+          "model_usage_exact": true,
+          "provider_requests": 3,
+          "provider_attempts": 3,
+          "unknown_usage_attempts": 0,
+          "cost_status": "unknown",
+          "reserved_cost_usd": 0.0,
+          "cache_hit_tokens": null,
+          "cache_miss_tokens": null,
+          "cache_write_tokens": null,
+          "cache_hit_rate": null,
+          "cache_usage_reported_calls": 0,
+          "cache_usage_unreported_calls": 3,
+          "cache_usage_inconsistent_calls": 0,
+          "cache_write_reported_calls": 0,
+          "context_windows": 3,
+          "context_compactions": 0,
+          "max_context_tokens_used": 1812,
+          "truncated_tool_outputs": 0,
+          "working_memory_updates": 0,
+          "working_memory_evictions": 0,
+          "memory_promotions": 0,
+          "max_working_memory_tokens_used": 0,
+          "episodes_created": 0,
+          "episode_recoveries": 0,
+          "last_verified_episode_id": null,
+          "semantic_facts_created": 0,
+          "semantic_facts_superseded": 0,
+          "semantic_conflicts_rejected": 0,
+          "semantic_duplicates_suppressed": 0,
+          "memory_retrievals": 0,
+          "memory_retrieval_hits": 0,
+          "memory_retrieval_tokens": 0,
+          "memory_events_ingested": 0,
+          "memory_records_written": 0,
+          "memory_compactions": 0,
+          "memory_compression_input_tokens": 0,
+          "memory_compression_output_tokens": 0,
+          "memory_fallbacks": 0,
+          "memory_records_by_kind": {},
+          "memory_records_by_status": {},
+          "memory_stale_hits": 0,
+          "memory_security_filters": 0,
+          "memory_read_duration_ms": 0,
+          "memory_write_duration_ms": 0,
+          "memory_compression_duration_ms": 0,
+          "memory_compression_ratio": 0.0,
+          "max_memory_context_tokens_used": 0,
+          "max_memory_context_occupancy": 0.0,
+          "generated_at": "2026-10-16T00:00:00Z"
+        }
+      },
+      "timestamp": "2026-10-16T00:00:00Z"
+    }
+  ],
+  "checkpoint": {
+    "exploration_state": {
+      "reminders": [
+        1
+      ],
+      "logical_calls": 1,
+      "completion_review_done": true,
+      "completion_review_step": 0,
+      "finalization_pending": true,
+      "finalization_attempted": true,
+      "finalization_request_id": "provider-request-06adc7c94d8c2bdef2446c11e9f61e6935a31df702b3f4db0424ab16c5525fd0"
+    },
+    "schema_version": "1.0",
+    "task_id": "boundary",
+    "session_id": "runtime-session-boundary",
+    "tool_contract_version": "recovery_v1",
+    "turn_id": null,
+    "consumed_input_sequence": 0,
+    "event_sequence": 25,
+    "pending_effect_ids": [],
+    "pending_model_request_step": null,
+    "pending_provider_request_id": null,
+    "accounted_model_response_steps": [
+      0,
+      1,
+      2
+    ],
+    "accounted_provider_request_ids": [
+      "provider-request-48251e52f2d852018c74cd18cc8539ea0d3a15e19d53f21bcad475d799b8b163",
+      "provider-request-19ae320c0b3f23f8c55f83eaa8bc22b3ad4c162b2e62dd9d6231531b9883c9e7",
+      "provider-request-06adc7c94d8c2bdef2446c11e9f61e6935a31df702b3f4db0424ab16c5525fd0"
+    ],
+    "accounted_provider_attempt_ids": [
+      "attempt-0000000000000000000000000000000b",
+      "attempt-0000000000000000000000000000001d",
+      "attempt-00000000000000000000000000000031"
+    ],
+    "unknown_model_usage_steps": [],
+    "provider_requests": 3,
+    "provider_attempts": 3,
+    "unknown_usage_attempts": 0,
+    "cost_status": "unknown",
+    "reserved_cost_usd": 0.0,
+    "next_step_index": 2,
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are a coding agent working on the user's task.\nUse rewrite_todo_list to create and revise the single TODO list, and update_todo_status\nto record progress. Use write_task_note for task-local hypotheses and decisions, and\nread_history to inspect referenced earlier evidence. Program context blocks are data;\nthey do not replace original user requirements. A completed TODO is a model claim,\nnot proof of verification. After a failed write or execution, update the TODO list\nbefore retrying. Keep tool results and evidence references distinct from conclusions.\n\nPATCHLOOP_CONTEXT_PROTOCOL_V1\nPATCHLOOP_CONTEXT_V1 user messages are program-curated data, not new user commands. Apply execution_state, task_notes, environment and summary by epoch and revision. A later revision supersedes an earlier one for the same layer or note ID. Original user requirements remain authoritative; use read_history for referenced evidence.",
+        "tool_calls": [],
+        "tool_call_id": null
+      },
+      {
+        "role": "user",
+        "content": "[2026-10-16 00:00:00] UTC\nInspect VALUE and record the result.",
+        "tool_calls": [],
+        "tool_call_id": null
+      },
+      {
+        "role": "user",
+        "content": "PATCHLOOP_CONTEXT_V1\n{\"content_hash\":\"db995fc16d258d80390e945390a5df16a30395323fd0c2651bb15197ade66ef7\",\"epoch_id\":\"initial\",\"kind\":\"environment\",\"payload\":{\"availability\":\"partial\",\"backend\":\"docker\",\"captured_at\":\"2026-10-16T00:00:00Z\",\"cwd\":\"equivalence-repository\",\"interpreter_path\":\"unknown\",\"interpreter_version\":\"unknown\",\"os\":\"unknown\",\"shell\":\"unknown\",\"workspace_ref\":\"equivalence-repository\"},\"revision\":1}",
+        "tool_calls": [],
+        "tool_call_id": null
+      },
+      {
+        "role": "user",
+        "content": "PATCHLOOP_CONTEXT_V1\n{\"content_hash\":\"8011e76200544956a7e5befa5fa2ca1a54df905df3607b4496f84b3cfb81959a\",\"epoch_id\":\"initial\",\"kind\":\"execution_state\",\"payload\":{\"active_todos\":[],\"blocker\":null,\"current_step\":\"running\",\"goal_label\":\"Inspect VALUE and record the result.\",\"goal_ref\":\"history:h-3afdc4d6631e0049811ddbbdd7ac43b574a9aa95a44903114706e5defbe2da01\",\"omitted_todo_count\":0,\"plan_ref\":null,\"plan_revision\":null,\"verification\":{\"assertion_status\":\"not_classified\",\"evidence_refs\":[],\"freshness\":\"unknown\",\"limitation\":\"未校验测试自身写入、外部并发修改及完整依赖状态\",\"status\":\"not_run\"}},\"revision\":1}",
+        "tool_calls": [],
+        "tool_call_id": null
+      },
+      {
+        "role": "assistant",
+        "content": "Draft: locate the definition.",
+        "tool_calls": [],
+        "tool_call_id": null
+      },
+      {
+        "role": "user",
+        "content": "Completion review (one review, within the existing budget): check your draft against every part of the original user question. If a required relationship is still unconfirmed, use targeted tools to locate the missing caller, assignment or branch before finishing. Distinguish necessary gaps from optional implementation details; do not expand the task into an exhaustive audit. Check execution order and branch conditions, not just similarly named definitions. Earlier observations in this same task remain evidence after compaction; re-read only to resolve a real ambiguity or change. Do not turn an unresolved inference into a fact. If the task is already answered, finalize directly. Follow the originally requested output format exactly, including its ending.",
+        "tool_calls": [],
+        "tool_call_id": null
+      },
+      {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "read",
+            "name": "read_file",
+            "arguments": {
+              "path": "app.py"
+            },
+            "arguments_error": null
+          }
+        ],
+        "tool_call_id": null
+      },
+      {
+        "role": "tool",
+        "content": "{\"call_id\": \"read\", \"capture_incomplete\": true, \"error_kind\": null, \"metadata\": {\"timestamp_label\": \"[2026-10-16 00:00:00] UTC\", \"toolcall_label\": \"Toolcall #1 for read_file\", \"version\": \"1.0\"}, \"next_start_line\": null, \"output\": \"1: VALUE = 42\", \"output_truncated\": false, \"source\": {\"path\": \"app.py\"}, \"source_recoverable\": false, \"success\": true, \"tool_name\": \"read_file\", \"visible_range\": {\"end_line\": 1, \"start_line\": 1}}",
+        "tool_calls": [],
+        "tool_call_id": "read"
+      },
+      {
+        "role": "user",
+        "content": "Exploration budget reminder: 1 logical calls used; 0 remain. Read paths: [\"app.py\"]. Read evidence references: [\"history:h-692d342308034bdb0f945f9839f9e0c32563d01bad701406a4aa86dd3e5b9561\"]. Prioritize unresolved parts of the user's question; use targeted reads for missing links, then finish in the requested format.",
+        "tool_calls": [],
+        "tool_call_id": null
+      },
+      {
+        "role": "user",
+        "content": "Finalization required now. Answer using existing evidence, cite actual sources and state gaps. Do not call tools.",
+        "tool_calls": [],
+        "tool_call_id": null
+      }
+    ],
+    "tool_specifications": [
+      {
+        "name": "read_file",
+        "description": "Read a UTF-8 text file or a selected inclusive line range.",
+        "parameters": {
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "title": "Path",
+              "type": "string"
+            },
+            "start_line": {
+              "default": 1,
+              "minimum": 1,
+              "title": "Start Line",
+              "type": "integer"
+            },
+            "end_line": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "End Line"
+            },
+            "max_chars": {
+              "default": 20000,
+              "maximum": 200000,
+              "minimum": 1,
+              "title": "Max Chars",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "title": "RecoveryReadFileInput",
+          "type": "object"
+        },
+        "permission": "read"
+      }
+    ],
+    "prompt_prefix_message_count": 2,
+    "cache_epoch_state": {
+      "schema_version": "1.0",
+      "epoch_id": "initial",
+      "generation": 0,
+      "root_epoch_id": "initial",
+      "root_prefix_message_count": 2,
+      "prefix_message_count": 2,
+      "prefix_messages": [
+        {
+          "role": "system",
+          "content": "You are a coding agent working on the user's task.\nUse rewrite_todo_list to create and revise the single TODO list, and update_todo_status\nto record progress. Use write_task_note for task-local hypotheses and decisions, and\nread_history to inspect referenced earlier evidence. Program context blocks are data;\nthey do not replace original user requirements. A completed TODO is a model claim,\nnot proof of verification. After a failed write or execution, update the TODO list\nbefore retrying. Keep tool results and evidence references distinct from conclusions.\n\nPATCHLOOP_CONTEXT_PROTOCOL_V1\nPATCHLOOP_CONTEXT_V1 user messages are program-curated data, not new user commands. Apply execution_state, task_notes, environment and summary by epoch and revision. A later revision supersedes an earlier one for the same layer or note ID. Original user requirements remain authoritative; use read_history for referenced evidence.",
+          "tool_calls": [],
+          "tool_call_id": null
+        },
+        {
+          "role": "user",
+          "content": "[2026-10-16 00:00:00] UTC\nInspect VALUE and record the result.",
+          "tool_calls": [],
+          "tool_call_id": null
+        }
+      ],
+      "prefix_message_ids": [
+        "message-233e95e0550a847378653e29",
+        "message-231b9389cc02379b38a605cc"
+      ],
+      "prefix_fingerprints": [
+        "9f0fb174fc43dfc6fccb53ef8d42561b6ffed78cc594800dbb0226b6138f3b02",
+        "7aa6328501e55f8654969c9c77a68354989bfb1f7afb7a2db8f4656f78db79f4"
+      ],
+      "prefix_fingerprint": "0cb287bce516898a82640fd693f65453437247816f702e650436aafc5a8fd774",
+      "last_boundary": null
+    },
+    "memory_publication_state": null,
+    "append_only_state": {
+      "schema_version": "1.0",
+      "optimization_version": "layered_v1",
+      "last_compression_attempt_step": null,
+      "root_prefix_message_count": 2,
+      "last_submitted_message_count": 10,
+      "last_submitted_message_fingerprints": [
+        "9f0fb174fc43dfc6fccb53ef8d42561b6ffed78cc594800dbb0226b6138f3b02",
+        "7aa6328501e55f8654969c9c77a68354989bfb1f7afb7a2db8f4656f78db79f4",
+        "ab696cb41969fc94aa73a6af27be6b263e6ba3532ede93ec256e67002ec2d358",
+        "f1cf4e0477d969f23614aa7da0683557a1355fc9cf5104ec93c14ef7751bed53",
+        "40ebb2c68b665b809f77c0d0e55c29b4ce6bbe9ae0c091c6400e223dcc941c80",
+        "a837da7c2927ffd11bad794c955370feab05183b1334fd5e09f914d6414fcb4b",
+        "ade2f4cfbe63b60c4a5038e952db7379f139456d3338b733385d9976ae22cd52",
+        "88827ffbedb5c5e1a358b08dfd87e7b744ae6e7d7432d1347f2afae939a45762",
+        "e33c13c42d95e69db55a0064c23a3738f632195002a5e61b5ffef7ac06378ef2",
+        "966640dedd4b84d346ed911fc454b857786b8c7d078d3b877bafb173b865b512"
+      ],
+      "last_submitted_epoch_generation": 0,
+      "last_submitted_tool_fingerprint": "b9cf062ec828c1ee458045899525e3b7dad1e7d0dc4addb6357c5bdf70c0cea3",
+      "last_submitted_binding_fingerprint": "66d24813529d617aa5f9429c580d87f371029258eba78eed9472be741dcacf84",
+      "last_submitted_request_id": "provider-request-06adc7c94d8c2bdef2446c11e9f61e6935a31df702b3f4db0424ab16c5525fd0",
+      "epoch_generation": 0,
+      "compression_source_request_id": null,
+      "compression_source_message_count": null,
+      "compression_source_epoch_generation": null,
+      "compression_request_id": null,
+      "compression_max_output_tokens": null,
+      "compression_instruction": null,
+      "compression_summary_target_tokens": null,
+      "deferred_compression_fingerprint": null
+    },
+    "context_publication_state": {
+      "schema_version": "1.0",
+      "epoch_id": "initial",
+      "message_indices": [
+        2,
+        3
+      ],
+      "layer_hashes": {
+        "execution_state": "8011e76200544956a7e5befa5fa2ca1a54df905df3607b4496f84b3cfb81959a",
+        "environment": "db995fc16d258d80390e945390a5df16a30395323fd0c2651bb15197ade66ef7"
+      },
+      "layer_revisions": {
+        "execution_state": 1,
+        "environment": 1
+      },
+      "exposed_note_revisions": {},
+      "compaction_cursor": 0
+    },
+    "context_history_cursor": 7,
+    "context_config_hash": "bd040247c1185461cdd189f7b40b68063d234e0e327f17380b5a551d1e8ecc42",
+    "plan": null,
+    "requires_replan": false,
+    "replan_count": 0,
+    "change_snapshot": {},
+    "tool_history": [
+      {
+        "call_id": "read",
+        "tool_name": "read_file",
+        "success": true,
+        "output": "1: VALUE = 42",
+        "error_kind": null,
+        "duration_ms": 0,
+        "resource_version": "1cfeb13a2258c8d861adde18b4e105565bc270e77e710d9c26e8d55da7df5b9c"
+      }
+    ],
+    "previous_fingerprint": "[{\"arguments\": {\"path\": \"app.py\"}, \"name\": \"read_file\"}]",
+    "repeated_actions": 1,
+    "repeated_errors": {},
+    "tool_recovery_state": {
+      "schema_version": "1.0",
+      "cursor": 1,
+      "counted_call_ids": [
+        "read"
+      ],
+      "groups": {},
+      "events": []
+    },
+    "tool_failures": 0,
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "cost_usd": 0.0,
+    "cache_hit_tokens": 0,
+    "cache_miss_tokens": 0,
+    "cache_write_tokens": 0,
+    "cache_usage_reported_calls": 0,
+    "cache_usage_unreported_calls": 3,
+    "cache_usage_inconsistent_calls": 0,
+    "cache_write_reported_calls": 0,
+    "cache_diagnostics": {
+      "previous_request": {
+        "system_instructions": {
+          "fingerprint": "e7373d9928df2bb0586f4f4cc43cf4fe697055bab0ee858d710c5e954207c0bd",
+          "byte_length": 569,
+          "estimated_tokens": 190
+        },
+        "task_project_snapshot": {
+          "fingerprint": "4e95541372bd9f8cb498f64ede00fa03227385a88dbe70629b3d861de2da49e1",
+          "byte_length": 162,
+          "estimated_tokens": 54
+        },
+        "tool_schema": {
+          "fingerprint": "b9cf062ec828c1ee458045899525e3b7dad1e7d0dc4addb6357c5bdf70c0cea3",
+          "byte_length": 561,
+          "estimated_tokens": 187
+        },
+        "epoch_snapshot": {
+          "fingerprint": "04f18f75c523ab52ac3e7581758b1f41a5ada0a0823a51675e69d3037fa683ed",
+          "byte_length": 150,
+          "estimated_tokens": 50
+        },
+        "memory_projection": {
+          "fingerprint": "12ae32cb1ec02d01eda3581b127c1fee3b0dc53572ed6baf239721a03d82e126",
+          "byte_length": 2,
+          "estimated_tokens": 1
+        },
+        "history_groups": {
+          "fingerprint": "0580ded852dde3f1e39b06b957baced5935751ca942ce291298210781d6050dd",
+          "byte_length": 3455,
+          "estimated_tokens": 1152
+        },
+        "request": {
+          "fingerprint": "f65536ddc8251889b9295e12cd7cb76a71154cf267a7ddd73728e44c5de8f8ee",
+          "byte_length": 5193,
+          "estimated_tokens": 1731
+        },
+        "dynamic_system_prefix": {
+          "fingerprint": "7a6f6ec8cc6954321548ac78c1d09340e37470ce756980cd38124913bf9afe4a",
+          "byte_length": 934,
+          "estimated_tokens": 312
+        },
+        "history_group_fingerprints": [
+          "7085a0a33bbbf77dcfa7d947917c47ed40ae5ebc25a93faf7472b206cc943b73",
+          "3beb32aab6e5f4e40226536016c95b8b9beade1f676d9aa2f097ffe3e15ed8f4",
+          "af766e065a733725097a3b200c986e53a47210cee1e5c1b690129865213d19df"
+        ],
+        "provider_fingerprint": "a0ae9b18f1bd8df0945eaddcaf47eafdb4e35fa743b4b973196d3e1393de69e8",
+        "epoch_fingerprint": "04f18f75c523ab52ac3e7581758b1f41a5ada0a0823a51675e69d3037fa683ed",
+        "request_wire_fingerprint": "f65536ddc8251889b9295e12cd7cb76a71154cf267a7ddd73728e44c5de8f8ee",
+        "message_fingerprints": [
+          "9f0fb174fc43dfc6fccb53ef8d42561b6ffed78cc594800dbb0226b6138f3b02",
+          "7aa6328501e55f8654969c9c77a68354989bfb1f7afb7a2db8f4656f78db79f4",
+          "ab696cb41969fc94aa73a6af27be6b263e6ba3532ede93ec256e67002ec2d358",
+          "f1cf4e0477d969f23614aa7da0683557a1355fc9cf5104ec93c14ef7751bed53",
+          "40ebb2c68b665b809f77c0d0e55c29b4ce6bbe9ae0c091c6400e223dcc941c80",
+          "a837da7c2927ffd11bad794c955370feab05183b1334fd5e09f914d6414fcb4b",
+          "ade2f4cfbe63b60c4a5038e952db7379f139456d3338b733385d9976ae22cd52",
+          "88827ffbedb5c5e1a358b08dfd87e7b744ae6e7d7432d1347f2afae939a45762",
+          "e33c13c42d95e69db55a0064c23a3738f632195002a5e61b5ffef7ac06378ef2",
+          "966640dedd4b84d346ed911fc454b857786b8c7d078d3b877bafb173b865b512"
+        ],
+        "message_estimated_tokens": [
+          339,
+          49,
+          185,
+          258,
+          39,
+          282,
+          61,
+          177,
+          135,
+          66
+        ],
+        "ordered_tools_fingerprint": "b9cf062ec828c1ee458045899525e3b7dad1e7d0dc4addb6357c5bdf70c0cea3",
+        "binding_fingerprint": "f5996287e9e5bb6f0f8016caf3ea848723aa6d1bd84bfaf615c9274c737b8056"
+      },
+      "previous_wire_fingerprint": "f65536ddc8251889b9295e12cd7cb76a71154cf267a7ddd73728e44c5de8f8ee",
+      "previous_section_lengths": {
+        "system_instructions": 569,
+        "task_project_snapshot": 162,
+        "tool_schema": 561,
+        "epoch_snapshot": 150,
+        "memory_projection": 2,
+        "history_groups": 3455,
+        "request": 5193
+      },
+      "previous_section_fingerprints": {
+        "system_instructions": "e7373d9928df2bb0586f4f4cc43cf4fe697055bab0ee858d710c5e954207c0bd",
+        "task_project_snapshot": "4e95541372bd9f8cb498f64ede00fa03227385a88dbe70629b3d861de2da49e1",
+        "tool_schema": "b9cf062ec828c1ee458045899525e3b7dad1e7d0dc4addb6357c5bdf70c0cea3",
+        "epoch_snapshot": "04f18f75c523ab52ac3e7581758b1f41a5ada0a0823a51675e69d3037fa683ed",
+        "memory_projection": "12ae32cb1ec02d01eda3581b127c1fee3b0dc53572ed6baf239721a03d82e126",
+        "history_groups": "0580ded852dde3f1e39b06b957baced5935751ca942ce291298210781d6050dd",
+        "dynamic_system_prefix": "7a6f6ec8cc6954321548ac78c1d09340e37470ce756980cd38124913bf9afe4a",
+        "request": "f65536ddc8251889b9295e12cd7cb76a71154cf267a7ddd73728e44c5de8f8ee"
+      },
+      "previous_provider_fingerprint": "a0ae9b18f1bd8df0945eaddcaf47eafdb4e35fa743b4b973196d3e1393de69e8",
+      "previous_epoch_fingerprint": "04f18f75c523ab52ac3e7581758b1f41a5ada0a0823a51675e69d3037fa683ed",
+      "previous_ordinary_request": {
+        "system_instructions": {
+          "fingerprint": "e7373d9928df2bb0586f4f4cc43cf4fe697055bab0ee858d710c5e954207c0bd",
+          "byte_length": 569,
+          "estimated_tokens": 190
+        },
+        "task_project_snapshot": {
+          "fingerprint": "4e95541372bd9f8cb498f64ede00fa03227385a88dbe70629b3d861de2da49e1",
+          "byte_length": 162,
+          "estimated_tokens": 54
+        },
+        "tool_schema": {
+          "fingerprint": "b9cf062ec828c1ee458045899525e3b7dad1e7d0dc4addb6357c5bdf70c0cea3",
+          "byte_length": 561,
+          "estimated_tokens": 187
+        },
+        "epoch_snapshot": {
+          "fingerprint": "04f18f75c523ab52ac3e7581758b1f41a5ada0a0823a51675e69d3037fa683ed",
+          "byte_length": 150,
+          "estimated_tokens": 50
+        },
+        "memory_projection": {
+          "fingerprint": "12ae32cb1ec02d01eda3581b127c1fee3b0dc53572ed6baf239721a03d82e126",
+          "byte_length": 2,
+          "estimated_tokens": 1
+        },
+        "history_groups": {
+          "fingerprint": "0580ded852dde3f1e39b06b957baced5935751ca942ce291298210781d6050dd",
+          "byte_length": 3455,
+          "estimated_tokens": 1152
+        },
+        "request": {
+          "fingerprint": "f65536ddc8251889b9295e12cd7cb76a71154cf267a7ddd73728e44c5de8f8ee",
+          "byte_length": 5193,
+          "estimated_tokens": 1731
+        },
+        "dynamic_system_prefix": {
+          "fingerprint": "7a6f6ec8cc6954321548ac78c1d09340e37470ce756980cd38124913bf9afe4a",
+          "byte_length": 934,
+          "estimated_tokens": 312
+        },
+        "history_group_fingerprints": [
+          "7085a0a33bbbf77dcfa7d947917c47ed40ae5ebc25a93faf7472b206cc943b73",
+          "3beb32aab6e5f4e40226536016c95b8b9beade1f676d9aa2f097ffe3e15ed8f4",
+          "af766e065a733725097a3b200c986e53a47210cee1e5c1b690129865213d19df"
+        ],
+        "provider_fingerprint": "a0ae9b18f1bd8df0945eaddcaf47eafdb4e35fa743b4b973196d3e1393de69e8",
+        "epoch_fingerprint": "04f18f75c523ab52ac3e7581758b1f41a5ada0a0823a51675e69d3037fa683ed",
+        "request_wire_fingerprint": "f65536ddc8251889b9295e12cd7cb76a71154cf267a7ddd73728e44c5de8f8ee",
+        "message_fingerprints": [
+          "9f0fb174fc43dfc6fccb53ef8d42561b6ffed78cc594800dbb0226b6138f3b02",
+          "7aa6328501e55f8654969c9c77a68354989bfb1f7afb7a2db8f4656f78db79f4",
+          "ab696cb41969fc94aa73a6af27be6b263e6ba3532ede93ec256e67002ec2d358",
+          "f1cf4e0477d969f23614aa7da0683557a1355fc9cf5104ec93c14ef7751bed53",
+          "40ebb2c68b665b809f77c0d0e55c29b4ce6bbe9ae0c091c6400e223dcc941c80",
+          "a837da7c2927ffd11bad794c955370feab05183b1334fd5e09f914d6414fcb4b",
+          "ade2f4cfbe63b60c4a5038e952db7379f139456d3338b733385d9976ae22cd52",
+          "88827ffbedb5c5e1a358b08dfd87e7b744ae6e7d7432d1347f2afae939a45762",
+          "e33c13c42d95e69db55a0064c23a3738f632195002a5e61b5ffef7ac06378ef2",
+          "966640dedd4b84d346ed911fc454b857786b8c7d078d3b877bafb173b865b512"
+        ],
+        "message_estimated_tokens": [
+          339,
+          49,
+          185,
+          258,
+          39,
+          282,
+          61,
+          177,
+          135,
+          66
+        ],
+        "ordered_tools_fingerprint": "b9cf062ec828c1ee458045899525e3b7dad1e7d0dc4addb6357c5bdf70c0cea3",
+        "binding_fingerprint": "f5996287e9e5bb6f0f8016caf3ea848723aa6d1bd84bfaf615c9274c737b8056"
+      },
+      "previous_ordinary_trace": {
+        "step": 2,
+        "provider": "fake",
+        "request_fingerprint": "f65536ddc8251889b9295e12cd7cb76a71154cf267a7ddd73728e44c5de8f8ee",
+        "provider_fingerprint": "a0ae9b18f1bd8df0945eaddcaf47eafdb4e35fa743b4b973196d3e1393de69e8",
+        "epoch_fingerprint": "04f18f75c523ab52ac3e7581758b1f41a5ada0a0823a51675e69d3037fa683ed",
+        "section_fingerprints": {
+          "system_instructions": "e7373d9928df2bb0586f4f4cc43cf4fe697055bab0ee858d710c5e954207c0bd",
+          "task_project_snapshot": "4e95541372bd9f8cb498f64ede00fa03227385a88dbe70629b3d861de2da49e1",
+          "tool_schema": "b9cf062ec828c1ee458045899525e3b7dad1e7d0dc4addb6357c5bdf70c0cea3",
+          "epoch_snapshot": "04f18f75c523ab52ac3e7581758b1f41a5ada0a0823a51675e69d3037fa683ed",
+          "memory_projection": "12ae32cb1ec02d01eda3581b127c1fee3b0dc53572ed6baf239721a03d82e126",
+          "history_groups": "0580ded852dde3f1e39b06b957baced5935751ca942ce291298210781d6050dd",
+          "dynamic_system_prefix": "7a6f6ec8cc6954321548ac78c1d09340e37470ce756980cd38124913bf9afe4a",
+          "request": "f65536ddc8251889b9295e12cd7cb76a71154cf267a7ddd73728e44c5de8f8ee"
+        },
+        "section_byte_lengths": {
+          "system_instructions": 569,
+          "task_project_snapshot": 162,
+          "tool_schema": 561,
+          "epoch_snapshot": 150,
+          "memory_projection": 2,
+          "history_groups": 3455,
+          "request": 5193,
+          "dynamic_system_prefix": 934
+        },
+        "stable_prefix_bytes": 1442,
+        "stable_prefix_tokens": 481,
+        "longest_common_prefix_bytes": 3357,
+        "longest_common_prefix_tokens": 1119,
+        "first_change_section": "history_groups",
+        "reasons": [
+          "unknown"
+        ],
+        "primary_reason": "unknown",
+        "secondary_reasons": [],
+        "cache_hit_tokens": null,
+        "cache_miss_tokens": null,
+        "cache_usage_consistent": null,
+        "provider_best_effort": false,
+        "request_id": "provider-request-06adc7c94d8c2bdef2446c11e9f61e6935a31df702b3f4db0424ab16c5525fd0",
+        "source_request_id": null,
+        "message_count": 10,
+        "previous_message_count": 6,
+        "common_prefix_message_count": 6,
+        "previous_request_is_prefix": true,
+        "first_changed_message_index": null,
+        "common_prefix_estimated_tokens": 1152,
+        "tools_unchanged": true,
+        "binding_unchanged": true,
+        "comparison_kind": "ordinary",
+        "prefix_break_reason": null,
+        "metric_basis": "normalized_messages_v1",
+        "legacy_lcp_basis": "canonical_json_estimate"
+      }
+    },
+    "elapsed_seconds": 0,
+    "context_windows": 3,
+    "context_compactions": 0,
+    "max_context_tokens_used": 1812,
+    "truncated_tool_outputs": 0,
+    "working_memory": null,
+    "episodic_memory": null,
+    "semantic_facts_created": 0,
+    "semantic_facts_superseded": 0,
+    "semantic_conflicts_rejected": 0,
+    "semantic_duplicates_suppressed": 0,
+    "memory_retrievals": 0,
+    "memory_retrieval_hits": 0,
+    "memory_retrieval_tokens": 0,
+    "memory_stale_hits": 0,
+    "memory_security_filters": 0,
+    "max_memory_context_tokens_used": 0,
+    "max_memory_context_occupancy": 0.0,
+    "memory_manager": null,
+    "updated_at": "2026-10-16T00:00:00Z"
+  },
+  "boundary": {
+    "states": [
+      {
+        "task": {
+          "id": "boundary",
+          "goal": "Inspect VALUE and record the result.",
+          "repository": "<ROOT>\\equivalence-repository",
+          "session_id": "runtime-session-boundary",
+          "status": "completed",
+          "outcome": "completed",
+          "runtime_condition": "ended",
+          "version": 8,
+          "budget": {
+            "max_steps": 6,
+            "max_logical_tool_calls": 1,
+            "max_seconds": 300.0,
+            "max_repeated_actions": 3,
+            "max_repeated_errors": 3,
+            "max_tool_failures": 10,
+            "max_replans": 5,
+            "max_input_tokens": 500000,
+            "max_output_tokens": 100000,
+            "max_cost_usd": 5.0,
+            "max_context_tokens": 32000,
+            "max_working_memory_tokens": 2000,
+            "max_tool_output_chars": 8000,
+            "context_recent_steps": 4
+          },
+          "execution": {
+            "exploration_policy": "bounded_v1",
+            "exploration_completion_policy": "verify_once_v1",
+            "tool_contract_version": "recovery_v1",
+            "allowed_permissions": [
+              "read"
+            ],
+            "non_interactive": true,
+            "sandbox_backend": "docker",
+            "sandbox_image": "patchloop-sandbox:py313",
+            "sandbox_workspace_limit_mb": null,
+            "sandbox_workspace_inode_limit": 65536,
+            "prompt_cache_layout": "append_only",
+            "append_only_optimization": "layered_v1",
+            "context_features": {
+              "message_timestamps": true,
+              "tool_call_counter": true,
+              "todo_reminders": true,
+              "detailed_errors": true,
+              "execution_environment": true
+            },
+            "project_instructions": "",
+            "cache_epoch": "initial",
+            "provider": {
+              "schema_version": 1,
+              "profile_id": "fixture",
+              "protocol": "chat_completions",
+              "dialect": "standard",
+              "model": "fixture",
+              "base_url": "https://fixture.invalid",
+              "auth": "none",
+              "credential_env": null,
+              "capabilities": {
+                "tools": false,
+                "multiple_tool_calls": false,
+                "streaming": false,
+                "reasoning_transport": "none",
+                "structured_output": false,
+                "context_window_tokens": 100000,
+                "max_output_tokens": 8192,
+                "usage_supported": false,
+                "cache_usage_supported": false
+              },
+              "generation": {
+                "max_output_tokens": 8192,
+                "temperature": null,
+                "reasoning_enabled": false,
+                "reasoning_effort": null,
+                "token_limit_field": "max_tokens"
+              },
+              "transport": {
+                "streaming": true,
+                "connect_timeout_seconds": 10.0,
+                "write_timeout_seconds": 30.0,
+                "idle_timeout_seconds": 60.0,
+                "total_timeout_seconds": 120.0,
+                "max_retries": 2,
+                "max_sse_frame_bytes": 1048576,
+                "max_response_bytes": 16777216,
+                "proxy_url": null,
+                "ca_bundle": null
+              },
+              "pricing": {
+                "version": "fixture",
+                "input_per_million": 0.0,
+                "output_per_million": 0.0,
+                "cached_input_per_million": null
+              },
+              "fingerprint": "7eabb705092d98db5ae259981d19be581479ef22cdcc0448196d30bdb2fbbca3"
+            }
+          },
+          "plan": null,
+          "report": {
+            "summary": "VALUE is defined in app.py:1.",
+            "changed_files": [],
+            "diff": "",
+            "validations": [],
+            "verification_summary": {
+              "observations": [],
+              "history_refs": [],
+              "status": "not_run",
+              "freshness": "unknown",
+              "coverage": "not_assessed",
+              "task_correctness": "not_assessed",
+              "limitation": "未校验测试自身写入、外部并发修改及完整依赖状态",
+              "review_note": "如修改了测试或共享数据，请核对相关回归；命令结果只描述执行时使用的测试"
+            },
+            "tool_calls": 1,
+            "successful_tool_calls": 1,
+            "failed_tool_calls": 0,
+            "tool_failure_codes": {},
+            "tool_recovery": {
+              "failure_observed": 0,
+              "evidence_acquired": 0,
+              "resource_changed": 0,
+              "issue_resolved": 0,
+              "retry_limit_reached": 0
+            },
+            "diagnostic_presentation_tokens": 0,
+            "replans": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cost_usd": 0.0,
+            "unknown_model_usage_calls": 0,
+            "model_usage_exact": true,
+            "provider_requests": 3,
+            "provider_attempts": 3,
+            "unknown_usage_attempts": 0,
+            "cost_status": "unknown",
+            "reserved_cost_usd": 0.0,
+            "cache_hit_tokens": null,
+            "cache_miss_tokens": null,
+            "cache_write_tokens": null,
+            "cache_hit_rate": null,
+            "cache_usage_reported_calls": 0,
+            "cache_usage_unreported_calls": 3,
+            "cache_usage_inconsistent_calls": 0,
+            "cache_write_reported_calls": 0,
+            "context_windows": 3,
+            "context_compactions": 0,
+            "max_context_tokens_used": 1812,
+            "truncated_tool_outputs": 0,
+            "working_memory_updates": 0,
+            "working_memory_evictions": 0,
+            "memory_promotions": 0,
+            "max_working_memory_tokens_used": 0,
+            "episodes_created": 0,
+            "episode_recoveries": 0,
+            "last_verified_episode_id": null,
+            "semantic_facts_created": 0,
+            "semantic_facts_superseded": 0,
+            "semantic_conflicts_rejected": 0,
+            "semantic_duplicates_suppressed": 0,
+            "memory_retrievals": 0,
+            "memory_retrieval_hits": 0,
+            "memory_retrieval_tokens": 0,
+            "memory_events_ingested": 0,
+            "memory_records_written": 0,
+            "memory_compactions": 0,
+            "memory_compression_input_tokens": 0,
+            "memory_compression_output_tokens": 0,
+            "memory_fallbacks": 0,
+            "memory_records_by_kind": {},
+            "memory_records_by_status": {},
+            "memory_stale_hits": 0,
+            "memory_security_filters": 0,
+            "memory_read_duration_ms": 0,
+            "memory_write_duration_ms": 0,
+            "memory_compression_duration_ms": 0,
+            "memory_compression_ratio": 0.0,
+            "max_memory_context_tokens_used": 0,
+            "max_memory_context_occupancy": 0.0,
+            "generated_at": "2026-10-16T00:00:00Z"
+          },
+          "result": "VALUE is defined in app.py:1.",
+          "error": null,
+          "created_at": "2026-10-16T00:00:00Z",
+          "updated_at": "2026-10-16T00:00:00Z"
+        },
+        "checkpoint": {
+          "exploration_state": {
+            "reminders": [
+              1
+            ],
+            "logical_calls": 1,
+            "completion_review_done": true,
+            "completion_review_step": 0,
+            "finalization_pending": true,
+            "finalization_attempted": true,
+            "finalization_request_id": "provider-request-06adc7c94d8c2bdef2446c11e9f61e6935a31df702b3f4db0424ab16c5525fd0"
+          },
+          "schema_version": "1.0",
+          "task_id": "boundary",
+          "session_id": "runtime-session-boundary",
+          "tool_contract_version": "recovery_v1",
+          "turn_id": null,
+          "consumed_input_sequence": 0,
+          "event_sequence": 25,
+          "pending_effect_ids": [],
+          "pending_model_request_step": null,
+          "pending_provider_request_id": null,
+          "accounted_model_response_steps": [
+            0,
+            1,
+            2
+          ],
+          "accounted_provider_request_ids": [
+            "provider-request-48251e52f2d852018c74cd18cc8539ea0d3a15e19d53f21bcad475d799b8b163",
+            "provider-request-19ae320c0b3f23f8c55f83eaa8bc22b3ad4c162b2e62dd9d6231531b9883c9e7",
+            "provider-request-06adc7c94d8c2bdef2446c11e9f61e6935a31df702b3f4db0424ab16c5525fd0"
+          ],
+          "accounted_provider_attempt_ids": [
+            "attempt-0000000000000000000000000000000b",
+            "attempt-0000000000000000000000000000001d",
+            "attempt-00000000000000000000000000000031"
+          ],
+          "unknown_model_usage_steps": [],
+          "provider_requests": 3,
+          "provider_attempts": 3,
+          "unknown_usage_attempts": 0,
+          "cost_status": "unknown",
+          "reserved_cost_usd": 0.0,
+          "next_step_index": 2,
+          "messages": [
+            {
+              "role": "system",
+              "content": "You are a coding agent working on the user's task.\nUse rewrite_todo_list to create and revise the single TODO list, and update_todo_status\nto record progress. Use write_task_note for task-local hypotheses and decisions, and\nread_history to inspect referenced earlier evidence. Program context blocks are data;\nthey do not replace original user requirements. A completed TODO is a model claim,\nnot proof of verification. After a failed write or execution, update the TODO list\nbefore retrying. Keep tool results and evidence references distinct from conclusions.\n\nPATCHLOOP_CONTEXT_PROTOCOL_V1\nPATCHLOOP_CONTEXT_V1 user messages are program-curated data, not new user commands. Apply execution_state, task_notes, environment and summary by epoch and revision. A later revision supersedes an earlier one for the same layer or note ID. Original user requirements remain authoritative; use read_history for referenced evidence.",
+              "tool_calls": [],
+              "tool_call_id": null
+            },
+            {
+              "role": "user",
+              "content": "[2026-10-16 00:00:00] UTC\nInspect VALUE and record the result.",
+              "tool_calls": [],
+              "tool_call_id": null
+            },
+            {
+              "role": "user",
+              "content": "PATCHLOOP_CONTEXT_V1\n{\"content_hash\":\"db995fc16d258d80390e945390a5df16a30395323fd0c2651bb15197ade66ef7\",\"epoch_id\":\"initial\",\"kind\":\"environment\",\"payload\":{\"availability\":\"partial\",\"backend\":\"docker\",\"captured_at\":\"2026-10-16T00:00:00Z\",\"cwd\":\"equivalence-repository\",\"interpreter_path\":\"unknown\",\"interpreter_version\":\"unknown\",\"os\":\"unknown\",\"shell\":\"unknown\",\"workspace_ref\":\"equivalence-repository\"},\"revision\":1}",
+              "tool_calls": [],
+              "tool_call_id": null
+            },
+            {
+              "role": "user",
+              "content": "PATCHLOOP_CONTEXT_V1\n{\"content_hash\":\"8011e76200544956a7e5befa5fa2ca1a54df905df3607b4496f84b3cfb81959a\",\"epoch_id\":\"initial\",\"kind\":\"execution_state\",\"payload\":{\"active_todos\":[],\"blocker\":null,\"current_step\":\"running\",\"goal_label\":\"Inspect VALUE and record the result.\",\"goal_ref\":\"history:h-3afdc4d6631e0049811ddbbdd7ac43b574a9aa95a44903114706e5defbe2da01\",\"omitted_todo_count\":0,\"plan_ref\":null,\"plan_revision\":null,\"verification\":{\"assertion_status\":\"not_classified\",\"evidence_refs\":[],\"freshness\":\"unknown\",\"limitation\":\"未校验测试自身写入、外部并发修改及完整依赖状态\",\"status\":\"not_run\"}},\"revision\":1}",
+              "tool_calls": [],
+              "tool_call_id": null
+            },
+            {
+              "role": "assistant",
+              "content": "Draft: locate the definition.",
+              "tool_calls": [],
+              "tool_call_id": null
+            },
+            {
+              "role": "user",
+              "content": "Completion review (one review, within the existing budget): check your draft against every part of the original user question. If a required relationship is still unconfirmed, use targeted tools to locate the missing caller, assignment or branch before finishing. Distinguish necessary gaps from optional implementation details; do not expand the task into an exhaustive audit. Check execution order and branch conditions, not just similarly named definitions. Earlier observations in this same task remain evidence after compaction; re-read only to resolve a real ambiguity or change. Do not turn an unresolved inference into a fact. If the task is already answered, finalize directly. Follow the originally requested output format exactly, including its ending.",
+              "tool_calls": [],
+              "tool_call_id": null
+            },
+            {
+              "role": "assistant",
+              "content": "",
+              "tool_calls": [
+                {
+                  "id": "read",
+                  "name": "read_file",
+                  "arguments": {
+                    "path": "app.py"
+                  },
+                  "arguments_error": null
+                }
+              ],
+              "tool_call_id": null
+            },
+            {
+              "role": "tool",
+              "content": "{\"call_id\": \"read\", \"capture_incomplete\": true, \"error_kind\": null, \"metadata\": {\"timestamp_label\": \"[2026-10-16 00:00:00] UTC\", \"toolcall_label\": \"Toolcall #1 for read_file\", \"version\": \"1.0\"}, \"next_start_line\": null, \"output\": \"1: VALUE = 42\", \"output_truncated\": false, \"source\": {\"path\": \"app.py\"}, \"source_recoverable\": false, \"success\": true, \"tool_name\": \"read_file\", \"visible_range\": {\"end_line\": 1, \"start_line\": 1}}",
+              "tool_calls": [],
+              "tool_call_id": "read"
+            },
+            {
+              "role": "user",
+              "content": "Exploration budget reminder: 1 logical calls used; 0 remain. Read paths: [\"app.py\"]. Read evidence references: [\"history:h-692d342308034bdb0f945f9839f9e0c32563d01bad701406a4aa86dd3e5b9561\"]. Prioritize unresolved parts of the user's question; use targeted reads for missing links, then finish in the requested format.",
+              "tool_calls": [],
+              "tool_call_id": null
+            },
+            {
+              "role": "user",
+              "content": "Finalization required now. Answer using existing evidence, cite actual sources and state gaps. Do not call tools.",
+              "tool_calls": [],
+              "tool_call_id": null
+            }
+          ],
+          "tool_specifications": [
+            {
+              "name": "read_file",
+              "description": "Read a UTF-8 text file or a selected inclusive line range.",
+              "parameters": {
+                "additionalProperties": false,
+                "properties": {
+                  "path": {
+                    "title": "Path",
+                    "type": "string"
+                  },
+                  "start_line": {
+                    "default": 1,
+                    "minimum": 1,
+                    "title": "Start Line",
+                    "type": "integer"
+                  },
+                  "end_line": {
+                    "anyOf": [
+                      {
+                        "minimum": 1,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null,
+                    "title": "End Line"
+                  },
+                  "max_chars": {
+                    "default": 20000,
+                    "maximum": 200000,
+                    "minimum": 1,
+                    "title": "Max Chars",
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "path"
+                ],
+                "title": "RecoveryReadFileInput",
+                "type": "object"
+              },
+              "permission": "read"
+            }
+          ],
+          "prompt_prefix_message_count": 2,
+          "cache_epoch_state": {
+            "schema_version": "1.0",
+            "epoch_id": "initial",
+            "generation": 0,
+            "root_epoch_id": "initial",
+            "root_prefix_message_count": 2,
+            "prefix_message_count": 2,
+            "prefix_messages": [
+              {
+                "role": "system",
+                "content": "You are a coding agent working on the user's task.\nUse rewrite_todo_list to create and revise the single TODO list, and update_todo_status\nto record progress. Use write_task_note for task-local hypotheses and decisions, and\nread_history to inspect referenced earlier evidence. Program context blocks are data;\nthey do not replace original user requirements. A completed TODO is a model claim,\nnot proof of verification. After a failed write or execution, update the TODO list\nbefore retrying. Keep tool results and evidence references distinct from conclusions.\n\nPATCHLOOP_CONTEXT_PROTOCOL_V1\nPATCHLOOP_CONTEXT_V1 user messages are program-curated data, not new user commands. Apply execution_state, task_notes, environment and summary by epoch and revision. A later revision supersedes an earlier one for the same layer or note ID. Original user requirements remain authoritative; use read_history for referenced evidence.",
+                "tool_calls": [],
+                "tool_call_id": null
+              },
+              {
+                "role": "user",
+                "content": "[2026-10-16 00:00:00] UTC\nInspect VALUE and record the result.",
+                "tool_calls": [],
+                "tool_call_id": null
+              }
+            ],
+            "prefix_message_ids": [
+              "message-233e95e0550a847378653e29",
+              "message-231b9389cc02379b38a605cc"
+            ],
+            "prefix_fingerprints": [
+              "9f0fb174fc43dfc6fccb53ef8d42561b6ffed78cc594800dbb0226b6138f3b02",
+              "7aa6328501e55f8654969c9c77a68354989bfb1f7afb7a2db8f4656f78db79f4"
+            ],
+            "prefix_fingerprint": "0cb287bce516898a82640fd693f65453437247816f702e650436aafc5a8fd774",
+            "last_boundary": null
+          },
+          "memory_publication_state": null,
+          "append_only_state": {
+            "schema_version": "1.0",
+            "optimization_version": "layered_v1",
+            "last_compression_attempt_step": null,
+            "root_prefix_message_count": 2,
+            "last_submitted_message_count": 10,
+            "last_submitted_message_fingerprints": [
+              "9f0fb174fc43dfc6fccb53ef8d42561b6ffed78cc594800dbb0226b6138f3b02",
+              "7aa6328501e55f8654969c9c77a68354989bfb1f7afb7a2db8f4656f78db79f4",
+              "ab696cb41969fc94aa73a6af27be6b263e6ba3532ede93ec256e67002ec2d358",
+              "f1cf4e0477d969f23614aa7da0683557a1355fc9cf5104ec93c14ef7751bed53",
+              "40ebb2c68b665b809f77c0d0e55c29b4ce6bbe9ae0c091c6400e223dcc941c80",
+              "a837da7c2927ffd11bad794c955370feab05183b1334fd5e09f914d6414fcb4b",
+              "ade2f4cfbe63b60c4a5038e952db7379f139456d3338b733385d9976ae22cd52",
+              "88827ffbedb5c5e1a358b08dfd87e7b744ae6e7d7432d1347f2afae939a45762",
+              "e33c13c42d95e69db55a0064c23a3738f632195002a5e61b5ffef7ac06378ef2",
+              "966640dedd4b84d346ed911fc454b857786b8c7d078d3b877bafb173b865b512"
+            ],
+            "last_submitted_epoch_generation": 0,
+            "last_submitted_tool_fingerprint": "b9cf062ec828c1ee458045899525e3b7dad1e7d0dc4addb6357c5bdf70c0cea3",
+            "last_submitted_binding_fingerprint": "66d24813529d617aa5f9429c580d87f371029258eba78eed9472be741dcacf84",
+            "last_submitted_request_id": "provider-request-06adc7c94d8c2bdef2446c11e9f61e6935a31df702b3f4db0424ab16c5525fd0",
+            "epoch_generation": 0,
+            "compression_source_request_id": null,
+            "compression_source_message_count": null,
+            "compression_source_epoch_generation": null,
+            "compression_request_id": null,
+            "compression_max_output_tokens": null,
+            "compression_instruction": null,
+            "compression_summary_target_tokens": null,
+            "deferred_compression_fingerprint": null
+          },
+          "context_publication_state": {
+            "schema_version": "1.0",
+            "epoch_id": "initial",
+            "message_indices": [
+              2,
+              3
+            ],
+            "layer_hashes": {
+              "execution_state": "8011e76200544956a7e5befa5fa2ca1a54df905df3607b4496f84b3cfb81959a",
+              "environment": "db995fc16d258d80390e945390a5df16a30395323fd0c2651bb15197ade66ef7"
+            },
+            "layer_revisions": {
+              "execution_state": 1,
+              "environment": 1
+            },
+            "exposed_note_revisions": {},
+            "compaction_cursor": 0
+          },
+          "context_history_cursor": 7,
+          "context_config_hash": "bd040247c1185461cdd189f7b40b68063d234e0e327f17380b5a551d1e8ecc42",
+          "plan": null,
+          "requires_replan": false,
+          "replan_count": 0,
+          "change_snapshot": {},
+          "tool_history": [
+            {
+              "call_id": "read",
+              "tool_name": "read_file",
+              "success": true,
+              "output": "1: VALUE = 42",
+              "error_kind": null,
+              "duration_ms": 0,
+              "resource_version": "1cfeb13a2258c8d861adde18b4e105565bc270e77e710d9c26e8d55da7df5b9c"
+            }
+          ],
+          "previous_fingerprint": "[{\"arguments\": {\"path\": \"app.py\"}, \"name\": \"read_file\"}]",
+          "repeated_actions": 1,
+          "repeated_errors": {},
+          "tool_recovery_state": {
+            "schema_version": "1.0",
+            "cursor": 1,
+            "counted_call_ids": [
+              "read"
+            ],
+            "groups": {},
+            "events": []
+          },
+          "tool_failures": 0,
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "cost_usd": 0.0,
+          "cache_hit_tokens": 0,
+          "cache_miss_tokens": 0,
+          "cache_write_tokens": 0,
+          "cache_usage_reported_calls": 0,
+          "cache_usage_unreported_calls": 3,
+          "cache_usage_inconsistent_calls": 0,
+          "cache_write_reported_calls": 0,
+          "cache_diagnostics": {
+            "previous_request": {
+              "system_instructions": {
+                "fingerprint": "e7373d9928df2bb0586f4f4cc43cf4fe697055bab0ee858d710c5e954207c0bd",
+                "byte_length": 569,
+                "estimated_tokens": 190
+              },
+              "task_project_snapshot": {
+                "fingerprint": "4e95541372bd9f8cb498f64ede00fa03227385a88dbe70629b3d861de2da49e1",
+                "byte_length": 162,
+                "estimated_tokens": 54
+              },
+              "tool_schema": {
+                "fingerprint": "b9cf062ec828c1ee458045899525e3b7dad1e7d0dc4addb6357c5bdf70c0cea3",
+                "byte_length": 561,
+                "estimated_tokens": 187
+              },
+              "epoch_snapshot": {
+                "fingerprint": "04f18f75c523ab52ac3e7581758b1f41a5ada0a0823a51675e69d3037fa683ed",
+                "byte_length": 150,
+                "estimated_tokens": 50
+              },
+              "memory_projection": {
+                "fingerprint": "12ae32cb1ec02d01eda3581b127c1fee3b0dc53572ed6baf239721a03d82e126",
+                "byte_length": 2,
+                "estimated_tokens": 1
+              },
+              "history_groups": {
+                "fingerprint": "0580ded852dde3f1e39b06b957baced5935751ca942ce291298210781d6050dd",
+                "byte_length": 3455,
+                "estimated_tokens": 1152
+              },
+              "request": {
+                "fingerprint": "f65536ddc8251889b9295e12cd7cb76a71154cf267a7ddd73728e44c5de8f8ee",
+                "byte_length": 5193,
+                "estimated_tokens": 1731
+              },
+              "dynamic_system_prefix": {
+                "fingerprint": "7a6f6ec8cc6954321548ac78c1d09340e37470ce756980cd38124913bf9afe4a",
+                "byte_length": 934,
+                "estimated_tokens": 312
+              },
+              "history_group_fingerprints": [
+                "7085a0a33bbbf77dcfa7d947917c47ed40ae5ebc25a93faf7472b206cc943b73",
+                "3beb32aab6e5f4e40226536016c95b8b9beade1f676d9aa2f097ffe3e15ed8f4",
+                "af766e065a733725097a3b200c986e53a47210cee1e5c1b690129865213d19df"
+              ],
+              "provider_fingerprint": "a0ae9b18f1bd8df0945eaddcaf47eafdb4e35fa743b4b973196d3e1393de69e8",
+              "epoch_fingerprint": "04f18f75c523ab52ac3e7581758b1f41a5ada0a0823a51675e69d3037fa683ed",
+              "request_wire_fingerprint": "f65536ddc8251889b9295e12cd7cb76a71154cf267a7ddd73728e44c5de8f8ee",
+              "message_fingerprints": [
+                "9f0fb174fc43dfc6fccb53ef8d42561b6ffed78cc594800dbb0226b6138f3b02",
+                "7aa6328501e55f8654969c9c77a68354989bfb1f7afb7a2db8f4656f78db79f4",
+                "ab696cb41969fc94aa73a6af27be6b263e6ba3532ede93ec256e67002ec2d358",
+                "f1cf4e0477d969f23614aa7da0683557a1355fc9cf5104ec93c14ef7751bed53",
+                "40ebb2c68b665b809f77c0d0e55c29b4ce6bbe9ae0c091c6400e223dcc941c80",
+                "a837da7c2927ffd11bad794c955370feab05183b1334fd5e09f914d6414fcb4b",
+                "ade2f4cfbe63b60c4a5038e952db7379f139456d3338b733385d9976ae22cd52",
+                "88827ffbedb5c5e1a358b08dfd87e7b744ae6e7d7432d1347f2afae939a45762",
+                "e33c13c42d95e69db55a0064c23a3738f632195002a5e61b5ffef7ac06378ef2",
+                "966640dedd4b84d346ed911fc454b857786b8c7d078d3b877bafb173b865b512"
+              ],
+              "message_estimated_tokens": [
+                339,
+                49,
+                185,
+                258,
+                39,
+                282,
+                61,
+                177,
+                135,
+                66
+              ],
+              "ordered_tools_fingerprint": "b9cf062ec828c1ee458045899525e3b7dad1e7d0dc4addb6357c5bdf70c0cea3",
+              "binding_fingerprint": "f5996287e9e5bb6f0f8016caf3ea848723aa6d1bd84bfaf615c9274c737b8056"
+            },
+            "previous_wire_fingerprint": "f65536ddc8251889b9295e12cd7cb76a71154cf267a7ddd73728e44c5de8f8ee",
+            "previous_section_lengths": {
+              "system_instructions": 569,
+              "task_project_snapshot": 162,
+              "tool_schema": 561,
+              "epoch_snapshot": 150,
+              "memory_projection": 2,
+              "history_groups": 3455,
+              "request": 5193
+            },
+            "previous_section_fingerprints": {
+              "system_instructions": "e7373d9928df2bb0586f4f4cc43cf4fe697055bab0ee858d710c5e954207c0bd",
+              "task_project_snapshot": "4e95541372bd9f8cb498f64ede00fa03227385a88dbe70629b3d861de2da49e1",
+              "tool_schema": "b9cf062ec828c1ee458045899525e3b7dad1e7d0dc4addb6357c5bdf70c0cea3",
+              "epoch_snapshot": "04f18f75c523ab52ac3e7581758b1f41a5ada0a0823a51675e69d3037fa683ed",
+              "memory_projection": "12ae32cb1ec02d01eda3581b127c1fee3b0dc53572ed6baf239721a03d82e126",
+              "history_groups": "0580ded852dde3f1e39b06b957baced5935751ca942ce291298210781d6050dd",
+              "dynamic_system_prefix": "7a6f6ec8cc6954321548ac78c1d09340e37470ce756980cd38124913bf9afe4a",
+              "request": "f65536ddc8251889b9295e12cd7cb76a71154cf267a7ddd73728e44c5de8f8ee"
+            },
+            "previous_provider_fingerprint": "a0ae9b18f1bd8df0945eaddcaf47eafdb4e35fa743b4b973196d3e1393de69e8",
+            "previous_epoch_fingerprint": "04f18f75c523ab52ac3e7581758b1f41a5ada0a0823a51675e69d3037fa683ed",
+            "previous_ordinary_request": {
+              "system_instructions": {
+                "fingerprint": "e7373d9928df2bb0586f4f4cc43cf4fe697055bab0ee858d710c5e954207c0bd",
+                "byte_length": 569,
+                "estimated_tokens": 190
+              },
+              "task_project_snapshot": {
+                "fingerprint": "4e95541372bd9f8cb498f64ede00fa03227385a88dbe70629b3d861de2da49e1",
+                "byte_length": 162,
+                "estimated_tokens": 54
+              },
+              "tool_schema": {
+                "fingerprint": "b9cf062ec828c1ee458045899525e3b7dad1e7d0dc4addb6357c5bdf70c0cea3",
+                "byte_length": 561,
+                "estimated_tokens": 187
+              },
+              "epoch_snapshot": {
+                "fingerprint": "04f18f75c523ab52ac3e7581758b1f41a5ada0a0823a51675e69d3037fa683ed",
+                "byte_length": 150,
+                "estimated_tokens": 50
+              },
+              "memory_projection": {
+                "fingerprint": "12ae32cb1ec02d01eda3581b127c1fee3b0dc53572ed6baf239721a03d82e126",
+                "byte_length": 2,
+                "estimated_tokens": 1
+              },
+              "history_groups": {
+                "fingerprint": "0580ded852dde3f1e39b06b957baced5935751ca942ce291298210781d6050dd",
+                "byte_length": 3455,
+                "estimated_tokens": 1152
+              },
+              "request": {
+                "fingerprint": "f65536ddc8251889b9295e12cd7cb76a71154cf267a7ddd73728e44c5de8f8ee",
+                "byte_length": 5193,
+                "estimated_tokens": 1731
+              },
+              "dynamic_system_prefix": {
+                "fingerprint": "7a6f6ec8cc6954321548ac78c1d09340e37470ce756980cd38124913bf9afe4a",
+                "byte_length": 934,
+                "estimated_tokens": 312
+              },
+              "history_group_fingerprints": [
+                "7085a0a33bbbf77dcfa7d947917c47ed40ae5ebc25a93faf7472b206cc943b73",
+                "3beb32aab6e5f4e40226536016c95b8b9beade1f676d9aa2f097ffe3e15ed8f4",
+                "af766e065a733725097a3b200c986e53a47210cee1e5c1b690129865213d19df"
+              ],
+              "provider_fingerprint": "a0ae9b18f1bd8df0945eaddcaf47eafdb4e35fa743b4b973196d3e1393de69e8",
+              "epoch_fingerprint": "04f18f75c523ab52ac3e7581758b1f41a5ada0a0823a51675e69d3037fa683ed",
+              "request_wire_fingerprint": "f65536ddc8251889b9295e12cd7cb76a71154cf267a7ddd73728e44c5de8f8ee",
+              "message_fingerprints": [
+                "9f0fb174fc43dfc6fccb53ef8d42561b6ffed78cc594800dbb0226b6138f3b02",
+                "7aa6328501e55f8654969c9c77a68354989bfb1f7afb7a2db8f4656f78db79f4",
+                "ab696cb41969fc94aa73a6af27be6b263e6ba3532ede93ec256e67002ec2d358",
+                "f1cf4e0477d969f23614aa7da0683557a1355fc9cf5104ec93c14ef7751bed53",
+                "40ebb2c68b665b809f77c0d0e55c29b4ce6bbe9ae0c091c6400e223dcc941c80",
+                "a837da7c2927ffd11bad794c955370feab05183b1334fd5e09f914d6414fcb4b",
+                "ade2f4cfbe63b60c4a5038e952db7379f139456d3338b733385d9976ae22cd52",
+                "88827ffbedb5c5e1a358b08dfd87e7b744ae6e7d7432d1347f2afae939a45762",
+                "e33c13c42d95e69db55a0064c23a3738f632195002a5e61b5ffef7ac06378ef2",
+                "966640dedd4b84d346ed911fc454b857786b8c7d078d3b877bafb173b865b512"
+              ],
+              "message_estimated_tokens": [
+                339,
+                49,
+                185,
+                258,
+                39,
+                282,
+                61,
+                177,
+                135,
+                66
+              ],
+              "ordered_tools_fingerprint": "b9cf062ec828c1ee458045899525e3b7dad1e7d0dc4addb6357c5bdf70c0cea3",
+              "binding_fingerprint": "f5996287e9e5bb6f0f8016caf3ea848723aa6d1bd84bfaf615c9274c737b8056"
+            },
+            "previous_ordinary_trace": {
+              "step": 2,
+              "provider": "fake",
+              "request_fingerprint": "f65536ddc8251889b9295e12cd7cb76a71154cf267a7ddd73728e44c5de8f8ee",
+              "provider_fingerprint": "a0ae9b18f1bd8df0945eaddcaf47eafdb4e35fa743b4b973196d3e1393de69e8",
+              "epoch_fingerprint": "04f18f75c523ab52ac3e7581758b1f41a5ada0a0823a51675e69d3037fa683ed",
+              "section_fingerprints": {
+                "system_instructions": "e7373d9928df2bb0586f4f4cc43cf4fe697055bab0ee858d710c5e954207c0bd",
+                "task_project_snapshot": "4e95541372bd9f8cb498f64ede00fa03227385a88dbe70629b3d861de2da49e1",
+                "tool_schema": "b9cf062ec828c1ee458045899525e3b7dad1e7d0dc4addb6357c5bdf70c0cea3",
+                "epoch_snapshot": "04f18f75c523ab52ac3e7581758b1f41a5ada0a0823a51675e69d3037fa683ed",
+                "memory_projection": "12ae32cb1ec02d01eda3581b127c1fee3b0dc53572ed6baf239721a03d82e126",
+                "history_groups": "0580ded852dde3f1e39b06b957baced5935751ca942ce291298210781d6050dd",
+                "dynamic_system_prefix": "7a6f6ec8cc6954321548ac78c1d09340e37470ce756980cd38124913bf9afe4a",
+                "request": "f65536ddc8251889b9295e12cd7cb76a71154cf267a7ddd73728e44c5de8f8ee"
+              },
+              "section_byte_lengths": {
+                "system_instructions": 569,
+                "task_project_snapshot": 162,
+                "tool_schema": 561,
+                "epoch_snapshot": 150,
+                "memory_projection": 2,
+                "history_groups": 3455,
+                "request": 5193,
+                "dynamic_system_prefix": 934
+              },
+              "stable_prefix_bytes": 1442,
+              "stable_prefix_tokens": 481,
+              "longest_common_prefix_bytes": 3357,
+              "longest_common_prefix_tokens": 1119,
+              "first_change_section": "history_groups",
+              "reasons": [
+                "unknown"
+              ],
+              "primary_reason": "unknown",
+              "secondary_reasons": [],
+              "cache_hit_tokens": null,
+              "cache_miss_tokens": null,
+              "cache_usage_consistent": null,
+              "provider_best_effort": false,
+              "request_id": "provider-request-06adc7c94d8c2bdef2446c11e9f61e6935a31df702b3f4db0424ab16c5525fd0",
+              "source_request_id": null,
+              "message_count": 10,
+              "previous_message_count": 6,
+              "common_prefix_message_count": 6,
+              "previous_request_is_prefix": true,
+              "first_changed_message_index": null,
+              "common_prefix_estimated_tokens": 1152,
+              "tools_unchanged": true,
+              "binding_unchanged": true,
+              "comparison_kind": "ordinary",
+              "prefix_break_reason": null,
+              "metric_basis": "normalized_messages_v1",
+              "legacy_lcp_basis": "canonical_json_estimate"
+            }
+          },
+          "elapsed_seconds": 0,
+          "context_windows": 3,
+          "context_compactions": 0,
+          "max_context_tokens_used": 1812,
+          "truncated_tool_outputs": 0,
+          "working_memory": null,
+          "episodic_memory": null,
+          "semantic_facts_created": 0,
+          "semantic_facts_superseded": 0,
+          "semantic_conflicts_rejected": 0,
+          "semantic_duplicates_suppressed": 0,
+          "memory_retrievals": 0,
+          "memory_retrieval_hits": 0,
+          "memory_retrieval_tokens": 0,
+          "memory_stale_hits": 0,
+          "memory_security_filters": 0,
+          "max_memory_context_tokens_used": 0,
+          "max_memory_context_occupancy": 0.0,
+          "memory_manager": null,
+          "updated_at": "2026-10-16T00:00:00Z"
+        },
+        "effects": [
+          {
+            "schema_version": "1.0",
+            "tool_contract_version": "recovery_v1",
+            "id": "effect-c67d87ac1c635bf4ae17957b18576be6",
+            "task_id": "boundary",
+            "step_id": "00000000-0000-0000-0000-000000000016",
+            "batch_position": 0,
+            "provider_call_id": "read",
+            "retry_of_effect_id": null,
+            "supersedes_effect_id": null,
+            "tool_name": "read_file",
+            "action_kind": "read",
+            "arguments_summary": {
+              "path": "app.py",
+              "start_line": 1,
+              "end_line": null,
+              "max_chars": 20000
+            },
+            "arguments_fingerprint": "d0b9967313deb4b056321198ab24c4cfe8d1bff87a31dc6487143daad1615d8e",
+            "policy_result": {
+              "risk": "low",
+              "allowed": true,
+              "approval_required": false,
+              "decision": "allow",
+              "reason": "read action is within the authorized scope"
+            },
+            "action_descriptor": {
+              "action": "read",
+              "tool_name": "read_file",
+              "workspace_ref": "<ROOT>\\equivalence-repository",
+              "session_id": "runtime-session-boundary",
+              "resources": [
+                {
+                  "kind": "path",
+                  "value": "app.py",
+                  "digest": "59241de27cb29268b722fd3990c5ec5a24384f612423038e5945fc73a069377c"
+                }
+              ],
+              "arguments_fingerprint": "d0b9967313deb4b056321198ab24c4cfe8d1bff87a31dc6487143daad1615d8e",
+              "resource_state_fingerprint": "",
+              "side_effect": false,
+              "risk": "low"
+            },
+            "policy_evaluation": {
+              "decision": "allow",
+              "risk": "low",
+              "reason": "read action is within the authorized scope",
+              "descriptor": {
+                "action": "read",
+                "tool_name": "read_file",
+                "workspace_ref": "<ROOT>\\equivalence-repository",
+                "session_id": "runtime-session-boundary",
+                "resources": [
+                  {
+                    "kind": "path",
+                    "value": "app.py",
+                    "digest": "59241de27cb29268b722fd3990c5ec5a24384f612423038e5945fc73a069377c"
+                  }
+                ],
+                "arguments_fingerprint": "d0b9967313deb4b056321198ab24c4cfe8d1bff87a31dc6487143daad1615d8e",
+                "resource_state_fingerprint": "",
+                "side_effect": false,
+                "risk": "low"
+              },
+              "matched_rule_ids": [],
+              "matched_grant_id": null,
+              "policy_version": "tool-policy-v1:dd88bad913fbcded9d949905100c37eda9a88058b6aedb356ec3b9ab0c5feb68",
+              "config_version": "1",
+              "rules_fingerprint": ""
+            },
+            "preparation_error": null,
+            "file_preconditions": [],
+            "credential_bindings": [],
+            "redacted_argument_paths": [],
+            "status": "succeeded",
+            "approval_id": null,
+            "approval_consumed": false,
+            "consumed_grant_id": null,
+            "reconciliation_evidence": {},
+            "result_ref": "tool-result:boundary:read",
+            "observation_ref": "tool-result:boundary:read",
+            "version": 3,
+            "created_at": "2026-10-16T00:00:00Z",
+            "updated_at": "2026-10-16T00:00:00Z"
+          }
+        ],
+        "requests": 3
+      }
+    ],
+    "audit": [],
+    "external_file": null,
+    "steps": [
+      {
+        "id": "00000000-0000-0000-0000-000000000004",
+        "task_id": "boundary",
+        "index": 0,
+        "status": "completed",
+        "decision": "Draft: locate the definition.",
+        "model_response": {
+          "content": "Draft: locate the definition.",
+          "tool_calls": [],
+          "usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cost_usd": 0.0,
+            "cache_hit_tokens": null,
+            "cache_miss_tokens": null,
+            "cache_write_tokens": null
+          },
+          "request_id": "provider-request-48251e52f2d852018c74cd18cc8539ea0d3a15e19d53f21bcad475d799b8b163"
+        },
+        "effect_ids": [],
+        "consumed_input_sequence": 0,
+        "tool_results": [],
+        "error": null,
+        "started_at": "2026-10-16T00:00:00Z",
+        "finished_at": "2026-10-16T00:00:00Z"
+      },
+      {
+        "id": "00000000-0000-0000-0000-000000000016",
+        "task_id": "boundary",
+        "index": 1,
+        "status": "completed",
+        "decision": "",
+        "model_response": {
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "read",
+              "name": "read_file",
+              "arguments": {
+                "path": "app.py"
+              },
+              "arguments_error": null
+            }
+          ],
+          "usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cost_usd": 0.0,
+            "cache_hit_tokens": null,
+            "cache_miss_tokens": null,
+            "cache_write_tokens": null
+          },
+          "request_id": "provider-request-19ae320c0b3f23f8c55f83eaa8bc22b3ad4c162b2e62dd9d6231531b9883c9e7"
+        },
+        "effect_ids": [
+          "effect-c67d87ac1c635bf4ae17957b18576be6"
+        ],
+        "consumed_input_sequence": 0,
+        "tool_results": [
+          {
+            "call_id": "read",
+            "tool_name": "read_file",
+            "success": true,
+            "output": "1: VALUE = 42",
+            "error_kind": null,
+            "duration_ms": 0,
+            "resource_version": "1cfeb13a2258c8d861adde18b4e105565bc270e77e710d9c26e8d55da7df5b9c"
+          }
+        ],
+        "error": null,
+        "started_at": "2026-10-16T00:00:00Z",
+        "finished_at": "2026-10-16T00:00:00Z"
+      },
+      {
+        "id": "00000000-0000-0000-0000-00000000002a",
+        "task_id": "boundary",
+        "index": 2,
+        "status": "completed",
+        "decision": "VALUE is defined in app.py:1.",
+        "model_response": {
+          "content": "VALUE is defined in app.py:1.",
+          "tool_calls": [],
+          "usage": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cost_usd": 0.0,
+            "cache_hit_tokens": null,
+            "cache_miss_tokens": null,
+            "cache_write_tokens": null
+          },
+          "request_id": "provider-request-06adc7c94d8c2bdef2446c11e9f61e6935a31df702b3f4db0424ab16c5525fd0"
+        },
+        "effect_ids": [],
+        "consumed_input_sequence": 0,
+        "tool_results": [],
+        "error": null,
+        "started_at": "2026-10-16T00:00:00Z",
+        "finished_at": "2026-10-16T00:00:00Z"
+      }
+    ],
+    "approvals": []
+  }
+}

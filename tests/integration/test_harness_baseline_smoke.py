@@ -153,14 +153,14 @@ def test_eight_reads_rebudget_and_resume_without_reexecution(
 
         monkeypatch.setattr(module, "bound_tool_batch", stop)
     if interrupt == "reduced":
-        persist = runtime._persist_checkpoint
+        persist = runtime._writer.save_checkpoint
 
         def stop_after_reduction(checkpoint):
             persist(checkpoint)
             if trace.read()[-1].type == "context.tool_batch":
                 raise KeyboardInterrupt("reduced, before request preparation")
 
-        monkeypatch.setattr(runtime, "_persist_checkpoint", stop_after_reduction)
+        monkeypatch.setattr(runtime._writer, "save_checkpoint", stop_after_reduction)
     if interrupt == "published":
         request = runtime._request_model
 
@@ -178,7 +178,7 @@ def test_eight_reads_rebudget_and_resume_without_reexecution(
         if interrupt == "published":
             monkeypatch.setattr(runtime, "_request_model", request)
         if interrupt == "reduced":
-            monkeypatch.setattr(runtime, "_persist_checkpoint", persist)
+            monkeypatch.setattr(runtime._writer, "save_checkpoint", persist)
         checkpoint = store.get_checkpoint(task.id)
         saved = checkpoint.model_dump_json()
         result = runtime.resume(store.get_task(task.id), checkpoint)

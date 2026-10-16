@@ -13,6 +13,7 @@ from patchloop.runtime import AgentRuntime
 from patchloop.tools import RewriteTodoListTool, ToolContext, ToolGateway
 from patchloop.tools.plan import UpdateTodoStatusTool
 from patchloop.tools.readonly import ReadFileTool
+from tests.support.runtime_hooks import WriterHookRuntime
 
 SUMMARY = (
     '{"constraints":[],"paths":["sample.txt"],"decisions":[],"failures":[], '
@@ -122,7 +123,7 @@ def test_r1_committed_plan_survives_read_and_legal_update(tmp_path: Path) -> Non
     )
     snapshots = []
 
-    class ObserveRuntime(AgentRuntime):
+    class ObserveRuntime(WriterHookRuntime):
         def _persist_task(self, task):
             # Observe *before* the ordinary snapshot can overwrite committed state.
             if gateway.context.plan is not None:
@@ -137,14 +138,21 @@ def test_r1_committed_plan_survives_read_and_legal_update(tmp_path: Path) -> Non
                 snapshots.append(plans[0].revision)
             return super()._persist_task(task)
 
-        def _execute_or_replay(self, task, call, **kwargs):
-            result = super()._execute_or_replay(task, call, **kwargs)
-            if call.id == "create" and result.success:
-                receipt = json.loads(result.output)
-                update_call.arguments.update(
-                    item_id=receipt["items"][0]["id"], expected_revision=receipt["revision"]
-                )
-            return result
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            execute = self._tools.execute_or_replay
+
+            def observe(task, call, **kwargs):
+                receipt = execute(task, call, **kwargs)
+                result = receipt.result
+                if call.id == "create" and result.success:
+                    payload = json.loads(result.output)
+                    update_call.arguments.update(
+                        item_id=payload["items"][0]["id"], expected_revision=payload["revision"]
+                    )
+                return receipt
+
+            self._tools.execute_or_replay = observe
 
     update_call = ToolCall(
         id="update",
@@ -298,7 +306,7 @@ def test_consecutive_rewrites_sequential_conflict_and_noop_keep_one_committed_pl
 
     snapshots = []
 
-    class Audit(AgentRuntime):
+    class Audit(WriterHookRuntime):
         def _persist_task(self, task):
             if task.plan is not None:
                 assert (
@@ -327,7 +335,7 @@ def test_legacy_plan_without_store_syncs_at_the_ordinary_step_boundary(tmp_path)
 
     gateway = ToolGateway(ToolContext(tmp_path), [UpdatePlanTool()])
 
-    class Audit(AgentRuntime):
+    class Audit(WriterHookRuntime):
         def _persist_task(self, task):
             assert task.plan == gateway.context.plan
             return super()._persist_task(task)
@@ -896,7 +904,7 @@ def test_thirty_step_script_recovers_compression_receipt_without_repaying(tmp_pa
 
     provider, transport, binding = reliability_gateway(scripted_steps(), window=24000)
 
-    class AuditRuntime(AgentRuntime):
+    class AuditRuntime(WriterHookRuntime):
         def _persist_task(self, task):
             if self.gateway.context.plan is not None:
                 plans = [

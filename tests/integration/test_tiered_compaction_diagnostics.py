@@ -11,6 +11,7 @@ from patchloop.providers.contracts import ProviderBinding
 from patchloop.providers.factory import ProviderFactory
 from patchloop.providers.transport import HttpxTransport
 from tests.support.provider_http_server import ProviderHTTPServer
+from tests.support.runtime_hooks import WriterHookRuntime
 from tests.support.tiered_fixtures import selected, setup_runtime, summary
 
 
@@ -156,7 +157,7 @@ def test_known_truncation_crash_recovery_never_resends(tmp_path, point):
     from patchloop.runtime import AgentRuntime
     from tests.integration.test_tiered_compaction_recovery import Crash
 
-    class CrashRuntime(AgentRuntime):
+    class CrashRuntime(WriterHookRuntime):
         fired = False
 
         def _account_provider_attempts(self, request_id):

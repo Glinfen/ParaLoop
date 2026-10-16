@@ -423,6 +423,24 @@ class ToolGateway:
             for tool in self._tools.values()
         ]
 
+    def normalize_observed_arguments(self, call: ToolCall) -> dict[str, object] | None:
+        """Normalize a recorded call without policy assessment or tool execution."""
+        tool = self._tools.get(call.name)
+        if tool is None:
+            return None
+        arguments = (
+            tool.input_model_for_context(self.context)
+            .model_validate(call.arguments)
+            .model_dump(mode="json")
+        )
+        if "path" in arguments:
+            arguments["path"] = (
+                self.context.resolve_path(arguments["path"], must_exist=False)
+                .relative_to(self.context.repository)
+                .as_posix()
+            )
+        return arguments
+
     def prepare_call(self, task_id: str, call: ToolCall) -> ToolPreparation:
         """Validate and normalize a call without invoking a tool or approval callback."""
 

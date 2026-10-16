@@ -14,6 +14,7 @@ from tests.support.compaction_fidelity_fixtures import (
     evidence_response,
     setup_evidence_runtime,
 )
+from tests.support.runtime_hooks import WriterHookRuntime
 from tests.support.tiered_fixtures import response, selected
 
 
@@ -84,7 +85,7 @@ def test_evidence_stop_and_resume_never_reset_attempts(tmp_path, kind):
 
 @pytest.mark.parametrize("point", ["receipt", "accepted", "after_publish"])
 def test_evidence_crash_recovery_reuses_candidate_and_receipt(tmp_path, point):
-    class CrashRuntime(AgentRuntime):
+    class CrashRuntime(WriterHookRuntime):
         def _new_model_calls(self):
             calls = super()._new_model_calls()
             original_commit_response = calls.commit_response
@@ -126,7 +127,7 @@ def test_evidence_crash_recovery_reuses_candidate_and_receipt(tmp_path, point):
 
 @pytest.mark.parametrize("damage", ["catalog", "candidate", "rendered"])
 def test_corrupt_accepted_state_stops_without_new_call(tmp_path, damage):
-    class CrashRuntime(AgentRuntime):
+    class CrashRuntime(WriterHookRuntime):
         def _persist_checkpoint(self, checkpoint):
             super()._persist_checkpoint(checkpoint)
             pending = checkpoint.pending_context_compaction
@@ -208,7 +209,7 @@ def test_authority_and_note_conflicts_do_not_advance_epoch(tmp_path, change):
     from patchloop.memory.notes import TaskNoteContentV1
     from patchloop.persistence import connect_write
 
-    class ConflictRuntime(AgentRuntime):
+    class ConflictRuntime(WriterHookRuntime):
         def _new_model_calls(self):
             calls = super()._new_model_calls()
             original_commit_response = calls.commit_response
@@ -465,7 +466,7 @@ def test_window_v2_reasoning_exceeds_W_before_repair_trace(tmp_path):
 
 @pytest.mark.parametrize("point", ["selection", "receipt", "accepted", "published"])
 def test_window_v2_recovery_freezes_budget_and_publishes_once(tmp_path, point, monkeypatch):
-    class CrashWindow(AgentRuntime):
+    class CrashWindow(WriterHookRuntime):
         def _new_model_calls(self):
             calls = super()._new_model_calls()
             original_commit_response = calls.commit_response
@@ -529,7 +530,7 @@ def test_window_v2_new_user_message_after_initial_check_cannot_bypass_trigger(tm
                 if not self.injected:
                     self.injected = True
                     incoming = list(window.messages)
-                    self._append_prompt_messages(
+                    self._bridge.append_messages(
                         task,
                         incoming,
                         [ModelMessage(role="user", content="new constraint " * 4000)],
@@ -550,7 +551,7 @@ def test_window_v2_new_user_message_after_initial_check_cannot_bypass_trigger(tm
 def test_window_v2_atomic_publication_rejects_changed_layout(tmp_path):
     from patchloop.providers.base import ModelMessage
 
-    class ChangedPublication(AgentRuntime):
+    class ChangedPublication(WriterHookRuntime):
         def _persist_checkpoint(self, checkpoint):
             if checkpoint.last_tiered_compaction is not None:
                 checkpoint = checkpoint.model_copy(

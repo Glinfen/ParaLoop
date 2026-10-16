@@ -878,8 +878,13 @@ def test_in_flight_unpersisted_response_marks_remote_usage_unknown(tmp_path: Pat
 
 
 class _CrashBeforeResponsePersistenceRuntime(AgentRuntime):
-    def _prepare_model_response(self, task, step, response):
-        raise KeyboardInterrupt("before response persistence")
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+
+        def crash(task, step, response):
+            raise KeyboardInterrupt("before response persistence")
+
+        self._tools.prepare_response = crash
 
 
 def test_second_task_inherits_session_dialogue_but_resets_task_state(

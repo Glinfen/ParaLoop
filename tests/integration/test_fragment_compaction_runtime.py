@@ -3,6 +3,7 @@ import pytest
 from patchloop.context import tiered
 from patchloop.domain import TaskStatus
 from tests.support.fragment_fixtures import setup_fragment_runtime
+from tests.support.runtime_hooks import WriterHookRuntime
 
 
 class Crash(BaseException):
@@ -11,15 +12,19 @@ class Crash(BaseException):
 
 def test_no_tool_compression_repairs_preserve_answers_and_receipts_without_thought(tmp_path):
     runtime, task, _provider, store, counts = setup_fragment_runtime(
-        tmp_path, deepseek=True, repair=True, publication_policy="task_digest_v2",
-        continuation_policy="deepseek_answer_only_v1", evidence_count=4,
+        tmp_path,
+        deepseek=True,
+        repair=True,
+        publication_policy="task_digest_v2",
+        continuation_policy="deepseek_answer_only_v1",
+        evidence_count=4,
     )
     result = runtime.run(task)
     assert result.status is TaskStatus.COMPLETED, result.report
     assert counts["summaries"] == 2
     frozen = store.get_checkpoint(task.id).last_tiered_compaction.tiered_state
     first, repair = [record.request for record in frozen.requests]
-    assert repair.messages[:len(first.messages)] == first.messages
+    assert repair.messages[: len(first.messages)] == first.messages
     assistant = next(message for message in repair.messages if message.role == "assistant")
     assert assistant.continuation is None and "E999999" in assistant.content
     original = store.get_provider_request(first.request_id).response
@@ -27,15 +32,23 @@ def test_no_tool_compression_repairs_preserve_answers_and_receipts_without_thoug
     assert original.content == assistant.content
 
 
-@pytest.mark.parametrize("policy,index_policy", [
-    ("task_digest_v2", "metadata_v1"), ("task_digest_v3", "metadata_v1"),
-    ("task_digest_v3", "lookup_v1"), ("task_digest_v3", "lookup_paths_v2"),
-])
+@pytest.mark.parametrize(
+    "policy,index_policy",
+    [
+        ("task_digest_v2", "metadata_v1"),
+        ("task_digest_v3", "metadata_v1"),
+        ("task_digest_v3", "lookup_v1"),
+        ("task_digest_v3", "lookup_paths_v2"),
+    ],
+)
 def test_practical_digest_completes_three_cycles_and_keeps_history_readable(
     tmp_path, policy, index_policy
 ):
     runtime, task, _provider, store, counts = setup_fragment_runtime(
-        tmp_path, cycles=3, publication_policy=policy, evidence_count=4,
+        tmp_path,
+        cycles=3,
+        publication_policy=policy,
+        evidence_count=4,
         reference_index_policy=index_policy,
     )
     result = runtime.run(task)
@@ -45,13 +58,17 @@ def test_practical_digest_completes_three_cycles_and_keeps_history_readable(
     assert counts["summaries"] == 3 and counts["history_reads"] == 1
     frozen = checkpoint.last_tiered_compaction.tiered_state
     assert frozen.fragment_state.render_version == (
-        "lookup_paths_v6" if index_policy == "lookup_paths_v2" else
-        "lookup_links_v5" if index_policy == "lookup_v1" else "compact_links_v4"
+        "lookup_paths_v6"
+        if index_policy == "lookup_paths_v2"
+        else "lookup_links_v5"
+        if index_policy == "lookup_v1"
+        else "compact_links_v4"
     )
     assert "TASK_DIGEST_TARGET_V2" in frozen.requests[0].request.messages[-1].content
     assert task.goal in frozen.requests[0].request.messages[1].content
     if index_policy == "lookup_paths_v2":
         from patchloop.context.fragments import render_fragment_summary
+
         summary = render_fragment_summary(
             frozen.fragment_state.accepted_candidate, frozen.fragment_state
         )
@@ -62,8 +79,10 @@ def test_practical_digest_completes_three_cycles_and_keeps_history_readable(
     assert len(frozen.fragment_state.accepted_candidate.items[0].evidence_ids) == 4
     if policy == "task_digest_v3":
         assert frozen.partition["tail_groups"]
-        assert any(source.origin.get("summary_projection") == "facts_v1"
-                   for source in frozen.fragment_state.sources)
+        assert any(
+            source.origin.get("summary_projection") == "facts_v1"
+            for source in frozen.fragment_state.sources
+        )
 
 
 @pytest.mark.parametrize(
@@ -180,7 +199,7 @@ def test_reduction_only_commits_without_provider_receipt(tmp_path):
 def test_reduction_resume_does_not_recommit(tmp_path, point):
     from patchloop.runtime import AgentRuntime
 
-    class CrashReduction(AgentRuntime):
+    class CrashReduction(WriterHookRuntime):
         def _persist_checkpoint(self, checkpoint):
             super()._persist_checkpoint(checkpoint)
             pending = checkpoint.pending_context_compaction
@@ -350,7 +369,7 @@ def test_new_input_race_never_publishes_stale_framework_view(tmp_path, point):
 
     text = "New authoritative requirement arriving during compaction."
 
-    class InputRace(AgentRuntime):
+    class InputRace(WriterHookRuntime):
         injected = False
 
         def inject(self, task_id):
@@ -488,7 +507,7 @@ def test_fragment_resume_reuses_frozen_catalog_and_paid_response(
 
     monkeypatch.setattr(fragments, "SUMMARY_RENDER_VERSION", render_version)
 
-    class CrashRuntime(AgentRuntime):
+    class CrashRuntime(WriterHookRuntime):
         def _new_model_calls(self):
             calls = super()._new_model_calls()
             original_commit_response = calls.commit_response

@@ -174,11 +174,11 @@ class DiagnosticRuntime(AgentRuntime):
             }
         )
         self._context_service.restore(
-            self._context_turn_input(task),
+            self._bridge.turn_input(task),
             ContextRuntimeSnapshot.from_checkpoint_fields(state.model_dump()),
             tools,
         )
-        self._persist_checkpoint(state)
+        self._writer.save_checkpoint(state)
         self._bind_context_preparation(task, state)
         budget = compute_prefix_budget(
             task.budget,
@@ -196,7 +196,7 @@ class DiagnosticRuntime(AgentRuntime):
         )
         try:
             self._context_service._compact_tiered_window(
-                self._context_turn_input(task),
+                self._bridge.turn_input(task),
                 ContextPreparationState.from_checkpoint_fields(state.model_dump()),
                 messages,
                 tools,
@@ -216,7 +216,7 @@ class DiagnosticRuntime(AgentRuntime):
             task.report = self._build_report(str(exc))
             task.transition_runtime(TaskRuntimeCondition.PAUSING)
             task.transition_runtime(TaskRuntimeCondition.PAUSED)
-            self._persist_task(task)
+            self._writer.persist_task(task)
         return task
 
 
@@ -549,26 +549,26 @@ def framework_configurations(*, include_practical=False):
                     }
                 )
     if include_practical:
-        configurations["structured_v1-below_recovery-practical_direct"] = (
-            tiered_experiment_profile("fragment-framework-practical-v2")
+        configurations["structured_v1-below_recovery-practical_direct"] = tiered_experiment_profile(
+            "fragment-framework-practical-v2"
         )
         configurations["structured_v1-below_recovery-practical_answer_only"] = (
             tiered_experiment_profile("fragment-framework-practical-v3")
         )
-        configurations["structured_v1-below_recovery-practical_review"] = (
-            tiered_experiment_profile("fragment-framework-practical-v4")
+        configurations["structured_v1-below_recovery-practical_review"] = tiered_experiment_profile(
+            "fragment-framework-practical-v4"
         )
-        configurations["structured_v1-below_recovery-practical_reads"] = (
-            tiered_experiment_profile("fragment-framework-practical-v5")
+        configurations["structured_v1-below_recovery-practical_reads"] = tiered_experiment_profile(
+            "fragment-framework-practical-v5"
         )
-        configurations["structured_v1-below_recovery-practical_lookup"] = (
-            tiered_experiment_profile("fragment-framework-practical-v6")
+        configurations["structured_v1-below_recovery-practical_lookup"] = tiered_experiment_profile(
+            "fragment-framework-practical-v6"
         )
         configurations["structured_v1-below_recovery-practical_relations"] = (
             tiered_experiment_profile("fragment-framework-practical-v6")
         )
-        configurations["structured_v1-below_recovery-practical_paths"] = (
-            tiered_experiment_profile("fragment-framework-practical-v7")
+        configurations["structured_v1-below_recovery-practical_paths"] = tiered_experiment_profile(
+            "fragment-framework-practical-v7"
         )
         configurations["structured_v1-below_recovery-practical_observations"] = (
             tiered_experiment_profile("fragment-framework-practical-v7")
@@ -580,22 +580,32 @@ def framework_configurations(*, include_practical=False):
 
 
 def framework_retention_policy(configuration):
-    return ("uncompressed_v1" if configuration ==
-            "structured_v1-below_recovery-practical_uncompressed" else "managed_v1")
+    return (
+        "uncompressed_v1"
+        if configuration == "structured_v1-below_recovery-practical_uncompressed"
+        else "managed_v1"
+    )
 
 
 def framework_completion_policy(configuration):
-    if configuration in {"structured_v1-below_recovery-practical_observations",
-                         "structured_v1-below_recovery-practical_uncompressed"}:
+    if configuration in {
+        "structured_v1-below_recovery-practical_observations",
+        "structured_v1-below_recovery-practical_uncompressed",
+    }:
         return "verify_observations_v3"
-    if configuration in {"structured_v1-below_recovery-practical_relations",
-                         "structured_v1-below_recovery-practical_paths"}:
+    if configuration in {
+        "structured_v1-below_recovery-practical_relations",
+        "structured_v1-below_recovery-practical_paths",
+    }:
         return "verify_relations_v2"
     return (
         "verify_once_v1"
-        if configuration in {"structured_v1-below_recovery-practical_review",
-                             "structured_v1-below_recovery-practical_reads",
-                             "structured_v1-below_recovery-practical_lookup"}
+        if configuration
+        in {
+            "structured_v1-below_recovery-practical_review",
+            "structured_v1-below_recovery-practical_reads",
+            "structured_v1-below_recovery-practical_lookup",
+        }
         else "legacy_v1"
     )
 
@@ -641,19 +651,27 @@ def prepare_framework(source, binding, repository, *, configuration=None):
 
             budget = window_budget(source["task"]["budget"]["max_context_tokens"], binding, config)
             probe = ProviderRequest(
-                request_id="uncompressed-source-probe", task_id="uncompressed-source-probe",
-                step_index=0, purpose="agent_step", input_estimator_version="request_projection_v3",
+                request_id="uncompressed-source-probe",
+                task_id="uncompressed-source-probe",
+                step_index=0,
+                purpose="agent_step",
+                input_estimator_version="request_projection_v3",
                 messages=tuple(ModelMessage.model_validate(m) for m in source["messages"]),
                 tools=tuple(ToolSpec.model_validate(t) for t in source["tools"]),
                 max_output_tokens=budget.G,
             )
             captured = {
-                "passed": True, "paid_calls": 0, "branch": "uncompressed_control",
-                "capacity_gate": "not_applicable", "reduction_probe_gate": "not_applicable",
+                "passed": True,
+                "paid_calls": 0,
+                "branch": "uncompressed_control",
+                "capacity_gate": "not_applicable",
+                "reduction_probe_gate": "not_applicable",
                 "capacity_basis": "initial task and every request checked by Runtime",
                 "effective_input_limit": budget.M - budget.G - budget.S,
                 "historical_source_admission": admit_context(
-                    probe, binding, request_input_limit=budget.M - budget.G - budget.S,
+                    probe,
+                    binding,
+                    request_input_limit=budget.M - budget.G - budget.S,
                     safety_units=budget.S,
                 ).model_dump(mode="json"),
                 "omitted_fragment_count": 0,
@@ -665,10 +683,16 @@ def prepare_framework(source, binding, repository, *, configuration=None):
         rows.append(
             {
                 "configuration": key,
-                **({"context_retention_policy": "uncompressed_v1"}
-                   if framework_retention_policy(key) == "uncompressed_v1" else {}),
-                **({"exploration_completion_policy": framework_completion_policy(key)}
-                   if framework_completion_policy(key) != "legacy_v1" else {}),
+                **(
+                    {"context_retention_policy": "uncompressed_v1"}
+                    if framework_retention_policy(key) == "uncompressed_v1"
+                    else {}
+                ),
+                **(
+                    {"exploration_completion_policy": framework_completion_policy(key)}
+                    if framework_completion_policy(key) != "legacy_v1"
+                    else {}
+                ),
                 "policy": config.model_dump(mode="json"),
                 "policy_sha256": digest(config.model_dump(mode="json")),
                 "window_budget": window_budget(
@@ -744,8 +768,10 @@ def check_framework(lock, source, binding, repository):
         "passed": all(row["capture"]["passed"] for row in lock["configurations"]),
         "capacity_gate": (
             "not_applicable"
-            if all(row["capture"]["capacity_gate"] == "not_applicable"
-                   for row in lock["configurations"])
+            if all(
+                row["capture"]["capacity_gate"] == "not_applicable"
+                for row in lock["configurations"]
+            )
             else "passed"
             if all(row["capture"]["capacity_gate"] == "passed" for row in lock["configurations"])
             else "mixed"

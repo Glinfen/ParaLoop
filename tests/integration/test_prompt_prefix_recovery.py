@@ -92,11 +92,17 @@ class _CrashStore(SQLiteStore):
 
 
 class _CrashToolRuntime(AgentRuntime):
-    def _execute_or_replay(self, task, call, **kwargs):
-        result = super()._execute_or_replay(task, call, **kwargs)
-        if call.id == "call-0":
-            raise KeyboardInterrupt("after first tool committed")
-        return result
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        execute = self._tools.execute_or_replay
+
+        def observe(task, call, **kwargs):
+            receipt = execute(task, call, **kwargs)
+            if call.id == "call-0":
+                raise KeyboardInterrupt("after first tool committed")
+            return receipt
+
+        self._tools.execute_or_replay = observe
 
 
 def test_restore_rejects_task_and_checkpoint_optimization_version_conflict(
@@ -138,7 +144,7 @@ def test_restore_rejects_task_and_checkpoint_optimization_version_conflict(
 
     def restore(task, checkpoint):
         runtime._context_service.restore(
-            runtime._context_turn_input(task),
+            runtime._bridge.turn_input(task),
             ContextRuntimeSnapshot.from_checkpoint_fields(checkpoint.model_dump()),
             [],
         )
@@ -672,12 +678,14 @@ def test_default_harness_rejects_truncated_but_valid_json_checkpoint(tmp_path):
     calls = []
     store = SQLiteStore(tmp_path / "state.db")
     task = Task(
-        repository=str(tmp_path), goal="Read observations.",
+        repository=str(tmp_path),
+        goal="Read observations.",
         budget=TaskBudget(max_steps=20, max_context_tokens=4500, max_tool_output_chars=3000),
     )
     provider = TruncatedProvider()
     result = AgentRuntime(
-        provider, ToolGateway(ToolContext(tmp_path), [_Observe(calls, long=True)]),
+        provider,
+        ToolGateway(ToolContext(tmp_path), [_Observe(calls, long=True)]),
         state_store=store,
     ).run(task)
     assert result.runtime_condition is TaskRuntimeCondition.PAUSED, result.error

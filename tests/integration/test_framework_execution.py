@@ -284,11 +284,12 @@ def test_hard_process_exit_releases_locks_and_resumes_without_resending(
         expired_at = expiry + timedelta(seconds=1)
         # Advance only the existing ownership clock; do not edit/clear persisted leases.
         monkeypatch.setattr(
-            "patchloop.runtime.ExecutionOwnershipManager",
+            "patchloop.execution.scope.ExecutionOwnershipManager",
             partial(ExecutionOwnershipManager, clock=lambda: expired_at),
         )
 
     result = run(tmp_path, manifest, auth, provider=provider, resume=True)
+    assert len(result["results"]) == 1, result
     assert result["results"][0]["passed"], result
     assert not provider.fake.requests
     assert read(directory / "receipt.json") == before
