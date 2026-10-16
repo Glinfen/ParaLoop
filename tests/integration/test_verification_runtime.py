@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+import patchloop.persistence.history as history
 from patchloop.context.history import history_id
 from patchloop.domain import (
     ContextFeaturesV1,
@@ -164,16 +165,16 @@ def test_validation_transaction_rolls_back_and_conflicts_are_not_overwritten(tmp
     )
     call = ToolCall(name="run_tests")
     result = gateway.execute(task.id, call)
-    append = store._append_history_tx
+    append = history.append_history_tx
 
     def fail(*args, **kwargs):
         raise RuntimeError("injected failure")
 
-    monkeypatch.setattr(store, "_append_history_tx", fail)
+    monkeypatch.setattr(history, "append_history_tx", fail)
     with pytest.raises(RuntimeError, match="injected"):
         store.commit_tool_result(task.id, call, result)
     assert store.get_tool_result(task.id, call.id) is None
-    monkeypatch.setattr(store, "_append_history_tx", append)
+    monkeypatch.setattr(history, "append_history_tx", append)
     stored = store.commit_tool_result(task.id, call, result)
     assert stored.validation == result.validation
     assert store.commit_tool_result(task.id, call, result) == stored
@@ -223,14 +224,14 @@ def test_report_uses_only_readable_archive_references(tmp_path, monkeypatch, quo
         mode="layered_v1",
     )
     if quota_exhausted:
-        append = runtime.state_store._append_history_tx
+        append = history.append_history_tx
 
         def omit_tool_capture(*args, **kwargs):
             if kwargs.get("kind") == "tool_result":
                 kwargs.update(content=None, readable=False, capture_incomplete=True)
             return append(*args, **kwargs)
 
-        monkeypatch.setattr(runtime.state_store, "_append_history_tx", omit_tool_capture)
+        monkeypatch.setattr(history, "append_history_tx", omit_tool_capture)
     finished = runtime.run(task)
     entry = finished.report.verification_summary["observations"][0]
     assert entry["output_ref"].startswith("tool-result:" if quota_exhausted else "history:")

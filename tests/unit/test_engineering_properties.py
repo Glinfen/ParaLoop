@@ -9,6 +9,7 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
 
+import patchloop.persistence.task_mutations as task_mutations
 from patchloop.context.tool_batch import bound_tool_batch
 from patchloop.domain import Plan, PlanItem, Task, ToolCall
 from patchloop.persistence import SQLiteStore, StateConsistencyError, connect_write
@@ -142,13 +143,21 @@ class TodoTransactions(RuleBasedStateMachine):
         task = self.current()
         if self.pending.expected_revision != task.plan.revision:
             with pytest.raises(StateConsistencyError), connect_write(self.store.path) as connection:
-                self.store._apply_task_mutation_tx(
-                    connection, task, ToolCall(id="commit", name="update_todo_status"), self.pending
+                task_mutations.apply_task_mutation_tx(
+                    self.store._resources,
+                    connection,
+                    task,
+                    ToolCall(id="commit", name="update_todo_status"),
+                    self.pending,
                 )
         else:
             with connect_write(self.store.path) as connection:
-                self.store._apply_task_mutation_tx(
-                    connection, task, ToolCall(id="commit", name="update_todo_status"), self.pending
+                task_mutations.apply_task_mutation_tx(
+                    self.store._resources,
+                    connection,
+                    task,
+                    ToolCall(id="commit", name="update_todo_status"),
+                    self.pending,
                 )
             self.expected_revision += 1
 

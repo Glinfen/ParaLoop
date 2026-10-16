@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+import patchloop.persistence.task_mutations as task_mutations
 from patchloop.context import tiered
 from patchloop.domain import TaskRuntimeCondition, TaskStatus
 from patchloop.runtime import AgentRuntime
@@ -235,7 +236,8 @@ def test_authority_and_note_conflicts_do_not_advance_epoch(tmp_path, change):
                     kind="hypothesis", text="Concurrent note", validity="needs_recheck"
                 )
                 with connect_write(self.state_store.path) as connection:
-                    self.state_store._apply_note_mutation_tx(
+                    task_mutations.apply_note_mutation_tx(
+                        self.state_store._resources,
                         connection,
                         task,
                         ToolCall(id="note-race", name="write_task_note", arguments={}),

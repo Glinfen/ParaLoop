@@ -19,8 +19,9 @@ from patchloop.execution.ownership import (
     workspace_id_for,
 )
 from patchloop.persistence import SQLiteStore
-from patchloop.persistence_contracts import FakeStore, LeaseConflict, LeaseLost
+from patchloop.persistence_contracts import LeaseConflict, LeaseLost
 from patchloop.session.models import Session
+from tests.support.fake_store import FakeStore
 
 
 class _OwnershipTestStore(Protocol):

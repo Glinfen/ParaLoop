@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import sqlite3
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
+import patchloop.persistence.journal as journal
 from patchloop.domain import (
     ErrorKind,
     Task,
@@ -29,14 +29,10 @@ from patchloop.execution.models import (
     RecoveryDispositionKind,
 )
 from patchloop.persistence import SQLiteStore
-from patchloop.persistence_contracts import (
-    FakeStore,
-    LeaseConflict,
-    LeaseGuard,
-    StaleVersion,
-)
+from patchloop.persistence_contracts import LeaseConflict, LeaseGuard, StaleVersion
 from patchloop.security import CredentialBinding
 from patchloop.session.models import Session, SessionCheckpoint, Turn, TurnRole
+from tests.support.fake_store import FakeStore
 
 
 @pytest.fixture(params=["fake", "sqlite"])
@@ -454,20 +450,23 @@ def test_sqlite_effect_persists_credential_reference_without_secret(tmp_path: Pa
     assert b"raw-secret" not in store.path.read_bytes()
 
 
-class _FailingEventStore(SQLiteStore):
-    fail_events = False
+def _fail_event_insert(monkeypatch: pytest.MonkeyPatch) -> None:
+    original = journal.insert_event_row
 
-    def _insert_event_row(self, connection: sqlite3.Connection, event: SessionEvent) -> None:
-        if self.fail_events:
-            raise RuntimeError("injected event failure")
-        super()._insert_event_row(connection, event)
+    def fail(resources, connection, event):
+        original(resources, connection, event)
+        raise RuntimeError("injected event failure")
+
+    monkeypatch.setattr(journal, "insert_event_row", fail)
 
 
-def test_turn_append_rolls_back_when_its_journal_event_fails(tmp_path: Path) -> None:
-    store = _FailingEventStore(tmp_path / "turn-rollback.db")
+def test_turn_append_rolls_back_when_its_journal_event_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SQLiteStore(tmp_path / "turn-rollback.db")
     session = store.create_session(Session(id="session-1", workspace_ref="workspace"))
     before = store.get_session(session.id)
-    store.fail_events = True
+    _fail_event_insert(monkeypatch)
 
     with pytest.raises(RuntimeError, match="injected event failure"):
         store.append_turn(Turn(session_id=session.id, role=TurnRole.USER, content="not committed"))
@@ -476,10 +475,11 @@ def test_turn_append_rolls_back_when_its_journal_event_fails(tmp_path: Path) -> 
     assert store.get_session(session.id) == before
 
 
-def test_commit_effect_rolls_back_when_event_insert_fails(tmp_path: Path) -> None:
-    store = _FailingEventStore(tmp_path / "rollback.db")
+def test_commit_effect_rolls_back_when_event_insert_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SQLiteStore(tmp_path / "rollback.db")
     # Enable the injected failure only after setup has written its journal.
-    store.fail_events = False
     guard, claimed = _owned_effect(store)
     before = store.list_events("session-1")
     call = ToolCall(
@@ -493,7 +493,7 @@ def test_commit_effect_rolls_back_when_event_insert_fails(tmp_path: Path) -> Non
         success=True,
         output="written",
     )
-    store.fail_events = True
+    _fail_event_insert(monkeypatch)
 
     with pytest.raises(RuntimeError, match="injected event failure"):
         store.commit_effect(
@@ -513,12 +513,14 @@ def test_commit_effect_rolls_back_when_event_insert_fails(tmp_path: Path) -> Non
     assert store.list_events("session-1") == before
 
 
-def test_mark_effect_unknown_rolls_back_when_event_insert_fails(tmp_path: Path) -> None:
-    store = _FailingEventStore(tmp_path / "reconcile-rollback.db")
+def test_mark_effect_unknown_rolls_back_when_event_insert_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SQLiteStore(tmp_path / "reconcile-rollback.db")
     guard, claimed = _owned_effect(store)
     before_task = store.get_task(claimed.task_id)
     before_events = store.list_events("session-1")
-    store.fail_events = True
+    _fail_event_insert(monkeypatch)
 
     with pytest.raises(RuntimeError, match="injected event failure"):
         store.mark_effect_unknown(
@@ -533,8 +535,10 @@ def test_mark_effect_unknown_rolls_back_when_event_insert_fails(tmp_path: Path) 
     assert store.list_events("session-1") == before_events
 
 
-def test_settle_unexecuted_effect_rolls_back_when_event_insert_fails(tmp_path: Path) -> None:
-    store = _FailingEventStore(tmp_path / "settle-effect-rollback.db")
+def test_settle_unexecuted_effect_rolls_back_when_event_insert_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SQLiteStore(tmp_path / "settle-effect-rollback.db")
     guard, prepared = _owned_prepared_effect(store)
     call = ToolCall(
         id=prepared.provider_call_id,
@@ -549,7 +553,7 @@ def test_settle_unexecuted_effect_rolls_back_when_event_insert_fails(tmp_path: P
         output="denied without execution",
     )
     before_events = store.list_events("session-1")
-    store.fail_events = True
+    _fail_event_insert(monkeypatch)
 
     with pytest.raises(RuntimeError, match="injected event failure"):
         store.settle_unexecuted_effect(
@@ -566,8 +570,10 @@ def test_settle_unexecuted_effect_rolls_back_when_event_insert_fails(tmp_path: P
     assert store.list_events("session-1") == before_events
 
 
-def test_confirm_recovery_rolls_back_when_event_insert_fails(tmp_path: Path) -> None:
-    store = _FailingEventStore(tmp_path / "recovery-resolution-rollback.db")
+def test_confirm_recovery_rolls_back_when_event_insert_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SQLiteStore(tmp_path / "recovery-resolution-rollback.db")
     guard, claimed = _owned_effect(store)
     unknown, recovery_task = store.mark_effect_unknown(
         claimed.id,
@@ -594,7 +600,7 @@ def test_confirm_recovery_rolls_back_when_event_insert_fails(tmp_path: Path) -> 
         decision_source="operator",
     )
     before_events = store.list_events("session-1")
-    store.fail_events = True
+    _fail_event_insert(monkeypatch)
 
     with pytest.raises(RuntimeError, match="injected event failure"):
         store.resolve_recovery(
@@ -611,3 +617,92 @@ def test_confirm_recovery_rolls_back_when_event_insert_fails(tmp_path: Path) -> 
     with pytest.raises(KeyError, match="recovery disposition not found"):
         store.get_recovery_disposition(disposition.id)
     assert store.list_events("session-1") == before_events
+
+
+@pytest.mark.parametrize(
+    "kind,failure", [("note", "memory"), ("note", "history"), ("plan", "history")]
+)
+def test_tool_mutation_failure_restores_all_related_tables(tmp_path, monkeypatch, kind, failure):
+    from patchloop.context.mutations import PreparedTaskMutation
+    from patchloop.domain import Plan, PlanItem, TaskExecutionConfig
+    from patchloop.memory.notes import TaskNoteContentV1
+    from patchloop.memory.store import SQLiteMemoryStore
+    from patchloop.persistence import RuntimeCheckpoint, history
+    from patchloop.sqlite_support import connect
+
+    store = SQLiteStore(tmp_path / "mutation.db")
+    task = store.create_task(
+        Task(
+            goal="Preserve atomic mutations",
+            repository=str(tmp_path),
+            execution=TaskExecutionConfig(append_only_optimization="layered_v1"),
+        )
+    )
+    store.save_checkpoint(RuntimeCheckpoint(task_id=task.id, next_step_index=0, messages=[]))
+    note = TaskNoteContentV1(kind="decision", text="Original note")
+    if kind == "note":
+        first = ToolCall(id="first-note", name="write_task_note")
+        store.commit_tool_result(
+            task.id,
+            first,
+            ToolResult(call_id=first.id, tool_name=first.name, success=True, output="saved"),
+            mutation=PreparedTaskMutation(
+                kind="note", expected_revision=0, next_note=note, history_content="original"
+            ),
+        )
+        mutation = PreparedTaskMutation(
+            kind="note",
+            expected_revision=1,
+            next_note=note.model_copy(update={"revision": 2, "text": "New note"}),
+            history_content="new revision",
+        )
+    else:
+        mutation = PreparedTaskMutation(
+            kind="plan",
+            expected_revision=0,
+            next_plan=Plan(items=[PlanItem(description="Inspect")]),
+            history_content="plan revision",
+        )
+
+    calls = []
+    if failure == "memory":
+
+        class FailingMemoryStore(SQLiteMemoryStore):
+            def save_batch_in_transaction(self, connection, **kwargs):
+                result = super().save_batch_in_transaction(connection, **kwargs)
+                calls.append(connection)
+                # Fail after superseding the previous record, on the caller's transaction.
+                if len(calls) == 2:
+                    raise RuntimeError("injected memory failure")
+                return result
+
+        store.memory = FailingMemoryStore(store.path, store.redactor)
+    else:
+        original = history.append_history_tx
+
+        def fail_history(*args, **kwargs):
+            entry = original(*args, **kwargs)
+            if kwargs["kind"] == "tool_result":
+                calls.append(entry)
+                raise RuntimeError("injected history failure")
+            return entry
+
+        monkeypatch.setattr(history, "append_history_tx", fail_history)
+
+    with connect(store.path) as connection:
+        before = list(connection.iterdump())
+    call = ToolCall(
+        id="new-mutation", name="write_task_note" if kind == "note" else "rewrite_todo_list"
+    )
+    result = ToolResult(call_id=call.id, tool_name=call.name, success=True, output="saved")
+    with pytest.raises(RuntimeError, match="injected"):
+        store.commit_tool_result(task.id, call, result, mutation=mutation)
+    assert calls
+    if failure == "memory":
+        assert len(calls) == 2 and calls[0] is calls[1]
+    with connect(store.path) as connection:
+        assert list(connection.iterdump()) == before
+    assert store.get_tool_result(task.id, call.id) is None
+    assert store.get_checkpoint(task.id).plan == store.get_task(task.id).plan
+    if kind == "note":
+        assert store.get_task_note(task.id, note.note_id) == note

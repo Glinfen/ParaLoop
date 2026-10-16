@@ -12,7 +12,6 @@ from patchloop.execution.models import (
 )
 from patchloop.persistence_contracts import (
     EffectIdentityConflict,
-    FakeStore,
     InputRevisionConflict,
     LeaseConflict,
     LeaseGuard,
@@ -21,6 +20,7 @@ from patchloop.persistence_contracts import (
     SubmissionConflict,
 )
 from patchloop.session.models import Session, Turn, TurnRole
+from tests.support.fake_store import FakeStore
 
 
 def _effect(effect_id: str = "effect-1", *, step_id: str = "step-1") -> Effect:

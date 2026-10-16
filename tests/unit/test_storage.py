@@ -20,8 +20,8 @@ from patchloop.persistence import (
     CheckpointSchemaError,
     RuntimeCheckpoint,
     SQLiteStore,
-    _decode_task_payload,
 )
+from patchloop.persistence.codec import _decode_task_payload
 from patchloop.persistence_contracts import LeaseGuard
 from patchloop.prompt_cache import AppendOnlyPromptState, CacheEpoch, PromptCacheCoordinator
 from patchloop.providers import ModelMessage

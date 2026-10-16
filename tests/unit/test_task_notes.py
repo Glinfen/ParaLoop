@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+import patchloop.persistence.task_mutations as task_mutations
 from patchloop.context.builder import ContextBuilder, parse_context_block
 from patchloop.context.engine import ContextEngine
 from patchloop.context.history import HistoryPage, content_hash
@@ -43,7 +44,8 @@ def test_note_revision_archive_scope_and_old_body_readback(tmp_path: Path) -> No
     assert first.source_refs == ["model-call:note-create"]
     assert store.list_task_notes(task.id) == []  # Tool.run only prepares a mutation.
     with connect_write(store.path) as connection:
-        store._apply_note_mutation_tx(
+        task_mutations.apply_note_mutation_tx(
+            store._resources,
             connection,
             task,
             ToolCall(id="note-create", name="write_task_note"),
@@ -62,7 +64,8 @@ def test_note_revision_archive_scope_and_old_body_readback(tmp_path: Path) -> No
         ),
     )
     with connect_write(store.path) as connection:
-        store._apply_note_mutation_tx(
+        task_mutations.apply_note_mutation_tx(
+            store._resources,
             connection,
             task,
             ToolCall(id="note-archive", name="write_task_note"),
@@ -257,8 +260,12 @@ def test_on_demand_optional_tag_and_paginated_legacy_revision_readback(tmp_path)
     )
     mutation = context.prepared_mutation.model_copy(update={"next_note": legacy_note})
     with connect_write(store.path) as connection:
-        store._apply_note_mutation_tx(
-            connection, task, ToolCall(id="write", name="write_task_note"), mutation
+        task_mutations.apply_note_mutation_tx(
+            store._resources,
+            connection,
+            task,
+            ToolCall(id="write", name="write_task_note"),
+            mutation,
         )
     (repository / "file.txt").write_text("after")
     read = gateway.execute(task.id, ToolCall(name="read_history", arguments={"ref": note.ref}))

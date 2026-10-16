@@ -12,7 +12,6 @@ from patchloop.evaluation.swebench import write_json
 
 CODE = (
     "src/patchloop/context/reduction.py",
-    "src/patchloop/persistence.py",
     "src/patchloop/runtime.py",
     "src/patchloop/evaluation/retrieval_agent.py",
     "benchmarks/framework_execution.py",
@@ -59,6 +58,9 @@ def collect(root: Path, output: Path, inputs: list[Path]):
             )
     assert runs and any(run["mode"] == "task_continuation" for run in runs)
     code = [ref(root, root / path) for path in CODE]
+    code.extend(
+        ref(root, path) for path in sorted((root / "src/patchloop/persistence").glob("*.py"))
+    )
     manifest = {
         "schema_version": "framework-execution-proof.v1",
         "provider": "FakeProvider",

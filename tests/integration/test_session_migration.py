@@ -15,7 +15,8 @@ from pathlib import Path
 
 import pytest
 
-import patchloop.persistence
+import patchloop.persistence.migrations
+import patchloop.persistence.schema
 from patchloop.domain import Task, TaskRuntimeCondition
 from patchloop.execution.models import Effect, EffectStatus
 from patchloop.persistence import RUNTIME_SCHEMA_VERSION, RuntimeSchemaError, SQLiteStore
@@ -221,7 +222,7 @@ def test_legacy_mapping_failure_rolls_back_all_runtime_changes(
     def fail_mapping(_connection: sqlite3.Connection, _task: object) -> list[Effect]:
         raise RuntimeError("injected legacy mapping failure")
 
-    monkeypatch.setattr(patchloop.persistence, "_legacy_effects", fail_mapping)
+    monkeypatch.setattr(patchloop.persistence.migrations, "_legacy_effects", fail_mapping)
     with pytest.raises(RuntimeSchemaError, match="injected legacy mapping failure"):
         SQLiteStore(database)
 
@@ -271,7 +272,7 @@ def test_runtime_v1_database_receives_the_v2_legacy_session_mapping(tmp_path: Pa
     database = _copy_legacy_database(tmp_path)
     with closing(sqlite3.connect(database)) as connection, connection:
         connection.execute("PRAGMA foreign_keys = ON")
-        for statement in patchloop.persistence._RUNTIME_MIGRATION_V1:
+        for statement in patchloop.persistence.schema._RUNTIME_MIGRATION_V1:
             connection.execute(statement)
         connection.execute(
             """

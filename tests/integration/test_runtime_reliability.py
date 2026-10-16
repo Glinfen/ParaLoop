@@ -571,7 +571,7 @@ def test_r3_shared_token_units_and_invalid_configuration_reject_before_transport
 def test_v10_provider_receipts_and_attempts_survive_compression_identity_migration(tmp_path):
     import sqlite3
 
-    from patchloop.persistence import _RUNTIME_MIGRATION_V5, RUNTIME_SCHEMA_VERSION
+    from patchloop.persistence.schema import _RUNTIME_MIGRATION_V5, RUNTIME_SCHEMA_VERSION
 
     provider, transport, binding = reliability_gateway(
         [ModelResponse(content="Done.")], window=24000
@@ -769,18 +769,21 @@ def test_plan_transaction_crash_keeps_authoritative_revision_and_replays_once(tm
     assert len(provider.requests) == 1
 
 
-def test_internal_plan_conflict_preserves_checkpoint_and_reports_state_error(tmp_path):
+def test_internal_plan_conflict_preserves_checkpoint_and_reports_state_error(tmp_path, monkeypatch):
     from patchloop.domain import ErrorKind
     from patchloop.events import EventLogger
+    from patchloop.persistence import task_mutations
     from patchloop.persistence_contracts import StateConsistencyError
 
-    class RejectStore(SQLiteStore):
-        def _apply_task_mutation_tx(self, connection, task, call, mutation):
-            if mutation is not None:
-                raise StateConsistencyError("injected plan state consistency conflict")
-            return super()._apply_task_mutation_tx(connection, task, call, mutation)
+    original = task_mutations.apply_task_mutation_tx
 
-    store = RejectStore(tmp_path / "state.sqlite")
+    def reject_mutation(resources, connection, task, call, mutation):
+        if mutation is not None:
+            raise StateConsistencyError("injected plan state consistency conflict")
+        return original(resources, connection, task, call, mutation)
+
+    monkeypatch.setattr(task_mutations, "apply_task_mutation_tx", reject_mutation)
+    store = SQLiteStore(tmp_path / "state.sqlite")
     trace = EventLogger(tmp_path / "trace.jsonl")
     provider = FakeProvider(
         [

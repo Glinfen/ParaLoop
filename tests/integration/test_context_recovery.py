@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+import patchloop.persistence.task_mutations as task_mutations
 from patchloop.domain import (
     ContextFeaturesV1,
     Task,
@@ -463,7 +464,8 @@ def test_on_demand_read_exposure_recovers_with_mandatory_invalidation(tmp_path, 
                         text="detail " * 200,
                     )
                 )
-                store._apply_note_mutation_tx(
+                task_mutations.apply_note_mutation_tx(
+                    store._resources,
                     connection,
                     task,
                     ToolCall(id=f"seed-{i}-{revision}", name="write_task_note"),

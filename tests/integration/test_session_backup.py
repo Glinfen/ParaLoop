@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-import patchloop.persistence
+import patchloop.persistence.migrations
 from patchloop.execution.models import Effect
 from patchloop.persistence import RUNTIME_SCHEMA_VERSION, RuntimeSchemaError, SQLiteStore
 from patchloop.session.models import Session
@@ -119,7 +119,7 @@ def test_failed_migration_keeps_backup_and_rolls_database_back(
     def fail_mapping(_connection: sqlite3.Connection, _task: object) -> list[Effect]:
         raise RuntimeError("injected mapping failure")
 
-    monkeypatch.setattr(patchloop.persistence, "_legacy_effects", fail_mapping)
+    monkeypatch.setattr(patchloop.persistence.migrations, "_legacy_effects", fail_mapping)
     with pytest.raises(RuntimeSchemaError, match="injected mapping failure"):
         SQLiteStore(database)
 

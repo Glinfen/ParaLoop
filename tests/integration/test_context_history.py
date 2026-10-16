@@ -16,13 +16,25 @@ def test_search_json_redaction_preserves_history_reference_validation(tmp_path):
     store = SQLiteStore(tmp_path / "state.db")
     task = store.create_task(_task(tmp_path))
     call = ToolCall(id="search", name="search_code", arguments={"query": "secret"})
-    output = json.dumps([{
-        "path": "test_security.py",
-        "snippet": 'secret = "sk-abcdefghijklmnopqrstuvwxyz123456"\nprint("done")',
-    }], indent=2)
-    result = store.commit_tool_result(task.id, call, ToolResult(
-        call_id=call.id, tool_name=call.name, success=True, output=output,
-    ))
+    output = json.dumps(
+        [
+            {
+                "path": "test_security.py",
+                "snippet": 'secret = "sk-abcdefghijklmnopqrstuvwxyz123456"\nprint("done")',
+            }
+        ],
+        indent=2,
+    )
+    result = store.commit_tool_result(
+        task.id,
+        call,
+        ToolResult(
+            call_id=call.id,
+            tool_name=call.name,
+            success=True,
+            output=output,
+        ),
+    )
     history = store.list_task_history(task.id)
     entry = next(e for e in history if e.source_key == "tool-result:search")
     assert json.loads(entry.content)["output"] == result.output
@@ -34,8 +46,12 @@ def test_search_json_redaction_preserves_history_reference_validation(tmp_path):
     assert sources.catalog[0].history_refs == [entry.ref]
     payload["output"] = "a different observation"
     with pytest.raises(ValueError, match="ref points to different output"):
-        freeze_sources([message.model_copy(update={"content": json.dumps(payload)})],
-                       history, task_id=task.id, next_messages=[])
+        freeze_sources(
+            [message.model_copy(update={"content": json.dumps(payload)})],
+            history,
+            task_id=task.id,
+            next_messages=[],
+        )
 
 
 def test_code_scope_survives_grouping_publication_and_history(tmp_path):
@@ -55,9 +71,17 @@ def test_code_scope_survives_grouping_publication_and_history(tmp_path):
     from patchloop.security import SecretRedactor
     from patchloop.tools import ReadFileTool, ToolContext, ToolGateway
 
-    lines = ["class First:", "    def normalize(self, value):", "        if value < 0:",
-             "            raise ValueError('negative')", "        return value", "",
-             "class Second:", "    def normalize(self, value):", "        return str(value)"]
+    lines = [
+        "class First:",
+        "    def normalize(self, value):",
+        "        if value < 0:",
+        "            raise ValueError('negative')",
+        "        return value",
+        "",
+        "class Second:",
+        "    def normalize(self, value):",
+        "        return str(value)",
+    ]
     path = tmp_path / "sample.py"
     path.write_text("\n".join(lines), encoding="utf-8")
     store = SQLiteStore(tmp_path / "state.db")
@@ -73,15 +97,21 @@ def test_code_scope_survives_grouping_publication_and_history(tmp_path):
     assert result.success
     store.commit_tool_result(task.id, call, result, history_capture=context.raw_history_capture)
     messages = bound_tool_batch(
-        task.id, [result], per_tool_chars=8000, fits=lambda _: True,
-        redactor=SecretRedactor(), exploration_policy="bounded_v1",
-        tool_output_policy="bounded_evidence_v2", calls=[call],
+        task.id,
+        [result],
+        per_tool_chars=8000,
+        fits=lambda _: True,
+        redactor=SecretRedactor(),
+        exploration_policy="bounded_v1",
+        tool_output_policy="bounded_evidence_v2",
+        calls=[call],
     )
     # Freezing is entirely from the saved observation, even after the file changes.
     path.write_text("different", encoding="utf-8")
     sources = freeze_fragment_sources(
         [ModelMessage(role="assistant", content="", tool_calls=[call]), *messages],
-        store.list_task_history(task.id), task_id=task.id,
+        store.list_task_history(task.id),
+        task_id=task.id,
     )
     catalog, fragments = build_catalog(task.id, sources)
     first = next(f for f in fragments if f.qualified_symbol == "sample.First.normalize")
@@ -95,20 +125,29 @@ def test_code_scope_survives_grouping_publication_and_history(tmp_path):
     records = visible_catalog_records(catalog, fragments, {entry.alias})
     assert records[0]["qualified_symbol"] == "sample.First.normalize"
     state = FragmentEvidenceState(
-        render_version="compact_links_v4", catalog=catalog, fragments=fragments,
-        sources=sources, allowed_evidence_ids=[entry.alias],
+        render_version="compact_links_v4",
+        catalog=catalog,
+        fragments=fragments,
+        sources=sources,
+        allowed_evidence_ids=[entry.alias],
     )
-    candidate = FragmentCandidate.model_validate({
-        "status": "summary", "items": [{"kind": "finding", "text": "reject negative",
-                                         "evidence_ids": [entry.alias]}], "open_questions": [],
-    })
+    candidate = FragmentCandidate.model_validate(
+        {
+            "status": "summary",
+            "items": [
+                {"kind": "finding", "text": "reject negative", "evidence_ids": [entry.alias]}
+            ],
+            "open_questions": [],
+        }
+    )
     assert "sample.First.normalize" in json.dumps(render_fragment_summary(candidate, state))
     tampered = json.loads(messages[0].content)
     tampered["output"][0]["text"] = "forged"
     with pytest.raises(ValueError, match="visible observation changed"):
         freeze_fragment_sources(
             [messages[0].model_copy(update={"content": json.dumps(tampered)})],
-            store.list_task_history(task.id), task_id=task.id,
+            store.list_task_history(task.id),
+            task_id=task.id,
         )
 
 
@@ -292,7 +331,7 @@ def test_command_display_tail_has_independent_immutable_reference(tmp_path):
 def test_display_tail_quota_exhaustion_keeps_unreadable_receipt(tmp_path, monkeypatch):
     import json
 
-    import patchloop.persistence as persistence
+    import patchloop.persistence.history as persistence
     from patchloop.domain import ToolCall, ToolResult
 
     store = SQLiteStore(tmp_path / "state.db")
@@ -403,7 +442,7 @@ def test_history_quota_omission_is_explicit_and_replay_idempotent(
     repository.mkdir()
     store = SQLiteStore(tmp_path / "state.db")
     task = store.create_task(_task(repository))
-    import patchloop.persistence as persistence
+    import patchloop.persistence.history as persistence
 
     used = sum(len((entry.content or "").encode()) for entry in store.list_task_history(task.id))
     monkeypatch.setattr(persistence, "HISTORY_BODY_QUOTA_BYTES", used + 5)
@@ -442,31 +481,40 @@ def test_harness_model_can_page_through_bounded_history(tmp_path):
     from patchloop.tools import ReadFileTool, ReadHistoryTool, ToolContext, ToolGateway
 
     (tmp_path / "evidence.txt").write_text(
-        ''.join(f'{i}: 证据 "quoted" \\path\\ with details\n' for i in range(300)),
+        "".join(f'{i}: 证据 "quoted" \\path\\ with details\n' for i in range(300)),
         encoding="utf-8",
     )
     store = SQLiteStore(tmp_path / "state.db")
     trace = EventLogger(tmp_path / "trace.jsonl")
     task = Task(
-        goal="Read the archived evidence", repository=str(tmp_path),
+        goal="Read the archived evidence",
+        repository=str(tmp_path),
         budget=TaskBudget(max_steps=30, max_context_tokens=64000),
-        execution=TaskExecutionConfig(append_only_optimization="harness_v1",
-                                      tool_contract_version="recovery_v1"),
+        execution=TaskExecutionConfig(
+            append_only_optimization="harness_v1", tool_contract_version="recovery_v1"
+        ),
     )
     pages = []
 
     def responses():
-        yield ModelResponse(tool_calls=[
-            ToolCall(id="original", name="read_file", arguments={"path": "evidence.txt"})
-        ])
+        yield ModelResponse(
+            tool_calls=[
+                ToolCall(id="original", name="read_file", arguments={"path": "evidence.txt"})
+            ]
+        )
         original = next(m for m in provider.requests[-1][0] if m.tool_call_id == "original")
         ref = json.loads(original.content)["history_ref"]
         offset = 0
         for index in range(25):
-            yield ModelResponse(tool_calls=[ToolCall(
-                id=f"page-{index}", name="read_history",
-                arguments={"ref": ref, "offset": offset, "limit": 8000},
-            )])
+            yield ModelResponse(
+                tool_calls=[
+                    ToolCall(
+                        id=f"page-{index}",
+                        name="read_history",
+                        arguments={"ref": ref, "offset": offset, "limit": 8000},
+                    )
+                ]
+            )
             message = next(m for m in provider.requests[-1][0] if m.tool_call_id == f"page-{index}")
             shown = json.loads(message.content)
             page = shown["output"]
@@ -487,13 +535,18 @@ def test_harness_model_can_page_through_bounded_history(tmp_path):
 
     provider = FakeProvider(responses())
     runtime = AgentRuntime(
-        provider, ToolGateway(ToolContext(tmp_path), [ReadFileTool(), ReadHistoryTool()], trace),
-        trace, store,
+        provider,
+        ToolGateway(ToolContext(tmp_path), [ReadFileTool(), ReadHistoryTool()], trace),
+        trace,
+        store,
     )
     finished = runtime.run(task)
     assert finished.status is TaskStatus.COMPLETED, finished.result
-    source = next(e for e in store.list_task_history(task.id) if e.call_id == "original"
-                  and e.kind == "tool_result")
+    source = next(
+        e
+        for e in store.list_task_history(task.id)
+        if e.call_id == "original" and e.kind == "tool_result"
+    )
     assert len(pages) > 1 and "".join(pages) == source.content
 
 
@@ -521,22 +574,33 @@ def test_history_batch_reallocation_preserves_page_cursors(tmp_path, output_poli
     entries, results = [], []
     for index in range(3):
         entry = store.append_history(
-            task.id, source_key=f"source-{index}", kind="tool_result",
+            task.id,
+            source_key=f"source-{index}",
+            kind="tool_result",
             content=('证据 "quoted" \\path\\\n' * source_chars)[:source_chars],
             capture_incomplete=index == 2,
         )
         entries.append(entry)
-        result = gateway.execute(task.id, ToolCall(
-            id=f"page-{index}", name="read_history",
-            arguments={"ref": entry.ref, "offset": offset, "limit": 8000},
-        ))
+        result = gateway.execute(
+            task.id,
+            ToolCall(
+                id=f"page-{index}",
+                name="read_history",
+                arguments={"ref": entry.ref, "offset": offset, "limit": 8000},
+            ),
+        )
         assert result.success
         results.append(result)
     saved = [r.model_dump_json() for r in results]
     messages = bound_tool_batch(
-        task.id, results, per_tool_chars=8000, fits=lambda _: True,
-        redactor=SecretRedactor(), tool_output_policy=output_policy,
+        task.id,
+        results,
+        per_tool_chars=8000,
+        fits=lambda _: True,
+        redactor=SecretRedactor(),
+        tool_output_policy=output_policy,
     )
+
     def fits(values):
         return ContextEngine.estimate_messages(values) <= 1800
 

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+import patchloop.persistence.history as history
 from patchloop.domain import ErrorKind, Task, TaskExecutionConfig, ToolCall, ToolResult
 from patchloop.persistence import SQLiteStore
 from patchloop.tools.contracts import argument_failure, backend_failure
@@ -73,7 +74,7 @@ def test_diagnostic_failure_rolls_back_tool_result(
     def fail(*args: object, **kwargs: object) -> None:
         raise RuntimeError("injected diagnostic failure")
 
-    monkeypatch.setattr(store, "_append_tool_diagnostic_tx", fail)
+    monkeypatch.setattr(history, "append_tool_diagnostic_tx", fail)
     with pytest.raises(RuntimeError, match="injected diagnostic failure"):
         store.commit_tool_result(task.id, call, result)
     assert store.get_tool_result(task.id, call.id) is None

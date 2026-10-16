@@ -1,0 +1,880 @@
+"""Effect preparation, claims and atomic tool result commits."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import UTC, datetime
+
+import patchloop.persistence.approvals as approvals
+import patchloop.persistence.codec as codec
+import patchloop.persistence.guards as guards
+import patchloop.persistence.history as history
+import patchloop.persistence.journal as journal
+import patchloop.persistence.rows as db_rows
+import patchloop.persistence.sessions as sessions
+import patchloop.persistence.task_mutations as task_mutations
+from patchloop.context.mutations import PreparedTaskMutation
+from patchloop.domain import (
+    AgentStep,
+    ToolCall,
+    ToolResult,
+)
+from patchloop.events import (
+    SessionEvent,
+    effect_commit_event_id,
+    journal_event_id,
+)
+from patchloop.execution.approvals import (
+    evaluate_claim_policy,
+)
+from patchloop.execution.models import (
+    Approval,
+    ApprovalStatus,
+    ControlStatus,
+    Effect,
+    EffectStatus,
+)
+from patchloop.execution.policy import (
+    ApprovalGrant,
+    PolicyEvaluation,
+    PolicyRule,
+)
+from patchloop.persistence.resources import StoreResources
+from patchloop.persistence_contracts import (
+    ApprovalConflict,
+    ControlRequested,
+    EffectIdentityConflict,
+    InputRevisionConflict,
+    LeaseConflict,
+    LeaseGuard,
+    LeaseLost,
+    ProviderRequestConflict,
+    ProviderRequestStatus,
+)
+from patchloop.sqlite_support import (
+    connect,
+    connect_write,
+)
+
+
+def record_tool_call(
+    resources: StoreResources,
+    task_id: str,
+    call: ToolCall,
+    result: ToolResult,
+    *,
+    lease_guard: LeaseGuard | None = None,
+) -> None:
+    with connect_write(resources.path) as connection:
+        guards.assert_legacy_write_guard(resources, connection, task_id, lease_guard)
+        db_rows.insert_tool_result_tx(
+            resources, connection, task_id, call, result, ignore_existing=True
+        )
+
+
+def get_tool_result(resources: StoreResources, task_id: str, call_id: str) -> ToolResult | None:
+    with connect(resources.path) as connection:
+        row = connection.execute(
+            """
+            SELECT result_json FROM tool_calls
+            WHERE task_id = ? AND call_id = ?
+            """,
+            (task_id, call_id),
+        ).fetchone()
+    return None if row is None else ToolResult.model_validate_json(row["result_json"])
+
+
+def list_tool_results(resources: StoreResources, task_id: str) -> list[ToolResult]:
+    with connect(resources.path) as connection:
+        rows = connection.execute(
+            """
+            SELECT result_json FROM tool_calls
+            WHERE task_id = ? ORDER BY completed_at, call_id
+            """,
+            (task_id,),
+        ).fetchall()
+    return [ToolResult.model_validate_json(row["result_json"]) for row in rows]
+
+
+def list_committed_tool_calls(
+    resources: StoreResources, task_id: str
+) -> list[tuple[ToolCall, ToolResult]]:
+    """Return committed calls in registration order for recovery cursor replay."""
+
+    with connect(resources.path) as connection:
+        rows = connection.execute(
+            """SELECT c.call_json, c.result_json FROM tool_calls AS c
+               JOIN task_tool_sequences AS s
+                 ON s.task_id = c.task_id AND s.call_id = c.call_id
+               WHERE c.task_id = ? ORDER BY s.sequence""",
+            (task_id,),
+        ).fetchall()
+    return [
+        (
+            ToolCall.model_validate_json(row["call_json"]),
+            ToolResult.model_validate_json(row["result_json"]),
+        )
+        for row in rows
+    ]
+
+
+def prepare_effects(
+    resources: StoreResources,
+    effects: Sequence[Effect],
+    *,
+    expected_version: int,
+    lease_guard: LeaseGuard | None = None,
+) -> list[Effect]:
+    if not effects:
+        return []
+    safe_effects = [codec.redacted_effect(resources, effect) for effect in effects]
+    task_ids = {effect.task_id for effect in safe_effects}
+    if len(task_ids) != 1:
+        raise ValueError("one prepare batch must belong to one task")
+    task_id = next(iter(task_ids))
+    with connect_write(resources.path) as connection:
+        task = db_rows.require_task(resources, connection, task_id)
+        if task.session_id is not None:
+            if lease_guard is None:
+                raise LeaseLost(task_id)
+            guards.assert_guard(resources, connection, lease_guard)
+        prepared: list[Effect] = []
+        new_effects: list[Effect] = []
+        for effect in safe_effects:
+            existing = db_rows.effect_by_id_or_identity(resources, connection, effect)
+            if existing is not None:
+                existing.assert_identity_compatible(effect)
+                prepared.append(existing)
+                continue
+            pending = next(
+                (
+                    candidate
+                    for candidate in new_effects
+                    if candidate.id == effect.id
+                    or candidate.identity_key() == effect.identity_key()
+                ),
+                None,
+            )
+            if pending is not None:
+                pending.assert_identity_compatible(effect)
+                prepared.append(pending)
+                continue
+            new_effects.append(effect)
+            prepared.append(effect)
+        if new_effects:
+            guards.check_version(task_id, task.version, expected_version)
+            for effect in new_effects:
+                journal.insert_effect_tx(resources, connection, effect)
+            if task.session_id is not None:
+                effect_ids = [effect.id for effect in new_effects]
+                journal.journal(
+                    resources,
+                    connection,
+                    db_rows.require_session(resources, connection, task.session_id),
+                    event_id=journal_event_id("effects.prepared", task.id, ",".join(effect_ids)),
+                    event_type="effects.prepared",
+                    task_id=task.id,
+                    data={"effect_ids": effect_ids},
+                )
+        return prepared
+
+
+def prepare_effect_batch(
+    resources: StoreResources,
+    step: AgentStep,
+    effects: Sequence[Effect],
+    *,
+    expected_version: int,
+    lease_guard: LeaseGuard | None = None,
+    provider_request_id: str | None = None,
+) -> list[Effect]:
+    """Atomically persist one provider response and its ordered Effect identities."""
+
+    if step.model_response is None:
+        raise ValueError("an Effect batch requires a persisted model response")
+    if step.effect_ids != [effect.id for effect in effects]:
+        raise ValueError("step Effect IDs must preserve batch order")
+    if any(
+        effect.task_id != step.task_id
+        or effect.step_id != step.id
+        or effect.batch_position != position
+        for position, effect in enumerate(effects)
+    ):
+        raise ValueError("Effect batch does not match its Step")
+    safe_step = codec.redacted_model(resources, step, AgentStep)
+    safe_effects = [codec.redacted_effect(resources, effect) for effect in effects]
+    with connect_write(resources.path) as connection:
+        task = db_rows.require_task(resources, connection, step.task_id)
+        guards.assert_legacy_write_guard(resources, connection, step.task_id, lease_guard)
+        guards.check_version(task.id, task.version, expected_version)
+        provider_request = None
+        if provider_request_id is not None:
+            if lease_guard is None or lease_guard.task_id != step.task_id:
+                raise LeaseLost(step.task_id)
+            guards.assert_guard(resources, connection, lease_guard)
+            provider_request = db_rows.provider_request_row(
+                resources, connection, provider_request_id
+            )
+            if provider_request is None:
+                raise KeyError(f"provider request not found: {provider_request_id}")
+            if provider_request.task_id != step.task_id:
+                raise ProviderRequestConflict(
+                    provider_request_id, "provider request belongs to another task"
+                )
+            if provider_request.status not in {
+                ProviderRequestStatus.RESPONSE_READY,
+                ProviderRequestStatus.COMPLETED,
+            }:
+                raise ProviderRequestConflict(
+                    provider_request_id, "provider response is not complete"
+                )
+            if provider_request.response is None or codec.canonical_payload(
+                provider_request.response.model_dump(mode="json")
+            ) != codec.canonical_payload(safe_step.model_response):
+                raise ProviderRequestConflict(
+                    provider_request_id, "Step response differs from provider response"
+                )
+        existing_step_row = connection.execute(
+            "SELECT payload_json FROM agent_steps WHERE task_id = ? AND step_index = ?",
+            (step.task_id, step.index),
+        ).fetchone()
+        if existing_step_row is not None:
+            existing_step = AgentStep.model_validate_json(existing_step_row["payload_json"])
+            if (
+                existing_step.id != safe_step.id
+                or (
+                    existing_step.model_response is not None
+                    and existing_step.model_response != safe_step.model_response
+                )
+                or (existing_step.effect_ids and existing_step.effect_ids != safe_step.effect_ids)
+            ):
+                from patchloop.persistence_contracts import EffectIdentityConflict
+
+                raise EffectIdentityConflict(
+                    safe_step.id, (safe_step.task_id, safe_step.id, safe_step.index)
+                )
+        prepared: list[Effect] = []
+        new_effects: list[Effect] = []
+        for effect in safe_effects:
+            existing = db_rows.effect_by_id_or_identity(resources, connection, effect)
+            if existing is not None:
+                existing.assert_identity_compatible(effect)
+                prepared.append(existing)
+            else:
+                new_effects.append(effect)
+                prepared.append(effect)
+        connection.execute(
+            """
+            INSERT INTO agent_steps (task_id, step_index, payload_json)
+            VALUES (?, ?, ?)
+            ON CONFLICT(task_id, step_index) DO UPDATE SET
+                payload_json = excluded.payload_json
+            """,
+            (safe_step.task_id, safe_step.index, codec.redacted_json(resources, safe_step)),
+        )
+        for effect in new_effects:
+            journal.insert_effect_tx(resources, connection, effect)
+        if new_effects and task.session_id is not None:
+            effect_ids = [effect.id for effect in new_effects]
+            journal.journal(
+                resources,
+                connection,
+                db_rows.require_session(resources, connection, task.session_id),
+                event_id=journal_event_id("effects.prepared", task.id, ",".join(effect_ids)),
+                event_type="effects.prepared",
+                task_id=task.id,
+                data={"effect_ids": effect_ids, "step_id": safe_step.id},
+            )
+        if (
+            provider_request is not None
+            and provider_request.status is ProviderRequestStatus.RESPONSE_READY
+        ):
+            assert provider_request_id is not None
+            completed = provider_request.model_copy(
+                update={
+                    "status": ProviderRequestStatus.COMPLETED,
+                    "updated_at": datetime.now(UTC),
+                }
+            )
+            db_rows.write_provider_request(resources, connection, completed)
+            if task.session_id is not None:
+                journal.journal(
+                    resources,
+                    connection,
+                    db_rows.require_session(resources, connection, task.session_id),
+                    event_id=journal_event_id(
+                        "provider.request.completed",
+                        provider_request_id,
+                        completed.updated_at.isoformat(),
+                    ),
+                    event_type="provider.request.completed",
+                    task_id=task.id,
+                    data={"request_id": provider_request_id},
+                )
+        return prepared
+
+
+def get_effect(resources: StoreResources, effect_id: str) -> Effect:
+    with connect(resources.path) as connection:
+        effect = db_rows.effect_row(connection, effect_id)
+    if effect is None:
+        raise KeyError(f"effect not found: {effect_id}")
+    return effect
+
+
+def list_effects(resources: StoreResources, task_id: str) -> list[Effect]:
+    with connect(resources.path) as connection:
+        rows = connection.execute(
+            """
+            SELECT payload_json FROM effects
+            WHERE task_id = ? ORDER BY step_id, batch_position
+            """,
+            (task_id,),
+        ).fetchall()
+    return [Effect.model_validate_json(row["payload_json"]) for row in rows]
+
+
+def claim_effect(
+    resources: StoreResources,
+    effect_id: str,
+    *,
+    expected_version: int,
+    lease_guard: LeaseGuard,
+    effect_fingerprint: str | None = None,
+    workspace_ref: str | None = None,
+    policy_version: str | None = None,
+    config_version: str | None = None,
+    policy_decision: str | None = None,
+    configured_rules: tuple[PolicyRule, ...] = (),
+    current_evaluation: PolicyEvaluation | None = None,
+    expected_input_sequence: int | None = None,
+) -> Effect:
+    # Expiry is a lifecycle event even when the following claim is rejected.
+    observed = get_effect(resources, effect_id)
+    if observed.approval_id is not None:
+        approvals.get_approval(resources, observed.approval_id)
+    approvals.list_grants(resources, sessions.get_task(resources, observed.task_id).repository)
+    with connect_write(resources.path) as connection:
+        guards.assert_guard(resources, connection, lease_guard)
+        current = db_rows.require_effect(resources, connection, effect_id)
+        guards.check_version(effect_id, current.version, expected_version)
+        if current.status is not EffectStatus.PREPARED:
+            raise LeaseConflict(effect_id)
+        task = db_rows.require_task(resources, connection, current.task_id)
+        pending_control_row = connection.execute(
+            """
+            SELECT id FROM control_requests
+            WHERE task_id = ? AND status IN (?, ?)
+            ORDER BY requested_at, id LIMIT 1
+            """,
+            (
+                task.id,
+                ControlStatus.REQUESTED.value,
+                ControlStatus.ACKNOWLEDGED.value,
+            ),
+        ).fetchone()
+        if pending_control_row is not None:
+            raise ControlRequested(task.id, str(pending_control_row["id"]))
+        if expected_input_sequence is not None and task.session_id is not None:
+            actual_input_sequence = int(
+                connection.execute(
+                    "SELECT COALESCE(MAX(sequence), 0) FROM turns WHERE session_id = ?",
+                    (task.session_id,),
+                ).fetchone()[0]
+            )
+            if actual_input_sequence != expected_input_sequence:
+                raise InputRevisionConflict(
+                    task.session_id,
+                    expected_input_sequence,
+                    actual_input_sequence,
+                )
+        actual_workspace = task.repository
+        if task.execution.tool_contract_version != current.tool_contract_version:
+            raise LeaseConflict(effect_id)
+        actual_config = (
+            config_version
+            if task.session_id is None
+            else db_rows.require_session(resources, connection, task.session_id).config_version
+        ) or "1"
+        if effect_fingerprint is not None and current.content_fingerprint() != effect_fingerprint:
+            raise EffectIdentityConflict(current.id, current.identity_key())
+        if workspace_ref is not None and workspace_ref != actual_workspace:
+            raise LeaseConflict(effect_id)
+        if config_version is not None and config_version != actual_config:
+            raise LeaseConflict(effect_id)
+        persisted_decision = str(current.policy_result.get("decision", "allow"))
+        if (
+            current.preparation_error is not None
+            or current.preparation_failure is not None
+            or persisted_decision == "deny"
+        ):
+            raise ValueError(f"Effect is not executable: {effect_id}")
+        if policy_decision is not None and policy_decision != persisted_decision:
+            raise ValueError(f"Effect policy changed before execution: {effect_id}")
+        rules = tuple(
+            PolicyRule.model_validate_json(row[0])
+            for row in connection.execute(
+                "SELECT payload_json FROM policy_rules WHERE workspace_ref = ?",
+                (actual_workspace,),
+            ).fetchall()
+        )
+        grants = tuple(
+            ApprovalGrant.model_validate_json(row[0])
+            for row in connection.execute(
+                "SELECT payload_json FROM approval_grants WHERE workspace_ref = ?",
+                (actual_workspace,),
+            ).fetchall()
+        )
+        policy_effect = current
+        if current.action_descriptor is None and current_evaluation is not None:
+            policy_effect = current.model_copy(
+                update={"action_descriptor": current_evaluation.descriptor}
+            )
+        claim_evaluation = evaluate_claim_policy(
+            policy_effect,
+            task,
+            rules=(*configured_rules, *rules),
+            grants=grants if current.action_descriptor is not None else (),
+            policy_version=policy_version or "",
+            config_version=config_version or actual_config,
+        )
+        matched_grant = next(
+            (
+                grant
+                for grant in grants
+                if claim_evaluation is not None and grant.id == claim_evaluation.matched_grant_id
+            ),
+            None,
+        )
+        consumed_grant = None
+        consumed_approval = None
+        if current.approval_id is not None:
+            row = connection.execute(
+                "SELECT payload_json FROM approvals WHERE id = ?",
+                (current.approval_id,),
+            ).fetchone()
+            if row is None:
+                raise ApprovalConflict(current.approval_id, "missing", "consumed")
+            approval = Approval.model_validate_json(row["payload_json"])
+            if approval.grant_id is not None:
+                bound_grant = next(
+                    (grant for grant in grants if grant.id == approval.grant_id), None
+                )
+                if (
+                    bound_grant is None
+                    or current.action_descriptor is None
+                    or not bound_grant.matches(
+                        current.action_descriptor,
+                        policy_version or approval.policy_version,
+                        config_version or actual_config,
+                    )
+                ):
+                    raise ApprovalConflict(approval.id, "grant_invalid", "consumed")
+                matched_grant = bound_grant
+            consumed_approval = approval.consume(
+                current,
+                workspace_ref=workspace_ref or actual_workspace,
+                policy_version=policy_version or approval.policy_version,
+                config_version=config_version or actual_config,
+            )
+        elif persisted_decision == "require_approval" and matched_grant is None:
+            raise ApprovalConflict(effect_id, "missing", "consumed")
+        if matched_grant is not None and current.action_descriptor is not None:
+            consumed_grant = matched_grant.consume(
+                current.action_descriptor,
+                policy_version=policy_version or "",
+                config_version=config_version or actual_config,
+            )
+        claimed = current.model_copy(
+            update={
+                "status": EffectStatus.EXECUTING,
+                "action_descriptor": policy_effect.action_descriptor,
+                "policy_evaluation": current.policy_evaluation or current_evaluation,
+                "approval_id": None,
+                "approval_consumed": consumed_approval is not None or consumed_grant is not None,
+                "consumed_grant_id": None if consumed_grant is None else consumed_grant.id,
+                "version": current.version + 1,
+                "updated_at": datetime.now(UTC),
+            }
+        )
+        db_rows.write_effect_row(resources, connection, claimed)
+        if consumed_grant is not None:
+            db_rows.write_grant(connection, consumed_grant)
+            journal.journal_grant(resources, connection, consumed_grant, "approval.grant_consumed")
+        if consumed_approval is not None:
+            db_rows.write_approval_row(resources, connection, consumed_approval)
+            journal.journal_approval(resources, connection, consumed_approval, "approval.consumed")
+        if task.session_id is not None:
+            journal.journal(
+                resources,
+                connection,
+                db_rows.require_session(resources, connection, task.session_id),
+                event_id=journal_event_id("effect.claimed", claimed.id, claimed.version),
+                event_type="effect.claimed",
+                task_id=task.id,
+                trace_id=claimed.provider_call_id,
+                data={"effect_id": claimed.id},
+            )
+        if claim_evaluation is not None:
+            journal.journal_policy(
+                resources, connection, claimed, claim_evaluation.model_dump(mode="json"), "claimed"
+            )
+        return claimed
+
+
+def commit_effect(
+    resources: StoreResources,
+    effect: Effect,
+    *,
+    expected_version: int,
+    result_ref: str | None,
+    observation_ref: str | None,
+    lease_guard: LeaseGuard,
+    call: ToolCall | None = None,
+    result: ToolResult | None = None,
+    mutation: PreparedTaskMutation | None = None,
+    history_capture: tuple[str, bool, int] | None = None,
+) -> Effect:
+    """Atomically persist an Effect result, replay cursor, and journal event."""
+
+    safe = codec.redacted_model(resources, effect, Effect)
+    with connect_write(resources.path) as connection:
+        guards.assert_guard(resources, connection, lease_guard)
+        current = db_rows.require_effect(resources, connection, safe.id)
+        guards.check_version(safe.id, current.version, expected_version)
+        current.assert_identity_compatible(safe)
+        if current.status is not EffectStatus.EXECUTING:
+            raise ValueError(f"effect is not executing: {safe.id}")
+        if safe.status not in {
+            EffectStatus.SUCCEEDED,
+            EffectStatus.FAILED,
+            EffectStatus.UNKNOWN,
+        }:
+            raise ValueError(f"effect commit requires a terminal status: {safe.id}")
+        if (call is None) is not (result is None):
+            raise ValueError("Effect commit requires both call and result")
+        safe_call = (
+            None if call is None else history.redacted_tool_call(resources, safe.task_id, call)
+        )
+        if result is not None:
+            history.ensure_diagnostic_ref(safe.task_id, result)
+        safe_result = (
+            None if result is None else codec.redacted_model(resources, result, ToolResult)
+        )
+        if safe_call is not None and safe_result is not None:
+            if safe_call.id != current.provider_call_id or safe_result.call_id != safe_call.id:
+                raise ValueError("tool observation does not belong to the Effect")
+            existing = connection.execute(
+                """
+                SELECT call_json, result_json FROM tool_calls
+                WHERE task_id = ? AND call_id = ?
+                """,
+                (safe.task_id, safe_call.id),
+            ).fetchone()
+            if existing is not None and (
+                ToolCall.model_validate_json(existing["call_json"]) != safe_call
+                or ToolResult.model_validate_json(existing["result_json"]) != safe_result
+            ):
+                raise ValueError(
+                    f"tool call already committed with different content: {safe_call.id}"
+                )
+        committed = safe.model_copy(
+            update={
+                "result_ref": result_ref,
+                "observation_ref": observation_ref,
+                "version": current.version + 1,
+                "updated_at": datetime.now(UTC),
+            }
+        )
+        db_rows.write_effect_row(resources, connection, committed)
+        if safe_call is not None and safe_result is not None:
+            task = db_rows.require_task(resources, connection, safe.task_id)
+            if task.execution.append_only_optimization == "layered_v1":
+                task_mutations.apply_task_mutation_tx(
+                    resources, connection, task, safe_call, mutation
+                )
+            db_rows.insert_tool_result_tx(
+                resources, connection, safe.task_id, safe_call, safe_result, ignore_existing=True
+            )
+            task = db_rows.require_task(resources, connection, safe.task_id)
+            if (
+                task.execution.append_only_optimization == "layered_v1"
+                or task.execution.tool_contract_version == "recovery_v1"
+            ):
+                display_ref = history.append_tool_display_tx(
+                    resources, connection, safe.task_id, safe_call, safe_result, history_capture
+                )
+                history.append_history_tx(
+                    resources,
+                    connection,
+                    safe.task_id,
+                    source_key=f"tool-result:{safe_call.id}",
+                    kind="tool_result",
+                    content=history.tool_history_content(
+                        resources, safe_result, history_capture, display_ref
+                    ),
+                    capture_incomplete=(False if history_capture is None else history_capture[1]),
+                    missing_bytes=0 if history_capture is None else history_capture[2],
+                    call_id=safe_call.id,
+                )
+                if result is not None:
+                    history.append_tool_diagnostic_tx(
+                        resources,
+                        connection,
+                        safe.task_id,
+                        safe_call,
+                        safe_result,
+                        stack=result._captured_stack,
+                        available_tools=result._available_tools,
+                    )
+        task = db_rows.require_task(resources, connection, committed.task_id)
+        if task.session_id is None:
+            raise ValueError("effect task is not bound to a session")
+        session = db_rows.require_session(resources, connection, task.session_id)
+        sequence = session.event_sequence + 1
+        event = SessionEvent(
+            id=effect_commit_event_id(committed.id, committed.version),
+            session_id=session.id,
+            task_id=task.id,
+            trace_id=committed.provider_call_id,
+            sequence=sequence,
+            type="effect.committed",
+            data={
+                "effect_id": committed.id,
+                "status": committed.status.value,
+                "result_ref": result_ref,
+                "observation_ref": observation_ref,
+            },
+        )
+        journal.insert_event_row(resources, connection, event)
+        advanced_session = session.model_copy(
+            update={"event_sequence": sequence, "updated_at": datetime.now(UTC)}
+        )
+        db_rows.write_session_row(resources, connection, advanced_session)
+        journal.advance_checkpoint_event_cursor(
+            resources,
+            connection,
+            task.id,
+            sequence,
+            completed_effect_id=committed.id,
+        )
+        return committed
+
+
+def settle_unexecuted_effect(
+    resources: StoreResources,
+    effect_id: str,
+    *,
+    status: EffectStatus,
+    expected_version: int,
+    call: ToolCall,
+    result: ToolResult,
+    lease_guard: LeaseGuard,
+) -> Effect:
+    """Atomically pair a denied or cancelled Effect with its observation."""
+
+    if status not in {EffectStatus.DENIED, EffectStatus.CANCELLED}:
+        raise ValueError("unexecuted Effect must be denied or cancelled")
+    safe_call = history.redacted_tool_call(
+        resources, get_effect(resources, effect_id).task_id, call
+    )
+    with connect_write(resources.path) as connection:
+        execution = guards.assert_guard(resources, connection, lease_guard)
+        current = db_rows.require_effect(resources, connection, effect_id)
+        history.ensure_diagnostic_ref(current.task_id, result)
+        safe_result = codec.redacted_model(resources, result, ToolResult)
+        if current.task_id != execution.task_id:
+            raise LeaseLost(current.task_id)
+        guards.check_version(effect_id, current.version, expected_version)
+        if current.status not in {
+            EffectStatus.PREPARED,
+            EffectStatus.WAITING_FOR_APPROVAL,
+            status,
+        }:
+            raise ValueError(f"Effect cannot be settled from {current.status}")
+        if safe_call.id != current.provider_call_id or safe_result.call_id != safe_call.id:
+            raise ValueError("tool observation does not belong to the Effect")
+        existing = connection.execute(
+            """
+            SELECT call_json, result_json FROM tool_calls
+            WHERE task_id = ? AND call_id = ?
+            """,
+            (current.task_id, safe_call.id),
+        ).fetchone()
+        if existing is not None:
+            if (
+                ToolCall.model_validate_json(existing["call_json"]) != safe_call
+                or ToolResult.model_validate_json(existing["result_json"]) != safe_result
+                or current.status is not status
+            ):
+                raise ValueError(
+                    f"tool call already committed with different content: {safe_call.id}"
+                )
+            return current
+        reference = f"tool-result:{current.task_id}:{safe_call.id}"
+        settled = current.model_copy(
+            update={
+                "status": status,
+                "result_ref": reference,
+                "observation_ref": reference,
+                "version": current.version + 1,
+                "updated_at": datetime.now(UTC),
+            }
+        )
+        settled = codec.redacted_model(resources, settled, Effect)
+        db_rows.write_effect_row(resources, connection, settled)
+        if current.approval_id is not None:
+            row = connection.execute(
+                "SELECT payload_json FROM approvals WHERE id = ?",
+                (current.approval_id,),
+            ).fetchone()
+            if row is not None:
+                approval = Approval.model_validate_json(row["payload_json"])
+                if approval.status is ApprovalStatus.PENDING:
+                    db_rows.write_approval_row(
+                        resources,
+                        connection,
+                        approval.model_copy(
+                            update={
+                                "status": ApprovalStatus.EXPIRED,
+                                "decision_source": "effect_settled",
+                                "decided_at": datetime.now(UTC),
+                                "version": approval.version + 1,
+                            }
+                        ),
+                    )
+        db_rows.insert_tool_result_tx(
+            resources, connection, current.task_id, safe_call, safe_result
+        )
+        task = db_rows.require_task(resources, connection, current.task_id)
+        if (
+            task.execution.append_only_optimization == "layered_v1"
+            or task.execution.tool_contract_version == "recovery_v1"
+        ):
+            history.append_history_tx(
+                resources,
+                connection,
+                current.task_id,
+                source_key=f"tool-result:{safe_call.id}",
+                kind="tool_result",
+                content=codec.redacted_json(resources, safe_result),
+                call_id=safe_call.id,
+            )
+            history.append_tool_diagnostic_tx(
+                resources,
+                connection,
+                current.task_id,
+                safe_call,
+                safe_result,
+                stack=result._captured_stack,
+                available_tools=result._available_tools,
+            )
+        if task.session_id is not None:
+            event, _ = journal.journal(
+                resources,
+                connection,
+                db_rows.require_session(resources, connection, task.session_id),
+                event_id=journal_event_id("effect.settled", settled.id, settled.version),
+                event_type="effect.settled",
+                task_id=task.id,
+                trace_id=settled.provider_call_id,
+                data={"effect_id": settled.id, "status": settled.status.value},
+            )
+            journal.advance_checkpoint_event_cursor(
+                resources,
+                connection,
+                task.id,
+                event.sequence,
+                completed_effect_id=settled.id,
+            )
+        return settled
+
+
+def commit_tool_result(
+    resources: StoreResources,
+    task_id: str,
+    call: ToolCall,
+    result: ToolResult,
+    *,
+    expected_version: int | None = None,
+    lease_guard: LeaseGuard | None = None,
+    mutation: PreparedTaskMutation | None = None,
+    history_capture: tuple[str, bool, int] | None = None,
+) -> ToolResult:
+    """Persist a replayable legacy tool observation with conflict checks."""
+
+    history.ensure_diagnostic_ref(task_id, result)
+    safe_call = history.redacted_tool_call(resources, task_id, call)
+    safe_result = codec.redacted_model(resources, result, ToolResult)
+    if safe_result.call_id != safe_call.id:
+        raise ValueError("tool result does not belong to the call")
+    with connect_write(resources.path) as connection:
+        task = db_rows.require_task(resources, connection, task_id)
+        if task.session_id is not None:
+            if lease_guard is None:
+                raise LeaseLost(task_id)
+            guards.assert_guard(resources, connection, lease_guard)
+        row = connection.execute(
+            """
+            SELECT call_json, result_json FROM tool_calls
+            WHERE task_id = ? AND call_id = ?
+            """,
+            (task_id, safe_call.id),
+        ).fetchone()
+        if row is not None:
+            persisted_call = ToolCall.model_validate_json(row["call_json"])
+            persisted_result = ToolResult.model_validate_json(row["result_json"])
+            if persisted_call != safe_call or persisted_result != safe_result:
+                raise ValueError(
+                    f"tool call already committed with different content: {safe_call.id}"
+                )
+            return persisted_result
+        guards.check_version(task_id, task.version, expected_version)
+        if task.execution.append_only_optimization == "layered_v1":
+            task_mutations.apply_task_mutation_tx(resources, connection, task, safe_call, mutation)
+        db_rows.insert_tool_result_tx(resources, connection, task_id, safe_call, safe_result)
+        if (
+            task.execution.append_only_optimization == "layered_v1"
+            or task.execution.tool_contract_version == "recovery_v1"
+        ):
+            display_ref = history.append_tool_display_tx(
+                resources, connection, task_id, safe_call, safe_result, history_capture
+            )
+            history.append_history_tx(
+                resources,
+                connection,
+                task_id,
+                source_key=f"tool-result:{safe_call.id}",
+                kind="tool_result",
+                content=history.tool_history_content(
+                    resources, safe_result, history_capture, display_ref
+                ),
+                capture_incomplete=(False if history_capture is None else history_capture[1]),
+                missing_bytes=0 if history_capture is None else history_capture[2],
+                call_id=safe_call.id,
+            )
+            history.append_tool_diagnostic_tx(
+                resources,
+                connection,
+                task_id,
+                safe_call,
+                safe_result,
+                stack=result._captured_stack,
+                available_tools=result._available_tools,
+            )
+        if task.session_id is not None:
+            journal.journal(
+                resources,
+                connection,
+                db_rows.require_session(resources, connection, task.session_id),
+                event_id=journal_event_id("tool_result.committed", safe_call.id, task_id),
+                event_type="tool_result.committed",
+                task_id=task_id,
+                trace_id=safe_call.id,
+                data={
+                    "call_id": safe_call.id,
+                    "tool_name": safe_call.name,
+                    "success": safe_result.success,
+                },
+            )
+        return safe_result

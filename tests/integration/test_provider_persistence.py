@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+import patchloop.persistence.journal as journal
 from patchloop.context.engine import ContextEngine
 from patchloop.domain import AgentStep, Task
 from patchloop.execution.models import Effect, Execution
@@ -208,9 +209,10 @@ def test_provider_response_and_effect_batch_commit_atomically_and_idempotently(
     assert restored_checkpoint.accounted_provider_attempt_ids == [attempt.attempt_id]
     step, effects = _step_and_effect(response)
 
-    original_journal = store._journal
+    original_journal = journal.journal
 
     def fail_effect_journal(
+        resources,
         connection: sqlite3.Connection,
         session: Session,
         *,
@@ -223,6 +225,7 @@ def test_provider_response_and_effect_batch_commit_atomically_and_idempotently(
         if event_type == "effects.prepared":
             raise RuntimeError("injected effect journal failure")
         return original_journal(
+            resources,
             connection,
             session,
             event_id=event_id,
@@ -232,7 +235,7 @@ def test_provider_response_and_effect_batch_commit_atomically_and_idempotently(
             data=data,
         )
 
-    monkeypatch.setattr(store, "_journal", fail_effect_journal)
+    monkeypatch.setattr(journal, "journal", fail_effect_journal)
     with pytest.raises(RuntimeError, match="injected"):
         store.prepare_effect_batch(
             step,

@@ -17,9 +17,10 @@ from patchloop.execution.models import (
 )
 from patchloop.execution.recovery import RecoveryService
 from patchloop.persistence import SQLiteStore
-from patchloop.persistence_contracts import FakeStore, LeaseGuard
+from patchloop.persistence_contracts import LeaseGuard
 from patchloop.security import PolicyDecision
 from patchloop.session.models import Session
+from tests.support.fake_store import FakeStore
 
 
 @pytest.fixture(params=["fake", "sqlite"])

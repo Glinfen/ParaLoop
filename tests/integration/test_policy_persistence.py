@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+import patchloop.persistence.rows as rows
 from patchloop.domain import Task
 from patchloop.execution.approvals import ApprovalService, build_approval
 from patchloop.execution.models import Approval, Effect
@@ -20,10 +21,11 @@ from patchloop.execution.policy import (
     digest,
 )
 from patchloop.persistence import RUNTIME_SCHEMA_VERSION, SQLiteStore
-from patchloop.persistence_contracts import ApprovalConflict, FakeStore, LeaseLost, StaleVersion
+from patchloop.persistence_contracts import ApprovalConflict, LeaseLost, StaleVersion
 from patchloop.security import RiskLevel
 from patchloop.session.models import Session
 from patchloop.sqlite_support import connect, connect_write, runtime_schema_version
+from tests.support.fake_store import FakeStore
 
 
 def _compete_grant(
@@ -297,7 +299,7 @@ def test_eight_workers_consume_or_revoke_finite_grant_atomically(
     grant = store.get_grant(decided.grant_id or "").model_copy(update={"remaining_uses": 1})
     if isinstance(store, SQLiteStore):
         with connect_write(store.path) as connection:
-            store._write_grant(connection, grant)
+            rows.write_grant(connection, grant)
         context = multiprocessing.get_context("spawn")
         barrier = context.Barrier(9)
         results = context.Queue()

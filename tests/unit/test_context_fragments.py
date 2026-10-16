@@ -145,23 +145,26 @@ def test_sparse_publication_preserves_facts_warnings_and_reference_identity():
     from patchloop.context.summary_evidence import FragmentCandidate
 
     observed = source("a fact").model_copy(
-        update={"capture_incomplete": True,
-                "origin": {"prior_evidence_refs": ["history:original"]}}
+        update={"capture_incomplete": True, "origin": {"prior_evidence_refs": ["history:original"]}}
     )
     catalog, fragments = build_catalog("task", [observed])
     legacy = FragmentEvidenceState(
-        catalog=catalog, fragments=fragments, sources=[observed],
+        catalog=catalog,
+        fragments=fragments,
+        sources=[observed],
         allowed_evidence_ids=["E000001"],
     )
     # Existing checkpoints do not grow a field, and still render byte-for-byte.
     payload = legacy.model_dump(mode="json")
     assert "render_version" not in payload
     restored = FragmentEvidenceState.model_validate(payload)
-    candidate = FragmentCandidate.model_validate({
-        "status": "summary", "items": [{"kind": "finding", "text": "a fact",
-                                            "evidence_ids": ["E000001"]}],
-        "open_questions": [],
-    })
+    candidate = FragmentCandidate.model_validate(
+        {
+            "status": "summary",
+            "items": [{"kind": "finding", "text": "a fact", "evidence_ids": ["E000001"]}],
+            "open_questions": [],
+        }
+    )
     full = render_fragment_summary(candidate, legacy)
     assert render_fragment_summary(candidate, restored) == full
     sparse_state = legacy.model_copy(update={"render_version": "sparse_metadata_v2"})
@@ -178,12 +181,12 @@ def test_sparse_publication_preserves_facts_warnings_and_reference_identity():
     assert new["prior_evidence_refs"] == ["history:original"]
     assert {**old, **new} == old
     assert all(
-        old[key] is None or old[key] is False or old[key] == []
-        for key in old.keys() - new.keys()
+        old[key] is None or old[key] is False or old[key] == [] for key in old.keys() - new.keys()
     )
     assert FragmentEvidenceState.model_validate(sparse_state.model_dump()).render_version == (
         "sparse_metadata_v2"
     )
+
     def units(value):
         measured = measure_summary(json.dumps(value), epoch_id="epoch", limit=12288)
         return measured.published_estimated_units
@@ -192,7 +195,7 @@ def test_sparse_publication_preserves_facts_warnings_and_reference_identity():
 
 
 def test_fragment_store_atomic_quota_idempotency_and_task_scope(tmp_path, monkeypatch):
-    import patchloop.persistence as persistence
+    import patchloop.persistence.history as persistence
     from patchloop.domain import Task
     from patchloop.persistence import SQLiteStore
 
@@ -395,7 +398,7 @@ def test_prior_summary_preserves_reference_chain_without_expanding_source_bodies
                     "E000001": {"history_ref": reference, "prior_evidence_refs": [original.ref]},
                 }
             ),
-        ]
+        ],
     }
     if shared:
         table = {"E000001": {"history_ref": reference, "prior_evidence_group": "P000001"}}
@@ -416,11 +419,18 @@ def test_prior_summary_preserves_reference_chain_without_expanding_source_bodies
         "[finding] historical derived assertion [E000001]"
     )
     projected_message = context_block("summary", "epoch-1", 1, {"text": json.dumps(summary)})
-    store.append_history(task.id, source_key="projected-summary", kind="program_publication",
-                         content=projected_message.content)
+    store.append_history(
+        task.id,
+        source_key="projected-summary",
+        kind="program_publication",
+        content=projected_message.content,
+    )
     projected = freeze_fragment_sources(
-        [projected_message], store.list_task_history(task.id), task_id=task.id,
-        project_prior_facts=True, preserve_path_index=True,
+        [projected_message],
+        store.list_task_history(task.id),
+        task_id=task.id,
+        project_prior_facts=True,
+        preserve_path_index=True,
     )
     assert len(projected) == 1
     assert projected[0].visible_text == "[finding] historical derived assertion"
@@ -464,15 +474,22 @@ def test_shared_reference_groups_preserve_expanded_mapping_without_repeated_chai
     aliases = [entry.alias for entry in catalog.entries[:3]]
     assert len(aliases) == 3
     state = FragmentEvidenceState(
-        render_version="shared_provenance_v3", catalog=catalog, fragments=fragments,
-        sources=[observed], allowed_evidence_ids=aliases,
+        render_version="shared_provenance_v3",
+        catalog=catalog,
+        fragments=fragments,
+        sources=[observed],
+        allowed_evidence_ids=aliases,
     )
-    candidate = FragmentCandidate.model_validate({
-        "status": "summary", "items": [
-            {"kind": "finding", "text": "observed fact", "evidence_ids": [alias]}
-            for alias in aliases
-        ], "open_questions": [],
-    })
+    candidate = FragmentCandidate.model_validate(
+        {
+            "status": "summary",
+            "items": [
+                {"kind": "finding", "text": "observed fact", "evidence_ids": [alias]}
+                for alias in aliases
+            ],
+            "open_questions": [],
+        }
+    )
     shared = render_fragment_summary(candidate, state)
     sparse = render_fragment_summary(
         candidate, state.model_copy(update={"render_version": "sparse_metadata_v2"})
@@ -501,19 +518,26 @@ def test_shared_reference_groups_preserve_expanded_mapping_without_repeated_chai
     assert json.loads(minimal["decisions"][-1].split("=", 1)[1]) == {
         alias: {"history_ref": metadata["history_ref"]} for alias, metadata in lookup.items()
     }
-    assert measure_summary(json.dumps(minimal), epoch_id="epoch", limit=12288
-                           ).published_estimated_units < measure_summary(
-        json.dumps(compact), epoch_id="epoch", limit=12288
-    ).published_estimated_units
+    assert (
+        measure_summary(
+            json.dumps(minimal), epoch_id="epoch", limit=12288
+        ).published_estimated_units
+        < measure_summary(
+            json.dumps(compact), epoch_id="epoch", limit=12288
+        ).published_estimated_units
+    )
     shared_units = measure_summary(
         json.dumps(shared), epoch_id="epoch", limit=12288
     ).published_estimated_units
     assert shared_units < (
         measure_summary(json.dumps(sparse), epoch_id="epoch", limit=12288).published_estimated_units
     )
-    assert measure_summary(
-        json.dumps(compact), epoch_id="epoch", limit=12288
-    ).published_estimated_units < shared_units
+    assert (
+        measure_summary(
+            json.dumps(compact), epoch_id="epoch", limit=12288
+        ).published_estimated_units
+        < shared_units
+    )
 
 
 def test_store_rejects_tampered_source_before_writing(tmp_path):
@@ -541,27 +565,51 @@ def test_path_index_keeps_exact_unique_paths_and_bounds_program_overhead():
         render_fragment_summary,
     )
 
-    sources = [source("def check(): pass", index=i).model_copy(update={"origin": {
-        "path": f"src/package_{i}/policy.py", "start_line": 1,
-        "summary_paths": ["src/previous/runtime.py", "src/package_0/policy.py"],
-    }}) for i in range(40)]
+    sources = [
+        source("def check(): pass", index=i).model_copy(
+            update={
+                "origin": {
+                    "path": f"src/package_{i}/policy.py",
+                    "start_line": 1,
+                    "summary_paths": ["src/previous/runtime.py", "src/package_0/policy.py"],
+                }
+            }
+        )
+        for i in range(40)
+    ]
     catalog, fragments = build_catalog("paths", sources)
     state = FragmentEvidenceState(
-        render_version="lookup_paths_v6", catalog=catalog, fragments=fragments,
-        sources=sources, allowed_evidence_ids=[e.alias for e in catalog.entries],
+        render_version="lookup_paths_v6",
+        catalog=catalog,
+        fragments=fragments,
+        sources=sources,
+        allowed_evidence_ids=[e.alias for e in catalog.entries],
     )
-    candidate = FragmentCandidate.model_validate({"status": "summary", "items": [
-        {"kind": "finding", "text": "The helper is in policy.py.",
-         "evidence_ids": [e.alias]} for e in catalog.entries
-    ], "open_questions": []})
+    candidate = FragmentCandidate.model_validate(
+        {
+            "status": "summary",
+            "items": [
+                {
+                    "kind": "finding",
+                    "text": "The helper is in policy.py.",
+                    "evidence_ids": [e.alias],
+                }
+                for e in catalog.entries
+            ],
+            "open_questions": [],
+        }
+    )
     rendered = render_fragment_summary(candidate, state)
     assert len(rendered["paths"]) == 32
     assert sum(map(len, rendered["paths"])) <= 2048
     assert rendered["paths"] == [s.origin["path"] for s in sources[:32]]
     small = candidate.model_copy(update={"items": candidate.items[:2]})
     paths = render_fragment_summary(small, state)["paths"]
-    assert paths == ["src/package_0/policy.py", "src/package_1/policy.py",
-                     "src/previous/runtime.py"]
+    assert paths == [
+        "src/package_0/policy.py",
+        "src/package_1/policy.py",
+        "src/previous/runtime.py",
+    ]
     old = render_fragment_summary(
         small, state.model_copy(update={"render_version": "lookup_links_v5"})
     )
