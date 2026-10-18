@@ -47,8 +47,44 @@ a returned note reference for its body, or notes:current for the paginated curre
 Old note revisions remain historical evidence; check current validity before relying on them."""
 
 
+REPAIR_SCOPE_CHECK_V1 = (
+    "PATCHLOOP_REPAIR_SCOPE_CHECK_V1\n"
+    "For bug-fix tasks, distinguish the reported example from the general behavior the "
+    "user requires. Before editing, inspect the relevant implementation and existing tests "
+    "to identify the likely cause and the directly affected behavior. Preserve explicit "
+    "compatibility constraints.\n"
+    "\n"
+    "Check whether the same cause affects another directly related caller, input branch, "
+    "or shared processing path. Follow concrete evidence from the request and repository; "
+    "do not enumerate hypothetical cases or audit unrelated code. Prefer the smallest "
+    "coherent fix to a local change that only hides the reported symptom. When a scope "
+    "decision or uncertainty will matter later, record it briefly in the existing TODO or "
+    "task notes; do not create a separate checklist or write notes every turn.\n"
+    "\n"
+    "Use an existing test or a small reproduction when feasible, then verify the fix and "
+    "any directly affected behavior that existing checks do not cover. Base expected "
+    "behavior on the request and observed repository contracts, not merely on your new "
+    "implementation. Do not weaken a test or simplify its input just to make the patch "
+    "pass; correct an invalid test only with a concrete reason.\n"
+    "\n"
+    "Before finishing, compare the original request, the actual diff, and the checks "
+    "performed. Address concrete uncovered requirements within the task; otherwise stop. "
+    "Do not rerun unchanged passing checks without a reason. Report relevant results and "
+    "any unresolved scope or platform limitation concisely. A successful command or "
+    "completed TODO does not prove that all requirements are covered."
+)
+
+
 def layered_system_prompt(
-    todo_policy: str = "legacy_v1", task_notes_policy: str = "legacy_v1"
+    todo_policy: str = "legacy_v1",
+    task_notes_policy: str = "legacy_v1",
+    repair_scope_policy: str = "off",
 ) -> str:
     prompt = LAYERED_TODO_V2 if todo_policy == "adaptive_v1" else LAYERED_SYSTEM_PROMPT
-    return prompt + "\n" + LAYERED_NOTES_V2 if task_notes_policy == "on_demand_v1" else prompt
+    if task_notes_policy == "on_demand_v1":
+        prompt += "\n" + LAYERED_NOTES_V2
+    if repair_scope_policy == "scope_check_v1":
+        prompt += "\n\n" + REPAIR_SCOPE_CHECK_V1
+    elif repair_scope_policy != "off":
+        raise ValueError("unknown repair scope policy")
+    return prompt

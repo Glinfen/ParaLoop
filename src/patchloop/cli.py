@@ -2801,6 +2801,9 @@ def task_diff(
 @app.command("run")
 def run_task(
     goal: Annotated[str, typer.Argument(help="Natural-language development goal.")],
+    repair_scope_policy: Annotated[
+        str, typer.Option(help="Repair workflow: off or scope_check_v1.")
+    ] = "off",
     repo: Annotated[
         Path,
         typer.Option(exists=True, file_okay=False, resolve_path=True),
@@ -2942,6 +2945,7 @@ def run_task(
     tiers = dict(WIDE_HARNESS_TIERS) if harness_summary_profile == "wide_64k" else None
     execution = _new_task_execution(
         allowed_permissions=sorted(permission.value for permission in permissions),
+        repair_scope_policy=repair_scope_policy,
         non_interactive=non_interactive,
         sandbox_backend=sandbox,
         sandbox_image=sandbox_image,

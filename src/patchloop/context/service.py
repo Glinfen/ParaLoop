@@ -555,13 +555,18 @@ class ContextService(HarnessWorkflow, LayeredWorkflow, TieredWorkflow):
             payload["task_notes_policy"] = task.execution.task_notes_policy
         if task.execution.todo_policy != "legacy_v1":
             payload["todo_policy"] = task.execution.todo_policy
+        if task.execution.repair_scope_policy != "off":
+            payload["repair_scope_policy"] = task.execution.repair_scope_policy
         if (
             task.execution.todo_policy != "legacy_v1"
             or task.execution.task_notes_policy != "legacy_v1"
+            or task.execution.repair_scope_policy != "off"
         ):
             payload["layered_prompt_hash"] = hashlib.sha256(
                 layered_system_prompt(
-                    task.execution.todo_policy, task.execution.task_notes_policy
+                    task.execution.todo_policy,
+                    task.execution.task_notes_policy,
+                    task.execution.repair_scope_policy,
                 ).encode()
             ).hexdigest()
         if task.execution.context_retention_policy != "managed_v1":
@@ -949,7 +954,11 @@ class ContextService(HarnessWorkflow, LayeredWorkflow, TieredWorkflow):
             request_id=provider_request_id,
             memory_projection=memory_projection,
             system_instructions=(
-                layered_system_prompt(task.execution.todo_policy, task.execution.task_notes_policy)
+                layered_system_prompt(
+                    task.execution.todo_policy,
+                    task.execution.task_notes_policy,
+                    task.execution.repair_scope_policy,
+                )
                 if task.execution.append_only_optimization == "layered_v1"
                 else SYSTEM_PROMPT
             ),

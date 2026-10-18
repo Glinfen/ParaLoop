@@ -59,7 +59,8 @@ def test_checked_in_lock_has_expected_counts_and_no_problem_or_answers():
     assert all("patch" not in item for item in json.loads(path.read_text())["instances"])
 
 
-def test_public_prompt_does_not_expose_gold_test_targets_or_hints():
+@pytest.mark.parametrize("policy", ["restricted_v1", "sandboxed_argv_v1"])
+def test_public_prompt_does_not_expose_gold_test_targets_or_hints(policy):
     instance = InstanceLock(
         instance_id="pytest-dev__pytest-1",
         repo="pytest-dev/pytest",
@@ -79,7 +80,10 @@ def test_public_prompt_does_not_expose_gold_test_targets_or_hints():
         "FAIL_TO_PASS": "TARGET",
         "hints_text": "HINT",
     }
-    prompt = public_problem(instance, row)
+    prompt = public_problem(instance, row, policy)
+    assert ("run_command" in prompt) == (policy == "sandboxed_argv_v1")
+    assert prompt.endswith("\n\n" + row["problem_statement"])
+    assert public_problem(instance, row) == public_problem(instance, row, "restricted_v1")
     assert "Fix issue" in prompt
     assert not any(secret in prompt for secret in ("GOLD", "HIDDEN", "TARGET", "HINT"))
     row["problem_statement"] = "changed"
@@ -499,6 +503,17 @@ def test_runner_uses_actual_runtime_and_persists_patch_without_gold(
         harness_summary_mid_units=mid,
         python_navigation=navigation,
         compression_policy="harness_v1" if layered else "legacy_v1",
+        repair_scope_policy="scope_check_v1" if layered else "off",
+        execution_config=runner.TaskExecutionConfig.for_new_task(
+            append_only_optimization="layered_v1",
+            compression_policy="harness_v1",
+            tool_contract_version="recovery_v1",
+            harness_summary_mid_units=mid,
+            python_navigation=navigation,
+            repair_scope_policy="scope_check_v1",
+        )
+        if layered
+        else None,
     )
     assert task.status is TaskStatus.COMPLETED, task.error
     assert (workspace / "answer.py").read_text() == "ANSWER = 42\n"
@@ -510,6 +525,10 @@ def test_runner_uses_actual_runtime_and_persists_patch_without_gold(
     assert ("navigate_python" in tool_names) == (navigation == "jedi_v1")
     assert ("rewrite_todo_list" if layered else "update_plan") in tool_names
     if layered:
+        from patchloop.context.prompts import REPAIR_SCOPE_CHECK_V1
+
+        assert task.execution.repair_scope_policy == "scope_check_v1"
+        assert any(REPAIR_SCOPE_CHECK_V1 in (m.get("content") or "") for m in body["messages"])
         assert task.plan is not None and task.plan.items[0].status.value == "completed"
         assert task.execution.compression_policy == "harness_v1"
         assert task.execution.todo_policy == "adaptive_v1"
@@ -541,3 +560,185 @@ def test_runner_uses_actual_runtime_and_persists_patch_without_gold(
         assert not runner.recovered_usage_can_continue(task, binding, incomplete)
         task.budget = task.budget.model_copy(update={"max_cost_usd": 100})
         assert not runner.recovered_usage_can_continue(task, binding, trace_path)
+
+
+@pytest.fixture
+def scope_runner():
+    spec = importlib.util.spec_from_file_location(
+        "scope_swe_runner", ROOT / "benchmarks/run_swebench.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_holdout_requires_explicit_single_selection_and_can_plan_unpinned(
+    scope_runner, monkeypatch, capsys
+):
+    lock = SuiteLock.model_validate_json(scope_runner.LOCK_PATH.read_text())
+    instance = lock.selected("holdout", allow_holdout=True)[0]
+    for argv in (["plan", "--stage", "holdout"], ["plan", "--stage", "holdout", "--allow-holdout"]):
+        with pytest.raises(ValueError, match="exactly one"):
+            scope_runner.main(argv)
+    argv = ["--stage", "holdout", "--allow-holdout", "--instance-id", instance.instance_id]
+    assert scope_runner.main(["plan", *argv]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["instances"] == [instance.instance_id]
+    assert plan["images"][instance.instance_id]["image_status"] == "needs_pin"
+    monkeypatch.setattr(scope_runner, "check_host", lambda *a, **kw: pytest.fail("unpinned launch"))
+    with pytest.raises(ValueError, match="pinned"):
+        scope_runner.main(["run", "--execute-real", *argv])
+
+
+def test_run_lock_only_accepts_selected_missing_image_pins(scope_runner):
+    master = SuiteLock.model_validate_json(scope_runner.LOCK_PATH.read_text())
+    instance = master.selected("holdout", allow_holdout=True)[0]
+    values = master.model_dump(mode="json")
+    entry = next(i for i in values["instances"] if i["instance_id"] == instance.instance_id)
+    entry.update(image_digest="sha256:" + "a" * 64, registry_size_bytes=123)
+    pinned = SuiteLock.model_validate(values)
+    scope_runner.validate_run_lock(pinned, master, {instance.instance_id})
+    with pytest.raises(ValueError, match="identity"):
+        scope_runner.validate_run_lock(pinned, master, set())
+    for field, value in [
+        ("base_commit", "f" * 40),
+        ("problem_sha256", "f" * 64),
+        ("version", "changed"),
+    ]:
+        changed = pinned.model_dump(mode="json")
+        next(i for i in changed["instances"] if i["instance_id"] == instance.instance_id)[field] = (
+            value
+        )
+        with pytest.raises(ValueError, match="identity"):
+            scope_runner.validate_run_lock(
+                SuiteLock.model_validate(changed), master, {instance.instance_id}
+            )
+
+
+@pytest.mark.parametrize(
+    "invalid", [None, "gold", "noop", "identity", "image", "other", "masquerade"]
+)
+def test_selected_controls_require_exact_coverage(scope_runner, invalid):
+    lock = SuiteLock.model_validate_json(scope_runner.LOCK_PATH.read_text())
+    instance = lock.selected("holdout", allow_holdout=True)[0].model_copy(
+        update={"image_digest": "sha256:" + "a" * 64}
+    )
+    lock.instances = [
+        instance if i.instance_id == instance.instance_id else i for i in lock.instances
+    ]
+    control = {
+        "instance_id": instance.instance_id,
+        "instance": instance.model_dump(mode="json"),
+        "image_digest": instance.image_reference,
+        "gold": "resolved",
+        "noop": "unresolved",
+    }
+    report = {
+        "kind": "patchloop.swebench.selected-controls.v1",
+        "passed": True,
+        "source_sha256": "source",
+        "harness_revision": lock.harness_revision,
+        "controls": [control],
+    }
+    if invalid in {"gold", "noop"}:
+        control.pop(invalid)
+    elif invalid == "identity":
+        control["instance"]["base_commit"] = "f" * 40
+    elif invalid == "image":
+        control["image_digest"] = "sha256:" + "b" * 64
+    elif invalid == "other":
+        control["instance_id"] = lock.smoke_ids[0]
+    elif invalid == "masquerade":
+        report["kind"] = "patchloop.swebench.smoke-controls.v1"
+
+    def validate():
+        scope_runner.validate_readiness(
+            report,
+            lock,
+            [instance],
+            source="source",
+            public_checks=None,
+            grading_proxy=None,
+            image_registry=None,
+        )
+
+    if invalid:
+        with pytest.raises(ValueError):
+            validate()
+    else:
+        validate()
+
+
+def test_single_holdout_controls_archive_each_instance_independently(
+    scope_runner, monkeypatch, tmp_path
+):
+    lock = SuiteLock.model_validate_json(scope_runner.LOCK_PATH.read_text())
+    ids = ["astropy__astropy-13398", "astropy__astropy-13453"]
+    lock.instances = [
+        i.model_copy(update={"image_digest": "sha256:" + "a" * 64, "registry_size_bytes": 123})
+        if i.instance_id in ids
+        else i
+        for i in lock.instances
+    ]
+    lock_path = tmp_path / "suite.json"
+    lock_path.write_text(lock.model_dump_json())
+    monkeypatch.setattr(scope_runner, "check_host", lambda *a, **kw: {"passed": True})
+    monkeypatch.setattr(
+        scope_runner,
+        "command",
+        lambda argv, **kw: (
+            lock.harness_revision
+            if argv[0] == "git"
+            else str(tmp_path / "SWE-bench/swebench/__init__.py")
+        ),
+    )
+    monkeypatch.setattr(
+        scope_runner, "load_rows", lambda *a: {i: {"patch": "private gold"} for i in ids}
+    )
+    monkeypatch.setattr(scope_runner, "public_problem", lambda *a: "public issue")
+
+    def prepare(root, instance, workspace, registry):
+        scope_runner.write_json(root / "images.lock.json", {})
+        return instance.image_reference, "sha256:agent"
+
+    monkeypatch.setattr(scope_runner, "prepare_workspace", prepare)
+    monkeypatch.setattr(
+        scope_runner, "run_public_checks", lambda *a: {"blocked": False, "sources": []}
+    )
+    grades = []
+
+    def grade(root, directory, instance, row, prediction, *args):
+        grades.append((directory.name, instance.instance_id))
+        return "resolved" if directory.name == "gold" else "unresolved"
+
+    monkeypatch.setattr(scope_runner, "grade", grade)
+    root = tmp_path / "work"
+    for instance in ids:
+        assert (
+            scope_runner.main(
+                [
+                    "environment-check",
+                    "--stage",
+                    "holdout",
+                    "--allow-holdout",
+                    "--instance-id",
+                    instance,
+                    "--suite-lock",
+                    str(lock_path),
+                    "--work-root",
+                    str(root),
+                    "--harness-python",
+                    str(tmp_path / "env/bin/python"),
+                    "--keep-images",
+                ]
+            )
+            == 0
+        )
+    assert grades == [(kind, instance) for instance in ids for kind in ("gold", "noop")]
+    assert not (root / "environment-readiness.json").exists()
+    assert len(list((root / "controls").glob("*/readiness.json"))) == 2
+    for instance in ids:
+        report = json.loads((root / "selected-readiness" / f"{instance}.json").read_text())
+        assert report["kind"] == "patchloop.swebench.selected-controls.v1"
+        assert [c["instance_id"] for c in report["controls"]] == [instance]
+        assert report["controls"][0]["agent_image_id"] == "sha256:agent"

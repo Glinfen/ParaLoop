@@ -12,6 +12,31 @@ from patchloop.domain import (
 )
 
 
+def test_repair_scope_config_compatibility_roundtrip_and_frozen():
+    old = TaskExecutionConfig.model_validate_json("{}")
+    assert old.repair_scope_policy == "off"
+    assert "repair_scope_policy" not in old.model_dump()
+    assert TaskExecutionConfig.for_new_task().repair_scope_policy == "off"
+    enabled = TaskExecutionConfig.for_new_task(repair_scope_policy="scope_check_v1")
+    assert TaskExecutionConfig.model_validate_json(enabled.model_dump_json()) == enabled
+    with pytest.raises(ValidationError, match="frozen"):
+        enabled.repair_scope_policy = "off"
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"repair_scope_policy": "invalid"},
+        {"repair_scope_policy": "scope_check_v1"},
+        {"repair_scope_policy": "scope_check_v1", "append_only_optimization": "layered_v1"},
+        {"repair_scope_policy": "scope_check_v1", "prompt_cache_layout": "legacy"},
+    ],
+)
+def test_repair_scope_rejects_invalid_config(values):
+    with pytest.raises(ValidationError):
+        TaskExecutionConfig(**values)
+
+
 def test_task_allows_valid_lifecycle(tmp_path: object) -> None:
     task = Task(goal="Fix pagination", repository=str(tmp_path))
 
@@ -79,7 +104,8 @@ def test_harness_soft_mid_rejects_invalid_units(value):
 def test_harness_soft_mid_requires_harness(optimization):
     with pytest.raises(ValidationError, match="requires append_only/harness_v1"):
         TaskExecutionConfig(
-            append_only_optimization=optimization, harness_summary_mid_units=1024,
+            append_only_optimization=optimization,
+            harness_summary_mid_units=1024,
         )
 
 

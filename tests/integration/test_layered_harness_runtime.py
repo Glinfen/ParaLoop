@@ -661,6 +661,7 @@ def test_wide_tools_todo_reproduction_and_paid_checkpoint_recovery(tmp_path, mon
     monkeypatch.setattr(sandbox, "execute", execute)
     task.execution = TaskExecutionConfig.for_new_task(
         command_execution_policy="sandboxed_argv_v1",
+        repair_scope_policy="scope_check_v1",
         harness_summary_tiers_units={
             "low": 128,
             "mid_low": 256,
@@ -775,3 +776,75 @@ def test_wide_tools_todo_reproduction_and_paid_checkpoint_recovery(tmp_path, mon
 
     ContextEngine._validate_tool_groups(checkpoint.messages)
     assert result.report.context_diagnostics["successful_compactions"] == 1
+    from patchloop.context.prompts import REPAIR_SCOPE_CHECK_V1
+
+    assert all(
+        messages[0].content.count(REPAIR_SCOPE_CHECK_V1) == 1 for messages, _ in provider.requests
+    )
+
+
+@pytest.mark.parametrize("scope", ["off", "scope_check_v1"])
+@pytest.mark.parametrize("mode", ["direct", "read", "failed_tool", "budget"])
+def test_scope_prompt_does_not_add_model_rounds(tmp_path, scope, mode):
+    from patchloop.context.prompts import REPAIR_SCOPE_CHECK_V1
+
+    runtime, task, _, store = setup_runtime(tmp_path)
+    task.execution = task.execution.model_copy(update={"repair_scope_policy": scope})
+    task.budget = task.budget.model_copy(update={"max_context_tokens": 24000})
+    responses = [ModelResponse(content="Done.", usage=USAGE)]
+    if mode in {"read", "failed_tool"}:
+        responses.insert(
+            0,
+            ModelResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="read",
+                        name="read_file",
+                        arguments={"path": "large.txt" if mode == "read" else "missing.txt"},
+                    )
+                ],
+                usage=USAGE,
+            ),
+        )
+    if mode == "budget":
+        task.budget = task.budget.model_copy(update={"max_input_tokens": 1})
+    provider = FakeProvider(responses)
+    provider.binding = fixture_binding()
+    result = AgentRuntime(provider, runtime.gateway, state_store=store).run(task)
+    assert len(provider.requests) == (0 if mode == "budget" else len(responses))
+    if mode != "budget":
+        assert result.status is TaskStatus.COMPLETED, result.report
+        prefixes = [messages[0].content for messages, _ in provider.requests]
+        assert all(prefix == prefixes[0] for prefix in prefixes)
+        assert prefixes[0].count(REPAIR_SCOPE_CHECK_V1) == (scope != "off")
+
+
+@pytest.mark.parametrize("change", ["policy", "template"])
+def test_scope_checkpoint_rejects_policy_or_template_change(tmp_path, monkeypatch, change):
+    import patchloop.context.prompts as prompts
+    from patchloop.persistence import CheckpointSchemaError
+    from tests.integration.test_context_recovery import _CrashAfterFirstStep
+
+    runtime, task, _, store = setup_runtime(tmp_path, store_class=_CrashAfterFirstStep)
+    task.execution = task.execution.model_copy(update={"repair_scope_policy": "scope_check_v1"})
+    with pytest.raises(KeyboardInterrupt):
+        runtime.run(task)
+    saved_task, checkpoint = store.get_task(task.id), store.get_checkpoint(task.id)
+    if change == "policy":
+        saved_task.execution = saved_task.execution.model_copy(
+            update={"repair_scope_policy": "off"}
+        )
+        checkpoint = checkpoint.model_copy(
+            update={
+                "context_config_hash": runtime._context_identity(
+                    saved_task, checkpoint.tool_specifications
+                )
+            }
+        )
+        saved_task = store.get_task(task.id)
+    else:
+        monkeypatch.setattr(
+            prompts, "REPAIR_SCOPE_CHECK_V1", prompts.REPAIR_SCOPE_CHECK_V1 + " changed"
+        )
+    with pytest.raises(CheckpointSchemaError, match="configuration conflicts"):
+        runtime.resume(saved_task, checkpoint)

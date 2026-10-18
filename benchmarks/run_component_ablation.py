@@ -3,15 +3,159 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import statistics
 import subprocess
 import sys
+from collections import Counter
+from contextlib import redirect_stdout
 from pathlib import Path
 
 import run_swebench as runner
 
 from patchloop.evaluation.swebench import SuiteLock, sha256_file, write_json
+
+SCOPE_PROTOCOL = Path(__file__).parent / "swebench/repair-scope-v1.protocol.json"
+
+
+def scope_protocol(lock: SuiteLock) -> dict:
+    protocol = json.loads(SCOPE_PROTOCOL.read_text(encoding="utf-8"))
+    for field in ("dataset_revision", "harness_revision"):
+        if protocol[field] != getattr(lock, field):
+            raise ValueError(f"scope protocol {field} differs from suite lock")
+    for stage, expected in (("diagnostic", 8), ("confirmation", 10)):
+        ids = protocol["stages"][stage]
+        split = "holdout" if stage == "confirmation" else "diagnostic"
+        available = {i.instance_id for i in lock.selected(split, allow_holdout=True)}
+        if len(ids) != expected or len(set(ids)) != expected or not set(ids) <= available:
+            raise ValueError("scope protocol sample differs from suite lock")
+    return protocol
+
+
+def scope_schedule(protocol: dict, stage: str, repeats: int = 1) -> list[dict]:
+    if repeats != 1:
+        raise ValueError("repair_scope_v1 requires exactly one repeat")
+    return [
+        {"instance_id": instance, "repeat": 1, "arm": arm}
+        for index, instance in enumerate(protocol["stages"][stage])
+        for arm in ("AB" if index % 2 == 0 else "BA")
+    ]
+
+
+def validate_scope_binding(binding, protocol: dict) -> None:
+    values = binding.model_dump(mode="json")
+    if values.get("profile_id") != protocol["provider"] or values.get("model") != protocol["model"]:
+        raise ValueError("actual provider/model differs from frozen scope protocol")
+    for group in ("generation", "transport"):
+        if any(values[group].get(k) != v for k, v in protocol[group].items()):
+            raise ValueError(f"provider {group} differs from frozen scope protocol")
+
+
+def cell_manifest(run_dir: Path) -> dict:
+    return {
+        path.relative_to(run_dir).as_posix(): sha256_file(path)
+        for path in sorted(run_dir.rglob("*"))
+        if path.is_file() and path.name != "cell-manifest.json"
+    }
+
+
+def verify_cell_manifest(run_dir: Path, *, required: bool = False) -> str:
+    manifest = run_dir / "cell-manifest.json"
+    if manifest.exists():
+        try:
+            recorded = json.loads(manifest.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            raise ValueError(f"invalid cell manifest: {run_dir.name}") from exc
+        if recorded != cell_manifest(run_dir):
+            raise ValueError(f"cell evidence hash mismatch: {run_dir.name}")
+        return "verified"
+    if required:
+        raise ValueError(f"completed cell manifest missing: {run_dir.name}")
+    return "unverified" if run_dir.exists() else "missing"
+
+
+def read_scope_cell(run_dir: Path, instance_id: str) -> tuple[dict, str]:
+    evidence_status = verify_cell_manifest(run_dir)
+    path = run_dir / "results.json"
+    result = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    if result.get("complete") and evidence_status != "verified":
+        evidence_status = verify_cell_manifest(run_dir, required=True)
+    items = result.get("results", [])
+    if (items or result.get("complete")) and (
+        len(items) != 1 or items[0].get("instance_id") != instance_id
+    ):
+        raise ValueError(f"cell result identity mismatch: {run_dir.name}")
+    return result, evidence_status
+
+
+def verify_completed_cell(run_dir: Path, *, require_manifest: bool) -> None:
+    if require_manifest:
+        result, _ = read_scope_cell(run_dir, run_dir.name.rsplit("-r", 1)[0])
+    else:
+        path = run_dir / "results.json"
+        result = json.loads(path.read_text()) if path.exists() else {}
+    if not result.get("complete"):
+        raise ValueError(
+            f"incomplete cell requires investigation, not silent retry: {run_dir.name}"
+        )
+    if require_manifest:
+        items = result.get("results", [])
+        if len(items) != 1 or items[0].get("task_status") != "completed":
+            raise ValueError(f"incomplete cell task requires investigation: {run_dir.name}")
+
+
+def scope_summary_context(root: Path, cells: list[dict] | None, stage: str | None) -> dict:
+    path = root / "component-protocol.json"
+    if path.exists():
+        archive = json.loads(path.read_text(encoding="utf-8"))
+        if archive.get("version") != "repair-scope-v1":
+            raise ValueError("archived experiment conflicts with repair_scope_v1")
+        source = root / "source/benchmarks/swebench/repair-scope-v1.protocol.json"
+        if not source.is_file() or sha256_file(source) != archive.get("protocol_sha256"):
+            raise ValueError("archived scope protocol hash mismatch")
+        rubric = json.loads(source.read_text(encoding="utf-8"))
+        if rubric != archive.get("frozen_scope"):
+            raise ValueError("archived scope protocol content mismatch")
+        archived_stage = archive.get("stage")
+        if stage is not None and stage != archived_stage:
+            raise ValueError("explicit stage conflicts with archived stage")
+        stage = archived_stage
+        kind = "run_analysis"
+    else:
+        runs = root / "runs"
+        if runs.exists() and any(runs.iterdir()):
+            raise ValueError("run data requires a frozen component-protocol.json")
+        rubric = scope_protocol(SuiteLock.model_validate_json(runner.LOCK_PATH.read_text()))
+        if stage is None and cells is not None:
+            stage = next((s for s in rubric["stages"] if scope_schedule(rubric, s) == cells), None)
+        stage = stage or "diagnostic"
+        archive = None
+        kind = "preparation"
+    if (
+        rubric.get("kind") != "patchloop.repair-scope.v1"
+        or stage not in {"diagnostic", "confirmation"}
+        or rubric.get("repeats") != 1
+        or rubric.get("arms") != {"A": "off", "B": "scope_check_v1"}
+    ):
+        raise ValueError("archived scope stage or grouping is inconsistent")
+    ids = rubric.get("stages", {}).get(stage, [])
+    if (
+        not ids
+        or len(set(ids)) != len(ids)
+        or any(not isinstance(i, str) or not i or any(c in i for c in "/\\") for i in ids)
+    ):
+        raise ValueError("archived scope sample is inconsistent")
+    expected = scope_schedule(rubric, stage)
+    if archive is not None and (
+        archive.get("cells") != expected
+        or archive.get("arms")
+        != {a: ["--repair-scope-policy", p] for a, p in rubric["arms"].items()}
+    ):
+        raise ValueError("archived scope cells or arms are inconsistent")
+    if cells is not None and cells != expected:
+        raise ValueError("summary cells conflict with frozen sample")
+    return {"cells": expected, "frozen_scope": rubric, "stage": stage, "artifact_kind": kind}
 
 
 def schedule(
@@ -49,7 +193,9 @@ def arm_options(arm: str, mid: int) -> list[str]:
     return common
 
 
-def summarize(root: Path, cells: list[dict]) -> dict:
+def summarize(root: Path, cells: list[dict], *, experiment: str = "components_v1") -> dict:
+    if experiment == "repair_scope_v1":
+        return summarize_scope(root, cells)
     rows = []
     for cell in cells:
         label = f"{cell['instance_id']}-r{cell['repeat']}-{cell['arm']}"
@@ -89,38 +235,384 @@ def summarize(root: Path, cells: list[dict]) -> dict:
     }
 
 
+def scope_reviews(root: Path, cells: list[dict], rubric: dict) -> list[dict]:
+    path = root / "scope-review.jsonl"
+    if not path.exists():
+        return []
+    allowed = {(c["instance_id"], c["arm"]) for c in cells}
+    records, seen = [], set()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        record = json.loads(line)
+        if not set(rubric["review"]["required_fields"]) <= record.keys():
+            raise ValueError("scope review missing required fields")
+        key = (record["instance_id"], record["arm"], record["dimension"])
+        choices = rubric["review"]["dimensions"].get(record["dimension"], [])
+        if (
+            key[:2] not in allowed
+            or key in seen
+            or record["assessment"] not in choices
+            or record["rubric_version"] != rubric["rubric_version"]
+        ):
+            raise ValueError("scope review identity, dimension or assessment mismatch")
+        seen.add(key)
+        if record["assessment"] != "unknown":
+            if not all(
+                record[k] for k in ("reviewer", "public_basis_refs", "trajectory_refs", "rationale")
+            ):
+                raise ValueError(
+                    "review judgments require reviewer, public basis and trace evidence"
+                )
+            for ref in [*record["public_basis_refs"], *record["trajectory_refs"]]:
+                file = root / ref["path"]
+                if (
+                    not file.is_file()
+                    or not ref.get("sha256")
+                    or sha256_file(file) != ref["sha256"]
+                ):
+                    raise ValueError("review evidence reference hash mismatch")
+                if "event_index" in ref:
+                    events = file.read_text(encoding="utf-8").splitlines()
+                    index = ref["event_index"]
+                    if not isinstance(index, int) or not 1 <= index <= len(events):
+                        raise ValueError("review event index outside trace")
+                    json.loads(events[index - 1])
+        records.append(record)
+    return records
+
+
+def summarize_scope(
+    root: Path, cells: list[dict] | None = None, *, stage: str | None = None
+) -> dict:
+    context = scope_summary_context(root, cells, stage)
+    cells, rubric = context["cells"], context["frozen_scope"]
+    rows = []
+    metric_names = (
+        "input_tokens",
+        "output_tokens",
+        "provider_attempts",
+        "provider_requests",
+        "tool_calls",
+        "unknown_usage_attempts",
+        "cache_hit_tokens",
+        "cache_miss_tokens",
+        "cost_usd",
+    )
+    for cell in cells:
+        label = f"{cell['instance_id']}-r{cell['repeat']}-{cell['arm']}"
+        run_dir = root / "runs" / label
+        path = run_dir / "results.json"
+        row = {
+            **cell,
+            "outcome": "not_run",
+            "complete": False,
+            "seconds": None,
+            "metrics": None,
+            "usage_complete": False,
+            "evidence": {
+                "results": str(path),
+                "task": str(run_dir / f"{cell['instance_id']}.task.json"),
+                "trace": str(
+                    run_dir / "workspaces" / cell["instance_id"] / ".patchloop/trace.jsonl"
+                ),
+                "patch": str(run_dir / "predictions.jsonl"),
+                "grading": str(run_dir / "grading" / cell["instance_id"]),
+            },
+        }
+        result, evidence_status = read_scope_cell(run_dir, cell["instance_id"])
+        items = result.get("results", [])
+        if items:
+            row.update(items[0])
+            row["complete"] = (
+                bool(result.get("complete"))
+                and row.get("task_status") == "completed"
+                and evidence_status == "verified"
+            )
+            row["run_complete"] = bool(result.get("complete"))
+        row["evidence_status"] = evidence_status
+        metrics = row.get("metrics") or {}
+        usage_known = row.get("usage_complete") is True and not (
+            metrics.get("unknown_usage_attempts") or metrics.get("unknown_model_usage_calls")
+        )
+        row["usage_known"] = usage_known
+        row["observed_metrics"] = {
+            name: metrics.get(name)
+            if (
+                (
+                    name
+                    in {
+                        "provider_attempts",
+                        "provider_requests",
+                        "tool_calls",
+                        "unknown_usage_attempts",
+                    }
+                )
+                or (
+                    name == "cost_usd"
+                    and usage_known
+                    and metrics.get("cost_status") == "estimated"
+                    and row.get("pricing_status") == "configured"
+                )
+                or (name != "cost_usd" and usage_known)
+            )
+            else None
+            for name in metric_names
+        }
+        row["observed_metrics"]["seconds"] = row.get("seconds")
+        rows.append(row)
+    pairs = []
+    for instance in dict.fromkeys(c["instance_id"] for c in cells):
+        pair = {r["arm"]: r for r in rows if r["instance_id"] == instance}
+        a, b = pair["A"], pair["B"]
+        comparable = all(
+            r["complete"]
+            and r["outcome"] in {"resolved", "unresolved", "empty_patch", "patch_apply_failed"}
+            for r in (a, b)
+        )
+        outcome = (
+            (
+                "both"
+                if a["outcome"] == b["outcome"] == "resolved"
+                else "a_only"
+                if a["outcome"] == "resolved"
+                else "b_only"
+                if b["outcome"] == "resolved"
+                else "neither"
+            )
+            if comparable
+            else "unknown"
+        )
+        deltas = {}
+        for metric in (*metric_names, "seconds"):
+            av, bv = a["observed_metrics"][metric], b["observed_metrics"][metric]
+            deltas[metric] = bv - av if av is not None and bv is not None else None
+        ratios = {}
+        for metric in ("seconds", "total_tokens"):
+            values = []
+            for row in (a, b):
+                observed = row["observed_metrics"]
+                components = (
+                    [observed["input_tokens"], observed["output_tokens"]]
+                    if metric == "total_tokens"
+                    else [observed["seconds"]]
+                )
+                values.append(sum(components) if all(v is not None for v in components) else None)
+            ratios[metric] = (
+                values[1] / values[0]
+                if all(r["usage_known"] and r["evidence_status"] == "verified" for r in (a, b))
+                and all(v is not None and v > 0 for v in values)
+                else None
+            )
+        pairs.append(
+            {"instance_id": instance, "outcome": outcome, "b_minus_a": deltas, "b_over_a": ratios}
+        )
+    arms = {}
+    for arm in "AB":
+        selected = [r for r in rows if r["arm"] == arm]
+        resolved = sum(r["outcome"] == "resolved" for r in selected)
+        unknown = sum(
+            r["outcome"] not in {"resolved", "unresolved", "empty_patch", "patch_apply_failed"}
+            for r in selected
+        )
+        observed = {}
+        for metric in (*metric_names, "seconds"):
+            values = [
+                r["observed_metrics"][metric]
+                for r in selected
+                if r["observed_metrics"][metric] is not None
+            ]
+            observed[metric] = {
+                "total_observed": sum(values) if values else None,
+                "median_observed": statistics.median(values) if values else None,
+                "unknown": len(selected) - len(values),
+            }
+        arms[arm] = {
+            "expected": len(selected),
+            "complete": sum(r["complete"] for r in selected),
+            "known_resolved": resolved,
+            "unknown_official": unknown,
+            "resolved_fraction": resolved / len(selected)
+            if all(r["complete"] for r in selected) and not unknown
+            else None,
+            "reachable_resolved": [resolved, resolved + unknown],
+            "outcomes": dict(Counter(r["outcome"] for r in selected)),
+            "costs": observed,
+        }
+    reviews = scope_reviews(root, cells, rubric)
+    return {
+        **context,
+        "experiment": "repair_scope_v1",
+        "expected": len(cells),
+        "complete": all(r["complete"] for r in rows),
+        "arms": arms,
+        "paired_outcomes": dict(Counter(p["outcome"] for p in pairs)),
+        "pairs": pairs,
+        "paired_cost_ratios": {
+            metric: {
+                "median": statistics.median(values) if values else None,
+                "unknown": len(pairs) - len(values),
+            }
+            for metric in ("seconds", "total_tokens")
+            for values in [
+                [p["b_over_a"][metric] for p in pairs if p["b_over_a"][metric] is not None]
+            ]
+        },
+        "rows": rows,
+        "reviews": reviews,
+        "unreviewed_dimensions": len(cells) * len(rubric["review"]["dimensions"])
+        - sum(r["assessment"] != "unknown" for r in reviews),
+        "decision": "requires offline evidence review; counts and self-reports are not proof",
+    }
+
+
+def write_scope_review(root: Path, cells: list[dict], summary: dict, rubric: dict) -> None:
+    if rubric != summary["frozen_scope"] or cells != summary["cells"]:
+        raise ValueError("report inputs conflict with summary archive")
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / "scope-review.jsonl"
+    if not path.exists():
+        records = [
+            {
+                "instance_id": c["instance_id"],
+                "arm": c["arm"],
+                "reviewer": None,
+                "rubric_version": rubric["rubric_version"],
+                "public_basis_refs": [],
+                "dimension": dimension,
+                "assessment": "unknown",
+                "trajectory_refs": [],
+                "rationale": "",
+                "official_failure_attribution": "unknown",
+            }
+            for c in cells
+            for dimension in rubric["review"]["dimensions"]
+        ]
+        path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+    lines = [
+        "# Repair scope review",
+        "",
+        f"Artifact kind: {summary['artifact_kind']}; stage: {summary['stage']}.",
+        "Preparation artifacts contain no experiment results. Unverified evidence is excluded "
+        "from formal paired cost ratios.",
+        "",
+        "Review public issue and baseline contracts first; then patches and traces; "
+        "official failure attribution last.",
+        "",
+        "References use path, sha256 and (for traces) one-based event_index. "
+        "Retain uncertainty; never infer coverage from TODO or tool counts.",
+        "",
+        f"Complete cells: {sum(r['complete'] for r in summary['rows'])}/{summary['expected']}. "
+        f"Unreviewed dimensions: {summary['unreviewed_dimensions']}.",
+        "",
+        "| Arm | Known resolved / fixed N | Reachable count | Incomplete |",
+        "| --- | --- | --- | --- |",
+    ]
+    for arm, data in summary["arms"].items():
+        lines.append(
+            f"| {arm} | {data['known_resolved']}/{data['expected']} | "
+            f"{data['reachable_resolved']} | {data['expected'] - data['complete']} |"
+        )
+    lines += [
+        "",
+        "| Instance | Pair | A outcome / state | B outcome / state |",
+        "| --- | --- | --- | --- |",
+    ]
+    for pair in summary["pairs"]:
+        rows = {r["arm"]: r for r in summary["rows"] if r["instance_id"] == pair["instance_id"]}
+        lines.append(
+            f"| {pair['instance_id']} | {pair['outcome']} | {rows['A']['outcome']} / "
+            f"{rows['A'].get('task_status', 'missing')} | {rows['B']['outcome']} / "
+            f"{rows['B'].get('task_status', 'missing')} |"
+        )
+    lines += [
+        "",
+        "Cost totals, medians, paired differences, unknown counts and original evidence paths: "
+        "[component-summary.json](component-summary.json).",
+        "",
+        "Human assessments and separate official failure attribution: "
+        "[scope-review.jsonl](scope-review.jsonl).",
+        "",
+        "No adoption conclusion is inferred automatically. "
+        "Diagnostic and confirmation stages remain separate.",
+    ]
+    (root / "scope-report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work-root", type=Path, required=True)
-    parser.add_argument("--provider", default="local-openai")
-    parser.add_argument("--model", required=True)
-    parser.add_argument("--provider-config", type=Path, required=True)
-    parser.add_argument("--env-file", type=Path, required=True)
-    parser.add_argument("--harness-python", type=Path, required=True)
+    parser.add_argument("--experiment", choices=["components_v1", "repair_scope_v1"])
+    parser.add_argument("--scope-stage", choices=["diagnostic", "confirmation"])
+    parser.add_argument("--suite-lock", type=Path, default=runner.LOCK_PATH)
+    parser.add_argument("--summary-only", action="store_true")
+    parser.add_argument("--confirmation-audit", type=Path)
+    parser.add_argument("--provider")
+    parser.add_argument("--model")
+    parser.add_argument("--provider-config", type=Path)
+    parser.add_argument("--env-file", type=Path)
+    parser.add_argument("--harness-python", type=Path)
     parser.add_argument("--grading-proxy")
     parser.add_argument("--image-registry")
     parser.add_argument("--public-checks", type=Path)
     parser.add_argument("--mid-units", type=int, default=1024)
-    parser.add_argument("--repeats", type=int, default=2)
-    parser.add_argument("--retain-ab-pair", nargs=2, action="append", default=[],
-                        metavar=("INSTANCE_ID", "REPEAT"))
+    parser.add_argument("--repeats", type=int)
+    parser.add_argument(
+        "--retain-ab-pair", nargs=2, action="append", default=[], metavar=("INSTANCE_ID", "REPEAT")
+    )
     parser.add_argument("--execute-real", action="store_true")
-    parser.add_argument("--no-cost-limit", action="store_true", required=True)
+    parser.add_argument("--no-cost-limit", action="store_true")
     args = parser.parse_args()
+    if args.summary_only:
+        archived = args.work_root / "component-protocol.json"
+        if archived.exists():
+            version = json.loads(archived.read_text(encoding="utf-8")).get("version")
+            experiment = {
+                "repair-scope-v1": "repair_scope_v1",
+                "p306-components-v1": "components_v1",
+            }.get(version)
+            if experiment is None or (args.experiment and args.experiment != experiment):
+                raise ValueError("explicit experiment conflicts with archived experiment")
+        else:
+            experiment = args.experiment or "components_v1"
+        if experiment == "repair_scope_v1":
+            summary = summarize_scope(args.work_root, stage=args.scope_stage)
+            # All archive, cell and human review validation completes before any report write.
+            write_json(args.work_root / "component-summary.json", summary)
+            write_scope_review(args.work_root, summary["cells"], summary, summary["frozen_scope"])
+            print(json.dumps(summary, indent=2))
+            return 0
+    args.experiment = args.experiment or "components_v1"
+    args.scope_stage = args.scope_stage or "diagnostic"
+    for option in ("model", "provider_config", "env_file", "harness_python", "no_cost_limit"):
+        if not getattr(args, option):
+            parser.error(f"--{option.replace('_', '-')} is required for execution/planning")
+    scope = args.experiment == "repair_scope_v1"
+    args.provider = args.provider or ("openai-wide" if scope else "local-openai")
+    repeats = args.repeats if args.repeats is not None else (1 if scope else 2)
     runner.TaskExecutionConfig(
         append_only_optimization="harness_v1", harness_summary_mid_units=args.mid_units
     )
-    lock = SuiteLock.model_validate_json(runner.LOCK_PATH.read_text())
-    cells = schedule(
-        [i.instance_id for i in lock.selected("diagnostic")],
-        args.repeats,
-        [(instance, int(repeat)) for instance, repeat in args.retain_ab_pair],
+    lock = SuiteLock.model_validate_json(args.suite_lock.read_text())
+    frozen_scope = scope_protocol(lock) if scope else None
+    if scope and (args.retain_ab_pair or args.mid_units != 1024):
+        raise ValueError("scope experiment does not accept component overrides")
+    if scope and (args.provider != frozen_scope["provider"] or args.model != frozen_scope["model"]):
+        raise ValueError("provider/model differs from frozen scope protocol")
+    cells = (
+        scope_schedule(frozen_scope, args.scope_stage, repeats)
+        if scope
+        else schedule(
+            [i.instance_id for i in lock.selected("diagnostic")],
+            repeats,
+            [(instance, int(repeat)) for instance, repeat in args.retain_ab_pair],
+        )
     )
     common = [
         "--work-root",
         str(args.work_root),
         "--stage",
-        "diagnostic",
+        "holdout" if scope and args.scope_stage == "confirmation" else "diagnostic",
         "--provider",
         args.provider,
         "--model",
@@ -144,6 +636,18 @@ def main() -> int:
         "--context-tokens",
         "24000",
     ]
+    if scope:
+        common = common[: common.index("--max-steps")]
+        common += ["--suite-lock", str(args.suite_lock)]
+        for key, value in frozen_scope["common_options"].items():
+            common += ["--" + key, str(value)]
+        if args.scope_stage == "confirmation":
+            common += ["--allow-holdout"]
+        runner.validate_run_lock(
+            lock,
+            SuiteLock.model_validate_json(runner.LOCK_PATH.read_text()),
+            set(frozen_scope["stages"][args.scope_stage]),
+        )
     if args.grading_proxy:
         common += ["--grading-proxy", args.grading_proxy]
     if args.image_registry:
@@ -154,7 +658,9 @@ def main() -> int:
         "version": "p306-components-v1",
         "source_sha256": runner.source_digest(),
         "driver_sha256": sha256_file(Path(__file__)),
-        "provider_config_sha256": sha256_file(args.provider_config),
+        "provider_config_sha256": sha256_file(args.provider_config)
+        if args.provider_config.exists()
+        else None,
         "public_checks_sha256": sha256_file(args.public_checks) if args.public_checks else None,
         "common_argv": common,
         "mid_units": args.mid_units,
@@ -162,25 +668,104 @@ def main() -> int:
         "arms": {a: arm_options(a, args.mid_units) for a in "ABC"},
         "primary": "official resolved; all attempts retained, no best-of",
     }
+    if scope:
+        protocol.update(
+            {
+                "version": "repair-scope-v1",
+                "stage": args.scope_stage,
+                "frozen_scope": frozen_scope,
+                "protocol_sha256": sha256_file(SCOPE_PROTOCOL),
+                "master_suite_sha256": sha256_file(runner.LOCK_PATH),
+                "run_suite_sha256": sha256_file(args.suite_lock),
+                "arms": {a: ["--repair-scope-policy", p] for a, p in frozen_scope["arms"].items()},
+                "images": {
+                    i.instance_id: "pinned" if i.image_digest else "needs_pin"
+                    for i in lock.instances
+                    if i.instance_id in frozen_scope["stages"][args.scope_stage]
+                },
+                "confirmation_audit_sha256": sha256_file(args.confirmation_audit)
+                if args.confirmation_audit
+                else None,
+            }
+        )
+        protocol.pop("mid_units")
+        previews = {}
+        for arm, options in protocol["arms"].items():
+            output = io.StringIO()
+            with redirect_stdout(output):
+                runner.main(["plan", *common, "--instance-id", cells[0]["instance_id"], *options])
+            previews[arm] = json.loads(output.getvalue())
+            execution = runner.TaskExecutionConfig.model_validate(previews[arm]["execution"])
+            if any(
+                getattr(execution, key) != value
+                for key, value in frozen_scope["derived_execution"].items()
+            ):
+                raise ValueError("effective execution differs from scope protocol")
+        protocol["effective_arms"] = previews
+    if args.summary_only:
+        summary = summarize(args.work_root, cells, experiment=args.experiment)
+        write_json(args.work_root / "component-summary.json", summary)
+        if scope:
+            write_scope_review(args.work_root, cells, summary, frozen_scope)
+        print(json.dumps(summary, indent=2))
+        return 0
     if not args.execute_real:
         print(json.dumps(protocol, indent=2))
         return 0
+    if scope and "needs_pin" in protocol["images"].values():
+        raise ValueError("all selected images must be pinned before real execution")
     protocol["provider_binding"] = (
         runner.ProfileResolver()
         .resolve(args.provider, args.model, args.provider_config, args.env_file)
         .model_dump(mode="json")
     )
+    if scope:
+        validate_scope_binding(
+            runner.ProfileResolver().resolve(
+                args.provider, args.model, args.provider_config, args.env_file
+            ),
+            frozen_scope,
+        )
+        if args.scope_stage == "confirmation":
+            if args.confirmation_audit is None:
+                raise ValueError(
+                    "confirmation requires recorded diagnostic decision and contamination audit"
+                )
+            audit = json.loads(args.confirmation_audit.read_text())
+            if (
+                audit.get("passed") is not True
+                or not audit.get("reviewer")
+                or not audit.get("evidence_refs")
+                or not audit.get("diagnostic_decision_ref")
+                or audit.get("instance_ids") != frozen_scope["stages"]["confirmation"]
+            ):
+                raise ValueError("confirmation audit must cover the exact frozen sample")
     path = args.work_root / "component-protocol.json"
     if path.exists():
         if json.loads(path.read_text()) != protocol:
             raise ValueError("frozen protocol changed; use a new experiment root")
     else:
         write_json(path, protocol)
+        if scope:
+            runner.archive_source(args.work_root)
     for cell in cells:
+        if scope and (
+            sha256_file(SCOPE_PROTOCOL) != protocol["protocol_sha256"]
+            or sha256_file(args.suite_lock) != protocol["run_suite_sha256"]
+            or (
+                args.confirmation_audit
+                and sha256_file(args.confirmation_audit) != protocol["confirmation_audit_sha256"]
+            )
+        ):
+            raise ValueError("frozen scope protocol, audit or suite changed")
         if (
             runner.source_digest() != protocol["source_sha256"]
             or sha256_file(Path(__file__)) != protocol["driver_sha256"]
             or sha256_file(args.provider_config) != protocol["provider_config_sha256"]
+            or (
+                args.public_checks
+                and sha256_file(args.public_checks) != protocol["public_checks_sha256"]
+            )
             or runner.ProfileResolver()
             .resolve(args.provider, args.model, args.provider_config, args.env_file)
             .model_dump(mode="json")
@@ -190,11 +775,7 @@ def main() -> int:
         label = f"{cell['instance_id']}-r{cell['repeat']}-{cell['arm']}"
         run_dir = args.work_root / "runs" / label
         if run_dir.exists():
-            results = run_dir / "results.json"
-            if not results.exists() or not json.loads(results.read_text()).get("complete"):
-                raise ValueError(
-                    f"incomplete cell requires investigation, not silent retry: {label}"
-                )
+            verify_completed_cell(run_dir, require_manifest=scope)
             continue
         write_json(args.work_root / "component-progress.json", {"status": "running", **cell})
         log = args.work_root / "logs" / f"{label}.log"
@@ -209,17 +790,27 @@ def main() -> int:
             cell["instance_id"],
             "--run-label",
             label,
-            *arm_options(cell["arm"], args.mid_units),
+            *protocol["arms"][cell["arm"]],
         ]
         with log.open("w", encoding="utf-8") as stream:
             result = subprocess.run(argv, stdout=stream, stderr=subprocess.STDOUT, check=False)
-        write_json(args.work_root / "component-summary.json", summarize(args.work_root, cells))
+        if scope and run_dir.exists():
+            if (run_dir / "cell-manifest.json").exists():
+                verify_cell_manifest(run_dir)
+            else:
+                write_json(run_dir / "cell-manifest.json", cell_manifest(run_dir))
+        summary = summarize(args.work_root, cells, experiment=args.experiment)
+        write_json(args.work_root / "component-summary.json", summary)
+        if scope:
+            write_scope_review(args.work_root, cells, summary, summary["frozen_scope"])
         if result.returncode:
             write_json(
                 args.work_root / "component-progress.json",
                 {"status": "blocked", **cell, "returncode": result.returncode},
             )
             return result.returncode
+        if scope:
+            verify_completed_cell(run_dir, require_manifest=True)
     write_json(
         args.work_root / "component-progress.json", {"status": "complete", "cells": len(cells)}
     )

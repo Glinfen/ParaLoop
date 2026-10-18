@@ -442,6 +442,9 @@ class TaskBudget(BaseModel):
 
 
 class TaskExecutionConfig(BaseModel):
+    repair_scope_policy: Literal["off", "scope_check_v1"] = Field(
+        default="off", frozen=True, exclude_if=lambda v: v == "off"
+    )
     harness_summary_tiers_units: dict[str, StrictInt] | None = Field(
         default=None, frozen=True, exclude_if=lambda v: v is None
     )
@@ -543,6 +546,12 @@ class TaskExecutionConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_append_only_optimization(self) -> Self:
+        if self.repair_scope_policy != "off" and not (
+            self.prompt_cache_layout is PromptCacheLayout.APPEND_ONLY
+            and self.append_only_optimization == "layered_v1"
+            and self.compression_policy == "harness_v1"
+        ):
+            raise ValueError("scope_check_v1 requires append_only/layered_v1/harness_v1")
         wide = self.context_budget_policy == "harness_window_v2"
         if wide and self.compression_policy != "harness_v1":
             raise ValueError("harness_window_v2 requires append_only/layered_v1/harness_v1")

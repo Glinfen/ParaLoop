@@ -1,0 +1,64 @@
+{
+  "kind": "patchloop.repair-scope.v1",
+  "rubric_version": "scope_review_v1",
+  "dataset_revision": "c104f840cc67f8b6eec6f759ebc8b2693d585d4a",
+  "harness_revision": "726c5461e2ef52d83cf1ea2107870a8bb3328d57",
+  "stages": {
+    "diagnostic": [
+      "astropy__astropy-14365", "pydata__xarray-6992", "pytest-dev__pytest-7205",
+      "pytest-dev__pytest-5840", "sphinx-doc__sphinx-7590", "sympy__sympy-13852",
+      "astropy__astropy-13977", "pytest-dev__pytest-10051"
+    ],
+    "confirmation": [
+      "astropy__astropy-13398", "astropy__astropy-13453", "pydata__xarray-3677",
+      "pydata__xarray-3993", "pytest-dev__pytest-5787", "pytest-dev__pytest-7236",
+      "sphinx-doc__sphinx-7440", "sphinx-doc__sphinx-7889", "sympy__sympy-12489",
+      "sympy__sympy-13615"
+    ]
+  },
+  "repeats": 1,
+  "order": "AB/BA alternating in frozen instance order",
+  "arms": {"A": "off", "B": "scope_check_v1"},
+  "provider": "openai-wide",
+  "model": "gpt-6.1-sol",
+  "generation": {"max_output_tokens": 65536, "reasoning_enabled": true, "reasoning_effort": "high"},
+  "transport": {
+    "max_retries": 2, "retry_delay_seconds": 60,
+    "connect_timeout_seconds": 10, "write_timeout_seconds": 30,
+    "idle_timeout_seconds": 300, "attempt_timeout_seconds": 1200,
+    "total_timeout_seconds": 3720
+  },
+  "common_options": {
+    "append-only-optimization": "layered_v1", "compression-policy": "harness_v1",
+    "context-budget-policy": "harness_window_v2", "context-tokens": 128000,
+    "harness-summary-profile": "wide_64k", "harness-compaction-max-output-tokens": 65536,
+    "tool-contract-version": "recovery_v1", "python-navigation": "jedi_v1",
+    "command-execution-policy": "sandboxed_argv_v1",
+    "max-steps": 60, "max-seconds": 7200, "input-tokens": "none", "output-tokens": "none"
+  },
+  "derived_execution": {
+    "prompt_cache_layout": "append_only", "tool_output_policy": "bounded_evidence_v2",
+    "tool_result_presentation": "compact_v1", "todo_policy": "adaptive_v1",
+    "task_notes_policy": "on_demand_v1", "exploration_policy": "legacy_v1",
+    "exploration_completion_policy": "legacy_v1",
+    "harness_summary_tiers_units": {"low": 8000, "mid_low": 16000, "mid": 32000, "mid_high": 48000, "high": 64000}
+  },
+  "review": {
+    "order": ["public issue and baseline contracts before patches", "patch and trace evidence, labels hidden where feasible", "official grading and separate failure attribution"],
+    "dimensions": {
+      "repair_scope": ["covered", "omission", "unknown", "not_applicable"],
+      "root_cause": ["supported", "unsupported", "unknown"],
+      "verification": ["supported", "gap", "unavailable", "unknown"],
+      "unrelated_expansion": ["observed", "not_observed", "unknown"],
+      "false_success": ["observed", "justified_correction", "not_observed", "unknown"]
+    },
+    "required_fields": ["instance_id", "arm", "reviewer", "rubric_version", "public_basis_refs", "dimension", "assessment", "trajectory_refs", "rationale"],
+    "diagnostic_gate": {"minimum_primary_improvements": 2, "alternative_mechanism_supported_b_only": 1, "b_only_at_least_a_only": true, "no_new_unrelated_regression": true},
+    "confirmation_gate": {"minimum_net_b_only": 2, "behavior_evidence_required": true, "no_new_regression": true},
+    "median_paired_seconds_ratio_max": 1.25,
+    "median_paired_total_tokens_ratio_max": 1.25,
+    "unknown": "retain missing, incomplete usage, unreviewed and disputed evidence; never infer behavior from tool counts or claims",
+    "confirmation_authorization": "separate explicit execution instruction after diagnostic review and contamination audit",
+    "historical_answer_knowledge": "first six diagnostic instances were previously reviewed; no claim of blindness"
+  }
+}

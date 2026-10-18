@@ -20,6 +20,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from patchloop.context.prompts import SYSTEM_PROMPT, layered_system_prompt
 from patchloop.domain import (
     ContextFeaturesV1,
     PromptCacheLayout,
@@ -64,12 +65,13 @@ def command(argv: list[str], *, cwd: Path | None = None, timeout: int = 120) -> 
     return result.stdout.strip()
 
 
-def source_digest() -> str:
-    digest = hashlib.sha256()
-    paths = sorted(
+def source_files() -> list[Path]:
+    return sorted(
         [
             *ROOT.joinpath("src").rglob("*.py"),
             ROOT / "benchmarks/run_swebench.py",
+            ROOT / "benchmarks/run_component_ablation.py",
+            ROOT / "benchmarks/swebench/repair-scope-v1.protocol.json",
             LOCK_PATH,
             ROOT / "pyproject.toml",
             ROOT / "uv.lock",
@@ -78,10 +80,37 @@ def source_digest() -> str:
             ROOT / "benchmarks/swebench/Dockerfile.test-tools",
         ]
     )
-    for path in paths:
+
+
+def source_digest() -> str:
+    digest = hashlib.sha256()
+    for path in source_files():
         digest.update(path.relative_to(ROOT).as_posix().encode())
         digest.update(path.read_bytes())
     return digest.hexdigest()
+
+
+def archive_source(root: Path) -> None:
+    """Archive the exact executable inputs, including uncommitted and untracked sources."""
+    manifest = {}
+    for path in source_files():
+        relative = path.relative_to(ROOT)
+        destination = root / "source" / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, destination)
+        manifest[relative.as_posix()] = sha256_file(path)
+    write_json(
+        root / "source-manifest.json",
+        {
+            "files": manifest,
+            "source_sha256": source_digest(),
+            "commit": command(["git", "rev-parse", "HEAD"], cwd=ROOT),
+        },
+    )
+    diff = command(
+        ["git", "diff", "HEAD", "--", "src", "benchmarks", "pyproject.toml", "uv.lock"], cwd=ROOT
+    )
+    (root / "source-dirty.diff").write_text(diff + "\n", encoding="utf-8")
 
 
 def check_host(root: Path, *, initial: bool) -> dict:
@@ -331,7 +360,31 @@ def run_agent(
     harness_summary_tiers_units: dict[str, int] | None = None,
     harness_compaction_max_output_tokens: int | None = None,
     command_execution_policy: str = "restricted_v1",
+    repair_scope_policy: str = "off",
+    execution_config: TaskExecutionConfig | None = None,
 ) -> Task:
+    execution = execution_config or TaskExecutionConfig.for_new_task(
+        prompt_cache_layout=PromptCacheLayout.APPEND_ONLY,
+        append_only_optimization=optimization,
+        context_features=context_features,
+        tool_contract_version=tool_contract_version,
+        harness_summary_mid_units=harness_summary_mid_units,
+        python_navigation=python_navigation,
+        compression_policy=compression_policy,
+        **({"context_budget_policy": context_budget_policy} if context_budget_policy else {}),
+        harness_summary_tiers_units=harness_summary_tiers_units,
+        harness_compaction_max_output_tokens=harness_compaction_max_output_tokens,
+        command_execution_policy=command_execution_policy,
+        repair_scope_policy=repair_scope_policy,
+    )
+    execution = TaskExecutionConfig.model_validate(
+        {
+            **execution.model_dump(mode="json"),
+            "allowed_permissions": ["read", "write", "execute"],
+            "sandbox_image": image,
+            "provider": binding,
+        }
+    )
     state = workspace / ".patchloop"
     trace = EventLogger(state / "trace.jsonl")
     store = SQLiteStore(state / "patchloop.db")
@@ -342,10 +395,10 @@ def run_agent(
     gateway = ToolGateway(
         ToolContext(workspace, sandbox),
         _coding_tools(
-            layered=optimization == "layered_v1",
-            recovery=tool_contract_version == "recovery_v1",
-            jedi_navigation=python_navigation == "jedi_v1",
-            command_execution_policy=command_execution_policy,
+            layered=execution.append_only_optimization == "layered_v1",
+            recovery=execution.tool_contract_version == "recovery_v1",
+            jedi_navigation=execution.python_navigation == "jedi_v1",
+            command_execution_policy=execution.command_execution_policy,
         ),
         trace,
         ToolPolicy(
@@ -354,25 +407,10 @@ def run_agent(
     )
     task = Task(
         id="swe-" + uuid4().hex,
-        goal=public_problem(instance, row),
+        goal=public_problem(instance, row, execution.command_execution_policy),
         repository=str(workspace),
         budget=budget,
-        execution=TaskExecutionConfig.for_new_task(
-            prompt_cache_layout=PromptCacheLayout.APPEND_ONLY,
-            append_only_optimization=optimization,
-            context_features=context_features,
-            tool_contract_version=tool_contract_version,
-            harness_summary_mid_units=harness_summary_mid_units,
-            python_navigation=python_navigation,
-            compression_policy=compression_policy,
-            **({"context_budget_policy": context_budget_policy} if context_budget_policy else {}),
-            harness_summary_tiers_units=harness_summary_tiers_units,
-            harness_compaction_max_output_tokens=harness_compaction_max_output_tokens,
-            command_execution_policy=command_execution_policy,
-            allowed_permissions=["read", "write", "execute"],
-            sandbox_image=image,
-            provider=binding,
-        ),
+        execution=execution,
     )
     return AgentRuntime(provider, gateway, trace, store).run(task)
 
@@ -532,7 +570,7 @@ def recovered_usage_can_continue(task, binding, trace: Path) -> bool:
     )
 
 
-def component_observations(trace: Path) -> dict:
+def component_observations(trace: Path, report=None) -> dict:
     events = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines() if line]
     checkpoints = [e["data"] for e in events if e["type"] == "cache.epoch.rolled_over"]
     navigation = [
@@ -552,14 +590,100 @@ def component_observations(trace: Path) -> dict:
         "navigation_calls": len(navigation),
         "navigation_successes": sum(bool(n.get("result", {}).get("success")) for n in navigation),
         "navigation_results": navigation,
+        "context_diagnostics": report.context_diagnostics or None if report is not None else None,
+        "context_diagnostics_status": "known"
+        if report is not None and report.context_diagnostics
+        else "unknown",
+        "context_events": [
+            {"event_index": index, **event}
+            for index, event in enumerate(events, 1)
+            if event["type"].startswith("context.")
+        ],
     }
 
 
-def main() -> int:
+def workflow_archive(execution: TaskExecutionConfig) -> dict:
+    prompt = (
+        layered_system_prompt(
+            execution.todo_policy, execution.task_notes_policy, execution.repair_scope_policy
+        )
+        if execution.append_only_optimization == "layered_v1"
+        else SYSTEM_PROMPT
+    )
+    return {
+        "repair_scope_policy": execution.repair_scope_policy,
+        "workflow_prompt": prompt,
+        "workflow_prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
+    }
+
+
+def validate_run_lock(lock: SuiteLock, master: SuiteLock, selected_ids: set[str]) -> None:
+    """Only fill missing image pins for explicitly selected instances."""
+    expected = master.model_dump(mode="json")
+    actual = lock.model_dump(mode="json")
+    for original, running in zip(expected["instances"], actual["instances"], strict=True):
+        if original["instance_id"] in selected_ids:
+            for field in ("image_digest", "registry_size_bytes"):
+                if original[field] is None:
+                    original[field] = running[field]
+    if actual != expected:
+        raise ValueError("run suite lock changed identity or an unselected image")
+
+
+def validate_readiness(
+    report: dict,
+    lock: SuiteLock,
+    instances: list,
+    *,
+    source: str,
+    public_checks,
+    grading_proxy,
+    image_registry,
+) -> None:
+    if not report.get("passed") or report.get("source_sha256") != source:
+        raise ValueError("matching environment controls must pass before paid model calls")
+    for key, value in (
+        ("public_checks", public_checks),
+        ("grading_proxy", grading_proxy),
+        ("image_registry", image_registry),
+    ):
+        if report.get(key) != value:
+            raise ValueError(f"{key} must match the validated environment controls")
+    controls = report.get("controls", [])
+    ids = [c.get("instance_id") for c in controls]
+    selected = report.get("kind") == "patchloop.swebench.selected-controls.v1"
+    if selected:
+        if len(ids) != 1 or ids != [i.instance_id for i in instances]:
+            raise ValueError("selected controls must cover exactly the requested instance")
+        if report.get("harness_revision") != lock.harness_revision:
+            raise ValueError("selected controls harness identity mismatch")
+    elif set(ids) != set(lock.smoke_ids) or len(ids) != 3:
+        raise ValueError("smoke controls require all three smoke instances")
+    by_id = {i.instance_id: i for i in lock.instances}
+    for control in controls:
+        instance = by_id.get(control.get("instance_id"))
+        if (
+            instance is None
+            or control.get("gold") != "resolved"
+            or control.get("noop") != "unresolved"
+        ):
+            raise ValueError("controls require matching gold/noop evidence")
+        if control.get("image_digest", "").split("@")[-1] != instance.image_digest:
+            raise ValueError("control image identity mismatch")
+        if selected and control.get("instance") != instance.model_dump(mode="json"):
+            raise ValueError("selected control instance identity mismatch")
+    if any(i.split == "holdout" for i in instances) and not selected:
+        raise ValueError("holdout requires per-instance selected controls")
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["plan", "preflight", "environment-check", "run"])
     parser.add_argument("--work-root", type=Path, default=Path("/data/PatchLoop/swebench"))
-    parser.add_argument("--stage", choices=["smoke", "diagnostic"], default="smoke")
+    parser.add_argument("--stage", choices=["smoke", "diagnostic", "holdout"], default="smoke")
+    parser.add_argument("--allow-holdout", action="store_true")
+    parser.add_argument("--suite-lock", type=Path, default=LOCK_PATH)
+    parser.add_argument("--repair-scope-policy", choices=["off", "scope_check_v1"], default="off")
     parser.add_argument("--provider")
     parser.add_argument("--model")
     parser.add_argument("--provider-config", type=Path)
@@ -611,7 +735,7 @@ def main() -> int:
     parser.add_argument(
         "--harness-python", type=Path, default=Path("/data/PatchLoop/harness-venv/bin/python")
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     selected_features = (
         None
         if args.context_features is None
@@ -622,6 +746,7 @@ def main() -> int:
     from patchloop.prompt_cache.epoch import WIDE_HARNESS_TIERS
 
     execution = TaskExecutionConfig.for_new_task(
+        allowed_permissions=["read", "write", "execute"],
         append_only_optimization=args.append_only_optimization,
         context_features=selected_features,
         tool_contract_version=args.tool_contract_version,
@@ -638,6 +763,7 @@ def main() -> int:
         else None,
         harness_compaction_max_output_tokens=args.harness_compaction_max_output_tokens,
         command_execution_policy=args.command_execution_policy,
+        repair_scope_policy=args.repair_scope_policy,
     )
     if args.no_cost_limit and (args.task_cost_usd is not None or args.batch_cost_usd is not None):
         raise ValueError("--no-cost-limit cannot be combined with dollar caps")
@@ -645,15 +771,29 @@ def main() -> int:
         not all(c.isalnum() or c in "-_" for c in args.run_label) or len(args.run_label) > 160
     ):
         raise ValueError("run label must be a simple directory name")
-    lock = SuiteLock.model_validate_json(LOCK_PATH.read_text(encoding="utf-8"))
-    instances = lock.selected(args.stage)
-    image_reference(instances[0], args.image_registry)
+    lock = SuiteLock.model_validate_json(args.suite_lock.read_text(encoding="utf-8"))
+    if args.stage == "holdout" and (not args.allow_holdout or not args.instance_id):
+        raise ValueError("holdout requires --allow-holdout and exactly one --instance-id")
+    instances = lock.selected(args.stage, allow_holdout=args.allow_holdout)
     if args.instance_id:
         instances = [i for i in instances if i.instance_id == args.instance_id]
         if not instances:
             raise ValueError("instance is not in the selected split")
-        if args.action == "environment-check":
+        if args.action == "environment-check" and args.stage != "holdout":
             raise ValueError("environment controls require all three smoke instances")
+    master = SuiteLock.model_validate_json(LOCK_PATH.read_text(encoding="utf-8"))
+    # A confirmation run lock can pin the complete frozen confirmation subset.
+    allowed_pins = {i.instance_id for i in instances}
+    if args.stage == "holdout":
+        protocol = json.loads((LOCK_PATH.parent / "repair-scope-v1.protocol.json").read_text())
+        allowed_pins |= set(protocol["stages"]["confirmation"])
+    validate_run_lock(lock, master, allowed_pins)
+    lock_hashes = {
+        "master_suite_sha256": sha256_file(LOCK_PATH),
+        "run_suite_sha256": sha256_file(args.suite_lock),
+    }
+    if args.image_registry and not re.fullmatch(r"[A-Za-z0-9.-]+(?::[0-9]+)?", args.image_registry):
+        raise ValueError("image registry must be a hostname with optional port")
     budget = TaskBudget.for_new_task(
         context_budget_policy=execution.context_budget_policy,
         max_steps=args.max_steps,
@@ -697,12 +837,26 @@ def main() -> int:
                 {
                     "status": "dry_run",
                     "stage": args.stage,
+                    "provider": args.provider,
+                    "model": args.model,
+                    "provider_binding_status": "not_resolved_offline",
                     "instances": [i.instance_id for i in instances],
                     "layout": "append_only",
                     "optimization": args.append_only_optimization,
                     "context_features": args.context_features,
                     "tool_contract_version": args.tool_contract_version,
                     "execution": execution.model_dump(mode="json"),
+                    **workflow_archive(execution),
+                    **lock_hashes,
+                    "images": {
+                        i.instance_id: {
+                            "image_status": "pinned" if i.image_digest else "needs_pin",
+                            "reference": image_reference(i, args.image_registry)
+                            if i.image_digest
+                            else None,
+                        }
+                        for i in instances
+                    },
                     "budget": budget.model_dump(mode="json"),
                     "cost_limit_enabled": not args.no_cost_limit,
                     "image_registry": args.image_registry,
@@ -714,6 +868,8 @@ def main() -> int:
             )
         )
         return 0
+    for instance in instances:
+        image_reference(instance, args.image_registry)
     root = args.work_root.resolve()
     if root == ROOT or ROOT in root.parents or root in ROOT.parents:
         raise ValueError("benchmark work root must be separate from the PatchLoop checkout")
@@ -738,7 +894,7 @@ def main() -> int:
         print(json.dumps({"status": "host_preflight_passed", "model_calls": 0}))
         return 0
     if args.action == "environment-check":
-        if args.stage != "smoke":
+        if args.stage not in {"smoke", "holdout"}:
             raise ValueError("environment controls run on the three smoke instances only")
         controls_dir = root / "controls" / uuid4().hex
         controls = []
@@ -791,6 +947,7 @@ def main() -> int:
             controls.append(
                 {
                     "instance_id": instance.instance_id,
+                    "instance": instance.model_dump(mode="json"),
                     "image_digest": digest,
                     "agent_image_id": image_id,
                     "public_checks": public,
@@ -801,6 +958,11 @@ def main() -> int:
                 release_image(root, instance)
             write_json(controls_dir / "results.json", controls)
         report = {
+            "kind": "patchloop.swebench.selected-controls.v1"
+            if args.stage == "holdout"
+            else "patchloop.swebench.smoke-controls.v1",
+            "harness_revision": lock.harness_revision,
+            **lock_hashes,
             "source_sha256": source_digest(),
             "controls_dir": str(controls_dir),
             "public_checks": public_archive,
@@ -810,18 +972,30 @@ def main() -> int:
             "image_registry": args.image_registry,
             "passed": all(c["gold"] == "resolved" and c["noop"] == "unresolved" for c in controls),
         }
-        write_json(root / "environment-readiness.json", report)
+        write_json(controls_dir / "readiness.json", report)
+        readiness_path = (
+            root / "selected-readiness" / f"{instances[0].instance_id}.json"
+            if args.stage == "holdout"
+            else root / "environment-readiness.json"
+        )
+        write_json(readiness_path, report)
         print(json.dumps(report, indent=2))
         return 0 if report["passed"] else 2
-    readiness = json.loads((root / "environment-readiness.json").read_text())
-    if not readiness.get("passed") or readiness.get("source_sha256") != source_digest():
-        raise ValueError("matching environment controls must pass before paid model calls")
-    if readiness.get("public_checks") != public_archive:
-        raise ValueError("public checks must match the validated configuration")
-    if readiness.get("grading_proxy") != args.grading_proxy:
-        raise ValueError("grading proxy must match the validated environment controls")
-    if readiness.get("image_registry") != args.image_registry:
-        raise ValueError("image registry must match the validated environment controls")
+    readiness_path = (
+        root / "selected-readiness" / f"{instances[0].instance_id}.json"
+        if args.stage == "holdout"
+        else root / "environment-readiness.json"
+    )
+    readiness = json.loads(readiness_path.read_text())
+    validate_readiness(
+        readiness,
+        lock,
+        instances,
+        source=source_digest(),
+        public_checks=public_archive,
+        grading_proxy=args.grading_proxy,
+        image_registry=args.image_registry,
+    )
     if not args.provider or not args.model:
         raise ValueError("real runs require provider and model")
     ledger = None
@@ -846,6 +1020,8 @@ def main() -> int:
             "stage": args.stage,
             "instances": [i.instance_id for i in instances],
             "execution": execution.model_dump(mode="json"),
+            **workflow_archive(execution),
+            **lock_hashes,
             "capacity": capacity_configuration(
                 budget, execution.model_copy(update={"provider": binding})
             ),
@@ -893,6 +1069,13 @@ def main() -> int:
             )
             if public["blocked"]:
                 raise RuntimeError("public preflight blocked: " + json.dumps(public))
+            if args.stage == "holdout":
+                control = readiness["controls"][0]
+                if (
+                    control["agent_image_id"] != image_id
+                    or control["public_checks"]["sources"] != public["sources"]
+                ):
+                    raise ValueError("selected control environment fingerprint changed")
             reservation = run_dir.name + ":" + instance.instance_id
             if ledger is not None:
                 ledger.reserve(reservation, args.task_cost_usd)
@@ -914,12 +1097,20 @@ def main() -> int:
                 harness_summary_tiers_units=execution.harness_summary_tiers_units,
                 harness_compaction_max_output_tokens=execution.harness_compaction_max_output_tokens,
                 command_execution_policy=execution.command_execution_policy,
+                execution_config=execution,
             )
             result["task_id"] = task.id
             result["task_status"] = task.status.value
             result["runtime_condition"] = task.runtime_condition.value
             result["metrics"] = task.report.model_dump(mode="json") if task.report else None
-            result["components"] = component_observations(workspace / ".patchloop/trace.jsonl")
+            result["pricing_status"] = (
+                "configured"
+                if binding.pricing is not None and binding.pricing.input_per_million > 0
+                else "unknown"
+            )
+            result["components"] = component_observations(
+                workspace / ".patchloop/trace.jsonl", task.report
+            )
             write_json(run_dir / f"{instance.instance_id}.task.json", task.model_dump(mode="json"))
             usage_known = bool(
                 task.report is not None
@@ -970,6 +1161,9 @@ def main() -> int:
             )
             result["usage_complete"] = usage_known
             result["continued_after_recovered_request"] = recovered
+            if task.status.value != "completed":
+                result["stop_reason"] = "task_not_completed"
+                stop = True
             if not usage_known and not recovered:
                 result["stop_reason"] = "incomplete_usage_or_cost"
                 stop = True

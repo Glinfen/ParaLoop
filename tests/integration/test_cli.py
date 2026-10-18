@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from patchloop.cli import app
@@ -225,7 +226,8 @@ def test_memory_model_benchmark_requires_explicit_evaluation_credentials(
     assert not (tmp_path / "memory.json").exists()
 
 
-def test_run_uses_provider_and_persists_result(tmp_path: Path, monkeypatch: object) -> None:
+@pytest.mark.parametrize("scope", ["off", "scope_check_v1"])
+def test_run_uses_provider_and_persists_result(tmp_path: Path, monkeypatch: object, scope) -> None:
     provider = FakeProvider(
         [
             ModelResponse(
@@ -243,7 +245,16 @@ def test_run_uses_provider_and_persists_result(tmp_path: Path, monkeypatch: obje
         lambda *_: provider,
     )
 
-    result = runner.invoke(app, ["run", "Inspect repository", "--repo", str(tmp_path)])
+    result = runner.invoke(
+        app,
+        [
+            "run",
+            "Inspect repository",
+            "--repo",
+            str(tmp_path),
+            *(["--repair-scope-policy", scope] if scope != "off" else []),
+        ],
+    )
 
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
@@ -260,6 +271,8 @@ def test_run_uses_provider_and_persists_result(tmp_path: Path, monkeypatch: obje
 
     assert status.exit_code == 0
     status_payload = json.loads(status.output)
+    saved = SQLiteStore(tmp_path / ".patchloop/patchloop.db").get_task(payload["id"])
+    assert saved.execution.repair_scope_policy == scope
     assert status_payload["status"] == "completed"
     assert status_payload["report"]["cache_hit_rate"] == 0.8
     assert diff.exit_code == 0 and "No changes." in diff.output

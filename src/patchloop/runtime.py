@@ -337,7 +337,11 @@ class AgentRuntime:
         except WorkingMemoryBudgetError as exc:
             return self._fail(task, ErrorKind.BUDGET_EXCEEDED, str(exc))
         messages = PromptCacheCoordinator.initial_messages(
-            layered_system_prompt(task.execution.todo_policy, task.execution.task_notes_policy)
+            layered_system_prompt(
+                task.execution.todo_policy,
+                task.execution.task_notes_policy,
+                task.execution.repair_scope_policy,
+            )
             if task.execution.append_only_optimization == "layered_v1"
             else SYSTEM_PROMPT,
             self._inputs.present_user_content(task, task.goal, task.created_at),

@@ -105,18 +105,18 @@ class _CrashBeforeToolResultCommit(SQLiteStore):
 
 
 @pytest.mark.parametrize(
-    "point",
+    "point,wide,scope",
     [
-        "intent",
-        "registered",
-        "response",
-        "accepted",
-        "epoch_before",
-        "epoch_after",
+        (point, wide, "off")
+        for point in ("intent", "registered", "response", "accepted", "epoch_before", "epoch_after")
+        for wide in (False, True)
+    ]
+    + [
+        ("response", False, "scope_check_v1"),
+        ("registered", False, "scope_check_v1"),
     ],
 )
-@pytest.mark.parametrize("wide", [False, True])
-def test_layered_harness_recovery_boundaries(tmp_path, point, wide):
+def test_layered_harness_recovery_boundaries(tmp_path, point, wide, scope):
     from tests.integration.test_layered_harness_runtime import CheckpointProvider, setup_runtime
 
     class CrashStore(_CrashAfterCompressionRegistration):
@@ -153,6 +153,7 @@ def test_layered_harness_recovery_boundaries(tmp_path, point, wide):
             return super().save_checkpoint(checkpoint, **kwargs)
 
     runtime, task, first, store = setup_runtime(tmp_path, store_class=CrashStore)
+    task.execution = task.execution.model_copy(update={"repair_scope_policy": scope})
     if wide:
         from patchloop.prompt_cache.epoch import WIDE_HARNESS_TIERS
 
@@ -184,6 +185,11 @@ def test_layered_harness_recovery_boundaries(tmp_path, point, wide):
     assert final.cache_epoch_state.generation == 1
     assert final.pending_context_compaction is None
     assert len(store.list_task_history(task.id, kind="tool_result")) == 2
+    if scope != "off":
+        from patchloop.context.prompts import REPAIR_SCOPE_CHECK_V1
+
+        for messages, _ in [*first.requests, *second.requests]:
+            assert messages[0].content.count(REPAIR_SCOPE_CHECK_V1) == 1
 
 
 @pytest.mark.parametrize("crash_before_save", [True, False])

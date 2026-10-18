@@ -89,12 +89,14 @@ class SuiteLock(BaseModel):
             raise ValueError("smoke must contain three distinct diagnostic IDs")
         return self
 
-    def selected(self, stage: str) -> list[InstanceLock]:
+    def selected(self, stage: str, *, allow_holdout: bool = False) -> list[InstanceLock]:
         if stage == "smoke":
             by_id = {i.instance_id: i for i in self.instances}
             return [by_id[i] for i in self.smoke_ids]
         if stage == "diagnostic":
             return [i for i in self.instances if i.split == "diagnostic"]
+        if stage == "holdout" and allow_holdout:
+            return [i for i in self.instances if i.split == "holdout"]
         raise ValueError("holdout is reserved; this runner supports only smoke/diagnostic")
 
 
@@ -127,7 +129,11 @@ def select_suite(rows: list[dict[str, Any]], parquet_sha256: str) -> SuiteLock:
     return SuiteLock(parquet_sha256=parquet_sha256, smoke_ids=smoke, instances=instances)
 
 
-def public_problem(instance: InstanceLock, row: dict[str, Any]) -> str:
+def public_problem(
+    instance: InstanceLock,
+    row: dict[str, Any],
+    command_execution_policy: str = "restricted_v1",
+) -> str:
     for key in ("instance_id", "repo", "base_commit", "version"):
         if row.get(key) != getattr(instance, key):
             raise ValueError(f"dataset identity mismatch: {key}")
@@ -136,10 +142,16 @@ def public_problem(instance: InstanceLock, row: dict[str, Any]) -> str:
         raise ValueError("problem statement must be text")
     if hashlib.sha256(problem.encode()).hexdigest() != instance.problem_sha256:
         raise ValueError("problem statement changed")
+    command_help = (
+        "Use run_command for sandboxed argv commands, including small reproductions. "
+        if command_execution_policy == "sandboxed_argv_v1"
+        else ""
+    )
     return (
         "Fix the following repository issue. Inspect the code, make the smallest appropriate "
         "change, and run focused existing or newly written public tests with run_tests. "
-        "Dependencies are already installed. Network access and dependency installation are "
+        + command_help
+        + "Dependencies are already installed. Network access and dependency installation are "
         "unavailable. Do not modify .git or .patchloop. Finish with a concise report.\n\n" + problem
     )
 
