@@ -221,6 +221,8 @@ def compute_prefix_budget(
     tool_tokens = ContextEngine.estimate_tools(tools)
     context_window = task_budget.single_window_tokens
     if provider_binding is None:
+        if task_budget.max_output_tokens is None:
+            raise ContextBudgetError("provider binding required for disabled output budget")
         output_tokens = task_budget.max_output_tokens
     else:
         validate_context_window(task_budget.max_context_tokens, provider_binding)
@@ -250,7 +252,8 @@ def compute_prefix_budget(
     active_policy = policy or AppendOnlyOptimizationPolicy.for_version("baseline_v1")
     if active_policy.version == "harness_v1":
         instruction = (
-            harness_compression_instruction() if harness_summary_mid_units is None
+            harness_compression_instruction()
+            if harness_summary_mid_units is None
             else harness_soft_tier_instruction(harness_summary_mid_units)
         )
         reserve = (
@@ -417,7 +420,8 @@ def decide_append_only_compression(
 
 
 def retained_compression_tail(
-    source: list[ModelMessage], ordinary_limit: int,
+    source: list[ModelMessage],
+    ordinary_limit: int,
 ) -> list[ModelMessage]:
     """Select complete recent groups from the source after the frozen epoch prefix."""
     target = math.floor(ordinary_limit * 0.16)
@@ -452,10 +456,12 @@ def estimate_append_only_mandatory_rebase_tokens(
         max_message_tokens=memory_message_limit,
         source_state=publication_state,
     )
-    return ContextEngine.estimate_messages(
-        [*root_messages, *(retained_messages or []), *unsent_suffix_messages, *rebased.messages]
-    ) + ContextEngine.estimate_tools(tools) + ContextEngine.estimate_message(
-        ModelMessage(role="system", content=SUMMARY_PREFIX)
+    return (
+        ContextEngine.estimate_messages(
+            [*root_messages, *(retained_messages or []), *unsent_suffix_messages, *rebased.messages]
+        )
+        + ContextEngine.estimate_tools(tools)
+        + ContextEngine.estimate_message(ModelMessage(role="system", content=SUMMARY_PREFIX))
     )
 
 
@@ -1424,12 +1430,17 @@ class PromptCacheCoordinator:
             tools=self._frozen_tools,
             budget=budget,
             candidate_input_tokens=estimated_candidate,
-            retained_messages=(retained_compression_tail(
-                source_messages[self.prefix_message_count:], budget.ordinary_limit
-            ) if state.optimization_version == "harness_v1" else []),
+            retained_messages=(
+                retained_compression_tail(
+                    source_messages[self.prefix_message_count :], budget.ordinary_limit
+                )
+                if state.optimization_version == "harness_v1"
+                else []
+            ),
         )
         mandatory_rebase_tokens = (
-            budget.ordinary_limit if "memory_snapshot_limit_exceeded" in preview.constraints
+            budget.ordinary_limit
+            if "memory_snapshot_limit_exceeded" in preview.constraints
             else preview.mandatory_rebase_tokens
         )
         expected_decision = decide_append_only_compression(
@@ -1444,8 +1455,9 @@ class PromptCacheCoordinator:
             recovering_compression=state.compression_request_id is not None,
             oversized_delta=boundary is CacheEpochBoundary.EXPLICIT_COMPRESSION,
         )
-        if ((state.compression_request_id is None and decision != expected_decision)
-                or decision.action != "compress"):
+        if (
+            state.compression_request_id is None and decision != expected_decision
+        ) or decision.action != "compress":
             raise PromptCacheCoordinatorError(
                 "append-only compression decision does not match the candidate"
             )
@@ -1653,7 +1665,8 @@ class PromptCacheCoordinator:
             selected_limit = None
             if SOFT_TIERS_MARKER in prepared.compression_instruction:
                 summary, selected_tier, selected_limit = unwrap_harness_soft_summary(
-                    summary, prepared.compression_instruction,
+                    summary,
+                    prepared.compression_instruction,
                 )
             validated_summary = validate_compression_summary(
                 summary,
@@ -1661,9 +1674,12 @@ class PromptCacheCoordinator:
                 max_summary_tokens=prepared.summary_limit,
             )
             if selected_tier is not None and selected_limit is not None:
-                publication_units = ContextEngine.estimate_message(ModelMessage(
-                    role="system", content=SUMMARY_PREFIX + validated_summary,
-                ))
+                publication_units = ContextEngine.estimate_message(
+                    ModelMessage(
+                        role="system",
+                        content=SUMMARY_PREFIX + validated_summary,
+                    )
+                )
                 soft_tier_observation = {
                     "strategy": "soft_tier_once_v1",
                     "selected_tier": selected_tier,
@@ -1786,7 +1802,7 @@ class PromptCacheCoordinator:
             return []
         assert prepared.ordinary_limit is not None
         assert self._epoch is not None
-        source = prepared.request.messages[self._epoch.prefix_message_count:-1]
+        source = prepared.request.messages[self._epoch.prefix_message_count : -1]
         return retained_compression_tail(source, prepared.ordinary_limit)
 
     def next_layered_local_epoch_id(self) -> str:

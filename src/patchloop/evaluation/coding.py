@@ -31,6 +31,7 @@ from patchloop.tools import (
     ReadHistoryTool,
     ReplaceTextTool,
     RewriteTodoListTool,
+    RunCommandTool,
     RunTestsTool,
     SearchCodeTool,
     SearchTextTool,
@@ -151,7 +152,8 @@ class CodingBenchmarkRunner:
         self.tool_contract_version = tool_contract_version
         self.execution = (
             TaskExecutionConfig.for_new_task(tool_contract_version=tool_contract_version)
-            if execution is None else execution.model_copy(deep=True)
+            if execution is None
+            else execution.model_copy(deep=True)
         )
 
     def run(self, manifest: CodingTaskManifest) -> CodingBenchmarkReport:
@@ -335,7 +337,11 @@ class CodingBenchmarkRunner:
 
 
 def _coding_tools(
-    *, layered: bool = False, recovery: bool = False, jedi_navigation: bool = False,
+    *,
+    layered: bool = False,
+    recovery: bool = False,
+    jedi_navigation: bool = False,
+    command_execution_policy: str = "restricted_v1",
 ) -> list[Tool]:
     plan_tools: list[Tool] = (
         [RewriteTodoListTool(), UpdateTodoStatusTool(), WriteTaskNoteTool(), ReadHistoryTool()]
@@ -354,6 +360,7 @@ def _coding_tools(
         ReplaceTextTool(),
         WriteFileTool(),
         RunTestsTool(),
+        *([RunCommandTool()] if command_execution_policy == "sandboxed_argv_v1" else []),
         GetDiffTool(),
     ]
 

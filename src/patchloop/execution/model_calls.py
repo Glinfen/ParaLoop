@@ -151,8 +151,8 @@ class ModelCallService:
                     "input_fingerprint": input_fingerprint(request),
                     "request_sent": False,
                     "request_id": request.request_id,
-                    "window_source": "separated_v2"
-                    if policy.context_budget_policy == "separated_v2"
+                    "window_source": policy.context_budget_policy
+                    if policy.context_budget_policy != "legacy_v1"
                     else "task_context_plus_fixed_reserve",
                 },
             )
@@ -170,6 +170,7 @@ class ModelCallService:
                 raise ProviderError(
                     ProviderErrorKind.BUDGET_EXCEEDED,
                     "task time budget is exhausted before provider request",
+                    details={"timeout_layer": "task"},
                 )
             request = request.model_copy(
                 update={
@@ -178,6 +179,25 @@ class ModelCallService:
                     )
                 }
             )
+
+        emit(
+            "provider.timeout_budget",
+            {
+                "request_id": request.request_id,
+                "task_remaining_seconds": max(
+                    0.0,
+                    policy.budget.max_seconds
+                    if policy.deadline_monotonic is None
+                    else policy.deadline_monotonic - self._clock(),
+                ),
+                "request_seconds": request.total_timeout_seconds
+                or self.provider_binding.transport.total_timeout_seconds,
+                "attempt_seconds": self.provider_binding.transport.attempt_timeout_seconds,
+                "idle_seconds": self.provider_binding.transport.idle_timeout_seconds,
+                "max_retries": self.provider_binding.transport.max_retries,
+                "retry_delay_seconds": self.provider_binding.transport.retry_delay_seconds,
+            },
+        )
 
         if policy.task_binding is None:
             raise ProviderError(
@@ -296,6 +316,12 @@ class ModelCallService:
 
         def observe(event: ProviderEvent) -> None:
             nonlocal active_attempt_id, budget_error
+            if (
+                event.timeout_layer == "request"
+                and policy.deadline_monotonic is not None
+                and self._clock() >= policy.deadline_monotonic
+            ):
+                event = event.model_copy(update={"timeout_layer": "task"})
             if event.type is ProviderEventType.ATTEMPT_STARTED:
                 if event.attempt_id is None:
                     raise RuntimeError("attempt_started event has no attempt ID")
@@ -340,6 +366,7 @@ class ModelCallService:
                         "request_id": request.request_id,
                         "attempt_id": event.attempt_id,
                         "budget_reservation_usd": reservation,
+                        "timing": event.timing,
                     },
                 )
                 if self.state_store is not None:
@@ -389,6 +416,8 @@ class ModelCallService:
                             "finish_reason": event.finish_reason,
                             "response_status": event.response_status,
                             "incomplete_reason": event.incomplete_reason,
+                            "timeout_layer": event.timeout_layer,
+                            "timing": event.timing,
                         },
                     )
                     self._finish_provider_attempt(
@@ -404,6 +433,8 @@ class ModelCallService:
                                     "finish_reason": event.finish_reason,
                                     "response_status": event.response_status,
                                     "incomplete_reason": event.incomplete_reason,
+                                    "timeout_layer": event.timeout_layer,
+                                    "timing": event.timing,
                                 }.items()
                                 if value is not None
                             },
@@ -488,6 +519,12 @@ class ModelCallService:
                 response = response.model_copy(update={"request_id": None})
             return response
         except ProviderError as exc:
+            if (
+                exc.details.get("timeout_layer") == "request"
+                and policy.deadline_monotonic is not None
+                and self._clock() >= policy.deadline_monotonic
+            ):
+                exc.details["timeout_layer"] = "task"
             if isinstance(exc, TransportControlError) and exc.action == "budget":
                 assert budget_error is not None
                 raise budget_error from None
@@ -558,6 +595,7 @@ class ModelCallService:
                     finish_reason=diagnostics.get("finish_reason"),
                     response_status=diagnostics.get("response_status"),
                     incomplete_reason=diagnostics.get("incomplete_reason"),
+                    timeout_layer=diagnostics.get("timeout_layer"),
                 ),
                 lease_guard=guard,
             )
@@ -661,6 +699,8 @@ class ModelCallService:
     ) -> tuple[int, int]:
         if policy.context_budget_policy == "separated_v2":
             input_tokens = projection_units(request, version="request_projection_v3")[0]
+        elif policy.context_budget_policy == "harness_window_v2":
+            input_tokens = projection_units(request)[0]
         else:
             input_tokens = ContextEngine.estimate_messages(list(request.messages))
             input_tokens += ContextEngine.estimate_tools(list(request.tools))
@@ -693,7 +733,8 @@ class ModelCallService:
                         "provider usage is unknown; automatic continuation is paused",
                     )
         if (
-            self._accounting.input_tokens + pending_input + input_tokens
+            policy.budget.max_input_tokens is not None
+            and self._accounting.input_tokens + pending_input + input_tokens
             > policy.budget.max_input_tokens
         ):
             raise ProviderError(
@@ -701,7 +742,8 @@ class ModelCallService:
                 f"input token reservation exceeds task budget ({policy.budget.max_input_tokens})",
             )
         if (
-            self._accounting.output_tokens + pending_output + output_tokens
+            policy.budget.max_output_tokens is not None
+            and self._accounting.output_tokens + pending_output + output_tokens
             > policy.budget.max_output_tokens
         ):
             raise ProviderError(
@@ -716,6 +758,45 @@ class ModelCallService:
                 "output_tokens": output_tokens,
                 "pending_input_tokens": pending_input,
                 "pending_output_tokens": pending_output,
+                "cumulative": {
+                    name: {
+                        "enabled": limit is not None,
+                        "limit": limit,
+                        "accounted": accounted,
+                        "pending": pending,
+                        "remaining": None if limit is None else limit - accounted - pending,
+                    }
+                    for name, limit, accounted, pending in (
+                        (
+                            "input",
+                            policy.budget.max_input_tokens,
+                            self._accounting.input_tokens,
+                            pending_input,
+                        ),
+                        (
+                            "output",
+                            policy.budget.max_output_tokens,
+                            self._accounting.output_tokens,
+                            pending_output,
+                        ),
+                        (
+                            "cost",
+                            policy.budget.max_cost_usd,
+                            self._accounting.cost_usd,
+                            self._accounting.reserved_cost_usd,
+                        ),
+                    )
+                },
+                "generation_cap_source": "remaining_task_budget"
+                if output_tokens
+                < (
+                    policy.harness_compaction_max_output_tokens
+                    if request.purpose is ProviderRequestPurpose.EPOCH_COMPRESSION
+                    and policy.harness_compaction_max_output_tokens is not None
+                    else self.provider_binding.generation.max_output_tokens
+                )
+                else "configured",
+                "purpose": request.purpose.value,
             },
         )
         return input_tokens, output_tokens
@@ -753,10 +834,22 @@ class ModelCallService:
         return min(
             8192,
             self.provider_binding.generation.max_output_tokens,
-            policy.budget.max_output_tokens,
+            policy.budget.max_output_tokens or self.provider_binding.generation.max_output_tokens,
         )
 
     def ordinary_output_limit(self, policy: ModelCallPolicy) -> int | None:
+        if policy.context_budget_policy == "harness_window_v2":
+            if (
+                policy.exploration_policy == "bounded_v1"
+                and policy.budget.max_output_tokens is not None
+            ):
+                if policy.finalization_pending:
+                    return min(self.generation_limit(policy), self.final_output_reserve(policy))
+                return self.generation_limit(
+                    policy, reserved_output=self.final_output_reserve(policy)
+                )
+            return self.generation_limit(policy)
+        assert policy.budget.max_output_tokens is not None
         if policy.context_budget_policy == "separated_v2":
             if policy.finalization_pending:
                 return min(
@@ -779,3 +872,44 @@ class ModelCallService:
             - policy.budget.max_context_tokens
             - context_safety_units(self.provider_binding),
         )
+
+    def generation_limit(
+        self,
+        policy: ModelCallPolicy,
+        configured: int | None = None,
+        *,
+        reserved_output: int = 0,
+    ) -> int:
+        """Resolve G before freezing; reservation still checks every actual attempt."""
+        cap = (
+            configured
+            if configured is not None
+            else self.provider_binding.generation.max_output_tokens
+        )
+        if (
+            not 0
+            < cap
+            <= min(
+                self.provider_binding.generation.max_output_tokens,
+                self.provider_binding.capabilities.max_output_tokens,
+            )
+        ):
+            raise ProviderError(ProviderErrorKind.CAPABILITY, "invalid generation allowance")
+        limit = policy.budget.max_output_tokens
+        if limit is not None:
+            pending = sum(
+                a.output_reservation_tokens or 0
+                for a in (
+                    self.state_store.list_task_provider_attempts(policy.task_id)
+                    if self.state_store is not None
+                    else ()
+                )
+                if a.status is ProviderAttemptStatus.RUNNING
+            )
+            remaining = limit - self._accounting.output_tokens - pending - reserved_output
+            if remaining <= 0:
+                raise ProviderError(
+                    ProviderErrorKind.BUDGET_EXCEEDED, "output token budget exhausted"
+                )
+            cap = min(cap, remaining)
+        return cap

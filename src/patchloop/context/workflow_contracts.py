@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator
+from typing import Any
 
 from patchloop.context.builder import ContextBuilder
 from patchloop.context.engine import ContextEngine
@@ -119,6 +120,11 @@ class ContextWorkflowHost(ABC):
 
     @abstractmethod
     def _model_budget_error(self, task: ContextTurnInput) -> str | None: ...
+
+    @abstractmethod
+    def _soft_pressure(
+        self, task: ContextTurnInput, messages: list[ModelMessage], specifications: list[ToolSpec]
+    ) -> dict[str, Any]: ...
 
     @abstractmethod
     def _ordinary_output_limit(self, task: ContextTurnInput) -> int | None: ...

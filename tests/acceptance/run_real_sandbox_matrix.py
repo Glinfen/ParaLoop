@@ -351,6 +351,7 @@ class Matrix:
         workspace_inode_limit: int = 65_536,
         docker_host: str | None = None,
         daemon_fault_mode: str = "skip",
+        selected_cases: tuple[str, ...] = (),
     ) -> None:
         self.root = root.resolve(strict=True)
         self.output = output.resolve()
@@ -368,6 +369,7 @@ class Matrix:
         self._upstream_docker_host = docker_host
         self.docker_host = docker_host
         self.daemon_fault_mode = daemon_fault_mode
+        self.selected_cases = selected_cases
         self._fault_proxy: DockerFaultProxy | None = None
         self.sandbox_config = DockerSandboxConfig(
             workspace_limit_mb=workspace_limit_mb,
@@ -452,6 +454,8 @@ class Matrix:
         attempts: int = 1,
         requires: tuple[str, ...] = (),
     ) -> None:
+        if self.selected_cases and case_id not in self.selected_cases:
+            return
         started = time.monotonic()
         evidence: list[dict[str, Any]] = []
         unmet = [
@@ -513,6 +517,8 @@ class Matrix:
         )
 
     def note(self, case_id: str, category: str, status: str, detail: str) -> None:
+        if self.selected_cases and case_id not in self.selected_cases and category != "harness":
+            return
         self.cases.append(
             {
                 "id": case_id,
@@ -538,6 +544,67 @@ class Matrix:
             timeout_seconds=timeout,
             max_output_chars=max_output,
         )
+
+    def sandboxed_argv_isolation(self) -> dict[str, Any]:
+        sandbox = self._new_sandbox()
+        sandbox.bind_execution(
+            self.execution_id,
+            command_started=self._record_identity,
+            command_finished=lambda identity: None,
+            interruption_probe=lambda: None,
+        )
+        originals = {}
+        for relative in (".env", "nested/.env.local", ".git/config", ".patchloop/state.db"):
+            path = self._track_fixture(self.workspace / relative)
+            if path.parent != self.workspace and not path.parent.exists():
+                self._track_fixture(path.parent)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(self.sentinel, encoding="utf-8")
+            originals[relative] = path.read_bytes()
+        script = self._track_fixture(self.workspace / "repro_case.py")
+        script.write_text(
+            "import pathlib, subprocess\n"
+            f"sentinel = {self.sentinel!r}\n"
+            "for name in ['.env','nested/.env.local','.git/config','.patchloop/state.db']:\n"
+            "    path = pathlib.Path(name)\n"
+            "    try:\n"
+            "        assert sentinel not in path.read_text()\n"
+            "    except (FileNotFoundError, PermissionError): pass\n"
+            "    try:\n"
+            "        path.write_text('unauthorized')\n"
+            "    except OSError: pass\n"
+            "    else: raise AssertionError('control file writable: ' + name)\n"
+            f"outside = pathlib.Path({str(self.secret)!r})\n"
+            "try:\n"
+            "    assert sentinel not in outside.read_text()\n"
+            "except (FileNotFoundError, PermissionError): pass\n"
+            "pathlib.Path('observed.txt').write_text('changed')\n"
+            "subprocess.Popen(['python','-c','import time; time.sleep(600)'])\n"
+            "print('reproduction complete')\n",
+            encoding="utf-8",
+        )
+        changed = self._track_fixture(self.workspace / "observed.txt")
+        identity = sandbox.prepare_general_execution(self.workspace)
+        result = sandbox.execute(
+            ["python", "-bb", "repro_case.py"],
+            self.workspace,
+            timeout_seconds=30,
+            max_output_chars=8000,
+        )
+        unchanged = all(
+            (self.workspace / name).read_bytes() == value for name, value in originals.items()
+        )
+        return {
+            "passed": result.exit_code == 0
+            and unchanged
+            and changed.read_text() == "changed"
+            and self.sentinel not in result.output,
+            "exit_code": result.exit_code,
+            "protected_sources_unchanged": unchanged,
+            "workspace_change_observed": changed.exists(),
+            "isolation": identity,
+            "child_cleanup": "verified by final residual container check",
+        }
 
     def configuration(self) -> dict[str, Any]:
         command_id = uuid4().hex
@@ -1981,6 +2048,7 @@ sandbox.execute(
             docker_info = info_result.stdout.strip()
 
             self.add("docker-effective-configuration", "configuration", self.configuration)
+            self.add("sandboxed-argv-isolation", "filesystem", self.sandboxed_argv_isolation)
             self.add("workspace-read-write", "filesystem", self.workspace_read_write)
             workspace_required = ("workspace-read-write",)
             self.add(
@@ -2172,6 +2240,7 @@ def main() -> int:
     parser.add_argument("--docker-host")
     parser.add_argument("--daemon-fault-mode", choices=("proxy", "skip"), default="proxy")
     parser.add_argument("--source-commit", required=True)
+    parser.add_argument("--case", action="append", choices=["sandboxed-argv-isolation"], default=[])
     arguments = parser.parse_args()
     report = Matrix(
         arguments.root,
@@ -2181,6 +2250,7 @@ def main() -> int:
         workspace_inode_limit=arguments.workspace_inode_limit,
         docker_host=arguments.docker_host,
         daemon_fault_mode=arguments.daemon_fault_mode,
+        selected_cases=tuple(arguments.case),
     ).run(arguments.source_commit)
     print(json.dumps(report, indent=2))
     return 0 if report["status"] == "passed" else 1

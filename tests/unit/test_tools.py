@@ -66,9 +66,14 @@ def test_search_text_accepts_a_single_file_scope(tmp_path, bounded):
     repository = make_repository(tmp_path)
     gateway = framework_gateway(repository) if bounded else make_gateway(repository)
     result = gateway.execute(
-        "task", ToolCall(name="search_text", arguments={
-            "path": "src/calculator.py", "query": "def add",
-        })
+        "task",
+        ToolCall(
+            name="search_text",
+            arguments={
+                "path": "src/calculator.py",
+                "query": "def add",
+            },
+        ),
     )
     assert result.success
     if bounded:
@@ -88,9 +93,14 @@ def test_bounded_read_presentation_never_skips_an_unfit_middle_line(tmp_path):
     call = ToolCall(name="read_file", arguments={"path": "sample.txt"})
     result = gateway.execute("task", call)
     messages = bound_tool_batch(
-        "task", [result], per_tool_chars=1200, fits=lambda _: True,
-        redactor=SecretRedactor(), exploration_policy="bounded_v1",
-        tool_output_policy="bounded_evidence_v2", calls=[call],
+        "task",
+        [result],
+        per_tool_chars=1200,
+        fits=lambda _: True,
+        redactor=SecretRedactor(),
+        exploration_policy="bounded_v1",
+        tool_output_policy="bounded_evidence_v2",
+        calls=[call],
     )
     visible = json.loads(messages[0].content)
     assert [row["line"] for row in visible["output"]] == [1]
@@ -106,15 +116,22 @@ def test_read_and_search_share_the_indexed_file_version_after_redaction(tmp_path
 
     repository = make_repository(tmp_path)
     path = repository / "src" / "versioned.py"
-    raw = newline.join(['API_KEY = "abcdef1234567890"', 'def versioned(): return 1', '']).encode()
+    raw = newline.join(['API_KEY = "abcdef1234567890"', "def versioned(): return 1", ""]).encode()
     path.write_bytes(raw)
     gateway = framework_gateway(repository)
     read = gateway.execute(
         "task", ToolCall(name="read_file", arguments={"path": "src/versioned.py"})
     )
-    search = gateway.execute("task", ToolCall(name="search_text", arguments={
-        "path": "src/versioned.py", "query": "versioned",
-    }))
+    search = gateway.execute(
+        "task",
+        ToolCall(
+            name="search_text",
+            arguments={
+                "path": "src/versioned.py",
+                "query": "versioned",
+            },
+        ),
+    )
     assert read.success and search.success
     indexed = RepositoryIndexer(repository)._index_file(path)
     expected = hashlib.sha256(raw).hexdigest()
@@ -152,9 +169,14 @@ def test_bounded_read_fits_a_moderate_function_without_losing_its_middle(tmp_pat
     call = ToolCall(name="read_file", arguments={"path": "function.py", "end_line": 40})
     result = gateway.execute("task", call)
     messages = bound_tool_batch(
-        "task", [result], per_tool_chars=16000, fits=lambda _: True,
-        redactor=SecretRedactor(), exploration_policy="bounded_v1",
-        tool_output_policy="bounded_evidence_v2", calls=[call],
+        "task",
+        [result],
+        per_tool_chars=16000,
+        fits=lambda _: True,
+        redactor=SecretRedactor(),
+        exploration_policy="bounded_v1",
+        tool_output_policy="bounded_evidence_v2",
+        calls=[call],
     )
     visible = json.loads(messages[0].content)
     assert [row["text"] for row in visible["output"]] == lines
@@ -632,7 +654,8 @@ def test_run_tests_rejects_arbitrary_python(tmp_path: Path) -> None:
 
 def test_agent_contract_explains_test_and_efficiency_boundaries() -> None:
     assert "python -c" in RunTestsTool.description
-    assert "do not repeat" in RunTestsTool.description
+    assert "avoid rerunning unchanged checks" in RunTestsTool.description
+    assert "New edits, failures, uncovered requirements" in RunTestsTool.description
     assert "two to four short items" in UpdatePlanTool.description
     assert "never pass python -c" in SYSTEM_PROMPT
     assert "do not paste full source files" in SYSTEM_PROMPT
@@ -798,20 +821,33 @@ def test_execute_tool_fails_closed_when_sandbox_is_missing(tmp_path: Path) -> No
     assert not marker.exists()
 
 
-
 def test_harness_reallocation_preserves_lines_receipts_and_is_idempotent():
     from patchloop.context.engine import ContextEngine
     from patchloop.context.tool_batch import bound_tool_batch, rebound_tool_batch
     from patchloop.domain import ToolResult
     from patchloop.security import SecretRedactor
 
-    results = [ToolResult(call_id=f"read-{i}", tool_name="read_file", success=True,
-                          output="".join(f"{j}: " + "data " * 20 + "\n" for j in range(1, 301)))
-               for i in range(8)]
-    visible = bound_tool_batch("task", results, per_tool_chars=8000, fits=lambda _: True,
-                               redactor=SecretRedactor(), recoverable_calls=set())
+    results = [
+        ToolResult(
+            call_id=f"read-{i}",
+            tool_name="read_file",
+            success=True,
+            output="".join(f"{j}: " + "data " * 20 + "\n" for j in range(1, 301)),
+        )
+        for i in range(8)
+    ]
+    visible = bound_tool_batch(
+        "task",
+        results,
+        per_tool_chars=8000,
+        fits=lambda _: True,
+        redactor=SecretRedactor(),
+        recoverable_calls=set(),
+    )
+
     def fits(messages):
         return ContextEngine.estimate_messages(messages) < 2000
+
     reduced = rebound_tool_batch(visible, per_tool_chars=8000, fits=fits)
     assert fits(reduced)
     assert reduced == rebound_tool_batch(reduced, per_tool_chars=8000, fits=fits)
@@ -826,21 +862,34 @@ def test_harness_reallocation_preserves_lines_receipts_and_is_idempotent():
 
 
 @pytest.mark.parametrize("tool_name", ["run_tests", "run_command"])
-@pytest.mark.parametrize("source_truncated,trim_body", [(True, False), (True, True),
-                                                       (False, True), (False, False)])
+@pytest.mark.parametrize(
+    "source_truncated,trim_body", [(True, False), (True, True), (False, True), (False, False)]
+)
 def test_command_batch_preserves_source_truncation(tool_name, source_truncated, trim_body):
     from patchloop.context.tool_batch import bound_tool_batch, rebound_tool_batch
     from patchloop.domain import ToolResult
     from patchloop.security import SecretRedactor
 
     result = ToolResult(
-        call_id="command", tool_name=tool_name, success=True,
-        output=json.dumps({"exit_code": 0, "output": "observed line\n" * (800 if trim_body else 1),
-                           "output_truncated": source_truncated, "sandbox": "fake"}),
+        call_id="command",
+        tool_name=tool_name,
+        success=True,
+        output=json.dumps(
+            {
+                "exit_code": 0,
+                "output": "observed line\n" * (800 if trim_body else 1),
+                "output_truncated": source_truncated,
+                "sandbox": "fake",
+            }
+        ),
     )
     saved = result.model_dump_json()
     messages = bound_tool_batch(
-        "task", [result], per_tool_chars=8000, fits=lambda _: True, redactor=SecretRedactor(),
+        "task",
+        [result],
+        per_tool_chars=8000,
+        fits=lambda _: True,
+        redactor=SecretRedactor(),
         recoverable_calls={"command"},
     )
     shown = json.loads(messages[0].content)
@@ -850,3 +899,50 @@ def test_command_batch_preserves_source_truncation(tool_name, source_truncated, 
     assert shown["history_ref"].startswith("history:")
     assert messages == rebound_tool_batch(messages, per_tool_chars=8000, fits=lambda _: True)
     assert result.model_dump_json() == saved
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["python", "repro_case.py"],
+        ["python", "-bb", "-m", "pytest", "tests/test_target.py", "-q"],
+        ["python", "-c", "print(';|')"],
+        ["tox", "-e", "py"],
+        ["npm", "test", "--", "--runInBand"],
+        ["make", "test"],
+    ],
+)
+def test_general_command_dispatch_requires_claim_and_keeps_exact_argv(tmp_path, monkeypatch, argv):
+    from types import SimpleNamespace
+
+    import patchloop.tools.execute as execute
+    from patchloop.sandbox import DockerSandbox, DockerSandboxConfig
+
+    sandbox = DockerSandbox(DockerSandboxConfig(user="1000:1000"))
+    monkeypatch.setattr(sandbox, "_resolve_image_id", lambda: "sha256:fixture")
+    context = ToolContext(tmp_path, sandbox)
+    context.command_execution_policy = "sandboxed_argv_v1"
+    refreshed = []
+    context.ledger = SimpleNamespace(refresh=lambda: refreshed.append(True))
+    monkeypatch.setattr(execute, "workspace_observation", lambda context: {"revision": "before"})
+    captured = []
+
+    def run(command, repository, **kwargs):
+        captured.append((command, repository, kwargs))
+        return SandboxResult(exit_code=0, output="reproduced", backend="docker")
+
+    monkeypatch.setattr(sandbox, "execute", run)
+    gateway = ToolGateway(
+        context,
+        [RunCommandTool()],
+        policy=ToolPolicy(frozenset({PermissionLevel.EXECUTE}), require_plan_for_mutations=False),
+    )
+    call = ToolCall(name="run_command", arguments={"command": argv})
+    assert not gateway.execute("task", call).success
+    assert not captured
+    gateway.claim_validator = lambda task_id, tool_call: True
+    result = gateway.execute_claimed("task", call, approval_consumed=True)
+    assert result.success, result.output
+    assert captured[0][0] == argv and captured[0][1] == tmp_path
+    assert captured[0][2]["timeout_seconds"] == 60
+    assert refreshed

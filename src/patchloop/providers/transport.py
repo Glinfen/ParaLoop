@@ -359,6 +359,7 @@ async def _await_supervised[T](
                 raise ProviderError(
                     ProviderErrorKind.TIMEOUT,
                     "provider request exceeded its total time limit",
+                    details={"timeout_layer": "attempt"},
                     request_sent=request_sent,
                     partial_output=response is not None,
                     retryable=True,
@@ -400,6 +401,7 @@ def _provider_error_for_httpx(exc: httpx.HTTPError, *, request_sent: bool) -> Pr
         return ProviderError(
             ProviderErrorKind.TIMEOUT,
             "provider connection timed out",
+            details={"timeout_layer": "connect"},
             request_sent=False,
             retryable=True,
         )
@@ -419,6 +421,7 @@ def _provider_error_for_httpx(exc: httpx.HTTPError, *, request_sent: bool) -> Pr
         return ProviderError(
             kind,
             "provider request could not be sent completely",
+            details={"timeout_layer": "write"} if isinstance(exc, httpx.WriteTimeout) else {},
             retryable=True,
             request_sent=True,
             usage_unknown=True,
@@ -432,6 +435,7 @@ def _provider_error_for_httpx(exc: httpx.HTTPError, *, request_sent: bool) -> Pr
         return ProviderError(
             kind,
             "provider response stream ended before it was complete",
+            details={"timeout_layer": "idle"} if isinstance(exc, httpx.ReadTimeout) else {},
             retryable=True,
             request_sent=True,
             partial_output=True,

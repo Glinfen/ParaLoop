@@ -129,7 +129,8 @@ def before_request(
         or step_index == task.budget.max_steps - 1
     )
     finalizing = finalizing or (
-        task.budget.max_output_tokens - accounting.output_tokens
+        task.budget.max_output_tokens is not None
+        and task.budget.max_output_tokens - accounting.output_tokens
         < (
             final_output_reserve + request_output_limit
             if task.execution.context_budget_policy == "separated_v2"

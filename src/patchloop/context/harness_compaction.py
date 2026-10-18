@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from typing import Any
 
 from patchloop.context.builder import ContextBuilder, context_block
 from patchloop.context.engine import ContextBudgetError, ContextEngine
@@ -21,6 +22,8 @@ from patchloop.memory.notes import TaskNoteContentV1
 from patchloop.prompt_cache.coordinator import PrefixBudget, retained_compression_tail
 from patchloop.prompt_cache.epoch import (
     SOFT_TIERS_MARKER,
+    SOFT_TIERS_V2_MARKER,
+    effective_harness_tiers,
     harness_compression_instruction,
     harness_soft_tier_instruction,
     unwrap_harness_soft_summary,
@@ -40,12 +43,14 @@ MINIMUM_SUMMARY = json.dumps(
 )
 
 
-def instruction_for(mid: int | None) -> str:
+def instruction_for(mid: int | None, tiers: dict[str, int] | None = None) -> str:
+    if tiers is not None:
+        return harness_soft_tier_instruction(tiers=tiers)
     return harness_compression_instruction() if mid is None else harness_soft_tier_instruction(mid)
 
 
-def template_hash(mid: int | None) -> str:
-    return hashlib.sha256(instruction_for(mid).encode()).hexdigest()
+def template_hash(mid: int | None, tiers: dict[str, int] | None = None) -> str:
+    return hashlib.sha256(instruction_for(mid, tiers).encode()).hexdigest()
 
 
 def compute_harness_budget(
@@ -53,6 +58,10 @@ def compute_harness_budget(
     binding: ProviderBinding,
     output_limit: int,
     mid: int | None,
+    *,
+    policy: str = "legacy_v1",
+    tiers: dict[str, int] | None = None,
+    ordinary_output_limit: int | None = None,
 ) -> HarnessBudget:
     """Reserve the actual generation allowance once; do not clamp it for accounting."""
     if (
@@ -62,13 +71,37 @@ def compute_harness_budget(
     ):
         raise ContextBudgetError("context_budget_configuration_invalid: generation allowance")
     safety = context_safety_units(binding)
+    instruction = instruction_for(mid, tiers)
+    reserve = ContextEngine.estimate_message(ModelMessage(role="user", content=instruction)) + 64
+    if policy == "harness_window_v2":
+        c, m = task.max_context_tokens, binding.capabilities.context_window_tokens
+        w = c + reserve + output_limit + safety
+        if w > m:
+            raise ContextBudgetError(
+                f"context_budget_configuration_invalid: C={c}, P={reserve}, G={output_limit}, "
+                f"S={safety}, M={m}, W={w}, minimum_capacity={w}, "
+                f"available_C={m - reserve - output_limit - safety}"
+            )
+        return HarnessBudget(
+            policy=policy,
+            input_limit=c + reserve,
+            ordinary_limit=c,
+            soft_limit=math.floor(c * 0.8),
+            recovery_target=math.floor(c * 0.6),
+            summary_limit=c,
+            output_limit=output_limit,
+            safety_units=safety,
+            single_window_limit=w,
+            instruction=instruction,
+            instruction_reserve=reserve,
+            ordinary_output_limit=ordinary_output_limit or output_limit,
+            tiers=tiers,
+        )
     limit = min(
         task.max_context_tokens,
         task.single_window_tokens - output_limit - safety,
         binding.capabilities.context_window_tokens - output_limit - safety,
     )
-    instruction = instruction_for(mid)
-    reserve = ContextEngine.estimate_message(ModelMessage(role="user", content=instruction)) + 64
     ordinary = limit - reserve
     if ordinary < 640:
         raise ContextBudgetError("context_budget_configuration_invalid: no checkpoint headroom")
@@ -103,17 +136,26 @@ def admission(
         request,
         state.binding,
         task_input_limit=budget.ordinary_limit if ordinary else budget.input_limit,
-        single_window_limit=budget.single_window_limit,
+        single_window_limit=(
+            None if budget.policy == "harness_window_v2" else budget.single_window_limit
+        ),
         safety_units=budget.safety_units,
     )
 
 
-def source_hash(epoch: str, messages: list[ModelMessage], request: ProviderRequest) -> str:
+def source_hash(
+    epoch: str,
+    messages: list[ModelMessage],
+    request: ProviderRequest,
+    *,
+    frozen_identity: dict[str, Any] | None = None,
+) -> str:
     return semantic_hash(
         {
             "epoch": epoch,
             "messages": [m.model_dump(mode="json") for m in messages],
             "tools": [t.model_dump(mode="json") for t in request.tools],
+            **({"frozen_identity": frozen_identity} if frozen_identity is not None else {}),
         }
     )
 
@@ -178,7 +220,7 @@ def build_candidate(intent: ContextCompactionIntent, summary: str) -> ContextBui
         ordinary_limit=state.budget.ordinary_limit,
         summary_cap=state.budget.summary_limit,
         provider_binding=state.binding,
-        max_output_tokens=state.budget.output_limit,
+        max_output_tokens=state.budget.ordinary_output_limit or state.budget.output_limit,
     )
     result = builder.build_checkpoint(
         epoch_id=intent.target_epoch_id,
@@ -214,6 +256,8 @@ def candidate_admission(
             update={
                 "purpose": "agent_step",
                 "messages": tuple(result.messages),
+                "max_output_tokens": state.budget.ordinary_output_limit
+                or state.budget.output_limit,
             }
         ),
         state,
@@ -221,11 +265,41 @@ def candidate_admission(
     )
 
 
+def mandatory_bill(state: HarnessCompactionState, result: ContextBuildResult) -> dict[str, int]:
+    """Disjoint input groups; schema/framing residual closes the complete request bill."""
+    roots = set(range(state.root_count))
+    users = set(state.user_refs) - roots
+    suffix = set(range(state.source_message_count, len(state.messages))) - roots - users
+    groups = {
+        "root": sum(ContextEngine.estimate_message(state.messages[i]) for i in roots),
+        "original_users": sum(ContextEngine.estimate_message(state.messages[i]) for i in users),
+        "unsent_suffix": sum(ContextEngine.estimate_message(state.messages[i]) for i in suffix),
+        "retained_history": sum(
+            ContextEngine.estimate_message(state.messages[i])
+            for i in set(state.recent_indices) - roots - users - suffix
+        ),
+        "environment": result.token_bill.environment,
+        "execution_state": result.token_bill.execution_state,
+        "required_notes": result.token_bill.task_notes,
+        "summary": result.token_bill.summary,
+    }
+    total = candidate_admission(result, state).estimated_input_tokens
+    groups["schema_and_framing"] = max(0, total - sum(groups.values()))
+    groups["total"] = total
+    return groups
+
+
 def prepare_candidate(intent: ContextCompactionIntent) -> ContextCompactionIntent:
     """Drop optional recent groups/bodies before requesting an impossible summary."""
     state = intent.harness_state
     assert state is not None
-    state = state.model_copy(update={"recent_indices": recent_indices(state)})
+    wide = state.budget.policy == "harness_window_v2"
+    state = state.model_copy(
+        update={
+            "recent_indices": [] if wide else recent_indices(state),
+            "omit_note_bodies": wide,
+        }
+    )
     while True:
         candidate_intent = intent.model_copy(update={"harness_state": state})
         result = build_candidate(candidate_intent, MINIMUM_SUMMARY)
@@ -245,6 +319,50 @@ def prepare_candidate(intent: ContextCompactionIntent) -> ContextCompactionInten
                         )
                     }
                 )
+                if wide:
+                    budget = state.budget
+                    if budget.tiers is not None:
+                        tiers = effective_harness_tiers(budget.tiers, budget.summary_limit)
+                        instruction = instruction_for(None, tiers)
+                        reserve = (
+                            ContextEngine.estimate_message(
+                                ModelMessage(role="user", content=instruction)
+                            )
+                            + 64
+                        )
+                        budget = budget.model_copy(
+                            update={
+                                "instruction": instruction,
+                                "tiers": tiers,
+                                "instruction_reserve": reserve,
+                                "input_limit": budget.ordinary_limit + reserve,
+                                "single_window_limit": budget.ordinary_limit
+                                + reserve
+                                + budget.output_limit
+                                + budget.safety_units,
+                            }
+                        )
+                        request = state.request.model_copy(
+                            update={
+                                "messages": (
+                                    *state.request.messages[:-1],
+                                    ModelMessage(role="user", content=instruction),
+                                )
+                            }
+                        )
+                        state = state.model_copy(
+                            update={
+                                "request": request,
+                                "request_hash": semantic_hash(request),
+                                "budget": budget,
+                            }
+                        )
+                    state = state.model_copy(
+                        update={
+                            "recent_indices": recent_indices(state),
+                            "omit_note_bodies": False,
+                        }
+                    )
                 return intent.model_copy(update={"harness_state": state})
         if state.recent_indices:
             # Remove a whole oldest assistant/tool group, never a single tool result.
@@ -255,7 +373,21 @@ def prepare_candidate(intent: ContextCompactionIntent) -> ContextCompactionInten
         elif not state.omit_note_bodies:
             state = state.model_copy(update={"omit_note_bodies": True})
         else:
-            raise ContextBudgetError("harness_mandatory_context_overflow")
+            bill = mandatory_bill(state, result)
+            reason = (
+                "harness_unsent_suffix_overflow"
+                if wide and bill["unsent_suffix"]
+                else "harness_mandatory_context_overflow"
+            )
+            raise ContextBudgetError(
+                reason,
+                details={
+                    "minimum_candidate": bill,
+                    "ordinary_limit": state.budget.ordinary_limit,
+                    "reason": result.decision.reason,
+                    "request_sent": False,
+                },
+            )
 
 
 def accept_response(
@@ -269,9 +401,16 @@ def accept_response(
         or response.response_status not in {None, "completed"}
         or response.incomplete_reason
     ):
+        if response.finish_reason in {"length", "max_tokens"} or response.incomplete_reason in {
+            "max_output_tokens",
+            "max_tokens",
+        }:
+            raise ValueError("generation_limit")
         raise ValueError("harness_summary_incomplete")
     summary, tier, target = response.content, None, None
-    if SOFT_TIERS_MARKER in state.budget.instruction:
+    if any(
+        marker in state.budget.instruction for marker in (SOFT_TIERS_MARKER, SOFT_TIERS_V2_MARKER)
+    ):
         summary, tier, target = unwrap_harness_soft_summary(summary, state.budget.instruction)
     summary = validate_compression_summary(summary)
     units = ContextEngine.estimate_message(
@@ -308,6 +447,29 @@ def accept_response(
     )
     result = build_candidate(accepted, summary)
     checked = candidate_admission(result, state)
+    if state.budget.policy == "harness_window_v2":
+        while checked.estimated_input_tokens > state.budget.recovery_target:
+            if state.recent_indices:
+                indices = state.recent_indices[1:]
+                while indices and state.messages[indices[0]].role == "tool":
+                    indices = indices[1:]
+                state = state.model_copy(update={"recent_indices": indices})
+            elif not state.omit_note_bodies:
+                state = state.model_copy(update={"omit_note_bodies": True})
+            else:
+                break
+            accepted = accepted.model_copy(
+                update={
+                    "harness_state": state.model_copy(
+                        update={
+                            "normalized_summary": summary,
+                            "observation": observation,
+                        }
+                    )
+                }
+            )
+            result = build_candidate(accepted, summary)
+            checked = candidate_admission(result, state)
     before = candidate_admission(
         result.model_copy(update={"messages": list(state.messages)}), state
     )
@@ -315,4 +477,22 @@ def accept_response(
         raise ValueError("harness_publication_admission_failed")
     if checked.estimated_input_tokens >= before.estimated_input_tokens:
         raise ValueError("harness_no_compression_gain")
+    observation.update(
+        {
+            "before_input_units": before.estimated_input_tokens,
+            "after_input_units": checked.estimated_input_tokens,
+            "headroom_target_met": checked.estimated_input_tokens <= state.budget.recovery_target,
+            "soft_headroom_units": state.budget.soft_limit - checked.estimated_input_tokens,
+            "mandatory_bill": mandatory_bill(state, result),
+            "retained_tail_units": sum(
+                ContextEngine.estimate_message(state.messages[i]) for i in state.recent_indices
+            ),
+        }
+    )
+    assert accepted.harness_state is not None
+    accepted = accepted.model_copy(
+        update={
+            "harness_state": accepted.harness_state.model_copy(update={"observation": observation})
+        }
+    )
     return accepted, result

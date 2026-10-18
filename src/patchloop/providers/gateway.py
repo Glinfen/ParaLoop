@@ -85,6 +85,7 @@ class _EventPublisher:
         error: ProviderError | None = None,
         usage_final: bool = False,
         usage_conflict: bool = False,
+        timing: dict[str, float | int | None] | None = None,
     ) -> None:
         if (
             usage is not None
@@ -130,6 +131,8 @@ class _EventPublisher:
             finish_reason=diagnostics.get("finish_reason"),
             response_status=diagnostics.get("response_status"),
             incomplete_reason=diagnostics.get("incomplete_reason"),
+            timeout_layer=diagnostics.get("timeout_layer"),
+            timing=timing,
         )
         self._publish(event)
 
@@ -303,7 +306,19 @@ class ProviderGateway(ProviderGatewayPort):
                         raise self._deadline_error()
 
                     attempt_id = _attempt_id()
-                    publisher.emit(ProviderEventType.ATTEMPT_STARTED, attempt_id=attempt_id)
+                    publisher.emit(
+                        ProviderEventType.ATTEMPT_STARTED,
+                        attempt_id=attempt_id,
+                        timing={
+                            "request_remaining_seconds": remaining,
+                            "attempt_remaining_seconds": min(
+                                remaining,
+                                self.binding.transport.attempt_timeout_seconds or request_timeout,
+                            ),
+                            "idle_seconds": self.binding.transport.idle_timeout_seconds,
+                            "retry_number": attempt_number,
+                        },
+                    )
                     attempt_config = self.binding.transport.model_copy(
                         update={
                             "total_timeout_seconds": min(
@@ -331,6 +346,16 @@ class ProviderGateway(ProviderGatewayPort):
                             ProviderEventType.ATTEMPT_FAILED,
                             attempt_id=attempt_id,
                             error=error,
+                            timing={
+                                "retry_number": attempt_number,
+                                "request_remaining_seconds": max(0, deadline - self.clock()),
+                                "next_wait_seconds": self._retry_delay(
+                                    attempt_number, error.retry_after
+                                )
+                                if attempt_number < additional_attempts
+                                and self._should_retry(error)
+                                else None,
+                            },
                         )
                         if attempt_number < additional_attempts and self._should_retry(error):
                             delay = self._retry_delay(attempt_number, error.retry_after)
@@ -794,6 +819,7 @@ class ProviderGateway(ProviderGatewayPort):
         return ProviderError(
             ProviderErrorKind.TIMEOUT,
             "provider request exceeded its total time limit",
+            details={"timeout_layer": "request"},
             request_sent=True,
             retryable=False,
             usage_unknown=True,

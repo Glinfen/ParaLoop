@@ -29,6 +29,25 @@ SUMMARY = {
 }
 
 
+@pytest.mark.parametrize("soft", [False, True])
+def test_wide_harness_durable_checkpoint(tmp_path, soft):
+    from patchloop.prompt_cache.epoch import WIDE_HARNESS_TIERS
+
+    runtime, task, _provider, store = setup_runtime(tmp_path, mid=128 if soft else None)
+    task.execution = TaskExecutionConfig.for_new_task(
+        harness_summary_tiers_units=WIDE_HARNESS_TIERS if soft else None,
+    )
+    task.budget = TaskBudget.for_new_task(max_context_tokens=5000, max_steps=4, max_cost_usd=None)
+    result = runtime.run(task)
+    assert result.status is TaskStatus.COMPLETED, result.error
+    checkpoint = store.get_checkpoint(task.id)
+    assert checkpoint.last_harness_compaction is not None
+    frozen = checkpoint.last_harness_compaction.harness_state
+    assert frozen.budget.policy == "harness_window_v2"
+    assert frozen.budget.summary_limit > 128
+    assert frozen.observation["after_input_units"] <= 5000
+
+
 class CheckpointProvider(FakeProvider):
     def __init__(self, *, mid=None):
         super().__init__([])
@@ -40,6 +59,9 @@ class CheckpointProvider(FakeProvider):
         self.requests.append((list(messages), list(tools)))
         if "PATCHLOOP_CHECKPOINT_HARNESS_V1" in messages[-1].content:
             summary = SUMMARY if self.mid is None else {"tier": "low", "summary": SUMMARY}
+            if "PATCHLOOP_SOFT_TIERS_V2\n" in messages[-1].content:
+                tiers = json.loads(messages[-1].content.partition("PATCHLOOP_SOFT_TIERS_V2\n")[2])
+                summary = {"tier": next(iter(tiers)), "summary": SUMMARY}
             return ModelResponse(content=json.dumps(summary), usage=USAGE)
         self.steps += 1
         if self.steps <= 2:
@@ -76,12 +98,165 @@ def setup_runtime(tmp_path, *, store_class=SQLiteStore, mid=None):
     return AgentRuntime(provider, gateway, state_store=store), task, provider, store
 
 
+@pytest.mark.parametrize("tool_response", [False, True])
+def test_wide_accounted_response_recovers_without_new_output_allowance(tmp_path, tool_response):
+    class CrashStore(SQLiteStore):
+        armed = True
+
+        def save_checkpoint(self, checkpoint, **kwargs):
+            saved = super().save_checkpoint(checkpoint, **kwargs)
+            if self.armed and checkpoint.output_tokens == 100:
+                self.armed = False
+                raise KeyboardInterrupt("after accounted response")
+            return saved
+
+    _, task, _, store = setup_runtime(tmp_path, store_class=CrashStore)
+    provider = FakeProvider(
+        [
+            ModelResponse(
+                content="Saved answer." if not tool_response else "",
+                tool_calls=[
+                    ToolCall(id="read-paid", name="read_file", arguments={"path": "large.txt"})
+                ]
+                if tool_response
+                else [],
+                usage=USAGE.model_copy(update={"output_tokens": 100}),
+            )
+        ]
+    )
+    provider.binding = fixture_binding()
+    task.execution = TaskExecutionConfig.for_new_task(tool_contract_version="recovery_v1")
+    task.budget = TaskBudget.for_new_task(
+        max_context_tokens=5000, max_output_tokens=100, max_cost_usd=None
+    )
+
+    def runtime():
+        gateway = ToolGateway(ToolContext(Path(task.repository)), [ReadFileTool()])
+        return AgentRuntime(provider, gateway, state_store=store)
+
+    with pytest.raises(KeyboardInterrupt, match="after accounted response"):
+        runtime().run(task)
+    checkpoint = store.get_checkpoint(task.id)
+    assert checkpoint.output_tokens == 100
+    recovered = runtime()
+    result = recovered.resume(store.get_task(task.id), checkpoint)
+    assert len(provider.requests) == 1
+    assert recovered.model_accounting.output_tokens == 100
+    if tool_response:
+        assert result.runtime_condition.value == "paused"
+        assert "output token budget exhausted" in result.report.summary
+        assert [r.call_id for r in store.list_tool_results(task.id)] == ["read-paid"]
+    else:
+        assert result.status is TaskStatus.COMPLETED, result.report
+        assert result.report.summary == "Saved answer."
+
+
+@pytest.mark.parametrize(
+    ("compression_usage", "crash_after_compaction", "final_allowance"),
+    [(200, False, 1568), (1768, False, 8192), (2000, False, 7960), (1768, True, 8192)],
+)
+def test_wide_compaction_preserves_final_allowance_and_rechecks_finalization(
+    tmp_path, monkeypatch, compression_usage, crash_after_compaction, final_allowance
+):
+    class CrashStore(SQLiteStore):
+        armed = crash_after_compaction
+
+        def save_checkpoint(self, checkpoint, **kwargs):
+            saved = super().save_checkpoint(checkpoint, **kwargs)
+            pending = checkpoint.pending_context_compaction
+            if self.armed and pending is not None and pending.accepted_response_ref is not None:
+                self.armed = False
+                raise KeyboardInterrupt("after accounted compaction")
+            return saved
+
+    runtime, task, provider, store = setup_runtime(tmp_path, store_class=CrashStore)
+    complete = provider.complete
+
+    def with_compression_usage(messages, tools):
+        response = complete(messages, tools)
+        if "PATCHLOOP_CHECKPOINT_HARNESS_V1" in messages[-1].content:
+            return response.model_copy(
+                update={"usage": USAGE.model_copy(update={"output_tokens": compression_usage})}
+            )
+        return response
+
+    monkeypatch.setattr(provider, "complete", with_compression_usage)
+    task.execution = TaskExecutionConfig.for_new_task(
+        exploration_policy="bounded_v1", tool_contract_version="recovery_v1"
+    )
+    task.budget = TaskBudget.for_new_task(
+        max_context_tokens=5000, max_output_tokens=10000, max_steps=10, max_cost_usd=None
+    )
+    if crash_after_compaction:
+        with pytest.raises(KeyboardInterrupt, match="after accounted compaction"):
+            runtime.run(task)
+        runtime = AgentRuntime(provider, runtime.gateway, state_store=store)
+        result = runtime.resume(store.get_task(task.id), store.get_checkpoint(task.id))
+    else:
+        result = runtime.run(task)
+    assert result.status is TaskStatus.COMPLETED, result.report
+    frozen = store.get_checkpoint(task.id).last_harness_compaction.harness_state
+    assert frozen.budget.output_limit == 10000 - 40 - 8192
+    assert runtime.model_accounting.output_tokens == 60 + compression_usage
+    assert len(provider.requests) == 4  # Two reads, one compression, one final answer.
+    assert (
+        store.list_task_provider_attempts(task.id)[-1].output_reservation_tokens == final_allowance
+    )
+    reminders = [
+        m for m in provider.requests[-1][0] if m.content.startswith("Finalization required now.")
+    ]
+    assert len(reminders) == (1 if compression_usage >= 1768 else 0)
+
+
+@pytest.mark.parametrize("context_limit", [2500, 5000])
+def test_wide_compaction_cannot_spend_final_reserve(tmp_path, context_limit):
+    _, task, _, store = setup_runtime(tmp_path)
+    provider = FakeProvider(
+        [
+            ModelResponse(
+                tool_calls=[
+                    ToolCall(
+                        id="read-final",
+                        name="read_file",
+                        arguments={"path": "large.txt", "max_chars": 8000},
+                    )
+                ],
+                usage=USAGE.model_copy(update={"input_tokens": 5000, "output_tokens": 1808}),
+            ),
+            ModelResponse(content="Done.", usage=USAGE),
+        ]
+    )
+    provider.binding = fixture_binding()
+    task.execution = TaskExecutionConfig.for_new_task(
+        exploration_policy="bounded_v1", tool_contract_version="recovery_v1"
+    )
+    task.budget = TaskBudget.for_new_task(
+        max_context_tokens=context_limit, max_output_tokens=10000, max_steps=10, max_cost_usd=None
+    )
+    runtime = AgentRuntime(
+        provider,
+        ToolGateway(ToolContext(Path(task.repository)), [ReadFileTool()]),
+        state_store=store,
+    )
+    result = runtime.run(task)
+    assert all("PATCHLOOP_CHECKPOINT_HARNESS_V1" not in m[-1].content for m, _ in provider.requests)
+    if context_limit == 5000:
+        assert result.status is TaskStatus.COMPLETED, result.report
+        assert len(provider.requests) == 2
+    else:
+        assert result.runtime_condition.value == "paused"
+        assert result.report.summary == "harness_compaction_output_budget_exhausted"
+        assert len(provider.requests) == 1
+
+
 @pytest.mark.parametrize("mid", [None, 128])
 @pytest.mark.parametrize("product_policies", [False, True])
 def test_layered_harness_direct_and_soft_checkpoint(tmp_path, mid, product_policies):
     runtime, task, provider, store = setup_runtime(tmp_path, mid=mid)
     if product_policies:
-        task.execution = TaskExecutionConfig.for_new_task(harness_summary_mid_units=mid)
+        task.execution = TaskExecutionConfig.for_new_task(
+            harness_summary_mid_units=mid, context_budget_policy="legacy_v1"
+        )
     result = runtime.run(task)
     assert result.status is TaskStatus.COMPLETED, result.report or result.error
     checkpoint = store.get_checkpoint(task.id)
@@ -341,3 +516,262 @@ def test_layered_harness_repeated_compaction_and_local_rebase_keep_summary_and_n
     assert state["plan_revision"] == store.get_task(task.id).plan.revision
     assert all(specs == provider.requests[0][1] for _, specs in provider.requests)
     assert store.get_checkpoint(task.id).memory_manager is None
+
+
+def test_wide_required_suffix_stops_without_summary_and_recovery_does_not_retry(tmp_path):
+    from patchloop.events import EventLogger
+
+    runtime, task, provider, store = setup_runtime(tmp_path)
+    task.execution = TaskExecutionConfig.for_new_task()
+    task.budget = TaskBudget.for_new_task(max_context_tokens=5000, max_steps=4, max_cost_usd=None)
+    complete = provider.complete
+
+    def append_large_suffix(messages, tools):
+        response = complete(messages, tools)
+        if provider.steps == 2:
+            response = response.model_copy(
+                update={"content": "Unsent assistant and tool group. " * 1500}
+            )
+        return response
+
+    provider.complete = append_large_suffix
+    logger = EventLogger(tmp_path / "events.jsonl")
+    runtime = AgentRuntime(provider, runtime.gateway, state_store=store, event_logger=logger)
+    result = runtime.run(task)
+    assert result.runtime_condition.value == "paused", result.report
+    assert not any("PATCHLOOP_CHECKPOINT_HARNESS_V1" in m[-1].content for m, _ in provider.requests)
+    saved = store.get_checkpoint(task.id)
+    assert saved.append_only_state.deferred_compression_fingerprint
+    calls = len(provider.requests)
+    result = AgentRuntime(provider, runtime.gateway, state_store=store, event_logger=logger).resume(
+        store.get_task(task.id), saved
+    )
+    assert result.runtime_condition.value == "paused", result.report
+    assert len(provider.requests) == calls
+    assert result.report.context_diagnostics["mandatory_suffix_overflows"] == 1
+    assert result.report.context_diagnostics["suppressed_duplicate_requests"] == 1
+
+
+def test_same_deterministic_tool_sequence_needs_fewer_wide_compactions(tmp_path):
+    counts = {}
+    for wide in (False, True):
+        root = tmp_path / str(wide)
+        root.mkdir()
+        runtime, task, provider, store = setup_runtime(root)
+        from patchloop.providers.contracts import ProviderBinding
+
+        binding_values = provider.binding.model_dump(exclude={"fingerprint"})
+        binding_values["capabilities"]["context_window_tokens"] = 1050000
+        provider.binding = ProviderBinding.model_validate(binding_values)
+        runtime = AgentRuntime(provider, runtime.gateway, state_store=store)
+        if wide:
+            task.execution = TaskExecutionConfig.for_new_task()
+        task.budget = (
+            TaskBudget.for_new_task(max_steps=12, max_repeated_actions=20, max_cost_usd=None)
+            if wide
+            else TaskBudget(
+                max_context_tokens=8000, max_steps=12, max_repeated_actions=20, max_cost_usd=None
+            )
+        )
+        step = 0
+
+        def complete(messages, tools, provider=provider):
+            nonlocal step
+            provider.requests.append((list(messages), list(tools)))
+            if "PATCHLOOP_CHECKPOINT_HARNESS_V1" in messages[-1].content:
+                return ModelResponse(content=json.dumps(SUMMARY), usage=USAGE)
+            step += 1
+            if step <= 6:
+                return ModelResponse(
+                    tool_calls=[
+                        ToolCall(
+                            id=f"read-{step}",
+                            name="read_file",
+                            arguments={"path": "large.txt", "max_chars": 8000},
+                        )
+                    ],
+                    usage=USAGE,
+                )
+            return ModelResponse(content="Done.", usage=USAGE)
+
+        provider.complete = complete
+        result = runtime.run(task)
+        assert result.status is TaskStatus.COMPLETED, result.report
+        counts[wide] = sum(
+            "PATCHLOOP_CHECKPOINT_HARNESS_V1" in messages[-1].content
+            for messages, _ in provider.requests
+        )
+        assert len(store.list_task_history(task.id, kind="tool_result")) == 6
+    assert counts[False] >= 2
+    assert counts[True] == 0
+
+
+def test_wide_tools_todo_reproduction_and_paid_checkpoint_recovery(tmp_path, monkeypatch):
+    """Mock Docker verifies runtime wiring only; real isolation has its own acceptance gate."""
+    import subprocess
+
+    from patchloop.events import EventLogger
+    from patchloop.providers.base import ProviderRequestPurpose
+    from patchloop.sandbox import DockerSandbox, DockerSandboxConfig, SandboxResult
+    from patchloop.tools import (
+        CreateFileTool,
+        PermissionLevel,
+        RewriteTodoListTool,
+        RunCommandTool,
+        ToolPolicy,
+        UpdateTodoStatusTool,
+    )
+
+    class CrashStore(SQLiteStore):
+        armed = True
+
+        def commit_provider_response(self, request_id, response, **kwargs):
+            saved = super().commit_provider_response(request_id, response, **kwargs)
+            if self.armed and saved.purpose is ProviderRequestPurpose.EPOCH_COMPRESSION:
+                self.armed = False
+                raise KeyboardInterrupt("paid checkpoint receipt")
+            return saved
+
+    _, task, provider, store = setup_runtime(tmp_path, store_class=CrashStore)
+    repo = Path(task.repository)
+    for command in (
+        ["git", "init"],
+        ["git", "add", "large.txt"],
+        [
+            "git",
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-m",
+            "fixture",
+        ],
+    ):
+        subprocess.run(command, cwd=repo, capture_output=True, check=True)
+    sandbox = DockerSandbox(DockerSandboxConfig(user="1000:1000"))
+    monkeypatch.setattr(sandbox, "_resolve_image_id", lambda: "sha256:fixture")
+    executions = []
+
+    def execute(command, repository, **kwargs):
+        assert (repository / "repro_case.py").read_text() == "assert 2 + 2 == 4\n"
+        executions.append(command)
+        return SandboxResult(exit_code=0, output="reproduction succeeded", backend="docker")
+
+    monkeypatch.setattr(sandbox, "execute", execute)
+    task.execution = TaskExecutionConfig.for_new_task(
+        command_execution_policy="sandboxed_argv_v1",
+        harness_summary_tiers_units={
+            "low": 128,
+            "mid_low": 256,
+            "mid": 512,
+            "mid_high": 1024,
+            "high": 2048,
+        },
+    )
+    task.budget = TaskBudget.for_new_task(
+        max_context_tokens=10000, max_steps=12, max_cost_usd=None, max_repeated_actions=20
+    )
+    trace = EventLogger(tmp_path / "trace.jsonl")
+    gateway = ToolGateway(
+        ToolContext(repo, sandbox),
+        [
+            ReadFileTool(),
+            CreateFileTool(),
+            RewriteTodoListTool(),
+            UpdateTodoStatusTool(),
+            RunCommandTool(),
+        ],
+        policy=ToolPolicy(
+            frozenset({PermissionLevel.READ, PermissionLevel.WRITE, PermissionLevel.EXECUTE}),
+            require_plan_for_mutations=False,
+        ),
+    )
+    step = 0
+
+    def complete(messages, tools):
+        nonlocal step
+        provider.requests.append((list(messages), list(tools)))
+        if "PATCHLOOP_CHECKPOINT_HARNESS_V1" in messages[-1].content:
+            return ModelResponse(
+                content=json.dumps(
+                    {
+                        "tier": "low",
+                        "summary": {**SUMMARY, "decisions": ["preserved evidence " * 40]},
+                    }
+                ),
+                usage=USAGE,
+            )
+        step += 1
+        if step == 1:
+            name, args = (
+                "rewrite_todo_list",
+                {
+                    "expected_revision": 0,
+                    "items": [{"description": "Investigate", "status": "in_progress"}],
+                },
+            )
+        elif step == 2:
+            plan = store.get_task(task.id).plan
+            name, args = (
+                "update_todo_status",
+                {
+                    "expected_revision": plan.revision,
+                    "item_id": plan.items[0].id,
+                    "status": "completed",
+                },
+            )
+        elif step <= 6:
+            name, args = "read_file", {"path": "large.txt", "max_chars": 8000}
+        elif step == 7:
+            name, args = "create_file", {"path": "repro_case.py", "content": "assert 2 + 2 == 4\n"}
+        elif step == 8:
+            name, args = "run_command", {"command": ["python", "repro_case.py"]}
+        else:
+            return ModelResponse(content="Done.", usage=USAGE)
+        return ModelResponse(
+            tool_calls=[ToolCall(id=f"step-{step}", name=name, arguments=args)], usage=USAGE
+        )
+
+    provider.complete = complete
+
+    def runtime():
+        return AgentRuntime(provider, gateway, state_store=store, event_logger=trace)
+
+    with pytest.raises(KeyboardInterrupt, match="paid checkpoint"):
+        runtime().run(task)
+    result = runtime().resume(store.get_task(task.id), store.get_checkpoint(task.id))
+    for _ in range(4):
+        if result.runtime_condition.value != "waiting_for_approval":
+            break
+        for approval in store.list_approvals(task.id):
+            if approval.status.value == "pending":
+                from patchloop.execution.approvals import ApprovalService
+
+                ApprovalService(store).decide_current(approval.id, approved=True, source="test")
+        result = runtime().resume(store.get_task(task.id), store.get_checkpoint(task.id))
+    assert result.status is TaskStatus.COMPLETED, result.report
+    assert executions == [["python", "repro_case.py"]]
+    compactions = [
+        messages
+        for messages, _ in provider.requests
+        if "PATCHLOOP_CHECKPOINT_HARNESS_V1" in messages[-1].content
+    ]
+    assert len(compactions) == 1
+    checkpoint = store.get_checkpoint(task.id)
+    assert checkpoint.last_harness_compaction.harness_state.observation["selected_target_exceeded"]
+    results = [
+        entry
+        for entry in store.list_task_history(task.id, kind="tool_result")
+        if entry.source_key.startswith("tool-result:")
+    ]
+    assert {entry.call_id for entry in results} == {f"step-{i}" for i in range(1, 9)}
+    assert any(
+        event.type == "context.trigger"
+        and event.data["raw_input_units"] != event.data["soft_pressure_units"]
+        for event in trace.read()
+    )
+    from patchloop.context.engine import ContextEngine
+
+    ContextEngine._validate_tool_groups(checkpoint.messages)
+    assert result.report.context_diagnostics["successful_compactions"] == 1

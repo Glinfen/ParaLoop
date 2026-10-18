@@ -404,6 +404,7 @@ def resolve_credential(binding: ProviderBinding, environment: dict[str, str]) ->
 def termination_details(**values: object) -> dict[str, str]:
     """Persist protocol enums, never arbitrary upstream text or secret strings."""
     allowed = {
+        "timeout_layer": {"connect", "write", "idle", "attempt", "request", "task", "tool"},
         "finish_reason": {
             "stop",
             "tool_calls",

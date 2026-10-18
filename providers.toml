@@ -15,24 +15,26 @@ model_env = "DEEPSEEK_MODEL"
 
 [profiles.deepseek.transport]
 streaming = false
-max_retries = 0
-idle_timeout_seconds = 120.0
-total_timeout_seconds = 180.0
+max_retries = 2
+retry_delay_seconds = 60.0
+attempt_timeout_seconds = 1200.0
+idle_timeout_seconds = 300.0
+total_timeout_seconds = 3720.0
 
-# Local operating caps, deliberately below the upstream advertised limits.
+# Model capabilities from the approved phase 3 specification, 2026-10-16.
 [profiles.deepseek.models."deepseek-flash".capabilities]
 tools = true
 multiple_tool_calls = true
 streaming = false
 reasoning_transport = "deepseek_text"
 structured_output = false
-context_window_tokens = 128000
-max_output_tokens = 8192
+context_window_tokens = 1048576
+max_output_tokens = 393216
 usage_supported = true
 cache_usage_supported = true
 
 [profiles.deepseek.models."deepseek-flash".generation]
-max_output_tokens = 8192
+max_output_tokens = 65536
 token_limit_field = "max_tokens"
 reasoning_enabled = true
 reasoning_effort = "high"
@@ -94,3 +96,59 @@ input_per_million = 0.20
 cached_input_per_million = 0.02
 cache_write_input_per_million = 0.25
 output_per_million = 1.20
+
+# Wide profile is separate so the historical proxy profile keeps its short transport limits.
+[profiles.openai-wide]
+protocol = "chat_completions"
+dialect = "standard"
+auth = "bearer"
+credential_env = "OPENAI_API_KEY"
+base_url = "https://api.openai.com/v1"
+base_url_env = "OPENAI_BASE_URL"
+default_model = "gpt-6-luna"
+model_env = "OPENAI_MODEL"
+reasoning_effort_env = "OPENAI_REASONING_EFFORT"
+
+[profiles.openai-wide.transport]
+streaming = false
+connect_timeout_seconds = 10.0
+write_timeout_seconds = 30.0
+idle_timeout_seconds = 300.0
+attempt_timeout_seconds = 1200.0
+total_timeout_seconds = 3720.0
+max_retries = 2
+retry_delay_seconds = 60.0
+
+[profiles.openai-wide.models."gpt-6-luna".capabilities]
+tools = true
+multiple_tool_calls = true
+streaming = false
+reasoning_transport = "chat_internal"
+structured_output = false
+context_window_tokens = 1050000
+max_output_tokens = 128000
+usage_supported = true
+cache_usage_supported = true
+
+[profiles.openai-wide.models."gpt-6-luna".generation]
+max_output_tokens = 65536
+token_limit_field = "max_completion_tokens"
+reasoning_enabled = true
+reasoning_effort = "high"
+
+[profiles.openai-wide.models."gpt-6.1-sol".capabilities]
+tools = true
+multiple_tool_calls = true
+streaming = false
+reasoning_transport = "chat_internal"
+structured_output = false
+context_window_tokens = 1050000
+max_output_tokens = 128000
+usage_supported = true
+cache_usage_supported = true
+
+[profiles.openai-wide.models."gpt-6.1-sol".generation]
+max_output_tokens = 65536
+token_limit_field = "max_completion_tokens"
+reasoning_enabled = true
+reasoning_effort = "high"

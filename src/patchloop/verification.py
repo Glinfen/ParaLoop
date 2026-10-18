@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -47,12 +48,40 @@ WRITE_TOOLS = frozenset({"apply_patch", "create_file", "replace_text", "write_fi
 METADATA_KEY = "_validation_execution"
 
 
+def _python_test_module(arguments: list[str]) -> bool:
+    """Recognize module execution only before any script or inline-code argument."""
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument == "-m":
+            return arguments[index + 1 : index + 2] in (["pytest"], ["unittest"])
+        if argument in {"-W", "-X"}:
+            index += 2
+            continue
+        if argument.startswith(("-W", "-X")) and len(argument) > 2:
+            index += 1
+            continue
+        if not re.fullmatch(r"-[bBdEiIOPqRsSuv]+", argument):
+            return False
+        index += 1
+    return False
+
+
 def command_kind(
     tool_name: str,
     command: list[str] | None,
 ) -> Literal["test", "collection", "probe", "diagnostic", "unknown"]:
     if tool_name == "run_command":
-        return "diagnostic"
+        if not command:
+            return "unknown"
+        executable = command[0].replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".exe")
+        runner = executable in {"pytest", "py.test"} or (
+            re.fullmatch(r"(?:python(?:3(?:\.\d+)?)?|py)", executable) is not None
+            and _python_test_module(command[1:])
+        )
+        if not runner:
+            return "diagnostic"
+        tool_name = "run_tests"
     if tool_name != "run_tests" or not command:
         return "unknown"
     # Only called on validated runner argv. Probe takes precedence over collection.
@@ -137,6 +166,8 @@ def verification_summary(
         if result.call_id in restored:
             freshness = "unknown"
         for later in results[index + 1 :]:
+            if later.tool_name == "run_command" and freshness != "needs_recheck":
+                freshness = "unknown"
             if later.tool_name in WRITE_TOOLS:
                 if later.success or (
                     later.failure is not None and later.failure.effect_certainty == "confirmed"

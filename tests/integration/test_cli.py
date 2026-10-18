@@ -468,3 +468,45 @@ def test_cli_indexes_searches_and_benchmarks_repository(tmp_path: Path) -> None:
     assert benchmarked.exit_code == 0, benchmarked.output
     assert json.loads(benchmarked.output)["hybrid_recall_at_k"] == 1.0
     assert report_path.is_file()
+
+
+def test_run_freezes_wide_configuration_and_explicit_cumulative_limit(tmp_path, monkeypatch):
+    provider = FakeProvider(
+        [
+            ModelResponse(
+                content="Done",
+                usage=ModelUsage(
+                    input_tokens=10,
+                    output_tokens=2,
+                    input_tokens_reported=True,
+                    output_tokens_reported=True,
+                ),
+            )
+        ]
+    )
+    monkeypatch.setattr("patchloop.cli._provider_from_env", lambda *_: provider)
+    result = runner.invoke(
+        app,
+        [
+            "run",
+            "Inspect repository",
+            "--repo",
+            str(tmp_path),
+            "--harness-summary-profile",
+            "wide_64k",
+            "--max-input-tokens",
+            "none",
+            "--max-output-tokens",
+            "90000",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    task = SQLiteStore(tmp_path / ".patchloop/patchloop.db").get_task(payload["id"])
+    assert task.budget.max_context_tokens == 128000
+    assert task.budget.max_input_tokens is None and task.budget.max_output_tokens == 90000
+    assert task.execution.harness_summary_tiers_units["high"] == 64000
+    status = runner.invoke(app, ["status", task.id, "--repo", str(tmp_path)])
+    capacity = json.loads(status.output)["context_budget"]
+    assert capacity["cumulative"]["input"] == {"enabled": False, "limit": None}
+    assert capacity["command_execution_policy"] == "restricted_v1"

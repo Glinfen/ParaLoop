@@ -1,0 +1,233 @@
+{
+  "description": "Sanitized configuration snapshot; no provider request is made.",
+  "budget": {
+    "max_steps": 20,
+    "max_seconds": 7200.0,
+    "max_repeated_actions": 3,
+    "max_repeated_errors": 3,
+    "max_tool_failures": 10,
+    "max_replans": 5,
+    "max_input_tokens": null,
+    "max_output_tokens": null,
+    "max_cost_usd": 5.0,
+    "max_context_tokens": 128000,
+    "max_working_memory_tokens": 2000,
+    "max_tool_output_chars": 8000,
+    "context_recent_steps": 4
+  },
+  "execution": {
+    "harness_summary_tiers_units": {
+      "low": 8000,
+      "mid_low": 16000,
+      "mid": 32000,
+      "mid_high": 48000,
+      "high": 64000
+    },
+    "tool_result_presentation": "compact_v1",
+    "task_notes_policy": "on_demand_v1",
+    "todo_policy": "adaptive_v1",
+    "python_navigation": "jedi_v1",
+    "tool_output_policy": "bounded_evidence_v2",
+    "context_budget_policy": "harness_window_v2",
+    "compression_policy": "harness_v1",
+    "allowed_permissions": [
+      "read"
+    ],
+    "non_interactive": true,
+    "sandbox_backend": "docker",
+    "sandbox_image": "patchloop-sandbox:py313",
+    "sandbox_workspace_limit_mb": null,
+    "sandbox_workspace_inode_limit": 65536,
+    "prompt_cache_layout": "append_only",
+    "append_only_optimization": "layered_v1",
+    "context_features": {
+      "message_timestamps": true,
+      "tool_call_counter": true,
+      "todo_reminders": true,
+      "detailed_errors": true,
+      "execution_environment": true
+    },
+    "project_instructions": "",
+    "cache_epoch": "initial",
+    "provider": {
+      "schema_version": 1,
+      "profile_id": "deepseek",
+      "protocol": "chat_completions",
+      "dialect": "deepseek",
+      "model": "deepseek-flash",
+      "base_url": "https://api.deepseek.com",
+      "auth": "bearer",
+      "credential_env": "DEEPSEEK_API_KEY",
+      "capabilities": {
+        "tools": true,
+        "multiple_tool_calls": true,
+        "streaming": false,
+        "reasoning_transport": "deepseek_text",
+        "structured_output": false,
+        "context_window_tokens": 1048576,
+        "max_output_tokens": 393216,
+        "usage_supported": true,
+        "cache_usage_supported": true
+      },
+      "generation": {
+        "max_output_tokens": 65536,
+        "temperature": null,
+        "reasoning_enabled": true,
+        "reasoning_effort": "high",
+        "token_limit_field": "max_tokens"
+      },
+      "transport": {
+        "streaming": false,
+        "connect_timeout_seconds": 10.0,
+        "write_timeout_seconds": 30.0,
+        "idle_timeout_seconds": 300.0,
+        "total_timeout_seconds": 3720.0,
+        "max_retries": 2,
+        "retry_delay_seconds": 60.0,
+        "attempt_timeout_seconds": 1200.0,
+        "max_sse_frame_bytes": 1048576,
+        "max_response_bytes": 16777216,
+        "proxy_url": null,
+        "ca_bundle": null
+      },
+      "pricing": {
+        "version": "deepseek-public-peak-upper-bound-2026-10-02",
+        "input_per_million": 0.3,
+        "output_per_million": 1.2,
+        "cached_input_per_million": 0.006
+      },
+      "fingerprint": "4ccd0cfee3499903036efde9b1f5380b6f0d26e9ef8db191edeb3a9e63cd618c"
+    }
+  },
+  "capacity": {
+    "policy": "harness_window_v2",
+    "C": 128000,
+    "cumulative": {
+      "input": {
+        "enabled": false,
+        "limit": null
+      },
+      "output": {
+        "enabled": false,
+        "limit": null
+      },
+      "cost": {
+        "enabled": true,
+        "limit": 5.0
+      }
+    },
+    "task_seconds": 7200.0,
+    "max_steps": 20,
+    "summary_tiers": {
+      "low": 8000,
+      "mid_low": 16000,
+      "mid": 32000,
+      "mid_high": 48000,
+      "high": 64000
+    },
+    "summary_mid_units": null,
+    "tool_result_presentation": "compact_v1",
+    "command_execution_policy": "restricted_v1",
+    "possible_stops": [
+      "mandatory_context_overflow",
+      "cumulative_budget_exhausted",
+      "time_or_step_budget_exhausted"
+    ],
+    "model": "deepseek-flash",
+    "binding_fingerprint": "4ccd0cfee3499903036efde9b1f5380b6f0d26e9ef8db191edeb3a9e63cd618c",
+    "M": 1048576,
+    "output_capability": 393216,
+    "ordinary_configured_G": 65536,
+    "compaction_configured_G": 65536,
+    "actual_G": "recorded per frozen request",
+    "transport": {
+      "streaming": false,
+      "connect_timeout_seconds": 10.0,
+      "write_timeout_seconds": 30.0,
+      "idle_timeout_seconds": 300.0,
+      "total_timeout_seconds": 3720.0,
+      "max_retries": 2,
+      "retry_delay_seconds": 60.0,
+      "attempt_timeout_seconds": 1200.0,
+      "max_sse_frame_bytes": 1048576,
+      "max_response_bytes": 16777216,
+      "proxy_url": null,
+      "ca_bundle": null
+    },
+    "effective_request_seconds": 3720.0,
+    "retry_window_may_be_short": false,
+    "P": 575,
+    "S": 2048,
+    "W": 196159,
+    "soft_limit": 102400,
+    "recovery_target": 76800,
+    "summary_hard_limit": "derived from minimum complete candidate at compaction"
+  },
+  "short_task_example": {
+    "max_seconds": 300,
+    "capacity": {
+      "policy": "harness_window_v2",
+      "C": 128000,
+      "cumulative": {
+        "input": {
+          "enabled": false,
+          "limit": null
+        },
+        "output": {
+          "enabled": false,
+          "limit": null
+        },
+        "cost": {
+          "enabled": true,
+          "limit": 5.0
+        }
+      },
+      "task_seconds": 300.0,
+      "max_steps": 20,
+      "summary_tiers": {
+        "low": 8000,
+        "mid_low": 16000,
+        "mid": 32000,
+        "mid_high": 48000,
+        "high": 64000
+      },
+      "summary_mid_units": null,
+      "tool_result_presentation": "compact_v1",
+      "command_execution_policy": "restricted_v1",
+      "possible_stops": [
+        "mandatory_context_overflow",
+        "cumulative_budget_exhausted",
+        "time_or_step_budget_exhausted"
+      ],
+      "model": "deepseek-flash",
+      "binding_fingerprint": "4ccd0cfee3499903036efde9b1f5380b6f0d26e9ef8db191edeb3a9e63cd618c",
+      "M": 1048576,
+      "output_capability": 393216,
+      "ordinary_configured_G": 65536,
+      "compaction_configured_G": 65536,
+      "actual_G": "recorded per frozen request",
+      "transport": {
+        "streaming": false,
+        "connect_timeout_seconds": 10.0,
+        "write_timeout_seconds": 30.0,
+        "idle_timeout_seconds": 300.0,
+        "total_timeout_seconds": 3720.0,
+        "max_retries": 2,
+        "retry_delay_seconds": 60.0,
+        "attempt_timeout_seconds": 1200.0,
+        "max_sse_frame_bytes": 1048576,
+        "max_response_bytes": 16777216,
+        "proxy_url": null,
+        "ca_bundle": null
+      },
+      "effective_request_seconds": 300.0,
+      "retry_window_may_be_short": true,
+      "P": 575,
+      "S": 2048,
+      "W": 196159,
+      "soft_limit": 102400,
+      "recovery_target": 76800,
+      "summary_hard_limit": "derived from minimum complete candidate at compaction"
+    }
+  }
+}

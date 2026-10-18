@@ -212,6 +212,20 @@ def normalize_command(argv: list[str]) -> ResourceSelector:
     )
 
 
+def normalize_sandboxed_command(argv: list[str]) -> ResourceSelector:
+    if not argv or any(not isinstance(arg, str) or "\0" in arg for arg in argv) or not argv[0]:
+        raise PolicyNormalizationError("command must be a nonempty argv without NUL")
+    return ResourceSelector(
+        kind=ResourceKind.COMMAND,
+        value=canonical_json(
+            {
+                "policy": "sandboxed_argv_v1",
+                "argv": argv,
+            }
+        ),
+    )
+
+
 def normalize_network_target(value: str) -> ResourceSelector:
     _safe(value)
     try:
@@ -377,6 +391,11 @@ class PolicyRule(BaseModel):
             try:
                 prefix = json.loads(self.pattern)
                 argv = json.loads(resource.value)
+                if isinstance(argv, dict) and argv.get("policy") == "sandboxed_argv_v1":
+                    # Existing denies still apply; old allow prefixes grant no general authority.
+                    if self.effect is not PolicyRuleEffect.DENY:
+                        return False
+                    argv = argv.get("argv", [])
                 return bool(isinstance(prefix, list) and prefix and argv[: len(prefix)] == prefix)
             except (ValueError, TypeError):
                 return False
@@ -634,6 +653,14 @@ class PolicyEngine:
             if resource.kind is ResourceKind.COMMAND:
                 try:
                     argv = json.loads(resource.value)
+                    if isinstance(argv, dict) and set(argv) == {"policy", "argv"}:
+                        if (
+                            argv["policy"] != "sandboxed_argv_v1"
+                            or descriptor.tool_name != "run_command"
+                            or normalize_sandboxed_command(argv["argv"]) != resource
+                        ):
+                            return "unsafe sandboxed command selector"
+                        continue
                     if not isinstance(argv, list) or not all(
                         isinstance(token, str) for token in argv
                     ):

@@ -84,6 +84,7 @@ class ToolContext:
         self.layered_context = False
         self.exploration_policy = "legacy_v1"
         self.tool_output_policy = "legacy_v1"
+        self.command_execution_policy = "restricted_v1"
         self.tool_contract_version = "legacy_v1"
         self.todo_policy = "legacy_v1"
         self.task_notes_policy = "legacy_v1"

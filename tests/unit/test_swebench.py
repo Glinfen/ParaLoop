@@ -232,18 +232,46 @@ def test_pinned_image_failures_do_not_trigger_pull(monkeypatch, failure):
         )
 
 
-def test_runner_dry_run_needs_neither_credentials_nor_docker():
+@pytest.mark.parametrize("combined", [False, True])
+def test_runner_dry_run_needs_neither_credentials_nor_docker(combined):
     import sys
 
+    options = (
+        [
+            "--stage",
+            "diagnostic",
+            "--append-only-optimization",
+            "layered_v1",
+            "--compression-policy",
+            "harness_v1",
+            "--harness-summary-mid-units",
+            "1024",
+            "--python-navigation",
+            "jedi_v1",
+            "--tool-contract-version",
+            "recovery_v1",
+            "--no-cost-limit",
+        ]
+        if combined
+        else []
+    )
     result = subprocess.run(
-        [sys.executable, "benchmarks/run_swebench.py", "run"],
+        [sys.executable, "benchmarks/run_swebench.py", "run", *options],
         cwd=ROOT,
         check=True,
         capture_output=True,
         text=True,
     )
     payload = json.loads(result.stdout)
-    assert payload["model_calls"] == 0 and len(payload["instances"]) == 3
+    assert payload["model_calls"] == 0
+    assert len(payload["instances"]) == (20 if combined else 3)
+    if combined:
+        assert payload["execution"]["compression_policy"] == "harness_v1"
+        assert payload["execution"]["todo_policy"] == "adaptive_v1"
+        assert payload["execution"]["task_notes_policy"] == "on_demand_v1"
+        assert payload["execution"]["harness_summary_mid_units"] == 1024
+        assert payload["execution"]["python_navigation"] == "jedi_v1"
+        assert payload["cost_limit_enabled"] is False
 
 
 @pytest.mark.parametrize("proxy", [None, "http://172.17.0.1:17896"])
@@ -334,15 +362,24 @@ def test_evaluation_budget_rejects_duplicate_or_over_cap_settlement(tmp_path):
         ledger.reserve("task", 20)
 
 
-@pytest.mark.parametrize("optimization,mid,navigation,retry", [
-    ("balanced_v1", None, "disabled", False),
-    ("harness_v1", None, "disabled", False),
-    ("harness_v1", 1024, "disabled", False),
-    ("harness_v1", None, "jedi_v1", False),
-    pytest.param("harness_v1", 1024, "disabled", True, id="recovered_408"),
-])
+@pytest.mark.parametrize(
+    "optimization,mid,navigation,retry",
+    [
+        ("balanced_v1", None, "disabled", False),
+        ("harness_v1", None, "disabled", False),
+        ("harness_v1", 1024, "disabled", False),
+        ("harness_v1", None, "jedi_v1", False),
+        pytest.param("layered_v1", 1024, "jedi_v1", False, id="layered_harness_combined"),
+        pytest.param("harness_v1", 1024, "disabled", True, id="recovered_408"),
+    ],
+)
 def test_runner_uses_actual_runtime_and_persists_patch_without_gold(
-    tmp_path, monkeypatch, optimization, mid, navigation, retry,
+    tmp_path,
+    monkeypatch,
+    optimization,
+    mid,
+    navigation,
+    retry,
 ):
     from patchloop.domain import TaskBudget, TaskStatus
     from patchloop.providers.contracts import ProviderProtocol
@@ -365,10 +402,22 @@ def test_runner_uses_actual_runtime_and_persists_patch_without_gold(
     subprocess.run(
         ["git", "commit", "-m", "initial"], cwd=workspace, check=True, capture_output=True
     )
+    layered = optimization == "layered_v1"
+    plan_call = (
+        (
+            "rewrite_todo_list",
+            {
+                "expected_revision": 0,
+                "items": [{"description": "Create answer", "status": "completed"}],
+            },
+        )
+        if layered
+        else ("update_plan", {"items": [{"description": "Create answer", "status": "running"}]})
+    )
     responses = []
     for index, (name, args) in enumerate(
         [
-            ("update_plan", {"items": [{"description": "Create answer", "status": "running"}]}),
+            plan_call,
             ("create_file", {"path": "answer.py", "content": "ANSWER = 42\n"}),
             (None, None),
         ]
@@ -394,10 +443,18 @@ def test_runner_uses_actual_runtime_and_persists_patch_without_gold(
         from patchloop.providers.contracts import ProviderTransportConfig
         from tests.unit.test_provider_gateway import FakeClock
 
-        binding = binding.model_copy(update={"transport": ProviderTransportConfig(
-            streaming=False, max_retries=2, total_timeout_seconds=720,
-            attempt_timeout_seconds=180, retry_delay_seconds=60,
-            retry_ambiguous_transport_errors=True)})
+        binding = binding.model_copy(
+            update={
+                "transport": ProviderTransportConfig(
+                    streaming=False,
+                    max_retries=2,
+                    total_timeout_seconds=720,
+                    attempt_timeout_seconds=180,
+                    retry_delay_seconds=60,
+                    retry_ambiguous_transport_errors=True,
+                )
+            }
+        )
         binding = type(binding).model_validate(binding.model_dump(exclude={"fingerprint"}))
         responses.insert(0, FakeResponse(status_code=408))
         responses.insert(-1, FakeResponse(status_code=503))
@@ -441,6 +498,7 @@ def test_runner_uses_actual_runtime_and_persists_patch_without_gold(
         tool_contract_version="recovery_v1",
         harness_summary_mid_units=mid,
         python_navigation=navigation,
+        compression_policy="harness_v1" if layered else "legacy_v1",
     )
     assert task.status is TaskStatus.COMPLETED, task.error
     assert (workspace / "answer.py").read_text() == "ANSWER = 42\n"
@@ -450,7 +508,14 @@ def test_runner_uses_actual_runtime_and_persists_patch_without_gold(
     body = transport.encoded[0].body
     tool_names = {t["function"]["name"] for t in body["tools"]}
     assert ("navigate_python" in tool_names) == (navigation == "jedi_v1")
-    assert "update_plan" in tool_names
+    assert ("rewrite_todo_list" if layered else "update_plan") in tool_names
+    if layered:
+        assert task.plan is not None and task.plan.items[0].status.value == "completed"
+        assert task.execution.compression_policy == "harness_v1"
+        assert task.execution.todo_policy == "adaptive_v1"
+        assert task.execution.task_notes_policy == "on_demand_v1"
+        assert "write_task_note" in tool_names
+        assert len(transport.encoded) == 3  # Completed TODO still permits edits and final answer.
     assert (workspace / ".patchloop/patchloop.db").is_file()
     assert "answer.py" in export_patch(workspace)
     trace = (workspace / ".patchloop/trace.jsonl").read_text(encoding="utf-8")
@@ -465,9 +530,14 @@ def test_runner_uses_actual_runtime_and_persists_patch_without_gold(
             task.model_copy(update={"status": TaskStatus.FAILED}), binding, trace_path
         )
         incomplete = tmp_path / "incomplete-trace.jsonl"
-        incomplete.write_text("\n".join(line for line in trace.splitlines()
-                                       if json.loads(line)["type"] != "provider.request.completed"),
-                              encoding="utf-8")
+        incomplete.write_text(
+            "\n".join(
+                line
+                for line in trace.splitlines()
+                if json.loads(line)["type"] != "provider.request.completed"
+            ),
+            encoding="utf-8",
+        )
         assert not runner.recovered_usage_can_continue(task, binding, incomplete)
         task.budget = task.budget.model_copy(update={"max_cost_usd": 100})
         assert not runner.recovered_usage_can_continue(task, binding, trace_path)

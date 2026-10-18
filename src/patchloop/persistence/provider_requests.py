@@ -293,6 +293,7 @@ def finish_provider_attempt(
                 "finish_reason": outcome.finish_reason or attempt.finish_reason,
                 "response_status": outcome.response_status or attempt.response_status,
                 "incomplete_reason": outcome.incomplete_reason or attempt.incomplete_reason,
+                "timeout_layer": outcome.timeout_layer or attempt.timeout_layer,
             }
         )
         db_rows.write_provider_attempt(resources, connection, finished)

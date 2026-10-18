@@ -147,7 +147,10 @@ def load_rows(root: Path, lock: SuiteLock) -> dict[str, dict]:
 
 
 def prepare_agent_image(
-    root: Path, instance, official_id: str, pull_reference: str | None = None,
+    root: Path,
+    instance,
+    official_id: str,
+    pull_reference: str | None = None,
 ) -> tuple[str, str | None]:
     """Add isolated pytest only when missing; the official grader keeps the original image."""
     available = command(
@@ -214,12 +217,15 @@ def ensure_pinned_image(reference: str, expected_id: str | None = None) -> dict:
         raise ValueError("image reference must be pinned by digest")
     result = subprocess.run(
         ["docker", "image", "inspect", reference],
-        capture_output=True, text=True, timeout=120,
+        capture_output=True,
+        text=True,
+        timeout=120,
     )
     if result.returncode:
         # A daemon/permission error is not evidence that the image is absent.
         missing = any(
-            line.strip() in (
+            line.strip()
+            in (
                 f"Error response from daemon: No such image: {reference}",
                 f"Error: No such image: {reference}",
                 f"Error: No such object: {reference}",
@@ -242,7 +248,10 @@ def ensure_pinned_image(reference: str, expected_id: str | None = None) -> dict:
 
 
 def prepare_workspace(
-    root: Path, instance, workspace: Path, registry: str | None = None,
+    root: Path,
+    instance,
+    workspace: Path,
+    registry: str | None = None,
 ) -> tuple[str, str]:
     """Only official base repository files are copied; gold/test patches stay in evaluator data."""
     image_lock_path = root / "images.lock.json"
@@ -256,7 +265,9 @@ def prepare_workspace(
     info = ensure_pinned_image(reference, image_locks.get(instance.instance_id, {}).get("id"))
     digest = reference
     image_locks[instance.instance_id] = {
-        "digest": digest, "id": info["Id"], "upstream": instance.image_reference,
+        "digest": digest,
+        "id": info["Id"],
+        "upstream": instance.image_reference,
     }
     write_json(image_lock_path, image_locks)
     name = "patchloop-extract-" + uuid4().hex
@@ -315,6 +326,11 @@ def run_agent(
     tool_contract_version: str = "legacy_v1",
     harness_summary_mid_units: int | None = None,
     python_navigation: str = "disabled",
+    compression_policy: str = "legacy_v1",
+    context_budget_policy: str | None = None,
+    harness_summary_tiers_units: dict[str, int] | None = None,
+    harness_compaction_max_output_tokens: int | None = None,
+    command_execution_policy: str = "restricted_v1",
 ) -> Task:
     state = workspace / ".patchloop"
     trace = EventLogger(state / "trace.jsonl")
@@ -329,6 +345,7 @@ def run_agent(
             layered=optimization == "layered_v1",
             recovery=tool_contract_version == "recovery_v1",
             jedi_navigation=python_navigation == "jedi_v1",
+            command_execution_policy=command_execution_policy,
         ),
         trace,
         ToolPolicy(
@@ -340,13 +357,18 @@ def run_agent(
         goal=public_problem(instance, row),
         repository=str(workspace),
         budget=budget,
-        execution=TaskExecutionConfig(
+        execution=TaskExecutionConfig.for_new_task(
             prompt_cache_layout=PromptCacheLayout.APPEND_ONLY,
             append_only_optimization=optimization,
             context_features=context_features,
             tool_contract_version=tool_contract_version,
             harness_summary_mid_units=harness_summary_mid_units,
             python_navigation=python_navigation,
+            compression_policy=compression_policy,
+            **({"context_budget_policy": context_budget_policy} if context_budget_policy else {}),
+            harness_summary_tiers_units=harness_summary_tiers_units,
+            harness_compaction_max_output_tokens=harness_compaction_max_output_tokens,
+            command_execution_policy=command_execution_policy,
             allowed_permissions=["read", "write", "execute"],
             sandbox_image=image,
             provider=binding,
@@ -494,12 +516,17 @@ def recovered_usage_can_continue(task, binding, trace: Path) -> bool:
         or report.reserved_cost_usd
     ):
         return False
-    events = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()
-              if line.strip()]
-    completed = {e["data"]["request_id"] for e in events
-                 if e["type"] == "provider.request.completed"}
-    unknown = {e["data"]["attempt_id"]: e["data"]["request_id"] for e in events
-               if e["type"] == "provider.attempt.finished" and e["data"].get("usage_unknown")}
+    events = [
+        json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    completed = {
+        e["data"]["request_id"] for e in events if e["type"] == "provider.request.completed"
+    }
+    unknown = {
+        e["data"]["attempt_id"]: e["data"]["request_id"]
+        for e in events
+        if e["type"] == "provider.attempt.finished" and e["data"].get("usage_unknown")
+    }
     return len(unknown) == report.unknown_usage_attempts and all(
         request_id in completed for request_id in unknown.values()
     )
@@ -508,12 +535,16 @@ def recovered_usage_can_continue(task, binding, trace: Path) -> bool:
 def component_observations(trace: Path) -> dict:
     events = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines() if line]
     checkpoints = [e["data"] for e in events if e["type"] == "cache.epoch.rolled_over"]
-    navigation = [e["data"] for e in events if e["type"] == "tool.completed"
-                  and e["data"].get("call", {}).get("name") == "navigate_python"]
+    navigation = [
+        e["data"]
+        for e in events
+        if e["type"] == "tool.completed"
+        and e["data"].get("call", {}).get("name") == "navigate_python"
+    ]
     return {
         "compression_triggered": any(e["type"] == "cache.compression.requested" for e in events)
-                                 or bool(checkpoints)
-                                 or any(e["type"] == "cache.compression.failed" for e in events),
+        or bool(checkpoints)
+        or any(e["type"] == "cache.compression.failed" for e in events),
         "checkpoints_published": len(checkpoints),
         "compression_failures": sum(e["type"] == "cache.compression.failed" for e in events),
         "summary_local_units": [c["summary_estimated_tokens"] for c in checkpoints],
@@ -543,9 +574,21 @@ def main() -> int:
     parser.add_argument("--batch-cost-usd", type=float)
     parser.add_argument("--no-cost-limit", action="store_true")
     parser.add_argument("--harness-summary-mid-units", type=int)
+    parser.add_argument("--context-budget-policy", choices=["legacy_v1", "harness_window_v2"])
+    parser.add_argument("--harness-summary-profile", choices=["wide_64k"])
+    parser.add_argument("--harness-compaction-max-output-tokens", type=int)
     parser.add_argument(
-        "--python-navigation", choices=["disabled", "jedi_v1"], default="disabled"
+        "--command-execution-policy",
+        choices=["restricted_v1", "sandboxed_argv_v1"],
+        default="restricted_v1",
     )
+    parser.add_argument(
+        "--compression-policy",
+        choices=["legacy_v1", "harness_v1"],
+        default="legacy_v1",
+        help="Use harness_v1 with layered_v1 to retain execution state, TODO and task notes",
+    )
+    parser.add_argument("--python-navigation", choices=["disabled", "jedi_v1"], default="disabled")
     parser.add_argument("--instance-id", help="One member of the selected fixed split")
     parser.add_argument("--run-label", help="Unique output directory name; never overwrite")
     parser.add_argument(
@@ -553,9 +596,9 @@ def main() -> int:
     )
     parser.add_argument("--max-steps", type=int, default=60)
     parser.add_argument("--max-seconds", type=int, default=1200)
-    parser.add_argument("--input-tokens", type=int, default=500_000)
-    parser.add_argument("--output-tokens", type=int, default=50_000)
-    parser.add_argument("--context-tokens", type=int, default=24_000)
+    parser.add_argument("--input-tokens")
+    parser.add_argument("--output-tokens")
+    parser.add_argument("--context-tokens", type=int)
     parser.add_argument(
         "--append-only-optimization",
         choices=["baseline_v1", "balanced_v1", "layered_v1", "harness_v1"],
@@ -574,12 +617,27 @@ def main() -> int:
         if args.context_features is None
         else ContextFeaturesV1.model_validate_json(args.context_features)
     )
-    execution = TaskExecutionConfig(
+    from patchloop.domain import parse_token_limit
+    from patchloop.execution.reporting import capacity_configuration
+    from patchloop.prompt_cache.epoch import WIDE_HARNESS_TIERS
+
+    execution = TaskExecutionConfig.for_new_task(
         append_only_optimization=args.append_only_optimization,
         context_features=selected_features,
         tool_contract_version=args.tool_contract_version,
         harness_summary_mid_units=args.harness_summary_mid_units,
         python_navigation=args.python_navigation,
+        compression_policy=args.compression_policy,
+        **(
+            {"context_budget_policy": args.context_budget_policy}
+            if args.context_budget_policy
+            else {}
+        ),
+        harness_summary_tiers_units=dict(WIDE_HARNESS_TIERS)
+        if args.harness_summary_profile
+        else None,
+        harness_compaction_max_output_tokens=args.harness_compaction_max_output_tokens,
+        command_execution_policy=args.command_execution_policy,
     )
     if args.no_cost_limit and (args.task_cost_usd is not None or args.batch_cost_usd is not None):
         raise ValueError("--no-cost-limit cannot be combined with dollar caps")
@@ -596,6 +654,35 @@ def main() -> int:
             raise ValueError("instance is not in the selected split")
         if args.action == "environment-check":
             raise ValueError("environment controls require all three smoke instances")
+    budget = TaskBudget.for_new_task(
+        context_budget_policy=execution.context_budget_policy,
+        max_steps=args.max_steps,
+        max_seconds=args.max_seconds,
+        max_cost_usd=args.task_cost_usd,
+        **(
+            {"max_input_tokens": parse_token_limit(args.input_tokens)}
+            if args.input_tokens is not None
+            else {}
+        ),
+        **(
+            {"max_output_tokens": parse_token_limit(args.output_tokens)}
+            if args.output_tokens is not None
+            else (
+                {"max_output_tokens": 50_000}
+                if execution.context_budget_policy != "harness_window_v2"
+                else {}
+            )
+        ),
+        **(
+            {"max_context_tokens": args.context_tokens}
+            if args.context_tokens is not None
+            else (
+                {"max_context_tokens": 24_000}
+                if execution.context_budget_policy != "harness_window_v2"
+                else {}
+            )
+        ),
+    )
     public_config = (
         PublicChecks.model_validate_json(args.public_checks.read_text(encoding="utf-8"))
         if args.public_checks
@@ -616,6 +703,7 @@ def main() -> int:
                     "context_features": args.context_features,
                     "tool_contract_version": args.tool_contract_version,
                     "execution": execution.model_dump(mode="json"),
+                    "budget": budget.model_dump(mode="json"),
                     "cost_limit_enabled": not args.no_cost_limit,
                     "image_registry": args.image_registry,
                     "source_sha256": source_digest(),
@@ -743,14 +831,6 @@ def main() -> int:
         if not (0 < args.task_cost_usd <= args.batch_cost_usd < float("inf")):
             raise ValueError("evaluation budget must cover at least one task cap")
         ledger = EvaluationBudgetLedger(root / "evaluation-budget.json", args.batch_cost_usd)
-    budget = TaskBudget(
-        max_steps=args.max_steps,
-        max_seconds=args.max_seconds,
-        max_cost_usd=args.task_cost_usd,
-        max_input_tokens=args.input_tokens,
-        max_output_tokens=args.output_tokens,
-        max_context_tokens=args.context_tokens,
-    )
     binding = ProfileResolver().resolve(
         args.provider, args.model, args.provider_config, args.env_file
     )
@@ -766,6 +846,10 @@ def main() -> int:
             "stage": args.stage,
             "instances": [i.instance_id for i in instances],
             "execution": execution.model_dump(mode="json"),
+            "capacity": capacity_configuration(
+                budget, execution.model_copy(update={"provider": binding})
+            ),
+            "provider_binding": binding.model_dump(mode="json"),
             "cost_limit_enabled": not args.no_cost_limit,
             "public_checks": public_archive,
             "images": json.loads((root / "images.lock.json").read_text()),
@@ -825,6 +909,11 @@ def main() -> int:
                 args.tool_contract_version,
                 args.harness_summary_mid_units,
                 args.python_navigation,
+                compression_policy=args.compression_policy,
+                context_budget_policy=execution.context_budget_policy,
+                harness_summary_tiers_units=execution.harness_summary_tiers_units,
+                harness_compaction_max_output_tokens=execution.harness_compaction_max_output_tokens,
+                command_execution_policy=execution.command_execution_policy,
             )
             result["task_id"] = task.id
             result["task_status"] = task.status.value

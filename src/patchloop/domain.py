@@ -7,7 +7,7 @@ from enum import StrEnum
 from typing import Annotated, Any, Literal, Self
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StrictInt, model_validator
 
 from patchloop.compaction_config import TieredCompactionConfig
 from patchloop.providers.contracts import (
@@ -354,6 +354,7 @@ class TaskReport(BaseModel):
     cache_usage_unreported_calls: int = Field(default=0, ge=0)
     cache_usage_inconsistent_calls: int = Field(default=0, ge=0)
     cache_write_reported_calls: int = Field(default=0, ge=0)
+    context_diagnostics: dict[str, int] = Field(default_factory=dict, exclude_if=lambda v: not v)
     context_windows: int = Field(default=0, ge=0)
     context_compactions: int = Field(default=0, ge=0)
     context_reductions: int = Field(default=0, ge=0, exclude_if=lambda v: v == 0)
@@ -392,6 +393,18 @@ class TaskReport(BaseModel):
     generated_at: datetime = Field(default_factory=utc_now)
 
 
+def parse_token_limit(value: str) -> int | None:
+    if value.casefold() == "none":
+        return None
+    try:
+        limit = int(value)
+    except ValueError as exc:
+        raise ValueError("token limit must be a positive integer or none") from exc
+    if limit <= 0:
+        raise ValueError("token limit must be a positive integer or none")
+    return limit
+
+
 class TaskBudget(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -404,13 +417,23 @@ class TaskBudget(BaseModel):
     max_repeated_errors: int = Field(default=3, ge=2, le=20)
     max_tool_failures: int = Field(default=10, ge=0, le=1_000)
     max_replans: int = Field(default=5, ge=0, le=100)
-    max_input_tokens: int = Field(default=500_000, ge=1)
-    max_output_tokens: int = Field(default=100_000, ge=1)
+    max_input_tokens: int | None = Field(default=500_000, ge=1)
+    max_output_tokens: int | None = Field(default=100_000, ge=1)
     max_cost_usd: float | None = Field(default=5.0, gt=0)
     max_context_tokens: int = Field(default=32_000, ge=256, le=1_000_000)
     max_working_memory_tokens: int = Field(default=2_000, ge=128, le=128_000)
     max_tool_output_chars: int = Field(default=8_000, ge=128, le=1_000_000)
     context_recent_steps: int = Field(default=4, ge=1, le=100)
+
+    @classmethod
+    def for_new_task(
+        cls, *, context_budget_policy: str = "harness_window_v2", **values: Any
+    ) -> Self:
+        if context_budget_policy == "harness_window_v2":
+            values.setdefault("max_context_tokens", 128_000)
+            values.setdefault("max_input_tokens", None)
+            values.setdefault("max_output_tokens", None)
+        return cls.model_validate(values)
 
     @property
     def single_window_tokens(self) -> int:
@@ -419,6 +442,18 @@ class TaskBudget(BaseModel):
 
 
 class TaskExecutionConfig(BaseModel):
+    harness_summary_tiers_units: dict[str, StrictInt] | None = Field(
+        default=None, frozen=True, exclude_if=lambda v: v is None
+    )
+    harness_compaction_max_output_tokens: int | None = Field(
+        default=None, gt=0, strict=True, frozen=True, exclude_if=lambda v: v is None
+    )
+    tool_result_presentation: Literal["legacy_v1", "compact_v1"] = Field(
+        default="legacy_v1", frozen=True, exclude_if=lambda v: v == "legacy_v1"
+    )
+    command_execution_policy: Literal["restricted_v1", "sandboxed_argv_v1"] = Field(
+        default="restricted_v1", frozen=True, exclude_if=lambda v: v == "restricted_v1"
+    )
     task_notes_policy: Literal["legacy_v1", "on_demand_v1"] = Field(
         default="legacy_v1", frozen=True, exclude_if=lambda v: v == "legacy_v1"
     )
@@ -444,7 +479,7 @@ class TaskExecutionConfig(BaseModel):
     tool_output_policy: Literal["legacy_v1", "bounded_evidence_v2"] = Field(
         default="legacy_v1", exclude_if=lambda v: v == "legacy_v1", frozen=True
     )
-    context_budget_policy: Literal["legacy_v1", "separated_v2"] = Field(
+    context_budget_policy: Literal["legacy_v1", "separated_v2", "harness_window_v2"] = Field(
         default="legacy_v1", exclude_if=lambda v: v == "legacy_v1", frozen=True
     )
     compression_policy: Literal[
@@ -500,10 +535,36 @@ class TaskExecutionConfig(BaseModel):
         if values.get("compression_policy") == "harness_v1":
             values.setdefault("todo_policy", "adaptive_v1")
             values.setdefault("task_notes_policy", "on_demand_v1")
+            values.setdefault("context_budget_policy", "harness_window_v2")
+        if values.get("context_budget_policy") == "harness_window_v2":
+            values.setdefault("tool_result_presentation", "compact_v1")
+            values.setdefault("tool_output_policy", "bounded_evidence_v2")
         return cls.model_validate(values)
 
     @model_validator(mode="after")
     def validate_append_only_optimization(self) -> Self:
+        wide = self.context_budget_policy == "harness_window_v2"
+        if wide and self.compression_policy != "harness_v1":
+            raise ValueError("harness_window_v2 requires append_only/layered_v1/harness_v1")
+        if self.harness_summary_tiers_units is not None:
+            from patchloop.prompt_cache.epoch import validate_harness_tiers
+
+            validate_harness_tiers(self.harness_summary_tiers_units)
+            if not wide or self.harness_summary_mid_units is not None:
+                raise ValueError("explicit harness tiers require wide policy and exclude mid units")
+        if self.harness_compaction_max_output_tokens is not None:
+            if not wide:
+                raise ValueError("compaction generation override requires harness_window_v2")
+            if self.provider is not None and self.harness_compaction_max_output_tokens > min(
+                self.provider.generation.max_output_tokens,
+                self.provider.capabilities.max_output_tokens,
+            ):
+                raise ValueError("compaction generation exceeds client/model output allowance")
+        if (
+            self.command_execution_policy == "sandboxed_argv_v1"
+            and self.sandbox_backend != "docker"
+        ):
+            raise ValueError("sandboxed_argv_v1 requires Docker isolation")
         if self.task_notes_policy != "legacy_v1" and self.append_only_optimization != "layered_v1":
             raise ValueError("on-demand task notes require layered_v1")
         if self.todo_policy != "legacy_v1" and self.append_only_optimization != "layered_v1":
@@ -549,7 +610,7 @@ class TaskExecutionConfig(BaseModel):
             or self.tool_output_policy != "bounded_evidence_v2"
         ):
             raise ValueError("fragment framework requires bounded_v1/bounded_evidence_v2")
-        if self.tool_output_policy == "bounded_evidence_v2" and not framework:
+        if self.tool_output_policy == "bounded_evidence_v2" and not (framework or wide):
             raise ValueError("bounded_evidence_v2 requires fragment framework")
         if self.tiered_compaction is not None and self.provider is not None:
             if self.provider.transport.max_retries != 0:
@@ -648,8 +709,29 @@ class Task(BaseModel):
 
     @model_validator(mode="after")
     def validate_state_dimensions(self) -> Self:
+        wide = self.execution.context_budget_policy == "harness_window_v2"
+        if not wide and (
+            self.budget.max_input_tokens is None or self.budget.max_output_tokens is None
+        ):
+            raise ValueError("disabled cumulative token limits require harness_window_v2")
         if self.execution.provider is not None:
-            if self.execution.context_budget_policy == "separated_v2":
+            if wide:
+                from patchloop.context.harness_compaction import compute_harness_budget
+
+                for generation in (
+                    self.execution.provider.generation.max_output_tokens,
+                    self.execution.harness_compaction_max_output_tokens
+                    or self.execution.provider.generation.max_output_tokens,
+                ):
+                    compute_harness_budget(
+                        self.budget,
+                        self.execution.provider,
+                        generation,
+                        self.execution.harness_summary_mid_units,
+                        policy=self.execution.context_budget_policy,
+                        tiers=self.execution.harness_summary_tiers_units,
+                    )
+            elif self.execution.context_budget_policy == "separated_v2":
                 from patchloop.providers.context_budget import window_budget
 
                 window_budget(

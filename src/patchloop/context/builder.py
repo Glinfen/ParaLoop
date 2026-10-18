@@ -80,6 +80,7 @@ class ContextBuilder:
         window_budget: WindowBudgetSnapshot | None = None,
         todo_policy: str = "legacy_v1",
         task_notes_policy: str = "legacy_v1",
+        soft_trigger: bool = True,
     ) -> None:
         if ordinary_limit <= 0 or state_cap < 128 or summary_cap < 128 or not 0 < stale_ratio < 1:
             raise ValueError("invalid layered context budget parameters")
@@ -93,6 +94,7 @@ class ContextBuilder:
         self.reserved_guard_units = reserved_guard_units
         self.todo_policy = todo_policy
         self.task_notes_policy = task_notes_policy
+        self.soft_trigger = soft_trigger
 
     def _fits(self, messages: Sequence[ModelMessage], tools: Sequence[ToolSpec]) -> bool:
         if self.provider_binding is None:
@@ -394,7 +396,7 @@ class ContextBuilder:
                 action, reason = "pause", "mandatory_context_limit_exceeded"
         elif stale_tokens >= stale_limit and stale_limit > 0:
             action, reason = "rebase", "stale_publication_maintenance_limit"
-        elif candidate_tokens >= math.floor(self.ordinary_limit * 0.95):
+        elif self.soft_trigger and candidate_tokens >= math.floor(self.ordinary_limit * 0.95):
             action, reason = "compact", "soft_context_limit"
         next_indices = [*indices, *range(len(base), len(candidate_messages))]
         snapshot = ContextPublicationSnapshot(
@@ -474,7 +476,7 @@ class ContextBuilder:
                 result = result.get("result", result)
                 if result.get("success") is False:
                     continue
-                result = result.get("output", result)
+                result = result.get("output") if result.get("output") is not None else result
                 if isinstance(result, str):
                     result = json.loads(result)
                 if result.get("revision") == payload.get("plan_revision") and result.get(

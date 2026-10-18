@@ -72,10 +72,12 @@ from patchloop.execution.ownership import (
 from patchloop.execution.reporting import (
     ReportInputs,
     build_report,
+    context_event_counts,
     empty_cache_usage,
 )
 from patchloop.execution.run_policies import (
     PolicyFacts,
+    RunPolicyDecision,
     RunPolicyState,
     after_budget_preview,
     before_request,
@@ -671,44 +673,20 @@ class AgentRuntime:
                 )
                 finalizing = False
                 if task.execution.exploration_policy == "bounded_v1":
-                    assert self.state_store is not None
-                    results = self.state_store.list_tool_results(task.id)
-                    count = len({result.call_id for result in results})
-                    fresh_request = not replay_prompt and persisted_step is None
-                    decision = before_request(
-                        PolicyFacts.from_task(task),
-                        self._policy.snapshot(),
+                    state, decision = self._prepare_exploration_request(
+                        task,
+                        state,
+                        progress.messages,
                         step_index=step_index,
-                        accounting=self.model_accounting,
-                        logical_calls=count,
-                        final_output_reserve=self._final_output_reserve(task),
-                        request_output_limit=self.provider_binding.generation.max_output_tokens,
-                        pending_effects=bool(state.pending_effect_ids),
-                        fresh_request=fresh_request,
+                        fresh_request=not replay_prompt and persisted_step is None,
                     )
                     finalizing = decision.finalizing
                     if decision.error_kind is not None:
                         return self._fail(task, decision.error_kind, decision.reason or "")
-                    if fresh_request:
-                        decision = exploration_reminders(
-                            PolicyFacts.from_task(task),
-                            decision.state,
-                            logical_calls=count,
-                            evidence=self._bridge.exploration_evidence(task, results),
-                            finalizing=finalizing,
-                        )
-                        for message in decision.messages:
-                            self._bridge.append_messages(task, progress.messages, [message])
-                        self._policy.restore(decision.state)
-                        state = state.model_copy(
-                            update={
-                                "exploration_state": self._policy.snapshot(),
-                                "messages": progress.messages,
-                            }
-                        )
-                        self._writer.save_checkpoint(state)
                 layered_memory = None
                 memory_projection = None
+                output_before_context = self.model_accounting.output_tokens
+                epoch_before_context = context.epoch_generation
                 if append_only:
                     state, window = self._prepare_append_only_window(
                         task,
@@ -734,6 +712,25 @@ class AgentRuntime:
                         )
                     except ContextBudgetError as exc:
                         return self._fail(task, ErrorKind.BUDGET_EXCEEDED, str(exc))
+                if (
+                    task.execution.context_budget_policy == "harness_window_v2"
+                    and task.execution.exploration_policy == "bounded_v1"
+                    and task.budget.max_output_tokens is not None
+                    and (
+                        self.model_accounting.output_tokens != output_before_context
+                        or context.epoch_generation != epoch_before_context
+                    )
+                    and persisted_step is None
+                    and not self._policy.finalization_pending
+                ):
+                    # Also covers replay of an accounted, not-yet-published compaction.
+                    state, decision = self._prepare_exploration_request(
+                        task, state, progress.messages, step_index=step_index, fresh_request=True
+                    )
+                    finalizing = decision.finalizing
+                    if decision.error_kind is not None:
+                        return self._fail(task, decision.error_kind, decision.reason or "")
+                    window = window.model_copy(update={"messages": list(progress.messages)})
                 self._context_service.observe_window(window)
                 self._bridge.emit_built(
                     task,
@@ -751,113 +748,116 @@ class AgentRuntime:
                     epoch_generation=context.epoch_generation,
                     input_revision=state.consumed_input_sequence,
                 )
-                preview = ProviderRequest(
-                    request_id=provider_request_id,
-                    input_estimator_version="request_projection_v3"
-                    if task.execution.context_budget_policy == "separated_v2"
-                    else "request_projection_v2",
-                    task_id=task.id,
-                    purpose=ProviderRequestPurpose.AGENT_STEP,
-                    step_index=step_index,
-                    messages=tuple(window.messages),
-                    tools=tuple(progress.tool_specifications),
-                    max_output_tokens=self._ordinary_output_limit(task),
-                )
-                if (
-                    task.execution.exploration_policy == "bounded_v1"
-                    and not finalizing
-                    and task.budget.max_cost_usd is not None
-                    and not replay_prompt
-                    and persisted_step is None
-                    and not self._provider_request_exists(provider_request_id)
-                ):
-                    final_reserve = preview.model_copy(
-                        update={
-                            "max_output_tokens": self._final_output_reserve(task),
-                            "messages": (
-                                *preview.messages,
-                                ModelMessage(role="user", content="x" * 17000),
-                            ),
-                        }
-                    )
-                    required = self._model_calls.reservation(
-                        preview
-                    ) + self._model_calls.reservation(final_reserve)
-                    available = (
-                        task.budget.max_cost_usd
-                        - self.model_accounting.cost_usd
-                        - self.model_accounting.reserved_cost_usd
-                    )
-                    decision = after_budget_preview(
-                        self._policy.snapshot(),
-                        required=required,
-                        available=available,
-                        unknown_usage=bool(self.model_accounting.unknown_usage_attempts),
-                        pending_effects=bool(state.pending_effect_ids),
-                    )
-                    if decision.error_kind is not None:
-                        return self._fail(task, decision.error_kind, decision.reason or "")
-                    if decision.finalizing:
-                        finalizing = True
-                        self._policy.restore(decision.state)
-                        for message in decision.messages:
-                            self._bridge.append_messages(task, progress.messages, [message])
-                        window = window.model_copy(update={"messages": list(progress.messages)})
-                        preview = preview.model_copy(
-                            update={
-                                "messages": tuple(progress.messages),
-                                "max_output_tokens": self._ordinary_output_limit(task),
-                            }
-                        )
-                if not self._provider_request_exists(provider_request_id):
-                    admission = (
-                        self._admit_request(task, preview)
+                prepared_step = self._tools.restore_response(step)
+                response = prepared_step.response
+                if response is None:
+                    preview = ProviderRequest(
+                        request_id=provider_request_id,
+                        input_estimator_version="request_projection_v3"
                         if task.execution.context_budget_policy == "separated_v2"
-                        else admit_context(
-                            preview,
-                            self.provider_binding,
-                            task_input_limit=task.budget.max_context_tokens
-                            if task.execution.append_only_optimization == "layered_v1"
-                            else None,
-                            safety_units=context_safety_units(self.provider_binding)
-                            if task.execution.append_only_optimization == "layered_v1"
-                            else 0,
-                        )
+                        else "request_projection_v2",
+                        task_id=task.id,
+                        purpose=ProviderRequestPurpose.AGENT_STEP,
+                        step_index=step_index,
+                        messages=tuple(window.messages),
+                        tools=tuple(progress.tool_specifications),
+                        max_output_tokens=self._ordinary_output_limit(task),
                     )
-                    snapshot = self._window_budget(task)
-                    if snapshot is not None and (
-                        admission.estimated_input_tokens >= snapshot.C or not admission.fits
+                    if (
+                        task.execution.exploration_policy == "bounded_v1"
+                        and not finalizing
+                        and task.budget.max_cost_usd is not None
+                        and not replay_prompt
+                        and persisted_step is None
+                        and not self._provider_request_exists(provider_request_id)
                     ):
-                        state, window = self._prepare_append_only_window(
-                            task,
-                            state,
-                            progress.messages,
-                            progress.tool_specifications,
-                            context_engine,
-                            replay=False,
-                        )
-                        progress.messages = list(window.messages)
-                        provider_request_id = self._provider_request_id(
-                            task,
-                            purpose=ProviderRequestPurpose.AGENT_STEP,
-                            step_index=step_index,
-                            epoch_generation=context.epoch_generation,
-                            input_revision=state.consumed_input_sequence,
-                        )
-                        preview = preview.model_copy(
+                        final_reserve = preview.model_copy(
                             update={
-                                "request_id": provider_request_id,
-                                "messages": tuple(progress.messages),
-                                "max_output_tokens": self._ordinary_output_limit(task),
+                                "max_output_tokens": self._final_output_reserve(task),
+                                "messages": (
+                                    *preview.messages,
+                                    ModelMessage(role="user", content="x" * 17000),
+                                ),
                             }
                         )
-                        admission = self._admit_request(task, preview)
-                    if not admission.fits:
-                        raise ProviderError(
-                            ProviderErrorKind.CONTEXT_LIMIT,
-                            "ordinary request cannot fit before freezing",
-                            details=admission.model_dump(mode="json"),
+                        required = self._model_calls.reservation(
+                            preview
+                        ) + self._model_calls.reservation(final_reserve)
+                        available = (
+                            task.budget.max_cost_usd
+                            - self.model_accounting.cost_usd
+                            - self.model_accounting.reserved_cost_usd
                         )
+                        decision = after_budget_preview(
+                            self._policy.snapshot(),
+                            required=required,
+                            available=available,
+                            unknown_usage=bool(self.model_accounting.unknown_usage_attempts),
+                            pending_effects=bool(state.pending_effect_ids),
+                        )
+                        if decision.error_kind is not None:
+                            return self._fail(task, decision.error_kind, decision.reason or "")
+                        if decision.finalizing:
+                            finalizing = True
+                            self._policy.restore(decision.state)
+                            for message in decision.messages:
+                                self._bridge.append_messages(task, progress.messages, [message])
+                            window = window.model_copy(update={"messages": list(progress.messages)})
+                            preview = preview.model_copy(
+                                update={
+                                    "messages": tuple(progress.messages),
+                                    "max_output_tokens": self._ordinary_output_limit(task),
+                                }
+                            )
+                    if not self._provider_request_exists(provider_request_id):
+                        admission = (
+                            self._admit_request(task, preview)
+                            if task.execution.context_budget_policy == "separated_v2"
+                            else admit_context(
+                                preview,
+                                self.provider_binding,
+                                task_input_limit=task.budget.max_context_tokens
+                                if task.execution.append_only_optimization == "layered_v1"
+                                else None,
+                                safety_units=context_safety_units(self.provider_binding)
+                                if task.execution.append_only_optimization == "layered_v1"
+                                else 0,
+                            )
+                        )
+                        snapshot = self._window_budget(task)
+                        if snapshot is not None and (
+                            admission.estimated_input_tokens >= snapshot.C or not admission.fits
+                        ):
+                            state, window = self._prepare_append_only_window(
+                                task,
+                                state,
+                                progress.messages,
+                                progress.tool_specifications,
+                                context_engine,
+                                replay=False,
+                            )
+                            progress.messages = list(window.messages)
+                            provider_request_id = self._provider_request_id(
+                                task,
+                                purpose=ProviderRequestPurpose.AGENT_STEP,
+                                step_index=step_index,
+                                epoch_generation=context.epoch_generation,
+                                input_revision=state.consumed_input_sequence,
+                            )
+                            preview = preview.model_copy(
+                                update={
+                                    "request_id": provider_request_id,
+                                    "messages": tuple(progress.messages),
+                                    "max_output_tokens": self._ordinary_output_limit(task),
+                                }
+                            )
+                            admission = self._admit_request(task, preview)
+                        if not admission.fits:
+                            raise ProviderError(
+                                ProviderErrorKind.CONTEXT_LIMIT,
+                                "ordinary request cannot fit before freezing",
+                                details=admission.model_dump(mode="json"),
+                            )
                 prepared_request = self._context_service.freeze_request(
                     self._bridge.turn_input(task),
                     step_index,
@@ -866,8 +866,6 @@ class AgentRuntime:
                     provider_request_id,
                     memory_projection,
                 )
-                prepared_step = self._tools.restore_response(step)
-                response = prepared_step.response
                 if response is None:
                     state = self._checkpoint(
                         task,
@@ -1605,6 +1603,11 @@ class AgentRuntime:
                 memory=self._memory.report_facts(),
                 accounting=self.model_accounting,
                 context_counters=self._context_service.counters,
+                context_diagnostics=context_event_counts(
+                    self._events.logger.read(), self.gateway.context.task_id
+                )
+                if self._events.logger is not None
+                else {},
                 cache_usage=self._context_service.report_fields()
                 if self._context_service.initialized
                 else empty_cache_usage(),
@@ -1618,6 +1621,46 @@ class AgentRuntime:
         if decision.event is not None:
             self._emit("budget.exceeded", task, decision.event)
         return decision.error
+
+    def _prepare_exploration_request(
+        self,
+        task: Task,
+        state: RuntimeCheckpoint,
+        messages: list[ModelMessage],
+        *,
+        step_index: int,
+        fresh_request: bool,
+    ) -> tuple[RuntimeCheckpoint, RunPolicyDecision]:
+        assert self.state_store is not None
+        results = self.state_store.list_tool_results(task.id)
+        count = len({result.call_id for result in results})
+        decision = before_request(
+            PolicyFacts.from_task(task),
+            self._policy.snapshot(),
+            step_index=step_index,
+            accounting=self.model_accounting,
+            logical_calls=count,
+            final_output_reserve=self._final_output_reserve(task),
+            request_output_limit=self.provider_binding.generation.max_output_tokens,
+            pending_effects=bool(state.pending_effect_ids),
+            fresh_request=fresh_request,
+        )
+        if decision.error_kind is None and fresh_request:
+            decision = exploration_reminders(
+                PolicyFacts.from_task(task),
+                decision.state,
+                logical_calls=count,
+                evidence=self._bridge.exploration_evidence(task, results),
+                finalizing=decision.finalizing,
+            )
+            for message in decision.messages:
+                self._bridge.append_messages(task, messages, [message])
+            self._policy.restore(decision.state)
+            state = state.model_copy(
+                update={"exploration_state": self._policy.snapshot(), "messages": messages}
+            )
+            self._writer.save_checkpoint(state)
+        return state, decision
 
     def _final_output_reserve(self, task: Task) -> int:
         return self._model_calls.final_output_reserve(self._model_call_policy(task))
@@ -1660,6 +1703,7 @@ class AgentRuntime:
             append_only_optimization=task.execution.append_only_optimization,
             context_budget_policy=task.execution.context_budget_policy,
             compression_policy=task.execution.compression_policy,
+            harness_compaction_max_output_tokens=task.execution.harness_compaction_max_output_tokens,
             exploration_policy=task.execution.exploration_policy,
             deadline_monotonic=self._scope.deadline_monotonic,
             finalization_pending=bool(self._policy.finalization_pending),

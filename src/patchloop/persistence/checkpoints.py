@@ -262,6 +262,9 @@ def verify_harness_checkpoint_tx(
             frozen.binding,
             frozen.budget.output_limit,
             current.execution.harness_summary_mid_units,
+            policy=current.execution.context_budget_policy,
+            tiers=current.execution.harness_summary_tiers_units,
+            ordinary_output_limit=frozen.budget.ordinary_output_limit,
         )
         if (
             current.execution.compression_policy != "harness_v1"
@@ -271,7 +274,10 @@ def verify_harness_checkpoint_tx(
             or frozen.config_hash != semantic_hash(current.execution)
             or frozen.task_budget_hash != semantic_hash(current.budget)
             or frozen.template_hash
-            != harness.template_hash(current.execution.harness_summary_mid_units)
+            != harness.template_hash(
+                current.execution.harness_summary_mid_units,
+                current.execution.harness_summary_tiers_units,
+            )
             or frozen.request_hash != semantic_hash(request)
             or request.request_id != intent.request_id
             or request.task_id != current.id
@@ -287,12 +293,27 @@ def verify_harness_checkpoint_tx(
             or frozen.source_request_id != prefix.last_submitted_request_id
             or frozen.root_count != prefix.root_prefix_message_count
             or intent.source_fingerprint
-            != harness.source_hash(intent.source_epoch_id, old.messages, request)
+            != harness.source_hash(
+                intent.source_epoch_id,
+                old.messages,
+                request,
+                frozen_identity=(
+                    {
+                        "source_request_id": prefix.last_submitted_request_id,
+                        "budget": semantic_hash(current.budget),
+                        "config": semantic_hash(current.execution),
+                        "G": request.max_output_tokens,
+                        "binding": frozen.binding.fingerprint,
+                    }
+                    if current.execution.context_budget_policy == "harness_window_v2"
+                    else None
+                ),
+            )
             or frozen.publication != old.context_publication_state
             or request.messages
             != (
                 *frozen.messages[: frozen.source_message_count],
-                ModelMessage(role="user", content=budget.instruction),
+                ModelMessage(role="user", content=frozen.budget.instruction),
             )
             or request.max_output_tokens != budget.output_limit
             or not harness.admission(request, frozen, ordinary=False).fits
@@ -362,7 +383,10 @@ def verify_harness_checkpoint_tx(
             }
         )
         prepared = harness.prepare_candidate(initial)
-        if old.pending_context_compaction is not None:
+        if (
+            old.pending_context_compaction is not None
+            and old.pending_context_compaction.accepted_response_ref is None
+        ):
             prior = old.pending_context_compaction
             if prior.harness_state is None:
                 raise ValueError("harness replaced a different intent")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -946,6 +947,62 @@ class DockerSandbox(_ManagedSandboxBase):
         self._resolved_image_id: str | None = None
         self._preflight_cache: set[tuple[object, ...]] = set()
         self._workspace_capacity_evidence: WorkspaceCapacityEvidence | None = None
+        self._general_execution = False
+        self._mask_directory: tempfile.TemporaryDirectory[str] | None = None
+
+    def prepare_general_execution(self, repository: Path) -> dict[str, Any]:
+        """Fail closed before approval/workload; never modify protected source files."""
+        user = self._effective_user()
+        if self.config.network_enabled or user is None or int(user.split(":")[0]) == 0:
+            raise SandboxError(
+                "general_execution_preflight: network=none and non-root user required"
+            )
+        masks = self._protected_mounts(repository)
+        image = self._resolve_image_id()
+        self._general_execution = True
+        return {"image": image, "config": self.config.model_dump(mode="json"), "masks": masks}
+
+    def _protected_mounts(self, repository: Path) -> list[tuple[str, bool]]:
+        from patchloop.execution.policy import (
+            PolicyNormalizationError,
+            ResourceKind,
+            ResourceSelector,
+        )
+
+        protected: list[tuple[str, bool]] = []
+
+        # Reject all link layouts, including aliases inside protected directories. This
+        # conservative preflight avoids reading targets outside the repository.
+        def scan_error(error: OSError) -> None:
+            raise SandboxError("general_execution_preflight: workspace scan failed") from error
+
+        for base, dirs, files in os.walk(repository, followlinks=False, onerror=scan_error):
+            for name in [*dirs, *files]:
+                path = Path(base) / name
+                info = path.lstat()
+                if (
+                    path.is_symlink()
+                    or path.is_junction()
+                    or (stat.S_ISREG(info.st_mode) and info.st_nlink > 1)
+                ):
+                    raise SandboxError(
+                        "general_execution_preflight: linked workspace layout unsupported"
+                    )
+                if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+                    raise SandboxError(
+                        "general_execution_preflight: special workspace file unsupported"
+                    )
+                relative = path.relative_to(repository).as_posix()
+                try:
+                    ResourceSelector(kind=ResourceKind.PATH, value=relative)
+                    denied = name.casefold() == "credentials.json"
+                except (PolicyNormalizationError, ValueError):
+                    denied = True
+                if denied and not any(relative.startswith(p + "/") for p, _ in protected):
+                    if any(c in relative for c in (",", "\n", "\r")):
+                        raise SandboxError("general_execution_preflight: unsupported mask path")
+                    protected.append((relative, stat.S_ISDIR(info.st_mode)))
+        return sorted(protected)
 
     def bind_execution(
         self,
@@ -978,9 +1035,10 @@ class DockerSandbox(_ManagedSandboxBase):
             return f"{os.__dict__['getuid']()}:{os.__dict__['getgid']()}"
         return None
 
-    @staticmethod
-    def _container_command(command: list[str]) -> list[str]:
+    def _container_command(self, command: list[str]) -> list[str]:
         result = list(command)
+        if self._general_execution:
+            return result
         executable = Path(result[0]).name.casefold()
         if executable in {"python", "python.exe", "python3", "python3.exe", "py", "py.exe"}:
             result[0] = "python"
@@ -1017,6 +1075,22 @@ class DockerSandbox(_ManagedSandboxBase):
         user = self._effective_user()
         if user is not None:
             arguments.extend(["--user", user])
+        if self._general_execution:
+            if self._mask_directory is None:
+                self._mask_directory = tempfile.TemporaryDirectory(prefix="patchloop-masks-")
+            mask_root = Path(self._mask_directory.name).resolve()
+            if mask_root.is_relative_to(repository):
+                raise SandboxError(
+                    "general_execution_preflight: mask storage must be outside workspace"
+                )
+            directory, file = mask_root / "empty-dir", mask_root / "empty-file"
+            directory.mkdir(exist_ok=True)
+            file.touch(exist_ok=True)
+            for relative, is_directory in self._protected_mounts(repository):
+                source = directory if is_directory else file
+                arguments.extend(
+                    ["--mount", f"type=bind,source={source},target=/workspace/{relative},readonly"]
+                )
         return arguments
 
     def build_command(self, command: list[str], repository: Path) -> list[str]:

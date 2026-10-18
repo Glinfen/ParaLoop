@@ -64,6 +64,71 @@ def test_network_can_only_be_enabled_explicitly(tmp_path: Path) -> None:
     assert command[command.index("--network") + 1] == "bridge"
 
 
+def test_general_execution_masks_originals_and_refuses_unsafe_layout(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for relative in (".env", "nested/.env.local", ".git/config", ".patchloop/state.db"):
+        path = repo / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("sentinel")
+    sandbox = DockerSandbox(DockerSandboxConfig(user="1000:1000"))
+    monkeypatch.setattr(sandbox, "_resolve_image_id", lambda: "sha256:fixture")
+    monkeypatch.setattr(sandbox_module.tempfile, "tempdir", str(tmp_path))
+    identity = sandbox.prepare_general_execution(repo)
+    assert set(identity["masks"]) == {
+        (".env", False),
+        ("nested/.env.local", False),
+        (".git", True),
+        (".patchloop", True),
+    }
+    arguments = sandbox._sandbox_arguments(repo)
+    mounts = [arguments[i + 1] for i, arg in enumerate(arguments) if arg == "--mount"][1:]
+    assert len(mounts) == 4 and all(m.endswith(",readonly") for m in mounts)
+    for mount in mounts:
+        source = Path(mount.split("source=", 1)[1].split(",", 1)[0])
+        assert not source.is_relative_to(repo)
+        assert list(source.iterdir()) == [] if source.is_dir() else source.read_bytes() == b""
+    assert (repo / ".env").read_text() == "sentinel"
+    with pytest.raises(SandboxError, match="non-root"):
+        DockerSandbox(DockerSandboxConfig(user="0:0")).prepare_general_execution(repo)
+    with pytest.raises(SandboxError, match="network"):
+        DockerSandbox(
+            DockerSandboxConfig(user="1000:1000", network_enabled=True)
+        ).prepare_general_execution(repo)
+
+
+@pytest.mark.parametrize("user", ["0:0", "00:1000", "000:1000", "1000:1000", "01000:1000"])
+def test_general_execution_checks_numeric_uid_before_resolving_image(tmp_path, monkeypatch, user):
+    sandbox = DockerSandbox(DockerSandboxConfig(user=user))
+    resolutions = []
+
+    def resolve_image():
+        resolutions.append(True)
+        return "sha256:fixture"
+
+    monkeypatch.setattr(sandbox, "_resolve_image_id", resolve_image)
+    if int(user.split(":")[0]) == 0:
+        with pytest.raises(SandboxError, match="non-root"):
+            sandbox.prepare_general_execution(tmp_path)
+        assert resolutions == []
+    else:
+        assert sandbox.prepare_general_execution(tmp_path)["config"]["user"] == user
+        assert resolutions == [True]
+
+
+def test_general_execution_refuses_hardlink_alias(tmp_path, monkeypatch):
+    repo = tmp_path
+    (repo / ".env").write_text("secret")
+    sandbox = DockerSandbox(DockerSandboxConfig(user="1000:1000"))
+    monkeypatch.setattr(sandbox, "_resolve_image_id", lambda: "sha256:fixture")
+    try:
+        os.link(repo / ".env", repo / "alias")
+    except OSError:
+        pytest.skip("hard links unavailable")
+    with pytest.raises(SandboxError, match="linked workspace"):
+        sandbox.prepare_general_execution(repo)
+
+
 def test_explicit_numeric_container_user_and_tmpfs_are_validated(tmp_path: Path) -> None:
     sandbox = DockerSandbox(DockerSandboxConfig(user="1234:5678", tmpfs_mb=96))
 

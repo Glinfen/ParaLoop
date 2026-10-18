@@ -32,6 +32,7 @@ class ModelCallPolicy:
     deadline_monotonic: float | None
     finalization_pending: bool = False
     compression_policy: str = "legacy_v1"
+    harness_compaction_max_output_tokens: int | None = None
 
 
 class ModelCallPort(Protocol):
@@ -66,6 +67,14 @@ class ModelCallPort(Protocol):
     def snapshot(self) -> ModelAccountingState: ...
 
     def ordinary_output_limit(self, policy: ModelCallPolicy) -> int | None: ...
+
+    def generation_limit(
+        self,
+        policy: ModelCallPolicy,
+        configured: int | None = None,
+        *,
+        reserved_output: int = 0,
+    ) -> int: ...
 
     def final_output_reserve(self, policy: ModelCallPolicy) -> int: ...
 

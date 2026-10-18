@@ -10,7 +10,10 @@ from typing import ClassVar
 from pydantic import BaseModel, Field
 
 from patchloop.domain import ErrorKind
+from patchloop.execution.policy import ActionDescriptor
+from patchloop.providers.base import ToolSpec
 from patchloop.sandbox import (
+    DockerSandbox,
     SandboxError,
     SandboxInterruptedError,
     SandboxResult,
@@ -38,11 +41,24 @@ class RunTestsTool(Tool):
     description = (
         "Run a pytest or unittest command in the repository with a timeout and bounded output. "
         "Only python -m pytest, python -m unittest, or pytest commands are accepted; python -c "
-        "and ad-hoc scripts are rejected. After a relevant test command passes, do not repeat it "
-        "or invent speculative checks."
+        "and ad-hoc scripts are rejected. Once relevant checks pass, avoid rerunning unchanged "
+        "checks without a concrete reason. New edits, failures, uncovered requirements, or "
+        "specific unresolved risks justify targeted additional checks. A successful command "
+        "is evidence about that command, not proof that the task is complete."
     )
     input_model = RunTestsInput
     permission = PermissionLevel.EXECUTE
+
+    def specification(
+        self, version: str = "legacy_v1", *, context: ToolContext | None = None
+    ) -> ToolSpec:
+        spec = super().specification(version, context=context)
+        if context is not None and context.command_execution_policy == "sandboxed_argv_v1":
+            spec.description += (
+                " Use run_command for reproduction scripts, other runners, interpreter options "
+                "and build checks."
+            )
+        return spec
 
     def run(self, arguments: BaseModel, context: ToolContext) -> str:
         request = RunTestsInput.model_validate(arguments)
@@ -152,11 +168,90 @@ class RunCommandInput(ToolInputModel):
     max_output_chars: int = Field(default=20_000, ge=1_000, le=100_000)
 
 
+class SandboxedCommandInput(RunCommandInput):
+    timeout_seconds: float = Field(default=60.0, gt=0, le=300)
+
+
 class RunCommandTool(Tool):
     name = "run_command"
     description = "Run one allowlisted diagnostic command: git status/diff or Python compileall."
     input_model = RunCommandInput
     permission = PermissionLevel.EXECUTE
+
+    def input_model_for_context(self, context: ToolContext) -> type[RunCommandInput]:
+        return (
+            SandboxedCommandInput
+            if context.command_execution_policy == "sandboxed_argv_v1"
+            else RunCommandInput
+        )
+
+    def specification(
+        self, version: str = "legacy_v1", *, context: ToolContext | None = None
+    ) -> ToolSpec:
+        spec = super().specification(version, context=context)
+        if context is not None and context.command_execution_policy == "sandboxed_argv_v1":
+            spec.description = (
+                "Execute an argv in the isolated repository (no network, protected paths masked). "
+                "Use for reproduction scripts, interpreter options, other test runners and builds. "
+                "The command may modify ordinary workspace files. A successful command is evidence "
+                "about that command, not proof that the task is complete."
+            )
+        return spec
+
+    def policy_descriptor(
+        self, arguments: BaseModel, context: ToolContext, *, include_state: bool = True
+    ) -> ActionDescriptor:
+        if context.command_execution_policy != "sandboxed_argv_v1":
+            return super().policy_descriptor(arguments, context, include_state=include_state)
+        from patchloop.execution.policy import (
+            PolicyAction,
+            ResourceKind,
+            ResourceSelector,
+            digest,
+            normalize_sandboxed_command,
+        )
+        from patchloop.security import RiskLevel
+
+        if not isinstance(context.sandbox, DockerSandbox):
+            raise ValueError("sandboxed_argv_v1 requires Docker isolation")
+        identity = context.sandbox.prepare_general_execution(context.repository)
+        if context.state_store is not None:
+            store_path = context.state_store.path.resolve()
+            if store_path.is_relative_to(context.repository):
+                relative = store_path.relative_to(context.repository).as_posix()
+                if not any(
+                    relative == path or relative.startswith(path + "/")
+                    for path, _ in identity["masks"]
+                ):
+                    raise ValueError("general_execution_preflight: unprotected runtime store")
+        if include_state:
+            if context.ledger is None:
+                raise ValueError("general_execution_preflight: owned workspace required")
+            context.ledger.refresh()
+        return ActionDescriptor(
+            action=PolicyAction.EXECUTE,
+            tool_name=self.name,
+            workspace_ref=str(context.repository),
+            session_id=context.session_id,
+            resources=(
+                normalize_sandboxed_command(
+                    SandboxedCommandInput.model_validate(arguments).command
+                ),
+                ResourceSelector(kind=ResourceKind.WORKSPACE, value="."),
+            ),
+            arguments_fingerprint=digest(arguments.model_dump(mode="json")),
+            resource_state_fingerprint=digest(
+                {
+                    "workspace": workspace_observation(context),
+                    "execution": identity,
+                    "config": context.config_version,
+                }
+            )
+            if include_state
+            else "",
+            side_effect=True,
+            risk=RiskLevel.HIGH,
+        )
 
     _allowed_git_commands: ClassVar[frozenset[tuple[str, ...]]] = frozenset(
         {
@@ -169,8 +264,15 @@ class RunCommandTool(Tool):
     )
 
     def run(self, arguments: BaseModel, context: ToolContext) -> str:
-        request = RunCommandInput.model_validate(arguments)
-        command = self._normalize_command(request.command, context.repository)
+        request = self.input_model_for_context(context).model_validate(arguments)
+        general = context.command_execution_policy == "sandboxed_argv_v1"
+        if general:
+            if not isinstance(context.sandbox, DockerSandbox):
+                raise ValueError("sandboxed_argv_v1 requires Docker isolation")
+            context.sandbox.prepare_general_execution(context.repository)
+            command = list(request.command)
+        else:
+            command = self._normalize_command(request.command, context.repository)
         _begin_validation(context, request.command, command)
         sandbox = context.sandbox
         if sandbox is None:

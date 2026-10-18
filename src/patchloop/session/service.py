@@ -201,6 +201,10 @@ class SessionService:
             execution = execution.model_copy(update={"provider": runtime_binding})
         if execution is not None:
             values["execution"] = execution
+            if budget is None:
+                values["budget"] = TaskBudget.for_new_task(
+                    context_budget_policy=execution.context_budget_policy
+                )
         task = Task.model_validate(values)
         return self.store.start_task(session.id, task, expected_version=session.version)
 

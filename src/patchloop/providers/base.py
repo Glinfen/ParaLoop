@@ -179,6 +179,10 @@ class ProviderEvent(BaseModel):
     usage: ModelUsage | None = None
     response: ModelResponse | None = None
     failed_response: ModelResponse | None = Field(default=None, exclude_if=lambda v: v is None)
+    timeout_layer: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    timing: dict[str, float | int | None] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     error_kind: str | None = None
     safe_message: str | None = None
     request_sent: bool | None = None

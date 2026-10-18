@@ -31,6 +31,82 @@ class Lease:
         pass
 
 
+def test_wide_cumulative_limits_and_actual_generation_are_independent():
+    from patchloop.execution.model_call_contracts import ModelCallPolicy
+    from patchloop.execution.model_calls import ModelCallService
+    from patchloop.providers.contracts import ProviderError
+    from tests.support.layered_harness_fixtures import fixture_binding
+
+    binding = fixture_binding()
+    calls = ModelCallService(
+        Mock(),
+        binding,
+        store=None,
+        provider_name="fake",
+        lease_guard=lambda: None,
+        assert_ownership=lambda: None,
+        control=lambda: None,
+    )
+    budget = TaskBudget.for_new_task()
+    policy = ModelCallPolicy(
+        task_id="wide",
+        budget=budget,
+        task_binding=binding,
+        append_only_optimization="layered_v1",
+        context_budget_policy="harness_window_v2",
+        exploration_policy="legacy_v1",
+        deadline_monotonic=None,
+        compression_policy="harness_v1",
+    )
+    accounting = ModelAccountingState(input_tokens=600000, output_tokens=150000)
+    calls.restore(accounting)
+    task = Task(
+        goal="continue", repository=".", budget=budget, execution=TaskExecutionConfig.for_new_task()
+    )
+    assert model_budget_decision(PolicyFacts.from_task(task), accounting).error is None
+    assert calls.generation_limit(policy) == binding.generation.max_output_tokens
+    assert calls.generation_limit(policy, 256) == 256
+    from dataclasses import replace
+
+    finite = replace(policy, budget=budget.model_copy(update={"max_output_tokens": 150123}))
+    assert calls.generation_limit(finite) == 123
+    bounded = replace(policy, exploration_policy="bounded_v1")
+    assert calls.ordinary_output_limit(bounded) == binding.generation.max_output_tokens
+    reserve = calls.final_output_reserve(bounded)
+    bounded = replace(
+        bounded,
+        budget=budget.model_copy(update={"max_output_tokens": 150000 + reserve + 123}),
+    )
+    assert calls.ordinary_output_limit(bounded) == 123
+    assert calls.ordinary_output_limit(replace(bounded, finalization_pending=True)) == reserve
+    exhausted = replace(
+        bounded, budget=budget.model_copy(update={"max_output_tokens": 150000 + reserve})
+    )
+    with pytest.raises(ProviderError, match="exhausted"):
+        calls.ordinary_output_limit(exhausted)
+    assert calls.ordinary_output_limit(replace(exhausted, finalization_pending=True)) == reserve
+    with pytest.raises(ProviderError, match="exhausted"):
+        calls.generation_limit(
+            replace(policy, budget=budget.model_copy(update={"max_output_tokens": 150000}))
+        )
+    accounting.cost_usd = 6
+    assert (
+        model_budget_decision(PolicyFacts.from_task(task), accounting).event["resource"]
+        == "cost_usd"
+    )
+    assert not before_request(
+        PolicyFacts.from_task(task),
+        {},
+        step_index=0,
+        accounting=accounting,
+        logical_calls=0,
+        final_output_reserve=8192,
+        request_output_limit=8192,
+        pending_effects=False,
+        fresh_request=True,
+    ).finalizing
+
+
 def test_writer_accepts_only_after_real_store_commit(tmp_path):
     class RejectStore(SQLiteStore):
         reject = False
@@ -244,3 +320,32 @@ def test_tool_receipt_replays_real_committed_result_without_external_action(tmp_
     assert gateway.history == [saved]
     assert not audit.exists()
     assert not (tmp_path / "external.txt").exists()
+
+
+def test_context_trace_counts_deduplicate_replayed_receipts():
+    from patchloop.events import Event
+    from patchloop.execution.reporting import context_event_counts
+
+    completed = Event(
+        type="context.layered_harness.completed", task_id="task", data={"request_id": "compression"}
+    )
+    clipped = Event(
+        type="context.compression.failed",
+        task_id="task",
+        data={"request_id": "clipped", "reason_code": "generation_limit"},
+    )
+    counts = context_event_counts(
+        [
+            completed,
+            completed.model_copy(update={"id": "replayed"}),
+            clipped,
+            clipped,
+            Event(
+                type="context.layered_harness.completed",
+                task_id="other",
+                data={"request_id": "other"},
+            ),
+        ],
+        "task",
+    )
+    assert counts["successful_compactions"] == counts["generation_truncations"] == 1

@@ -87,6 +87,7 @@ def bound_tool_batch(
     capture_missing: dict[str, int] | None = None,
     exploration_policy: str = "legacy_v1",
     tool_output_policy: str = "legacy_v1",
+    tool_result_presentation: str = "legacy_v1",
     calls: Sequence[ToolCall] = (),
     recoverable_calls: set[str] | None = None,
 ) -> list[ModelMessage]:
@@ -108,17 +109,16 @@ def bound_tool_batch(
             body = _verified_evidence(body)
         previous: dict[str, Any] = {}
         critical: dict[str, object] = {}
-        if exploration_policy == "bounded_v1":
-            call = next((call for call in calls if call.id == result.call_id), None)
-            if call is not None:
-                critical["source"] = redactor.redact(
-                    {
-                        key: value
-                        for key, value in call.arguments.items()
-                        if key in {"path", "ref", "offset", "start_line", "end_line"}
-                        or (framework and key in {"command", "start_offset", "query", "pattern"})
-                    }
-                )
+        call = next((call for call in calls if call.id == result.call_id), None)
+        if exploration_policy == "bounded_v1" and call is not None:
+            critical["source"] = redactor.redact(
+                {
+                    key: value
+                    for key, value in call.arguments.items()
+                    if key in {"path", "ref", "offset", "start_line", "end_line"}
+                    or (framework and key in {"command", "start_offset", "query", "pattern"})
+                }
+            )
         if index < len(presentations):
             try:
                 previous = json.loads(presentations[index].content)
@@ -191,6 +191,58 @@ def bound_tool_batch(
         original_omissions.append(
             bool(body.get("display_omitted")) if isinstance(body, dict) else False
         )
+        if tool_result_presentation == "compact_v1":
+            envelope = envelopes[-1]
+            envelope["presentation_version"] = "compact_v1"
+            envelope.pop("verification_state", None)
+            envelope.pop("verification", None)
+            metadata = envelope.get("metadata")
+            if isinstance(metadata, dict):
+                envelope["metadata"] = {
+                    key: value
+                    for key, value in metadata.items()
+                    if key in {"version", "timestamp_label", "toolcall_label"}
+                }
+            if result.tool_name == "update_todo_status" and result.success and call is not None:
+                items = critical.get("items")
+                envelope["items"] = [
+                    item
+                    for item in (items if isinstance(items, list) else [])
+                    if isinstance(item, dict)
+                    and item.get("id") == call.arguments.get("item_id")
+                    and critical.get("revision") != call.arguments.get("expected_revision")
+                ]
+            if result.validation is not None:
+                record = result.validation
+                envelope["verification"] = {
+                    "command_kind": record.command_kind,
+                    "outcome": record.command_outcome,
+                }
+            if (
+                isinstance(body, dict)
+                and result.success
+                and result.tool_name
+                in {"rewrite_todo_list", "update_todo_status", "update_plan", "write_task_note"}
+            ):
+                bodies[-1] = None
+            if isinstance(body, dict) and result.tool_name in {"run_tests", "run_command"}:
+                body = {
+                    key: value
+                    for key, value in body.items()
+                    if key
+                    in {
+                        "command",
+                        "termination",
+                        "exit_code",
+                        "output",
+                        "stdout",
+                        "stderr",
+                        "output_truncated",
+                        "stdout_bytes",
+                        "stderr_bytes",
+                        "capture_incomplete",
+                    }
+                }
         if isinstance(body, dict) and result.tool_name in {"run_tests", "run_command"}:
             envelopes[-1].update({key: value for key, value in body.items() if key != "output"})
             bodies[-1] = body.get("output", "")
@@ -276,7 +328,9 @@ def allocate_tool_bodies(
         and isinstance(body, dict)
         and isinstance(body.get("content"), str)
         and isinstance(body.get("offset"), int)
-        and "ref" in body and "hash" in body and "next_offset" in body
+        and "ref" in body
+        and "hash" in body
+        and "next_offset" in body
         for result, body in zip(results, bodies, strict=True)
     ]
 
@@ -328,7 +382,9 @@ def allocate_tool_bodies(
         )
     ):
         raise ContextBudgetError(
-            "tool_envelope_unfit"
+            "tool_batch_minimum_envelope_overflow: " + ",".join(r.call_id for r in results)
+            if any(e.get("presentation_version") == "compact_v1" for e in envelopes)
+            else "tool_envelope_unfit"
             if framework
             else "minimum tool group envelopes exceed presentation allowance"
         )

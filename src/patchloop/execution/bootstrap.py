@@ -214,7 +214,23 @@ def reconcile_pending_model_request(
 
 
 def validate_task_window(task: Task, binding: ProviderBinding) -> None:
-    if task.execution.context_budget_policy == "separated_v2":
+    if task.execution.context_budget_policy == "harness_window_v2":
+        from patchloop.context.harness_compaction import compute_harness_budget
+
+        for output in (
+            binding.generation.max_output_tokens,
+            task.execution.harness_compaction_max_output_tokens
+            or binding.generation.max_output_tokens,
+        ):
+            compute_harness_budget(
+                task.budget,
+                binding,
+                output,
+                task.execution.harness_summary_mid_units,
+                policy=task.execution.context_budget_policy,
+                tiers=task.execution.harness_summary_tiers_units,
+            )
+    elif task.execution.context_budget_policy == "separated_v2":
         window_budget(
             task.budget.max_context_tokens,
             binding,
@@ -229,6 +245,7 @@ def reset_tool_context(task: Task, gateway: ToolGateway, previous_task_id: str |
     gateway.context.task_id = task.id
     gateway.context.exploration_policy = task.execution.exploration_policy
     gateway.context.tool_output_policy = task.execution.tool_output_policy
+    gateway.context.command_execution_policy = task.execution.command_execution_policy
     gateway.context.layered_context = task.execution.append_only_optimization == "layered_v1"
     gateway.context.plan = task.plan
     if switching_tasks:
@@ -243,6 +260,7 @@ def reset_tool_context(task: Task, gateway: ToolGateway, previous_task_id: str |
 def restore_tool_context(task: Task, checkpoint: RuntimeCheckpoint, gateway: ToolGateway) -> None:
     gateway.context.exploration_policy = task.execution.exploration_policy
     gateway.context.tool_output_policy = task.execution.tool_output_policy
+    gateway.context.command_execution_policy = task.execution.command_execution_policy
     gateway.context.layered_context = task.execution.append_only_optimization == "layered_v1"
     gateway.context.plan = checkpoint.plan
     gateway.context.requires_replan = checkpoint.requires_replan

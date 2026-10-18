@@ -191,6 +191,124 @@ def test_actual_generation_reservation_is_not_clamped():
         harness.compute_harness_budget(budget, binding(40000), 40000, None)
 
 
+def test_wide_window_capacity_and_old_defaults():
+    from patchloop.domain import Task
+    from patchloop.prompt_cache.epoch import WIDE_HARNESS_TIERS
+
+    provider = binding().model_copy(
+        update={
+            "capabilities": ProviderCapabilities(
+                context_window_tokens=1050000, max_output_tokens=128000
+            ),
+            "generation": ProviderGeneration(max_output_tokens=65536),
+        }
+    )
+    provider = ProviderBinding.model_validate(provider.model_dump(exclude={"fingerprint"}))
+    budget = TaskBudget.for_new_task()
+    execution = TaskExecutionConfig.for_new_task(
+        provider=provider, harness_summary_tiers_units=WIDE_HARNESS_TIERS
+    )
+    task = Task(goal="wide", repository=".", budget=budget, execution=execution)
+    assert task.budget.max_context_tokens == 128000
+    assert task.budget.max_input_tokens is task.budget.max_output_tokens is None
+    assert TaskBudget.model_validate({}).max_context_tokens == 32000
+    snapshot = harness.compute_harness_budget(
+        budget, provider, 65536, None, policy="harness_window_v2", tiers=WIDE_HARNESS_TIERS
+    )
+    assert (snapshot.ordinary_limit, snapshot.soft_limit, snapshot.recovery_target) == (
+        128000,
+        102400,
+        76800,
+    )
+    assert (
+        snapshot.single_window_limit
+        == 128000 + snapshot.instruction_reserve + 65536 + snapshot.safety_units
+    )
+    with pytest.raises(ContextBudgetError, match="minimum_capacity"):
+        harness.compute_harness_budget(
+            budget,
+            provider.model_copy(
+                update={
+                    "capabilities": ProviderCapabilities(
+                        context_window_tokens=128000, max_output_tokens=128000
+                    )
+                }
+            ),
+            65536,
+            None,
+            policy="harness_window_v2",
+        )
+    with pytest.raises(ValueError, match="disabled cumulative"):
+        Task(goal="old", repository=".", budget=budget)
+
+
+@pytest.mark.parametrize("soft", [False, True])
+def test_wide_summary_above_64k_is_publishable_once(soft):
+    from patchloop.prompt_cache.epoch import WIDE_HARNESS_TIERS
+
+    frozen = intent()
+    provider = binding().model_copy(
+        update={
+            "capabilities": ProviderCapabilities(
+                context_window_tokens=1050000, max_output_tokens=128000
+            ),
+            "generation": ProviderGeneration(max_output_tokens=65536),
+        }
+    )
+    budget = harness.compute_harness_budget(
+        TaskBudget.for_new_task(),
+        provider,
+        65536,
+        None,
+        policy="harness_window_v2",
+        tiers=WIDE_HARNESS_TIERS if soft else None,
+    )
+    state = frozen.harness_state
+    messages = list(state.messages)
+    messages[3] = messages[3].model_copy(update={"content": "x" * 300000, "continuation": None})
+    request = state.request.model_copy(
+        update={
+            "messages": (*messages[:6], ModelMessage(role="user", content=budget.instruction)),
+            "max_output_tokens": 65536,
+        }
+    )
+    state = state.model_copy(
+        update={
+            "binding": provider,
+            "budget": budget,
+            "messages": tuple(messages),
+            "request": request,
+        }
+    )
+    frozen = harness.prepare_candidate(frozen.model_copy(update={"harness_state": state}))
+    assert frozen.harness_state.budget.summary_limit > 64000
+    value = json.loads(harness.MINIMUM_SUMMARY)
+    value["decisions"] = ["x" * 195000]
+    response = ModelResponse(
+        content=json.dumps({"tier": "high", "summary": value} if soft else value)
+    )
+    accepted, result = harness.accept_response(frozen, response)
+    observation = accepted.harness_state.observation
+    assert observation["summary_units"] > 64000
+    assert observation["after_input_units"] < observation["before_input_units"]
+    assert observation["headroom_target_met"]
+    assert observation["selected_target_exceeded"] is soft
+    assert result.messages[-1].role != "assistant" or result.messages[-1].content != ""
+
+
+def test_effective_wide_tiers_are_clipped_without_inventing_capacity():
+    from patchloop.prompt_cache.epoch import WIDE_HARNESS_TIERS, effective_harness_tiers
+
+    assert effective_harness_tiers(WIDE_HARNESS_TIERS, 80000) == WIDE_HARNESS_TIERS
+    assert effective_harness_tiers(WIDE_HARNESS_TIERS, 20000) == {
+        "low": 8000,
+        "mid_low": 16000,
+        "high": 20000,
+    }
+    assert effective_harness_tiers(WIDE_HARNESS_TIERS, 8000) == {"high": 8000}
+    assert effective_harness_tiers(WIDE_HARNESS_TIERS, 512) == {"high": 512}
+
+
 def test_ordinary_admission_is_stricter_than_summary_admission():
     state = intent().harness_state
     # A full request fits the compression reserve, but cannot be sent as an ordinary turn.

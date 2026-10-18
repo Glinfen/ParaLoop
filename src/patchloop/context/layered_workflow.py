@@ -92,6 +92,19 @@ class LayeredWorkflow(ContextWorkflowHost):
         policy = cache.optimization_policy
         if policy is None:
             raise CheckpointSchemaError("layered optimization policy is unavailable")
+        pending_compression = self._pending_context_compaction is not None or (
+            cache.append_only_state is not None
+            and cache.append_only_state.compression_request_id is not None
+        )
+        if (
+            replay
+            and not pending_compression
+            and task.execution.context_budget_policy == "harness_window_v2"
+        ):
+            # Replay the frozen input without reserving generation for a new request.
+            return state, engine.build_append_only(
+                messages, specifications, max_input_tokens=task.budget.max_context_tokens
+            )
         budget = (
             compute_prefix_budget(
                 task.budget,
@@ -112,6 +125,8 @@ class LayeredWorkflow(ContextWorkflowHost):
                     self._ordinary_output_limit(task)
                     or self.provider_binding.generation.max_output_tokens,
                     task.execution.harness_summary_mid_units,
+                    policy=task.execution.context_budget_policy,
+                    tiers=task.execution.harness_summary_tiers_units,
                 )
             )
         )
@@ -125,10 +140,6 @@ class LayeredWorkflow(ContextWorkflowHost):
                     "ordinary_limit": snapshot.M - snapshot.G - snapshot.S,
                 }
             )
-        pending_compression = self._pending_context_compaction is not None or (
-            cache.append_only_state is not None
-            and (cache.append_only_state.compression_request_id is not None)
-        )
         if uncompressed and pending_compression:
             raise CheckpointSchemaError("uncompressed_v1 cannot resume a compaction intent")
         if replay and not pending_compression:
@@ -232,16 +243,29 @@ class LayeredWorkflow(ContextWorkflowHost):
                 cwd=task.repository,
                 captured_at=task.created_at,
             ).model_dump(mode="json")
+        pending_harness = (
+            self._pending_context_compaction.harness_state
+            if self._pending_context_compaction is not None
+            else None
+        )
+        candidate_output_limit: int | None
+        if budget.window_budget is not None:
+            candidate_output_limit = budget.window_budget.G
+        elif pending_harness is not None:
+            candidate_output_limit = (
+                pending_harness.budget.ordinary_output_limit or pending_harness.budget.output_limit
+            )
+        else:
+            candidate_output_limit = self._ordinary_output_limit(task)
         builder = ContextBuilder(
+            soft_trigger=task.execution.context_budget_policy != "harness_window_v2",
             todo_policy=task.execution.todo_policy,
             task_notes_policy=task.execution.task_notes_policy,
             window_budget=budget.window_budget,
             ordinary_limit=budget.ordinary_limit,
             summary_cap=budget.summary_limit,
             provider_binding=self.provider_binding,
-            max_output_tokens=budget.window_budget.G
-            if budget.window_budget
-            else self._ordinary_output_limit(task),
+            max_output_tokens=candidate_output_limit,
             reserved_guard_units=(
                 0
                 if task.execution.tiered_compaction is not None
@@ -277,7 +301,11 @@ class LayeredWorkflow(ContextWorkflowHost):
             publication=self._context_publication,
             environment=environment,
         )
-        if result.decision.action == "pause" and budget.window_budget is None:
+        if (
+            result.decision.action == "pause"
+            and budget.window_budget is None
+            and task.execution.context_budget_policy != "harness_window_v2"
+        ):
             raise ContextBudgetError(result.decision.reason)
         need_compaction = result.decision.action in {"compact", "pause"}
         if (
@@ -400,6 +428,41 @@ class LayeredWorkflow(ContextWorkflowHost):
                         "removed_publications": len(old_indices),
                     },
                 )
+        if task.execution.context_budget_policy == "harness_window_v2":
+            assert cache.append_only_state is not None
+            pressure = self._soft_pressure(task, result.messages, specifications)
+            hard_pressure = result.decision.action == "pause" or not builder._fits(
+                result.messages, specifications
+            )
+            need_compaction = hard_pressure or pressure["soft_pressure_units"] >= budget.soft_limit
+            capacity = harness.compute_harness_budget(
+                task.budget,
+                self.provider_binding,
+                self._ordinary_output_limit(task)
+                or self.provider_binding.generation.max_output_tokens,
+                task.execution.harness_summary_mid_units,
+                policy=task.execution.context_budget_policy,
+                tiers=task.execution.harness_summary_tiers_units,
+            )
+            self._emit(
+                "context.trigger",
+                task,
+                {
+                    **pressure,
+                    "C": budget.ordinary_limit,
+                    "P": capacity.instruction_reserve,
+                    "G": capacity.output_limit,
+                    "S": capacity.safety_units,
+                    "M": self.provider_binding.capabilities.context_window_tokens,
+                    "W": capacity.single_window_limit,
+                    "trigger_reason": "hard_admission" if hard_pressure else "soft_pressure",
+                    "soft_limit": budget.soft_limit,
+                    "hard": hard_pressure,
+                    "triggered": need_compaction,
+                    "epoch": cache.epoch_id,
+                    "source_request_id": cache.append_only_state.last_submitted_request_id,
+                },
+            )
         if budget.window_budget is not None:
             preview = ProviderRequest(
                 request_id="trigger",
@@ -493,7 +556,8 @@ class LayeredWorkflow(ContextWorkflowHost):
                     execution_state,
                     notes,
                     environment,
-                    hard=not builder._fits(candidate, specifications),
+                    hard=result.decision.action == "pause"
+                    or not builder._fits(candidate, specifications),
                 )
             )
         self._emit(
@@ -594,6 +658,7 @@ class LayeredWorkflow(ContextWorkflowHost):
             backoff = policy.soft_compression_backoff_steps
             if (
                 not hard
+                and task.execution.context_budget_policy != "harness_window_v2"
                 and prefix.last_compression_attempt_step is not None
                 and state.next_step_index - prefix.last_compression_attempt_step < backoff
             ):
@@ -958,16 +1023,49 @@ class LayeredWorkflow(ContextWorkflowHost):
                 return continue_or_stop("harness_no_submitted_source")
             if (
                 not hard
+                and task.execution.context_budget_policy != "harness_window_v2"
                 and prefix.last_compression_attempt_step is not None
                 and state.next_step_index - prefix.last_compression_attempt_step < 3
             ):
                 return continue_or_stop("harness_soft_backoff")
+            if (
+                not hard
+                and task.execution.context_budget_policy == "harness_window_v2"
+                and self._last_harness_compaction is not None
+            ):
+                previous = self._last_harness_compaction.harness_state
+                if previous is not None:
+                    baseline = previous.observation.get("after_input_units", 0)
+                    current = self._soft_pressure(task, messages, specifications)["raw_input_units"]
+                    if current - baseline < min(8192, task.budget.max_context_tokens // 10):
+                        return continue_or_stop("harness_checkpoint_growth_backoff")
+            output_limit: int | None
+            if task.execution.context_budget_policy == "harness_window_v2":
+                try:
+                    output_limit = self._model_calls.generation_limit(
+                        self._policy,
+                        task.execution.harness_compaction_max_output_tokens,
+                        reserved_output=(
+                            self._final_output_reserve(task)
+                            if task.execution.exploration_policy == "bounded_v1"
+                            and task.budget.max_output_tokens is not None
+                            else 0
+                        ),
+                    )
+                except ProviderError as exc:
+                    if exc.kind is not ProviderErrorKind.BUDGET_EXCEEDED:
+                        raise
+                    return continue_or_stop("harness_compaction_output_budget_exhausted")
+            else:
+                output_limit = self._ordinary_output_limit(task)
             budget = harness.compute_harness_budget(
                 task.budget,
                 self.provider_binding,
-                self._ordinary_output_limit(task)
-                or self.provider_binding.generation.max_output_tokens,
+                output_limit or self.provider_binding.generation.max_output_tokens,
                 task.execution.harness_summary_mid_units,
+                policy=task.execution.context_budget_policy,
+                tiers=task.execution.harness_summary_tiers_units,
+                ordinary_output_limit=self._ordinary_output_limit(task),
             )
             count = prefix.last_submitted_message_count
             request = ProviderRequest(
@@ -987,8 +1085,33 @@ class LayeredWorkflow(ContextWorkflowHost):
                 messages=(*messages[:count], ModelMessage(role="user", content=budget.instruction)),
                 max_output_tokens=budget.output_limit,
             )
-            fingerprint = harness.source_hash(cache.epoch_id, messages, request)
+            fingerprint = harness.source_hash(
+                cache.epoch_id,
+                messages,
+                request,
+                frozen_identity=(
+                    {
+                        "source_request_id": prefix.last_submitted_request_id,
+                        "budget": semantic_hash(task.budget),
+                        "config": semantic_hash(task.execution),
+                        "G": request.max_output_tokens,
+                        "binding": self.provider_binding.fingerprint,
+                    }
+                    if task.execution.context_budget_policy == "harness_window_v2"
+                    else None
+                ),
+            )
             if prefix.deferred_compression_fingerprint == fingerprint:
+                self._emit(
+                    "context.compression.suppressed",
+                    task,
+                    {
+                        "source_fingerprint": fingerprint,
+                        "source_request_id": prefix.last_submitted_request_id,
+                        "reason_code": "harness_failed_source",
+                        "hard": hard,
+                    },
+                )
                 return continue_or_stop("harness_failed_source")
             publication_indices = set(
                 self._context_publication.message_indices if self._context_publication else ()
@@ -1028,7 +1151,10 @@ class LayeredWorkflow(ContextWorkflowHost):
                 ),
                 config_hash=semantic_hash(task.execution),
                 task_budget_hash=semantic_hash(task.budget),
-                template_hash=harness.template_hash(task.execution.harness_summary_mid_units),
+                template_hash=harness.template_hash(
+                    task.execution.harness_summary_mid_units,
+                    task.execution.harness_summary_tiers_units,
+                ),
                 authority_hash=self._harness_authority_hash(),
                 binding=self.provider_binding,
                 budget=budget,
@@ -1047,10 +1173,27 @@ class LayeredWorkflow(ContextWorkflowHost):
             )
             try:
                 intent = harness.prepare_candidate(intent)
+                frozen = intent.harness_state
                 assert frozen is not None
+                request = frozen.request
+                budget = frozen.budget
                 if not harness.admission(request, frozen, ordinary=False).fits:
                     raise ContextBudgetError("harness_source_admission_failed")
             except ContextBudgetError as exc:
+                self._emit(
+                    "context.compression.rejected",
+                    task,
+                    {
+                        "request_id": intent.request_id,
+                        "source_fingerprint": fingerprint,
+                        "reason_code": str(exc).split(":", 1)[0],
+                        "diagnostics": getattr(exc, "details", {}),
+                        "request_sent": False,
+                    },
+                )
+                if task.execution.context_budget_policy == "harness_window_v2":
+                    cache.fail_layered_compression(fingerprint)
+                    state = persist()
                 return continue_or_stop(str(exc))
             cache.begin_layered_compression(
                 step=state.next_step_index,
@@ -1074,7 +1217,9 @@ class LayeredWorkflow(ContextWorkflowHost):
             or frozen.binding != self.provider_binding
             or frozen.authority_hash != self._harness_authority_hash()
             or frozen.template_hash
-            != harness.template_hash(task.execution.harness_summary_mid_units)
+            != harness.template_hash(
+                task.execution.harness_summary_mid_units, task.execution.harness_summary_tiers_units
+            )
             or frozen.notes
             != [
                 n.model_dump(mode="json")
@@ -1093,6 +1238,15 @@ class LayeredWorkflow(ContextWorkflowHost):
                 "request_id": intent.request_id,
                 "source_request_id": frozen.source_request_id,
                 "source_message_count": frozen.source_message_count,
+                "frozen_capacity": {
+                    "C": frozen.budget.ordinary_limit,
+                    "P": frozen.budget.instruction_reserve,
+                    "G": frozen.budget.output_limit,
+                    "S": frozen.budget.safety_units,
+                    "M": frozen.binding.capabilities.context_window_tokens,
+                    "W": frozen.budget.single_window_limit,
+                },
+                "effective_tiers": frozen.budget.tiers,
                 "unsent_message_count": len(messages) - frozen.source_message_count,
                 "information_mode": "layered_v1",
                 "compression_policy": "harness_v1",
@@ -1328,8 +1482,11 @@ class LayeredWorkflow(ContextWorkflowHost):
             )
             if (
                 not admission.fits
-                or self.model_accounting.output_tokens + output_limit + final_reserve
-                > task.budget.max_output_tokens
+                or (
+                    task.budget.max_output_tokens is not None
+                    and self.model_accounting.output_tokens + output_limit + final_reserve
+                    > task.budget.max_output_tokens
+                )
                 or self._model_budget_error(task) is not None
             ):
                 raise CompressionFailure("repair_budget_unavailable", "request reservation")

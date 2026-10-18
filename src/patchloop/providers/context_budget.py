@@ -5,11 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
 from patchloop.compaction_config import TieredCompactionConfig
-from patchloop.providers.base import ProviderRequest
+from patchloop.providers.base import ModelMessage, ProviderRequest
 from patchloop.providers.continuation import estimate_continuation_tokens
 from patchloop.providers.contracts import ProviderBinding
 
@@ -199,6 +200,72 @@ def admit_context(
 
 def context_safety_units(binding: ProviderBinding) -> int:
     return min(2048, max(256, math.ceil(binding.capabilities.context_window_tokens * 0.01)))
+
+
+def soft_context_pressure(
+    request: ProviderRequest, *, anchor: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Use a durable ordinary receipt only for append-only soft pressure."""
+    raw = projection_units(request)[0]
+    result = {
+        "raw_input_units": raw,
+        "soft_pressure_units": raw,
+        "measurement_source": "local",
+        "estimator_version": request.input_estimator_version,
+        "safety_margin": 1.1,
+    }
+    if anchor is None:
+        return result
+    count = anchor["message_count"]
+    prefix = request.messages[:count]
+    if (
+        count > len(request.messages)
+        or anchor["epoch"] != request.epoch_generation
+        or anchor["task_id"] != request.task_id
+        or anchor["schema_fingerprint"] != input_schema_fingerprint(request)
+        or anchor["prefix_fingerprints"] != [message_fingerprint(m) for m in prefix]
+        or any(m.continuation is not None for m in request.messages)
+        or anchor["reported_input"] <= 0
+    ):
+        return result
+    delta = projection_units(
+        request.model_copy(
+            update={"messages": request.messages[count:], "tools": (), "output_schema": None}
+        )
+    )[0]
+    # The empty tools projection belongs to the anchored input, not the suffix.
+    delta -= math.ceil(len(b"[]") / 3)
+    return {
+        **result,
+        "soft_pressure_units": math.ceil((anchor["reported_input"] + delta) * 1.1),
+        "measurement_source": "reported_usage_anchor",
+        "anchor": anchor,
+    }
+
+
+def message_fingerprint(message: ModelMessage) -> str:
+    return hashlib.sha256(
+        json.dumps(
+            message.model_dump(mode="json"),
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()
+
+
+def input_schema_fingerprint(request: ProviderRequest) -> str:
+    return hashlib.sha256(
+        json.dumps(
+            {
+                "tools": [t.model_dump(mode="json") for t in request.tools],
+                "schema": request.output_schema,
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()
 
 
 def input_fingerprint(request: ProviderRequest) -> str:

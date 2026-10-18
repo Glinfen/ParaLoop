@@ -440,7 +440,7 @@ def test_runner_blocks_before_model_and_records_public_configuration(tmp_path, m
     )
     monkeypatch.setattr(runner.ProfileResolver, "resolve", lambda *args: binding)
 
-    def prepare(root, instance, workspace):
+    def prepare(root, instance, workspace, image=None):
         workspace.mkdir(parents=True)
         return "digest", "sha256:" + "a" * 64
 
@@ -492,3 +492,24 @@ def test_runner_blocks_before_model_and_records_public_configuration(tmp_path, m
     results = json.loads((run_dir / "results.json").read_text())["results"]
     assert results[0]["public_checks"]["blocked"]
     assert not any(secret in json.dumps(configuration) for secret in ("test_patch", "FAIL_TO_PASS"))
+
+
+@pytest.mark.parametrize(
+    "argv,expected",
+    [
+        (["python", "-bb", "-m", "pytest", "tests/test_target.py", "-q"], "test"),
+        (["python", "-m", "unittest", "-h"], "probe"),
+        (["pytest", "--collect-only"], "collection"),
+        (["python", "repro_case.py"], "diagnostic"),
+        (["python", "-c", "print('passed')", "-m", "pytest"], "diagnostic"),
+        (["python", "-Icprint(1)", "-m", "pytest"], "diagnostic"),
+        (["python", "--", "-m", "pytest"], "diagnostic"),
+        (["python", "repro.py", "-m", "pytest"], "diagnostic"),
+        (["python3.12", "-W", "error", "-Xdev", "-m", "pytest"], "test"),
+        (["npm", "test"], "diagnostic"),
+    ],
+)
+def test_general_command_classification_is_conservative(argv, expected):
+    from patchloop.verification import command_kind
+
+    assert command_kind("run_command", argv) == expected

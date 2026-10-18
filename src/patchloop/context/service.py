@@ -7,6 +7,7 @@ import json
 from collections.abc import Callable, Generator
 from dataclasses import asdict
 from time import monotonic
+from typing import Any
 
 from patchloop.context import tiered
 from patchloop.context.engine import ContextBudgetError, ContextEngine
@@ -377,6 +378,57 @@ class ContextService(HarnessWorkflow, LayeredWorkflow, TieredWorkflow):
     def _ordinary_output_limit(self, task: ContextTurnInput) -> int | None:
         return self._model_calls.ordinary_output_limit(self._policy)
 
+    def _soft_pressure(
+        self, task: ContextTurnInput, messages: list[ModelMessage], specifications: list[ToolSpec]
+    ) -> dict[str, Any]:
+        from patchloop.providers.context_budget import (
+            input_schema_fingerprint,
+            soft_context_pressure,
+        )
+
+        cache = self._require_cache()
+        prefix = cache.append_only_state
+        request = ProviderRequest(
+            request_id="pressure",
+            task_id=task.id,
+            step_index=task.step_index,
+            purpose=ProviderRequestPurpose.AGENT_STEP,
+            epoch_generation=self.epoch_generation,
+            messages=tuple(messages),
+            tools=tuple(specifications),
+            max_output_tokens=self._ordinary_output_limit(task),
+        )
+        anchor = None
+        if (
+            prefix is not None
+            and prefix.last_submitted_request_id is not None
+            and prefix.last_submitted_epoch_generation == prefix.epoch_generation
+            and specifications == self.frozen_tools
+            and self._model_calls.request_exists(prefix.last_submitted_request_id)
+        ):
+            receipt = self._model_calls.get_request(prefix.last_submitted_request_id)
+            usage = receipt.response.usage if receipt.response is not None else None
+            if (
+                receipt.task_id == task.id
+                and receipt.purpose is ProviderRequestPurpose.AGENT_STEP
+                and receipt.binding_fingerprint == self.provider_binding.fingerprint
+                and usage is not None
+                and usage.input_tokens_reported is True
+                and usage.input_tokens > 0
+                and usage.usage_consistent
+            ):
+                anchor = {
+                    "request_id": receipt.request_id,
+                    "task_id": task.id,
+                    "epoch": receipt.epoch_generation,
+                    "binding_fingerprint": receipt.binding_fingerprint,
+                    "schema_fingerprint": input_schema_fingerprint(request),
+                    "prefix_fingerprints": prefix.last_submitted_message_fingerprints,
+                    "message_count": prefix.last_submitted_message_count,
+                    "reported_input": usage.input_tokens,
+                }
+        return soft_context_pressure(request, anchor=anchor)
+
     def _final_output_reserve(self, task: ContextTurnInput) -> int:
         return self._model_calls.final_output_reserve(self._policy)
 
@@ -443,13 +495,19 @@ class ContextService(HarnessWorkflow, LayeredWorkflow, TieredWorkflow):
                     binding,
                     request.max_output_tokens or binding.generation.max_output_tokens,
                     task.execution.harness_summary_mid_units,
+                    policy=task.execution.context_budget_policy,
+                    tiers=task.execution.harness_summary_tiers_units,
                 )
             )
             return RequestAdmissionPolicy(
                 task_input_limit=harness_budget.input_limit
                 if request.purpose is ProviderRequestPurpose.EPOCH_COMPRESSION
                 else harness_budget.ordinary_limit,
-                single_window_limit=harness_budget.single_window_limit,
+                single_window_limit=(
+                    None
+                    if harness_budget.policy == "harness_window_v2"
+                    else harness_budget.single_window_limit
+                ),
                 safety_units=harness_budget.safety_units,
             )
         budget = self.window_budget(task, binding, pending)
@@ -797,23 +855,36 @@ class ContextService(HarnessWorkflow, LayeredWorkflow, TieredWorkflow):
             and entry.call_id is not None
             and any(spec.name == "read_history" for spec in specifications)
         }
-        bounded_messages = bound_tool_batch(
-            task.id,
-            results,
-            per_tool_chars=min(16000, task.budget.max_tool_output_chars),
-            redactor=context_engine.redactor,
-            exploration_policy=task.execution.exploration_policy,
-            tool_output_policy=task.execution.tool_output_policy,
-            calls=calls,
-            presentations=messages[tool_group_start:],
-            capture_missing={
-                entry.call_id: entry.missing_bytes
-                for entry in history
-                if entry.capture_incomplete and entry.call_id is not None
-            },
-            fits=lambda incoming: True,
-            recoverable_calls=recoverable,
-        )
+        try:
+            bounded_messages = bound_tool_batch(
+                task.id,
+                results,
+                per_tool_chars=min(16000, task.budget.max_tool_output_chars),
+                redactor=context_engine.redactor,
+                exploration_policy=task.execution.exploration_policy,
+                tool_output_policy=task.execution.tool_output_policy,
+                tool_result_presentation=task.execution.tool_result_presentation,
+                calls=calls,
+                presentations=messages[tool_group_start:],
+                capture_missing={
+                    entry.call_id: entry.missing_bytes
+                    for entry in history
+                    if entry.capture_incomplete and entry.call_id is not None
+                },
+                fits=lambda incoming: True,
+                recoverable_calls=recoverable,
+            )
+        except ContextBudgetError as exc:
+            self._emit(
+                "context.tool_batch.rejected",
+                task,
+                {
+                    "reason_code": str(exc).split(":", 1)[0],
+                    "call_ids": [r.call_id for r in results],
+                    "request_sent": False,
+                },
+            )
+            raise
         # These complete JSON objects have already been guarded and redacted.
         self._truncated_tool_outputs += sum(
             json.loads(message.content)["output_truncated"] for message in bounded_messages
@@ -833,6 +904,12 @@ class ContextService(HarnessWorkflow, LayeredWorkflow, TieredWorkflow):
                 "budget_units": 4000,
                 "budget_chars": 16000,
                 "original_chars": sum(len(r.output) for r in results),
+                "body_chars": sum(
+                    len(json.dumps(json.loads(m.content).get("output"), ensure_ascii=False))
+                    for m in bounded_messages
+                ),
+                "recoverable_calls": sorted(recoverable),
+                "presentation_version": task.execution.tool_result_presentation,
                 "omitted_calls": sum(
                     json.loads(m.content)["output_truncated"] for m in bounded_messages
                 ),

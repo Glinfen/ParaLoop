@@ -331,3 +331,64 @@ def test_windows_junction_cannot_escape_workspace(tmp_path: Path) -> None:
             normalize_path("escape/target.txt", ToolContext(repository))
     finally:
         junction.rmdir()
+
+
+def test_general_argv_requires_exact_approval_and_preserves_denies(tmp_path, monkeypatch):
+    import patchloop.tools.execute as execute
+    from patchloop.sandbox import DockerSandbox, DockerSandboxConfig
+    from patchloop.tools import PermissionLevel, RunCommandTool, ToolPolicy
+
+    sandbox = DockerSandbox(DockerSandboxConfig(user="1000:1000"))
+    monkeypatch.setattr(sandbox, "_resolve_image_id", lambda: "sha256:fixture")
+    context = ToolContext(tmp_path, sandbox)
+    context.command_execution_policy = "sandboxed_argv_v1"
+    context.session_id, context.config_version = "session", "c1"
+    context.ledger = SimpleNamespace(refresh=lambda: None)
+    revision = {"value": "before"}
+    monkeypatch.setattr(execute, "workspace_observation", lambda context: revision.copy())
+    tool = RunCommandTool()
+    args = tool.input_model_for_context(context)(command=["python", "-c", "print(';|')"])
+    action = tool.policy_descriptor(args, context)
+    from patchloop.domain import ToolCall
+
+    call = ToolCall(name=tool.name, arguments=args.model_dump())
+    policy = ToolPolicy(frozenset({PermissionLevel.EXECUTE}), require_plan_for_mutations=False)
+    assert policy.evaluate("task", call, tool, context).decision is PolicyDecision.REQUIRE_APPROVAL
+    grant = ApprovalGrant(
+        id="general",
+        source_approval_id="approval",
+        scope_kind="session",
+        session_id="session",
+        workspace_ref=action.workspace_ref,
+        action=action.action,
+        resources=action.resources,
+        arguments_fingerprint=action.arguments_fingerprint,
+        resource_state_fingerprint=action.resource_state_fingerprint,
+        tool_name=tool.name,
+        policy_version="p1",
+        config_version="c1",
+    )
+    assert grant.matches(action, "p1", "c1")
+    changed = args.model_copy(update={"command": ["python", "-c", "print('other')"]})
+    assert not grant.matches(tool.policy_descriptor(changed, context), "p1", "c1")
+    revision["value"] = "after"
+    assert not grant.matches(tool.policy_descriptor(args, context), "p1", "c1")
+    context.config_version = "c2"
+    assert not grant.matches(tool.policy_descriptor(args, context), "p1", "c1")
+    deny = rule(
+        "python-deny",
+        '["python"]',
+        PolicyRuleEffect.DENY,
+        action="execute",
+        resource_kind="command",
+        workspace_ref=action.workspace_ref,
+    )
+    assert (
+        PolicyEngine()
+        .evaluate(action, rules=(deny,), grants=(grant,), policy_version="p1", config_version="c1")
+        .decision
+        is PolicyDecision.DENY
+    )
+    context.sandbox = None
+    with pytest.raises(ValueError, match="Docker"):
+        tool.policy_descriptor(args, context)

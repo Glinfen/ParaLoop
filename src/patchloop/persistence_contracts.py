@@ -292,6 +292,7 @@ class ProviderRequestRecord(BaseModel):
 class ProviderAttemptOutcome(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    timeout_layer: str | None = Field(default=None, exclude_if=lambda v: v is None)
     status: ProviderAttemptStatus
     error_kind: str | None = Field(default=None, max_length=128)
     safe_message: str | None = Field(default=None, max_length=2_000)
@@ -328,6 +329,7 @@ class ProviderAttemptRecord(BaseModel):
     request_id: str = Field(min_length=1, max_length=256)
     execution_id: str = Field(min_length=1, max_length=128)
     ordinal: int = Field(ge=1)
+    timeout_layer: str | None = Field(default=None, exclude_if=lambda v: v is None)
     status: ProviderAttemptStatus = ProviderAttemptStatus.RUNNING
     started_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     finished_at: datetime | None = None

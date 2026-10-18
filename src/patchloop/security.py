@@ -125,11 +125,14 @@ class SecretRedactor:
                 if safe == decoded and not duplicate_keys:
                     return value
                 return json.dumps(safe, ensure_ascii=False, separators=(",", ":"))
-        value = re.sub(
-            r"(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@",
-            lambda match: match.group(1) + self.replacement + "@",
-            value,
-        )
+        # Long summary strings commonly have no URL at all. Avoid scanning every
+        # possible scheme start with the variable-length credential URL pattern.
+        if "://" in value:
+            value = re.sub(
+                r"(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@",
+                lambda match: match.group(1) + self.replacement + "@",
+                value,
+            )
         redacted = self._patterns[0].sub("Bearer " + self.replacement, value)
         redacted = self._patterns[1].sub(self.replacement, redacted)
         return self._patterns[2].sub(

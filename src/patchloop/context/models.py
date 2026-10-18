@@ -68,6 +68,12 @@ class ContextPublicationSnapshot(BaseModel):
 class HarnessBudget(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    policy: str = Field(default="legacy_v1", exclude_if=lambda v: v == "legacy_v1")
+    instruction_reserve: int = Field(default=0, exclude_if=lambda v: v == 0)
+    recovery_target: int = Field(default=0, exclude_if=lambda v: v == 0)
+    ordinary_output_limit: int | None = Field(default=None, exclude_if=lambda v: v is None)
+    tiers: dict[str, int] | None = Field(default=None, exclude_if=lambda v: v is None)
+
     input_limit: int = Field(gt=0)
     ordinary_limit: int = Field(gt=0)
     soft_limit: int = Field(gt=0)

@@ -115,7 +115,8 @@ class _CrashBeforeToolResultCommit(SQLiteStore):
         "epoch_after",
     ],
 )
-def test_layered_harness_recovery_boundaries(tmp_path, point):
+@pytest.mark.parametrize("wide", [False, True])
+def test_layered_harness_recovery_boundaries(tmp_path, point, wide):
     from tests.integration.test_layered_harness_runtime import CheckpointProvider, setup_runtime
 
     class CrashStore(_CrashAfterCompressionRegistration):
@@ -152,6 +153,16 @@ def test_layered_harness_recovery_boundaries(tmp_path, point):
             return super().save_checkpoint(checkpoint, **kwargs)
 
     runtime, task, first, store = setup_runtime(tmp_path, store_class=CrashStore)
+    if wide:
+        from patchloop.prompt_cache.epoch import WIDE_HARNESS_TIERS
+
+        task.execution = TaskExecutionConfig.for_new_task(
+            harness_summary_tiers_units=WIDE_HARNESS_TIERS
+        )
+        task.budget = TaskBudget.for_new_task(
+            max_context_tokens=5000, max_steps=4, max_cost_usd=None
+        )
+
     with pytest.raises(KeyboardInterrupt):
         runtime.run(task)
     saved = store.get_checkpoint(task.id)

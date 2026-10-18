@@ -232,6 +232,10 @@ class ToolPolicy:
             return evaluation.model_copy(update={"decision": PolicyDecision.DENY, "reason": reason})
         if (
             not self.policy_extension
+            and not (
+                tool.name == "run_command"
+                and context.command_execution_policy == "sandboxed_argv_v1"
+            )
             and not rules
             and descriptor.action in {PolicyAction.READ, PolicyAction.EDIT, PolicyAction.EXECUTE}
             and evaluation.decision is not PolicyDecision.DENY
@@ -318,7 +322,14 @@ class ToolPolicy:
             PermissionLevel.EXECUTE: RiskLevel.HIGH,
         }[tool.permission]
         command = call.arguments.get("command")
-        if isinstance(command, list) and self._is_dangerous_command(command):
+        if (
+            isinstance(command, list)
+            and self._is_dangerous_command(command)
+            and not (
+                tool.name == "run_command"
+                and context.command_execution_policy == "sandboxed_argv_v1"
+            )
+        ):
             return RiskAssessment(
                 risk=RiskLevel.CRITICAL,
                 allowed=False,
@@ -1157,6 +1168,12 @@ class ToolGateway:
         started: float,
     ) -> ToolResult:
         if call.name in {"run_tests", "run_command"}:
+            if (
+                call.name == "run_command"
+                and self.context.command_execution_policy == "sandboxed_argv_v1"
+                and self.context.ledger is not None
+            ):
+                self.context.ledger.refresh()
             metadata = self.context.diagnostics.pop(METADATA_KEY, {})
             if not isinstance(metadata, dict):
                 metadata = {}

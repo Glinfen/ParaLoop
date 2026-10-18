@@ -2,11 +2,90 @@ import itertools
 import json
 from datetime import UTC, datetime
 
+import pytest
+
 from patchloop.context.builder import ContextBuilder
 from patchloop.context.engine import ContextEngine
 from patchloop.context.presentation import project_execution_state, tool_observation_envelope
 from patchloop.domain import ContextFeaturesV1, Plan, PlanItem, StepStatus, Task, ToolResult
 from patchloop.providers import ModelMessage
+
+
+@pytest.mark.parametrize("revision,changed", [(8, [{"id": "b", "status": "completed"}]), (7, [])])
+def test_compact_todo_receipt_only_shows_changed_item(revision, changed):
+    from patchloop.context.tool_batch import bound_tool_batch
+    from patchloop.domain import ToolCall
+    from patchloop.security import SecretRedactor
+
+    raw = json.dumps(
+        {
+            "revision": revision,
+            "plan_ref": f"plan:{revision}",
+            "items": [{"id": "a", "status": "pending"}, {"id": "b", "status": "completed"}],
+        }
+    )
+    result = ToolResult(call_id="todo", tool_name="update_todo_status", success=True, output=raw)
+    labels = {"version": 1, "timestamp_label": "12:00", "toolcall_label": "Toolcall #2"}
+    messages = bound_tool_batch(
+        "task",
+        [result],
+        per_tool_chars=8000,
+        fits=lambda _: True,
+        redactor=SecretRedactor(),
+        tool_result_presentation="compact_v1",
+        calls=[
+            ToolCall(
+                id="todo",
+                name="update_todo_status",
+                arguments={"item_id": "b", "expected_revision": 7},
+            )
+        ],
+        presentations=[
+            ModelMessage(
+                role="tool", content=json.dumps({"metadata": {**labels, "environment": "verbose"}})
+            )
+        ],
+    )
+    payload = json.loads(messages[0].content)
+    assert payload["items"] == changed
+    assert payload["revision"] == revision
+    assert payload["plan_ref"] == f"plan:{revision}"
+    assert payload["metadata"] == labels
+    assert payload["output"] is None
+    assert result.output == raw
+
+
+def test_compact_command_projection_preserves_archive_and_short_envelope():
+    from patchloop.context.tool_batch import bound_tool_batch
+    from patchloop.security import SecretRedactor
+
+    raw = json.dumps(
+        {
+            "command": ["python", "repro.py"],
+            "exit_code": 0,
+            "termination": "exited",
+            "output": "observed\n",
+            "metadata": {"environment": "environment " * 1000},
+            "validation": {"details": "verbose " * 1000},
+        }
+    )
+    result = ToolResult(call_id="c", tool_name="run_command", success=True, output=raw)
+    messages = bound_tool_batch(
+        "task",
+        [result],
+        per_tool_chars=8000,
+        fits=lambda _: True,
+        redactor=SecretRedactor(),
+        tool_output_policy="bounded_evidence_v2",
+        tool_result_presentation="compact_v1",
+        recoverable_calls={"c"},
+    )
+    payload = json.loads(messages[0].content)
+    assert payload["output"] == "observed\n"
+    assert payload["history_ref"].startswith("history:")
+    assert "metadata" not in payload and "validation" not in payload
+    assert result.output == raw
+    assert ContextEngine.estimate_message(messages[0]) < 500
 
 
 def test_all_feature_combinations_are_serializable_and_bounded() -> None:
@@ -98,10 +177,14 @@ def test_verification_identity_is_stable_across_recovery_and_archive_availabilit
 
     task = Task(goal="Check", repository="repo")
     result = ToolResult(call_id="check", tool_name="run_tests", success=True, output="ok")
-    result.validation = command_fact(result, {
-        "effective_command": ["python", "-m", "pytest"],
-        "termination": "exited", "exit_code": 0,
-    })
+    result.validation = command_fact(
+        result,
+        {
+            "effective_command": ["python", "-m", "pytest"],
+            "termination": "exited",
+            "exit_code": 0,
+        },
+    )
     facts = project_execution_facts(task, tool_results=[result])
     assert facts.verification.freshness == "no_observed_changes"
     # Preserve the original snapshot representation for pending checkpoints.
@@ -110,10 +193,21 @@ def test_verification_identity_is_stable_across_recovery_and_archive_availabilit
     assert displayed.verification.freshness == "unknown"
     assert displayed.verification.evidence_refs == []
     assert "bounded_output" in displayed.verification.limitation
-    changed = [result, ToolResult(
-        call_id="write", tool_name="write_file", success=True, output="done",
-    )]
+    changed = [
+        result,
+        ToolResult(
+            call_id="write",
+            tool_name="write_file",
+            success=True,
+            output="done",
+        ),
+    ]
     assert project_execution_facts(task, tool_results=changed) != facts
-    assert project_execution_state(
-        task, tool_results=changed, restored_call_ids={"check"},
-    ).verification.freshness == "needs_recheck"
+    assert (
+        project_execution_state(
+            task,
+            tool_results=changed,
+            restored_call_ids={"check"},
+        ).verification.freshness
+        == "needs_recheck"
+    )

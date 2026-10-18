@@ -813,6 +813,10 @@ def _task_presentation(
 
 
 def _task_budget_status(task: Task) -> dict[str, object]:
+    if task.execution.context_budget_policy == "harness_window_v2":
+        from patchloop.execution.reporting import capacity_configuration
+
+        return {"context_budget": capacity_configuration(task.budget, task.execution)}
     if task.execution.context_budget_policy != "separated_v2" or task.execution.provider is None:
         return {}
     from patchloop.providers.context_budget import window_budget
@@ -2811,9 +2815,13 @@ def run_task(
     ] = False,
     max_steps: Annotated[int, typer.Option(min=1, max=1_000)] = 20,
     max_seconds: Annotated[float, typer.Option(min=0.001)] = 300.0,
-    max_input_tokens: Annotated[int, typer.Option(min=1)] = 500_000,
-    max_output_tokens: Annotated[int, typer.Option(min=1)] = 100_000,
-    max_context_tokens: Annotated[int, typer.Option(min=256)] = 32_000,
+    max_input_tokens: Annotated[
+        str | None, typer.Option(help="Cumulative input limit or none.")
+    ] = None,
+    max_output_tokens: Annotated[
+        str | None, typer.Option(help="Cumulative output limit or none.")
+    ] = None,
+    max_context_tokens: Annotated[int | None, typer.Option(min=256)] = None,
     max_working_memory_tokens: Annotated[int, typer.Option(min=128)] = 2_000,
     max_tool_output_chars: Annotated[int, typer.Option(min=128)] = 8_000,
     context_recent_steps: Annotated[int, typer.Option(min=1, max=100)] = 4,
@@ -2855,6 +2863,14 @@ def run_task(
             help="History compression: harness_v1 (new default), legacy_v1 or summary_repair_v1.",
         ),
     ] = None,
+    context_budget_policy: Annotated[str | None, typer.Option("--context-budget-policy")] = None,
+    harness_summary_profile: Annotated[
+        str | None, typer.Option("--harness-summary-profile")
+    ] = None,
+    harness_compaction_max_output_tokens: Annotated[int | None, typer.Option(min=1)] = None,
+    command_execution_policy: Annotated[
+        str, typer.Option("--command-execution-policy")
+    ] = "restricted_v1",
     jedi_navigation: Annotated[
         bool, typer.Option("--jedi-navigation", help="Enable optional static Python navigation.")
     ] = False,
@@ -2918,19 +2934,12 @@ def run_task(
         )
     except (ValueError, ProviderError) as exc:
         _command_error(exc)
-    budget = TaskBudget(
-        max_steps=max_steps,
-        max_logical_tool_calls=max_logical_tool_calls,
-        max_seconds=max_seconds,
-        max_input_tokens=max_input_tokens,
-        max_output_tokens=max_output_tokens,
-        max_context_tokens=max_context_tokens,
-        max_working_memory_tokens=max_working_memory_tokens,
-        max_tool_output_chars=max_tool_output_chars,
-        context_recent_steps=context_recent_steps,
-        max_cost_usd=max_cost_usd,
-        max_tool_failures=max_tool_failures,
-    )
+    from patchloop.domain import parse_token_limit
+    from patchloop.prompt_cache.epoch import WIDE_HARNESS_TIERS
+
+    if harness_summary_profile not in {None, "wide_64k"}:
+        _command_error(ValueError("harness summary profile must be wide_64k"))
+    tiers = dict(WIDE_HARNESS_TIERS) if harness_summary_profile == "wide_64k" else None
     execution = _new_task_execution(
         allowed_permissions=sorted(permission.value for permission in permissions),
         non_interactive=non_interactive,
@@ -2941,6 +2950,14 @@ def run_task(
         prompt_cache_layout=cache_layout,
         append_only_optimization=optimization,
         compression_policy=compression_policy,
+        **(
+            {"context_budget_policy": context_budget_policy}
+            if context_budget_policy is not None
+            else {}
+        ),
+        harness_summary_tiers_units=tiers,
+        harness_compaction_max_output_tokens=harness_compaction_max_output_tokens,
+        command_execution_policy=command_execution_policy,
         harness_summary_mid_units=harness_summary_mid_units,
         python_navigation="jedi_v1" if jedi_navigation else "disabled",
         context_features=_parse_context_features(context_features),
@@ -2948,6 +2965,28 @@ def run_task(
         retrieval_profile=_parse_retrieval_profile(retrieval_profile),
         exploration_policy=_parse_exploration_policy(exploration_policy),
         provider=binding,
+    )
+    budget = TaskBudget.for_new_task(
+        context_budget_policy=execution.context_budget_policy,
+        max_steps=max_steps,
+        max_logical_tool_calls=max_logical_tool_calls,
+        max_seconds=max_seconds,
+        **(
+            {"max_input_tokens": parse_token_limit(max_input_tokens)}
+            if max_input_tokens is not None
+            else {}
+        ),
+        **(
+            {"max_output_tokens": parse_token_limit(max_output_tokens)}
+            if max_output_tokens is not None
+            else {}
+        ),
+        **({"max_context_tokens": max_context_tokens} if max_context_tokens is not None else {}),
+        max_working_memory_tokens=max_working_memory_tokens,
+        max_tool_output_chars=max_tool_output_chars,
+        context_recent_steps=context_recent_steps,
+        max_cost_usd=max_cost_usd,
+        max_tool_failures=max_tool_failures,
     )
     event_writer: ProviderEventObserver | None
     if events_jsonl:
