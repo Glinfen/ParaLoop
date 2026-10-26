@@ -11,7 +11,7 @@ from patchloop.context import (
     ContextEngine,
     ContextWindow,
 )
-from patchloop.context.prompts import SYSTEM_PROMPT
+from patchloop.context.prompts import system_prompt
 from patchloop.context.runtime_contracts import (
     ContextInputBoundary,
     ContextPreparationState,
@@ -678,7 +678,7 @@ class HarnessWorkflow(ContextWorkflowHost):
             model=self._provider_model(),
             thinking=self._provider_thinking(),
             provider_binding=self.provider_binding,
-            system_instructions=SYSTEM_PROMPT,
+            system_instructions=system_prompt(task.execution.tool_recovery_policy),
         )
         request = prepared.request
         provider_request_id = self._provider_request_id(

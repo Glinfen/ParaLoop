@@ -151,7 +151,9 @@ class CodingBenchmarkRunner:
         self.repeats = repeats
         self.tool_contract_version = tool_contract_version
         self.execution = (
-            TaskExecutionConfig.for_new_task(tool_contract_version=tool_contract_version)
+            TaskExecutionConfig.for_new_task(
+                tool_contract_version=tool_contract_version, tool_recovery_policy="legacy_limits_v1"
+            )
             if execution is None
             else execution.model_copy(deep=True)
         )

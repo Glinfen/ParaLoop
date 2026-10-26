@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from patchloop.context.history import HistoryPage, history_id
 from patchloop.context.runtime_contracts import ContextExecutionFacts
@@ -50,6 +50,20 @@ def capacity_configuration(budget: TaskBudget, execution: TaskExecutionConfig) -
             "time_or_step_budget_exhausted",
         ],
     }
+    if execution.enabled_capabilities:
+        result["capabilities"] = execution.enabled_capabilities
+    if not execution.legacy_limits_enforced:
+        result["tool_recovery_policy"] = execution.tool_recovery_policy
+        result["legacy_limits_enforced"] = False
+        result["inactive_legacy_limits"] = {
+            name: getattr(budget, name)
+            for name in (
+                "max_repeated_actions",
+                "max_repeated_errors",
+                "max_tool_failures",
+                "max_replans",
+            )
+        }
     if binding is not None:
         transport = binding.transport
         result.update(
@@ -179,6 +193,8 @@ class ReportInputs:
     cache_usage: CacheUsageReportFields
     recovery: ToolRecoveryStateV1
     recovery_enabled: bool
+    tool_recovery_policy: Literal["legacy_limits_v1", "feedback_v1"] = "legacy_limits_v1"
+    capabilities: dict[str, str] = field(default_factory=dict)
     context_diagnostics: dict[str, int] = field(default_factory=dict)
 
 
@@ -277,7 +293,11 @@ def build_report(inputs: ReportInputs) -> TaskReport:
         diagnostic_presentation_tokens=(
             inputs.context_counters["diagnostic_presentation_tokens"] if recovery_enabled else None
         ),
-        replans=inputs.replan_count,
+        capabilities=inputs.capabilities,
+        tool_recovery_policy=inputs.tool_recovery_policy,
+        legacy_limits_enforced=inputs.tool_recovery_policy == "legacy_limits_v1",
+        plan_revision_updates=max(0, inputs.facts.plan.revision - 1) if inputs.facts.plan else 0,
+        replans=inputs.replan_count if inputs.tool_recovery_policy == "legacy_limits_v1" else 0,
         input_tokens=inputs.accounting.input_tokens,
         output_tokens=inputs.accounting.output_tokens,
         cost_usd=inputs.accounting.cost_usd,

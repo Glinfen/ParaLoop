@@ -411,6 +411,7 @@ def observe_action(
     error = (
         f"identical action repeated {repeated} times"
         if repeated >= task.budget.max_repeated_actions
+        and task.execution.legacy_limits_enforced
         and task.execution.exploration_policy != "bounded_v1"
         else None
     )
@@ -436,14 +437,17 @@ def observe_result(
     )
     if task.execution.tool_contract_version != "recovery_v1":
         errors[fingerprint] = errors.get(fingerprint, 0) + 1
-        if errors[fingerprint] >= task.budget.max_repeated_errors:
+        if (
+            task.execution.legacy_limits_enforced
+            and errors[fingerprint] >= task.budget.max_repeated_errors
+        ):
             return ResultDecision(
                 failures,
                 errors,
                 ErrorKind.NO_PROGRESS,
                 f"the same tool error repeated {errors[fingerprint]} times",
             )
-    if failures > task.budget.max_tool_failures:
+    if task.execution.legacy_limits_enforced and failures > task.budget.max_tool_failures:
         return ResultDecision(
             failures,
             errors,

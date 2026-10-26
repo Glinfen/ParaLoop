@@ -1,6 +1,6 @@
 # 修复范围核对：开发方案
 
-日期：2026-10-18。状态：TASK-01～07 已完成开发与离线验收；交付复核发现的两项 P2 汇总问题已修复，记录见第 6.5 节。尚未执行本轮真实模型或服务器实验，没有 SWE 成绩结论。
+日期：2026-10-18。状态：TASK-01～07 已完成开发与离线验收；交付复核发现的两项 P2 汇总问题已修复，记录见第 6.5 节。已按用户授权改用 `gpt-6-luna` 并完成本地准备；lab-pc SSH 超时，诊断实验尚未启动，连接记录见第 6.6 节；尚无本轮 SWE 成绩结论。
 
 配套：[实验方案](PHASE_3_REPAIR_SCOPE_CHECK_EXPERIMENT.md)。本轮只安排一个行为模块，不同时优化检索、摘要、测试生成或模型选型。
 
@@ -334,3 +334,161 @@ uv run --frozen python benchmarks/run_component_ablation.py --summary-only --wor
 ```
 
 空准备目录需显式指定 `--experiment repair_scope_v1`，并可指定 `--scope-stage confirmation`。以上均不启动真实实验。
+
+### 6.6 GPT-6 Luna 切换与诊断启动（2026-10-18）
+
+用户授权将本轮 A/B 统一改为 `openai-wide / gpt-6-luna` 并开始诊断实验；确认阶段仍按原方案另行决策。已读取本地 `.env` 的非敏感模型设置，并通过现有 `ProfileResolver` 核对实际 binding：Chat Completions、`reasoning_effort=none`、G=65536、模型容量 1,050,000、最大输出能力 128,000；请求重试仍为最多两次、每次间隔 60 秒。`reasoning_enabled=true` 保持现有请求编码接线，实际推理强度由 none 控制。
+
+冻结协议、实验说明和直接引用模型名的离线测试夹具同步更新；提示正文、8/10 题样本、分组顺序、上下文与摘要参数、工具和审核口径不变。第 6.5 节的哈希与测试结果属于修复交付时记录，不能替代本次切换后的产物与启动证据。
+
+本次执行的定向检查：
+
+```text
+uv run --frozen pytest tests/unit/test_component_ablation.py::test_scope_plan_is_offline_and_only_policy_differs tests/unit/test_component_ablation.py::test_scope_execution_reuses_runner_and_refuses_changed_resume tests/unit/test_component_ablation.py::test_scope_binding_cannot_fall_back_to_other_capacity -q
+8 passed in 11.56s
+
+uv run --frozen ruff check tests/unit/test_component_ablation.py
+All checks passed!
+```
+
+已刷新两阶段离线 dry-run、汇总及源码清单；均为 `gpt-6-luna / none`，诊断 16 格、确认 20 格，两组执行配置只差范围核对策略，均 `preparation / complete=false`。194 个源码文件的新总 SHA-256 为 `2e8ff6456f8693c0dd1122cb68f489d0865c9d8602c5354db39cfda8f397b1fb`。额外用本地实际配置解析 binding 并通过冻结协议校验，没有调用模型；未重跑其他已通过且未受影响的测试。
+
+服务器连接按仓库规则执行：普通权限首次尝试无法解析 `lab-pc`；沙箱外两次重试均实际连接 `192.168.0.2:22` 并返回 `Connection timed out`，已停止重试并通知用户恢复服务器/VPN 连通性或提供可达地址。尚未传输 `.env`、部署源码、执行环境控制或发起真实模型请求；当前没有远程实验进程。诊断执行授权仍有效，连接恢复后继续现有启动准备，不据此开启确认阶段。
+
+### 6.7 连接恢复与真实诊断启动（2026-10-18）
+
+用户修复连接后，普通权限尝试仍因沙箱无法解析别名失败，首次沙箱外重试成功。第 6.6 节末尾为前次连接失败时的状态；本次已完成部署，并于北京时间 17:28:09 启动后台批次。服务器目录 `/data/PatchLoop/repair-scope-luna-20261018`，启动进程 PID 为 6539；诊断阶段固定 8 题 × A/B 各一次，模型为 `openai-wide / gpt-6-luna`、推理强度 `none`，不设费用上限，未开启确认阶段。
+
+启动检查与证据：
+
+- 部署包包含 619 个文件，不含凭据；解包后逐文件验证 SHA-256。194 个运行源码文件与本地冻结文件字节一致。`source_digest()` 使用 Path 排序，Windows 与 Linux 在 `Dockerfile.test-tools` 的排序位置不同，导致总哈希不同：本地为第 6.6 节的 `2e8ff6456f8693c0dd1122cb68f489d0865c9d8602c5354db39cfda8f397b1fb`，实际 Linux 运行固定为 `ebfd3e08d1a30c8947b0fe2f2049e629d4430da7e7f346331a2e03855b747f79`。按 Windows 顺序重算可还原本地哈希；这不是代码漂移。部署快照 Git 提交与原始本地提交分开记录。
+- 复用已下载的数据集、固定 SWE-bench 评分器和 Python 依赖；8 道诊断题的精确镜像引用及 image ID 均在本地缓存中，无须下载。独立源码通过 `PYTHONPATH` 加载，未改变旧实验源码。
+- 与上一轮环境逐项比对：评分、数据加载、镜像准备及沙箱构造的 7 个函数 AST 一致；依赖锁、数据锁、Dockerfile 和公开探针只有换行差异；`SuiteLock` 仅新增显式 holdout 选择分支，诊断与 smoke 行为不变；`SWEBenchSandbox`、基线校验和官方结果解析一致。因此继承已通过的 3 组 gold/noop 控制，重新检查相应镜像仍存在，并执行 3 个评分容器网络探针，全部通过。每个实际运行格仍执行自身公开环境探针。
+- 临时最小 Provider 配置通过 SSH 传输，权限为 0600，只包含本轮 OpenAI 所需键；未传输无关 Provider 密钥。模型请求经服务器回环端口与 SSH 加密通道转发至本机代理，评分容器使用本轮专用转发连接现有服务器代理，未修改共享 VPN 设置。退出脚本会删除临时凭据、停止评分转发，并使模型 SSH 通道退出。
+- 模型列表、真实 binding、两次重试与 60 秒间隔均通过检查；远程 dry-run 为 16 格，执行配置与冻结协议一致。首格 `astropy__astropy-14365 / A` 已产生至少 10 次成功模型请求及实际工具调用，证明已进入真实执行。中途自测失败属于 Agent 解题轨迹，不能当成最终官方评分。
+
+本地启动证据保存在 [repair-scope-luna-lab-pc-20261018](../artifacts/repair-scope-luna-lab-pc-20261018/)：`launch.json`、`preflight.json`、`setup.json`、`network-preflight.json`、`environment-readiness.json`、`component-protocol.json`。完整任务轨迹、SQLite、补丁和官方评分留在服务器 `diagnostic/runs/`；实验结束后再归档分析。此次恢复没有修改运行代码，也没有重跑已通过且未受影响的单元测试或完整 benchmark；仅继续此前获准的诊断批次。
+
+### 6.8 真实诊断暴露的审批集成缺口与修复任务（2026-10-18）
+
+背景：第一题 A/B 均已完成并得到官方 unresolved；第二题 `pydata__xarray-6992 / B` 在第四次模型响应后请求 `run_command / python -c` 复现问题，进入 `waiting_for_approval`。通用执行按设计不继承旧 EXECUTE 放行，也不接受旧命令前缀 allow；`run_swebench.run_agent()` 只调用一次 Runtime，遗漏审批与恢复。Runtime 正常保存等待状态，外层却继续导出空补丁、评分，并用缺失最终报告派生的 `incomplete_usage_or_cost` 覆盖暂停原因。现有 Runtime 集成测试显式审批后 resume，Docker 验收直接测试 Sandbox，均不能证明 benchmark 入口已接通。
+
+本次目标仅是修复 benchmark 集成，保持 `src/patchloop`、A/B 提示、模型 binding、样本顺序与任务预算不变。用户已明确授权修复后续跑；不重跑第一题，不替模型修复答案，不开启确认阶段。复用 `ApprovalService.decide_current()`、一次性审批、`AgentRuntime.resume()` 和现有 checkpoint/Provider 收据，不另建策略引擎。
+
+#### TASK-08：接通显式实验授权与审批恢复
+
+**Files / Symbols**：`benchmarks/run_swebench.py::run_agent / drive_benchmark_runtime`；新增定向 benchmark 审批回归用例。
+
+**Changes**：增加 `--benchmark-approval manual|sandboxed_benchmark_v1`，默认 manual。显式实验模式只批准当前任务、当前工作区和 Session 中的 Docker SWE 沙箱 `run_command`；执行策略必须为 `sandboxed_argv_v1`。仅接受无额外 ask/deny 规则、当前策略及配置版本匹配的待审批操作；调用现有服务保存 exact/once 审批，再读取原 Task 与 checkpoint 恢复。Runtime 已在等待时释放 lease，外层不能再次 prepare 操作；由 resume 重新取得 lease 后复核工作区状态和隔离身份。其他工具、明确策略限制、状态漂移、恢复不确定性仍停止。每个 Provider 工具调用最多由该循环批准一次，避免状态不断变化引起审批死循环。记录审批来源、effect 与参数指纹，不更改默认产品授权，也不更改发送给模型的消息或工具描述。
+
+**Tests / Done When**：通过真实 benchmark `run_agent` 入口配合脚本 Provider 与替身 Docker 后端，覆盖一次/多次通用执行、人工模式暂停、同一收据不重复请求、工具不重复执行；明确限制和非 SWE Docker 环境不自动批准。
+
+#### TASK-09：恢复原暂停任务并保留实验来源
+
+**Files / Symbols**：`run_swebench.py::load_approval_resume / main`；`run_component_ablation.py::accept_runner_maintenance / archive_approval_interruption / main`。
+
+**Changes**：增加显式 `--resume-approval`，仅针对已核对的单格审批等待；从同一数据库恢复 Task ID、Session、workspace、消息、预算和 Provider 收据，不重建仓库或新开模型任务。校验 execution、budget、Provider binding 和镜像；本轮仅支持原已授权的无费用上限配置。原暂停格完整复制到 `interruptions/<cell>` 并验证原清单，恢复后的工作副本另生成清单。原评分材料改存 `grading-before-resume`，使用新评分 ID；活动执行耗时累计此前执行时间，排除离线等待时间。
+
+源码维护通过显式 `--accept-runner-maintenance` 接受：先验证旧协议和全部既有格清单，仅允许两个 benchmark 入口文件改变；Runtime、提示、工具、依赖、Provider、样本及预算任一变化均拒绝。旧源码与协议保存到 `maintenance/approval-resume-v1`，记录前后哈希及直接沿用的已完成格。已完成格只校验并跳过；非审批中断不自动重跑。归档/维护自身中断时保留现场并停止，不能自动接受未校验的新文件清单。
+
+**Tests / Done When**：暂停后重新创建 Runtime/Provider，仍使用同一 Task/checkpoint，已有模型响应不重发、用量连续累计；改动模型/预算/提示或篡改证据时拒绝；既有完整格不执行；只有审批格收到恢复参数，其他新格按原顺序运行。
+
+#### TASK-10：准确报告暂停原因并继续诊断
+
+**Files / Symbols**：`run_swebench.py::task_stop_reason / main`；原实验文档与本轮归档。
+
+**Changes**：审批等待不进入官方评分，输出 `outcome=not_evaluated`、`stop_reason=approval_required`。缺失最终报告单列 `usage_status=task_report_unavailable`，原始 token 收据保留，不覆盖主要停止原因。已完成任务仍执行官方评分；真实未知用量/费用保持已有停止保障。暂停格与正式 unresolved 分开，不用空补丁表示尚未执行完的任务。
+
+**Tests / Done When**：覆盖审批暂停不调用评分器、无最终报告仍保留审批原因、已完成任务未知用量仍停止；保持已有官方结果/暂停结果分离测试。通过后同步两份 runner，复核冻结提示与环境证据，恢复第二题 B 并继续剩余格，记录实际恢复事件与首个通用命令成功执行；已通过且未受影响的控制与测试不重跑。
+
+执行顺序：TASK-08 → TASK-09 → TASK-10。当前无外部设计 blocker；服务器连接和代理按实际启动检查处理，不能把未启动或未完成写成实验通过。
+
+### 6.9 TASK-08/09/10 交付与首次恢复验证（2026-10-18）
+
+已实现第 6.8 节三项任务。新增 `tests/unit/test_benchmark_approval.py`，使用实际 benchmark 入口、Runtime、SQLite 和审批服务，替换 Provider 与 Docker 执行，不调用真实模型。初轮分批通过 18 个新增参数化用例和 5 个直接相关的既有用例；包括原 Task 跨进程恢复、已有响应不重发、命令只执行一次、授权范围与现场变化检查、暂停不评分、暂停原因优先、逐格跳过和来源校验。不是一次全量测试的结果；此前通过且未受影响的用例未扩大重跑。
+
+北京时间 19:08:07 启动首次恢复，运行源码只更新两个 benchmark 入口，Linux 源码哈希为 `43f16f1d319df31fda91154377d0e1281283c46a53701d3f68f91a1995e25292`。第二题 B 保留 Task `swe-e44abcc7a1554861845071216b32c7cd`；原 78 条事件前缀字节不变、4 个 Provider 请求均未重发，事件 85 保存一次性审批，事件 92 执行原待审批命令一次。该命令复现 xarray 的 `ValueError: __len__() should return >= 0`，模型收到结果并继续到累计 19 次成功请求。第一题 A/B 完整清单及文件哈希均未变化。
+
+随后在首次恢复中发现两项遗漏，批次再次停止；不能把“审批恢复成功”写成“整个实验恢复成功”。本次恢复与新问题的完整轨迹保留在原 `diagnostic`，旧审批暂停副本保留在 `diagnostic/interruptions`，原协议及源码保留在 `diagnostic/maintenance/approval-resume-v1`。
+
+#### TASK-11：恢复时独立保留旧派生证据
+
+**Problem**：`write_failure_evidence()` 使用独占创建保护既有报告。恢复分支已保存原配置和评分目录，却漏掉 `<instance>.evidence.json`，任务完成后因 `FileExistsError` 停在导出阶段，尚未进行新的官方评分。
+
+**Files / Changes**：在 `run_swebench.main()` 的已验证恢复分支，将旧证据改存 `<instance>.evidence.before-resume.json`，拒绝覆盖已有归档。完整旧格仍保存在 interruptions；保持 evidence API 的独占写入契约，新的 Task/trace 生成新的证据报告。
+
+**Tests / Done When**：扩展 runner main 回归，实际调用证据写入函数，覆盖旧证据、旧评分均保留、恢复后可重新导出并进入评分、工作区不重建；不再用空函数替代该关键写入。
+
+#### TASK-12：通用执行后测试工具仍使用容器 Python
+
+**Problem**：`run_command` 启用 Docker 的原样 argv 模式，防止修改已授权的命令。`run_tests` 却仍把 Python 替换成宿主机 `sys.executable`，此前 Docker 的兼容映射不再执行，因此容器报宿主机 venv 路径不存在。原公开探针在通用执行前运行，不能覆盖这个工具顺序问题。
+
+**Files / Changes**：仅修改 `tools/execute.py::RunTestsTool._normalize_command()`：Docker context 选择容器 PATH 中的 `python`；本地进程继续用宿主机解释器。保留 pytest/unittest 参数与路径限制、`run_command` 原样 argv、所有提示及工具描述。不要用重新映射任意通用命令的方式修复。
+
+**Tests / Done When**：实际 benchmark Runtime 连续执行 `run_command → run_tests`，覆盖 pytest 和 unittest；本地解释器、越界路径及任意脚本限制保持。部署后用同一 SWE Docker 镜像执行该顺序的无模型探针，再继续模型实验。
+
+**实验处理**：第二题 B 的两次 `run_tests` 已受环境错误影响，模型已结束，不能在终态强行 resume，也不能仅补评分便当成有效对照。保留失败格，建立新的冻结执行目录，只重跑第二题 B 及尚未执行的 13 格。第一题 A/B 没有调用通用执行；两组最后的 `run_tests` 均正常退出 0，没有解释器错误，可校验后原样沿用。新目录记录来源清单及排除原因，不放宽原来只允许两个 runner 文件变化的维护入口。A/B 提示、Provider、预算、样本和次序保持；确认阶段不启动。
+
+### 6.10 补充修复验收与继续执行（2026-10-18）
+
+TASK-11/12 已完成。测试在第 6.9 节已经通过的基础上增量执行；当前共覆盖 35 个不同的定向参数化用例，分批通过，不是一次全量回归。新增覆盖包括实际证据独占写入、旧报告保留、通用命令后 pytest/unittest 的容器解释器，以及本地执行仍用宿主机解释器；相关参数/路径拒绝与通用 argv 不变的既有用例通过。
+
+最后两批命令与结果：
+
+```text
+.venv/Scripts/python.exe -m pytest tests/unit/test_benchmark_approval.py::test_tests_after_general_command_use_container_python tests/unit/test_benchmark_approval.py::test_runner_main_keeps_approval_pause_ungraded tests/unit/test_tools.py::test_local_test_runner_still_uses_host_interpreter tests/unit/test_tools.py::test_run_tests_rejects_arbitrary_python tests/unit/test_tools.py::test_run_tests_rejects_external_config_path -q --disable-warnings --maxfail=2
+6 passed, 1 failed：恢复导出实际成功；新增测试读取 UTF-8 JSON 时误用 Windows 默认编码。
+
+.venv/Scripts/python.exe -m pytest 'tests/unit/test_benchmark_approval.py::test_runner_main_keeps_approval_pause_ungraded[True]' tests/unit/test_tools.py::test_general_command_dispatch_requires_claim_and_keeps_exact_argv -q --disable-warnings --maxfail=1
+7 passed in 11.04s：测试显式使用 UTF-8 后通过，未改产品行为。
+```
+
+Ruff 检查涉及的两个 runner、执行工具及测试文件，通过；相关文件 `git diff --check` 通过。未跑全量测试、未重跑未受影响的模型场景。服务器另通过 Policy Gateway 执行 `通用 Python 命令 → run_tests pytest --version`，两个命令都退出 0；同一 xarray SWE 镜像、无模型调用。探针记录见 [container-python-probe.json](../artifacts/repair-scope-luna-lab-pc-20261018/continuation-records/container-python-probe.json)。
+
+北京时间 19:19:13 在 `/data/PatchLoop/repair-scope-luna-20261018/diagnostic-v2` 启动，PID 17532，Linux 源码 SHA-256 为 `c31a4bd9439b354d58eda7363f64ed440aa4e5c9bdf73bb217d99e4f76d14df0`。已核对实际 Provider binding 和 A/B 工作流提示与原协议一致，工具文件 AST 除 `RunTestsTool._normalize_command()` 外相同。原第一题 A/B 完整复制并通过清单验证；驱动跳过这两格，从第二题 B 开始。旧 `diagnostic` 不覆盖，凭据仍在本轮后台脚本退出时删除。
+
+本地证据见 [continuation-records](../artifacts/repair-scope-luna-lab-pc-20261018/continuation-records/)：两次续跑的 launch/preflight、原任务恢复观察、容器探针、`diagnostic-v2/carry-forward.json` 以及新冻结协议和阶段进度。启动记录不能替代最终官方评分；最终状态以服务器当前进度与后续完整归档为准。
+
+截至北京时间 19:21:18，新的第二题 B 已产生 18 次成功模型请求，一次通用命令审批后继续执行，随后 `run_tests` 的有效命令为容器 `python -m pytest ...`、退出码为 0。当前 Task 为 `swe-b726c5e4ff7b4872af8b636bba4ea75c`，仍在执行；这是实际工具链修复证据，不代表该题已获官方 resolved。详见 [continuation-v2-observation.json](../artifacts/repair-scope-luna-lab-pc-20261018/continuation-records/continuation-v2-observation.json)。
+
+随后第二题 B 正常完成、证据导出和官方评分均成功执行，结果为 unresolved，未出现新的工程停止原因；驱动自动进入第二题 A。目前已完成 3/16 格，包括沿用的第一题两格。该结果区分了“工程链路已恢复”和“模型答案仍未通过官方测试”。最新快照见 [continuation-v2-latest.json](../artifacts/repair-scope-luna-lab-pc-20261018/continuation-records/continuation-v2-latest.json)。
+
+### 6.11 网络恢复后的显式 Provider 断点续跑（2026-10-18）
+
+后续完成了 8/16 格，第五题 `sphinx-doc__sphinx-7590 / A` 在第 52 次模型请求因连接空闲超时暂停。原请求已经发送，没有完整响应，也没有可确认的完整用量。网络恢复不等于原请求已完成；原 Runtime 默认拒绝重发，并且累计预算预留还会对未知用量暂停。用户明确授权“网络/代理已恢复，请补齐必要的断点恢复接线后继续”。
+
+本次新增 `--resume-provider-request <原请求 ID>`：通过既有恢复入口沿用原 Task、Session、workspace、消息及预算，只对 checkpoint 指定的失败传输请求授权一次重发。要求请求仍 pending、没有已提交响应、没有进行中的尝试、最后错误属于 timeout/connection/truncated，且没有待执行工具 Effect。租约取得后仍按原请求身份和输入摘要校验；成功响应和已执行工具不重放。旧失败尝试原样保留，新尝试使用新 ID，记录 `provider.request.retry_authorized`。
+
+当前显式恢复仅支持累计费用、输入 token、输出 token 均未设上限的实验配置；不改绑定或任务预算，不清零已用步数/时间。只接受该请求既有尝试的未知用量，在本 Runtime 后续审批恢复中继续有效；不放行其他失败请求，不自动授权跨进程再次恢复。原请求重发失败仍暂停。报告保留 unknown，不把重发成功解释为旧费用已知；benchmark 仅在任务最终完成、对应请求有明确授权和成功收据、全部未知尝试及未知步骤均可对应时允许后续格继续。未完成任务不进入官方评分。
+
+维护入口在显式 Provider 恢复模式下，允许两个 benchmark 入口以及 `runtime.py`、`execution/model_calls.py` 改动；其他冻结源码、提示、Provider、样本及预算仍要求相同。旧协议/源码保存在 `diagnostic-v2/maintenance/provider-resume-v1`，原暂停格保存在 `diagnostic-v2/interruptions/sphinx-doc__sphinx-7590-r1-A`。8 个完成格先核验原清单再跳过。
+
+定向回归分两批通过：15 个用例覆盖真实 Runtime 传输恢复、再次失败、恢复后的新命令审批、runner 导出、驱动跳过和维护范围；7 个用例覆盖错误/已完成请求拒绝、冻结配置复核，以及原默认恢复保护。共 22 个不同用例通过，Ruff 和相关差异空白检查通过；未运行全量测试或未受影响模型场景。
+
+北京时间 20:24:36 启动恢复，后台 PID `33814`，源码 SHA-256 为 `a97823472b63f39e85891da7cb9b3dfbae021970eb412d0dee44ad2da31fb1ce`。启动前模型列表健康检查发现本机代理只监听 IPv4，隧道明确改为转发到 `127.0.0.1:64201` 后通过；服务端绑定地址未变。临时凭据仍在本轮脚本退出时删除。
+
+20:25:27 的实际核对确认：原 900 条 trace 事件前缀字节不变，8 个完成格清单不变；原失败请求已成功返回，随后累计新增 5 次成功响应，Sphinx A 仍在执行。保留原 Task `swe-ae01690977ff4a30add4a408365a5938`，剩余 7 个新格依原顺序执行。该核对证明恢复接线生效，不代表任务或实验最终完成。
+
+本地证据： [provider-resume-v1-preflight.json](../artifacts/repair-scope-luna-lab-pc-20261018/continuation-records/provider-resume-v1-preflight.json)、[provider-resume-v1-launch.json](../artifacts/repair-scope-luna-lab-pc-20261018/continuation-records/provider-resume-v1-launch.json)、[provider-resume-v1-observation.json](../artifacts/repair-scope-luna-lab-pc-20261018/continuation-records/provider-resume-v1-observation.json)。
+
+**随后终态（20:25:48）**：恢复后新增 8 次成功模型响应，未再次发生传输错误；Sphinx A 因既有工具恢复失败组达到上限结束，`termination_kind=no_progress`。准确的终止组是 `edit / replan_required / sphinx/domains/cpp.py`：模型在测试失败后没有先更新 TODO，又请求 `apply_patch`，被既有恢复约束拒绝，重复记录达到上限。不能把这一终止直接写成网络重试失败或 pytest 重试上限。当前 runner 将该格记为 `task_status=failed / outcome=not_evaluated / stop_reason=task_not_completed`，驱动停止；仍为 8/16 格完成，7 格尚未启动。本次未重置任务、未放宽 TODO/恢复规则、未替模型修改答案，也没有将失败任务伪装为完成格跳过。
+
+临时凭据已随后台脚本退出删除。终态快照见 [provider-resume-v1-latest.json](../artifacts/repair-scope-luna-lab-pc-20261018/continuation-records/provider-resume-v1-latest.json)；约 9 MB 的 [原始恢复记录归档](../artifacts/repair-scope-luna-lab-pc-20261018/continuation-records/provider-resume-v1-records.tar.gz) 包含该格配置、Task/结果报告、补丁、SQLite 和完整 trace。如何将正常失败终态计入后续批次、或是否另行修改工具恢复约束，是下一步实验处理；不混入本次网络断点修复。
+
+### 6.12 保留失败终态、补评分并继续批次（2026-10-18）
+
+用户随后明确授权保留 Sphinx A 的失败结果，补做官方评分并继续剩余实验。本次只修改 `benchmarks/run_swebench.py`、`benchmarks/run_component_ablation.py` 及定向测试；不修改 Runtime、工具恢复规则、A/B 提示、Provider binding、样本或预算。
+
+**终态处理**：`failed + ended` 且 `termination_kind` 为 `no_progress` 或 `budget_exceeded`，表示 Agent 已结束一次解题尝试，允许将其留下的补丁送官方评分。Task 的 failed、原失败原因和全部轨迹保留；官方 resolved/unresolved 与 Agent 自身是否成功结束分开记录。已完成评分且通过原用量门禁后，实验格可记 complete 并继续下一格。这里的 complete 表示该格采样和评估流程完成，不表示 Agent 成功完成任务。Provider、状态一致性等工程故障，以及审批等待、暂停和恢复未决仍不能按此路径跳过；评分器错误也仍停止批次。
+
+**旧格补评入口**：新增 `--grade-failed-task <Task ID>`。先验证既有清单，将完整失败格保存到 `interruptions/<cell>-before-terminal-grade`，与第 6.11 节的网络暂停归档分开。入口再次核对 Task 身份、冻结 execution/budget/binding、原结果、补丁哈希和归档文件。只读取已经保存的 `predictions.jsonl` 调用原官方评分器；不调用 AgentRuntime、工具、ProviderFactory，不重建工作区，不重新导出补丁，也不修改原 Task、trace、数据库、配置和预测文件。新增评分耗时单列，原解题耗时保持原值。
+
+**未知用量与汇总**：Sphinx A 原超时请求的 unknown 不消除。只有既有显式恢复授权、成功收据、未知尝试及未知步骤全部对应，且累计费用未设上限时，才沿用已授权恢复的继续条件。合法评分失败格进入固定样本的结果对比；其不完整 token/费用仍不进入完整配对成本比值。不能通过把 task_status 改为 completed、把 unknown 改为零或删除失败格来继续。
+
+**回归结果**：分批通过 25 个不同的定向用例，覆盖补评分不执行 Agent、补丁与轨迹不变、原失败状态保留、评分器异常停止、篡改证据拒绝、未知用量授权、失败格汇总、CLI/驱动只处理指定格并跳过已完成格，以及维护入口拒绝提示和 Provider 漂移。初轮仅测试夹具遇到 Windows 默认编码和状态枚举组合错误，修正测试后通过；未修改产品语义来迎合用例。Ruff 与相关差异空白检查通过；未跑全量测试，未重跑已完成模型场景。
+
+**服务器启动**：北京时间 20:39:40，PID `35455`，源码 SHA-256 `28866ff50701a8fdc83875577144c9c40721741954bdc0428b4109afb1e40891`。启动前核验全部 9 格清单与冻结源码，8 个完成格原样跳过。旧源码和协议保存在 `maintenance/terminal-grading-v1`；沿用未受影响的镜像和环境控制，仅重做代理、模型列表、资源与配置检查，未添加额外模型探针。后台先补评原 Sphinx A，再按冻结顺序执行剩余 7 格；临时凭据随本轮后台脚本退出删除。
+
+**实际验收**：20:41:09 核对时，Sphinx A 补评分已完成，官方结果为 unresolved：补丁成功应用，目标测试 `test_expressions` 仍失败，24 项 PASS_TO_PASS 通过。补评分耗时约 53.77 秒，新增模型调用为 0。Task 仍为 `failed / ended / no_progress`；unknown usage 保留，`usage_complete=false`，通过已有显式请求恢复证据继续批次。原 Task、SQLite、trace、配置、预测及其他旧文件哈希不变，另外 8 格清单不变。此时累计 9/16 格评估完成，Sphinx B 已启动，2 次请求已开始、1 次成功返回。
+
+本地 [终态评分观察记录](../artifacts/repair-scope-luna-lab-pc-20261018/continuation-records/terminal-grading-v1-observation.json) 与 [评分及来源归档](../artifacts/repair-scope-luna-lab-pc-20261018/continuation-records/terminal-grading-v1-records.tar.gz) 已同步；归档含官方 report、评分日志、失败 Task 和补丁、结果清单及维护来源。原完整 trace/SQLite 仍在第 6.11 节归档内，两份归档通过文件哈希对应。此处仅确认补评分完成和后续任务已开始，不代表剩余 7 格已完成。

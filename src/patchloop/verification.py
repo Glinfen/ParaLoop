@@ -124,6 +124,7 @@ def command_fact(result: ToolResult, metadata: dict[str, Any]) -> ValidationReco
         details=str(metadata.get("details", result.output))[-5000:],
         requested_command=metadata.get("requested_command"),
         effective_command=metadata.get("effective_command"),
+        effective_cwd=metadata.get("effective_cwd"),
         command_kind=kind,
         termination=termination,
         command_outcome=outcome,

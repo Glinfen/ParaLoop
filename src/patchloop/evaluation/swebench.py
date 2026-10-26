@@ -159,9 +159,10 @@ def public_problem(
 class SWEBenchSandbox(DockerSandbox):
     """Keep managed Docker isolation; also mount the same workspace at editable-install path."""
 
-    def _sandbox_arguments(self, repository: Path) -> list[str]:
-        arguments = super()._sandbox_arguments(repository)
-        arguments[arguments.index("--workdir") + 1] = "/testbed"
+    command_root = "/testbed"
+
+    def _sandbox_arguments(self, repository: Path, workdir: str | None = None) -> list[str]:
+        arguments = super()._sandbox_arguments(repository, workdir)
         arguments.extend(
             [
                 "--mount",

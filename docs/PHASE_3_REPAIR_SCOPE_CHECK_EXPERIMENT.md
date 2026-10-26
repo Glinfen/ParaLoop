@@ -1,8 +1,10 @@
 # 修复范围核对：实验方案
 
-日期：2026-10-18。状态：驱动开发、离线验收及汇总遗留问题修复已完成，真实实验尚未执行；当前没有本轮实验结果。验收记录见开发方案第 6.5 节。
+日期：2026-10-18。状态：使用 `gpt-6-luna / none`。第一题 A/B 已完成；第二题 B 先因 benchmark 未接审批暂停，接通后又发现证据文件冲突和通用执行后的测试解释器问题。修复与定向验证后，于北京时间 19:19 在 lab-pc 的 `diagnostic-v2` 继续。第一题两格原样沿用，仅重跑受环境错误影响的第二题 B，再运行其余 13 格。尚无完整 A/B 结论。交付与原始恢复证据见开发方案第 6.8—6.10 节。
 
-开发入口：[修复范围核对开发方案](PHASE_3_REPAIR_SCOPE_CHECK_PLAN.md)。本轮设计不自动启动服务器、真实模型或保留集评测。
+开发入口：[修复范围核对开发方案](PHASE_3_REPAIR_SCOPE_CHECK_PLAN.md)。本次执行范围为诊断阶段 8 题 × A/B 各一次；确认阶段仍须诊断审核、污染检查及后续明确执行指令。
+
+本轮服务器目录为 `/data/PatchLoop/repair-scope-luna-20261018`。当前轨迹、评分及进度位于 `diagnostic-v2/runs/`、`diagnostic-v2/component-progress.json`，主日志为 `continuation-v2.log`；原 `diagnostic`、`experiment.log` 与 `continuation.log` 保留两次中断现场。本地[原始启动记录](../artifacts/repair-scope-luna-lab-pc-20261018/launch.json)及[继续执行记录](../artifacts/repair-scope-luna-lab-pc-20261018/continuation-records/continuation-v2-launch.json)只证明配置和启动状态，不是最终评测报告。任务串行运行；每格仍保留独立环境探针，不重复执行未受影响且可继承的 gold/noop 控制。
 
 ## 1. 实验问题与假设
 
@@ -29,8 +31,8 @@ A 必须在当前实现上重新运行。上一轮 14/20、旧 DeepSeek Harness 
 
 | 配置 | 值及理由 |
 | --- | --- |
-| Provider / 模型 | `openai-wide / gpt-6.1-sol`；使用 `.env` 指向的同一代理与凭据来源。启动前核对实际 binding，不回落到旧 local-openai 的小窗口配置 |
-| 推理与生成 | reasoning effort=`high`；普通与压缩请求配置 G=65536，仍服从现有实际准入及 Provider 能力；不在本实验重新研究模型容量 |
+| Provider / 模型 | `openai-wide / gpt-6-luna`；使用 `.env` 指向的同一代理与凭据来源。启动前核对实际 binding，不回落到旧 local-openai 的小窗口配置 |
+| 推理与生成 | Chat Completions，reasoning effort=`none`；普通与压缩请求配置 G=65536，仍服从现有实际准入及 Provider 能力。`reasoning_enabled=true` 为现有请求字段接线，实际请求显式发送 `reasoning_effort=none`，不表示开启 high 推理 |
 | 上下文 | append_only / layered_v1 / harness_v1 / harness_window_v2；C=128000 本地估算单位 |
 | 摘要 | 两组均启用 `wide_64k` 软选档，五档 8000/16000/32000/48000/64000，超目标发布沿用现有硬约束；本轮不比较摘要策略 |
 | 工具 | recovery_v1、bounded_evidence_v2、compact_v1、jedi_v1、sandboxed_argv_v1；工具集合、描述及排列一致 |
@@ -40,6 +42,8 @@ A 必须在当前实现上重新运行。上一轮 14/20、旧 DeepSeek Harness 
 | 隔离 | 每格新的工作区、数据库、轨迹与模型会话；Agent 无网络、无隐藏答案及历史结果目录；官方评分单独执行 |
 
 提示增加的固定输入成本属于 B 的处理效果；不通过降低 A 的预算或给 B 更多步骤来补偿。运行后发生的压缩次数不同可能是工作流的间接结果，不能据此说本轮比较了压缩组件。
+
+2026-10-18 在首次真实运行前按用户决定统一更换模型，并读取本地 `.env` 确认 `OPENAI_MODEL=gpt-6-luna`、`OPENAI_REASONING_EFFORT=none`。官方 [GPT-6 Luna 模型说明](https://developers.openai.com/api/docs/models/gpt-6-luna) 要求 Chat Completions 的工具调用使用 none；模型容量为 1,050,000 tokens，最大输出为 128,000 tokens。继续保留现有 C=128000、G=65536、五档摘要和两次请求重试。结论限定为该模型及配置下的提示效果，不与旧 sol 成绩混成同一对照；若两组都因解题能力不足而失败，按区分度不足分析，不能直接认定范围提示无效。此前只有 sol 的离线准备产物，没有需要重跑或拼接的真实格。
 
 缺少可信定价时只报告 token、耗时和已知费用状态，不把占位金额当实际账单。未知 usage 不当作零成本；沿用现有不确定性处置。
 
@@ -91,14 +95,14 @@ A 必须在当前实现上重新运行。上一轮 14/20、旧 DeepSeek Harness 
 
 开发方案的定向测试通过；两组 dry-run 的任务、工具、预算、Provider 绑定和上下文配置一致，只有策略及其派生提示/哈希不同。默认 dry-run 不读取密钥、不联网、不下载镜像。
 
-以下接口已实现并通过离线验证；真实执行仍需本节的环境准备与后续明确执行指令：
+以下接口已实现并通过离线验证；诊断执行已获授权，待恢复连接并完成本节的环境检查后启动：
 
 ```bash
 python benchmarks/run_component_ablation.py \
   --experiment repair_scope_v1 \
   --scope-stage diagnostic \
   --work-root /data/PatchLoop/repair-scope-v1/diagnostic \
-  --provider openai-wide --model gpt-6.1-sol \
+  --provider openai-wide --model gpt-6-luna \
   --provider-config /data/PatchLoop/repair-scope-v1/providers.toml \
   --env-file /data/PatchLoop/repair-scope-v1/secrets/provider.env \
   --harness-python /data/PatchLoop/harness-venv/bin/python \
@@ -123,6 +127,10 @@ python benchmarks/run_component_ablation.py \
 沿用现有驱动的协议校验：已完成格核对文件哈希后跳过；未完成格先调查，不自动删除重跑。Provider 请求级重试不等于任务重跑。代码、模型 binding、镜像或提示变化时停止当前批次，所有尝试保留；后续必须另立版本或明确记录无效格，不能挑好的一次替代。
 
 infra/evaluation error、模型错误、超预算、空补丁、未知 usage 和缺格分别记录。已生成补丁可按已有机制评分，但暂停/未完成任务仍保留真实状态，不能仅凭有评分就伪装完整成功运行。
+
+本轮明确启用 `--benchmark-approval sandboxed_benchmark_v1`，A/B 相同。驱动通过现有一次性审批和 checkpoint 恢复当前 SWE Docker 的通用命令；默认产品权限仍为人工审批，显式 ask/deny 与现场变化不自动放行。审批等待不评分，主要原因记录 `approval_required`；缺少 TaskReport 另记用量状态。
+
+2026-10-18 的恢复先使用 `--resume-approval --accept-runner-maintenance`，已验证同 Task 的四次原请求不重发。后续发现原任务在测试解释器错误下完成，因此保留这次尝试为受环境影响的记录，另立 `diagnostic-v2`，不在终态强行续写。`carry-forward.json` 记录两个沿用格的原路径、清单哈希、未受影响依据，以及第二题 B 的排除原因。新源码只涉及两个 benchmark 入口和测试工具的解释器选择；A/B 提示、工具描述、模型 binding、样本次序和预算均不变。沿用格与新执行格的源码来源分别保留，分析时披露该工程维护，不将它伪装成完全相同的源码快照，也不挑选两次尝试中成绩较好的一次。
 
 ## 5. 评价方法
 
@@ -202,3 +210,19 @@ infra/evaluation error、模型错误、超预算、空补丁、未知 usage 和
 驱动及汇总修复已完成。当前真实启动的前提仍包括冻结实际源码与 Provider 配置、锁定确认阶段镜像、完成样本污染审计以及对应环境控制。工程验收不代表上述外部条件已满足，也不代表策略带来成绩改善。
 
 离线分析已有运行时，使用 `--summary-only --work-root <运行归档目录>` 即可。汇总使用归档的样本、顺序与审核规则，核对协议原始字节哈希和逐格证据清单，不需要当前 Provider 路径、凭据或服务器。失败校验不会覆盖已有报告；仅更新合法人工审核记录可重新汇总。中断且无清单的格保留为未校验证据，不能进入正式配对成本筛选。空目录生成的模板明确标为 `preparation`，不属于实验结果。
+
+### 7.1 2026-10-18 Provider 断点恢复记录
+
+`diagnostic-v2` 已完成 8 格，第五题 Sphinx A 的模型请求超时。用户确认网络恢复并显式授权后，通过 `--resume-provider-request` 恢复同一 Task/checkpoint；冻结 A/B 提示、Provider binding、样本与预算不变，8 个完成格不重跑。恢复原请求成功，新增 8 次成功响应；旧超时尝试的用量仍为 unknown，不能纳入完整配对成本比较。
+
+20:25:48，该任务因既有 `edit / replan_required` 失败组达到上限而结束：测试失败后，模型未先更新 TODO 就再次申请修改。当前驱动把未完成任务作为停止条件，故本轮停在 Sphinx A；该格未重新进行官方评分，7 个后续格未启动。不要将此状态解读为 9 格完成，也不要把首次暂停时的旧 unresolved 当作恢复后评分。
+
+实现、22 个定向回归结果、源码维护来源及原始轨迹入口见 [开发记录第 6.11 节](PHASE_3_REPAIR_SCOPE_CHECK_PLAN.md#611-网络恢复后的显式-provider-断点续跑2026-10-18)。暂未改变正常失败终态的批次处理规则或 Agent 工具恢复策略。
+
+### 7.2 失败终态补评分与继续执行
+
+用户进一步授权保留失败结果、补齐评分并继续实验。驱动现将 `failed + ended + no_progress/budget_exceeded` 作为可评分的已结束尝试；Agent 自身仍保持 failed，官方成绩另记。网络、审批、状态一致性和评分器错误仍停止。`complete` 表示该格评估流程完成，不等于模型自报成功；只有真实评分完成且通过用量门禁的失败格才进入正式结果对比。含未知用量的格仍排除在完整配对成本比值之外。
+
+2026-10-18 20:39:40 启动补评分与续跑。Sphinx A 未调用模型或重跑解题，使用原最终补丁评分，结果 unresolved；官方目标测试 `test_expressions` 失败，24 项 PASS_TO_PASS 通过。原失败 Task、轨迹、补丁与前 8 格清单均保持不变。20:41:09 已完成 9/16 格评估，下一格 Sphinx B 已实际开始请求模型；其余顺序、gpt-6-luna、reasoning effort none、A/B 提示及预算保持冻结配置，仍无费用上限。
+
+变更只涉及两个 benchmark 驱动及定向测试，25 个相关用例分批通过。源码/协议维护、原失败格补评前归档以及本地官方评分材料见[开发记录第 6.12 节](PHASE_3_REPAIR_SCOPE_CHECK_PLAN.md#612-保留失败终态补评分并继续批次2026-10-18)。后续失败终态采用同一处理规则，不单独放宽 Sphinx A 的工具重试限制。

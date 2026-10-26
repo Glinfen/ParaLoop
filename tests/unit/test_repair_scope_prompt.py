@@ -30,3 +30,20 @@ def test_scope_prompt_preserves_legacy_bytes_and_appends_frozen_block(todo, note
 def test_unknown_scope_prompt_rejected():
     with pytest.raises(ValueError):
         layered_system_prompt(repair_scope_policy="scope_check_v2")
+
+
+@pytest.mark.parametrize("todo", ["legacy_v1", "adaptive_v1"])
+def test_feedback_prompt_replaces_mandatory_todo_rules_and_preserves_scope_block(todo):
+    from patchloop.context.prompts import SYSTEM_PROMPT, system_prompt
+
+    prompt = layered_system_prompt(todo, "on_demand_v1", "off", "feedback_v1")
+    scoped = layered_system_prompt(todo, "on_demand_v1", "scope_check_v1", "feedback_v1")
+    assert scoped == prompt + "\n\n" + REPAIR_SCOPE_CHECK_V1
+    assert "prerequisite for editing or testing" in prompt
+    assert "before retrying" not in prompt
+    assert "Replan when verification fails" not in prompt
+    assert "rewrite_todo_list" in prompt and "update_plan" not in prompt
+    assert system_prompt("legacy_limits_v1") == SYSTEM_PROMPT
+    basic = system_prompt("feedback_v1")
+    assert "update_plan" in basic and "rewrite_todo_list" not in basic
+    assert "before any write" not in basic

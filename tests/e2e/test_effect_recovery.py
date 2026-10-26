@@ -173,7 +173,10 @@ def test_effect_identity_is_stable_and_preserves_model_batch_order() -> None:
     assert effects[0].id != effects[1].id
 
 
-def test_resume_marks_unverifiable_executing_effect_unknown(tmp_path: Path) -> None:
+@pytest.mark.parametrize("recovery_policy", ["legacy_limits_v1", "feedback_v1"])
+def test_resume_marks_unverifiable_executing_effect_unknown(
+    tmp_path: Path, recovery_policy
+) -> None:
     repository = tmp_path / "repository"
     repository.mkdir()
     (repository / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
@@ -184,7 +187,12 @@ def test_resume_marks_unverifiable_executing_effect_unknown(tmp_path: Path) -> N
         usage=ModelUsage(input_tokens=7, output_tokens=3, cost_usd=0.02),
     )
     first_provider = FakeProvider([original_response])
-    task = Task(id="task-1", goal="Inspect", repository=str(repository))
+    task = Task(
+        id="task-1",
+        goal="Inspect",
+        repository=str(repository),
+        execution=TaskExecutionConfig(tool_recovery_policy=recovery_policy),
+    )
 
     with pytest.raises(KeyboardInterrupt, match="Effect preparation"):
         AgentRuntime(
@@ -474,12 +482,18 @@ def test_changed_file_cancels_prepared_effect_with_paired_observation(tmp_path: 
     assert target.read_text(encoding="utf-8") == "# Updated requirement\n"
 
 
-def test_explicit_approved_retry_executes_new_effect_once(tmp_path: Path) -> None:
+@pytest.mark.parametrize("recovery_policy", ["legacy_limits_v1", "feedback_v1"])
+def test_explicit_approved_retry_executes_new_effect_once(tmp_path: Path, recovery_policy) -> None:
     repository = tmp_path / "repository"
     repository.mkdir()
     (repository / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
     store = SQLiteStore(tmp_path / "state.db")
-    task = Task(id="task-1", goal="Inspect safely", repository=str(repository))
+    task = Task(
+        id="task-1",
+        goal="Inspect safely",
+        repository=str(repository),
+        execution=TaskExecutionConfig(tool_recovery_policy=recovery_policy),
+    )
 
     with pytest.raises(KeyboardInterrupt, match="Effect preparation"):
         AgentRuntime(
@@ -516,6 +530,7 @@ def test_explicit_approved_retry_executes_new_effect_once(tmp_path: Path) -> Non
     )
     retry_context = ToolContext(repository)
     retry_context.session_id = recovery_task.session_id or ""
+    retry_context.tool_recovery_policy = recovery_policy
     retry_preparation = ToolGateway(
         retry_context,
         [ListFilesTool()],
@@ -584,3 +599,10 @@ def test_explicit_approved_retry_executes_new_effect_once(tmp_path: Path) -> Non
     assert store.get_effect(retry.id).status is EffectStatus.SUCCEEDED
     assert store.get_approval(approval.id).status.value == "consumed"
     assert store.get_recovery_disposition(resolution.disposition.id) == resolution.disposition
+
+    if recovery_policy == "feedback_v1":
+        assert result.report.failed_tool_calls == 0
+        assert result.report.tool_calls == 1
+        checkpoint = store.get_checkpoint(task.id)
+        assert checkpoint.tool_failures == 0
+        assert checkpoint.tool_recovery_state.counted_call_ids == ["retry-call"]

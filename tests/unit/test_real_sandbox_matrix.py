@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -139,6 +140,63 @@ def test_existing_report_is_never_overwritten(tmp_path: Path) -> None:
         Matrix(tmp_path, output).run("deadbeef")
 
     assert output.read_text(encoding="utf-8") == "baseline"
+
+
+@pytest.fixture
+def selected_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    output = tmp_path / "selected.json"
+    matrix = Matrix(tmp_path, output, selected_cases=("sandboxed-argv-isolation",))
+    monkeypatch.setattr(matrix_module, "_safe_output", lambda *args, **kwargs: "")
+    matrix.add("sandboxed-argv-isolation", "filesystem", lambda: {"passed": True})
+    report = matrix._write_report(
+        _SourceEvidence("a" * 40, False, "b" * 64),
+        image="sha256:test",
+        docker_info="[]",
+        residual_before=[],
+        residual_after=[],
+        cleanup_errors=[],
+        query_errors=[],
+    )
+    assert json.loads(output.read_text(encoding="utf-8")) == report
+    return report
+
+
+def test_selected_acceptance_writes_scoped_pass_without_full_matrix_evidence(selected_report):
+    assert selected_report["status"] == "passed"
+    assert selected_report["kind"] == "real-docker-sandbox-selected-acceptance"
+    assert selected_report["selected_cases"] == ["sandboxed-argv-isolation"]
+    assert selected_report["assurance"]["daemon_fault_injection"] is False
+    assert any("unselected" in item for item in selected_report["threat_model"]["exclusions"])
+
+    full = deepcopy(selected_report)
+    full.pop("selected_cases")
+    full["kind"] = "real-docker-sandbox-acceptance"
+    with pytest.raises(ValueError, match="missing repeated race cases"):
+        _validate_report(full)
+
+
+@pytest.mark.parametrize(
+    "mutation", ["missing", "not_applicable", "no_attempt", "residual", "kind"]
+)
+def test_selected_acceptance_cannot_pass_without_matching_evidence(selected_report, mutation):
+    report = deepcopy(selected_report)
+    if mutation == "missing":
+        report["cases"] = report["cases"][1:]
+        report["summary"] = {"passed": 1}
+    elif mutation == "not_applicable":
+        report["cases"][0]["status"] = "not_applicable"
+        report["summary"] = {"passed": 1, "not_applicable": 1}
+    elif mutation == "no_attempt":
+        report["cases"][0]["attempts"] = 0
+    elif mutation == "residual":
+        report["residual_before_cleanup"] = [{"container": "leftover"}]
+        report["cases"][-1]["evidence"][0]["residual_before_cleanup"] = report[
+            "residual_before_cleanup"
+        ]
+    else:
+        report["kind"] = "real-docker-sandbox-acceptance"
+    with pytest.raises(ValueError):
+        _validate_report(report)
 
 
 def test_workspace_capacity_options_reach_the_real_sandbox(tmp_path: Path) -> None:

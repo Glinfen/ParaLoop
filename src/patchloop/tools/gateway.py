@@ -8,6 +8,8 @@ import os
 import traceback
 from collections.abc import Callable
 from contextlib import suppress
+from copy import deepcopy
+from threading import Event as CancellationEvent
 from time import perf_counter
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -39,6 +41,7 @@ from patchloop.security import (
 from patchloop.tools.base import (
     PathDeniedError,
     PermissionLevel,
+    ReadCancelled,
     Tool,
     ToolContext,
     ToolTimeoutError,
@@ -52,6 +55,7 @@ from patchloop.tools.contracts import (
     policy_failure,
     validate_arguments,
 )
+from patchloop.tools.invocation import Continuation, FinishReady, ReadSnapshot, run_serial
 from patchloop.verification import METADATA_KEY, brief, command_fact
 
 
@@ -78,8 +82,10 @@ class ToolPolicy:
         self.policy_extension = policy_extension
         self.rules = rules
         self.configuration_fingerprint = configuration_fingerprint
+        self.capabilities: dict[str, str] = {}
         self.contract_version = "legacy_v1"
         self.todo_policy = "legacy_v1"
+        self.tool_recovery_policy = "legacy_limits_v1"
         self.rule_loader: Callable[[str], list[PolicyRule]] | None = None
         self.engine = PolicyEngine()
 
@@ -103,13 +109,20 @@ class ToolPolicy:
             payload["tool_contract_version"] = self.contract_version
         if self.todo_policy != "legacy_v1":
             payload["todo_policy"] = self.todo_policy
+        if self.tool_recovery_policy != "legacy_limits_v1":
+            payload["tool_recovery_policy"] = self.tool_recovery_policy
+        payload.update(self.capabilities)
         digest = hashlib.sha256(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
         return f"tool-policy-v1:{digest}"
 
     def plan_required(self, tool: Tool, call: ToolCall, context: ToolContext) -> bool:
-        if not self.require_plan_for_mutations or tool.permission is PermissionLevel.READ:
+        if (
+            not context.legacy_limits_enforced
+            or not self.require_plan_for_mutations
+            or tool.permission is PermissionLevel.READ
+        ):
             return False
         if context.todo_policy == "legacy_v1":
             return True
@@ -131,7 +144,7 @@ class ToolPolicy:
 
     @staticmethod
     def failure_requires_replan(result: ToolResult, context: ToolContext) -> bool:
-        if result.success:
+        if not context.legacy_limits_enforced or result.success:
             return False
         failure = result.failure
         if context.todo_policy == "adaptive_v1" and failure is not None:
@@ -221,7 +234,7 @@ class ToolPolicy:
         elif self.require_plan_for_mutations and tool.permission != PermissionLevel.READ:
             if context.plan is None and self.plan_required(tool, call, context):
                 reason = f"an execution plan is required before using {call.name}"
-            elif context.requires_replan:
+            elif context.legacy_limits_enforced and context.requires_replan:
                 plan_tool = (
                     "update_todo_status or rewrite_todo_list"
                     if context.layered_context
@@ -420,6 +433,8 @@ class ToolGateway:
             raise ValueError("tool names must be unique")
         self.event_logger = event_logger
         self.policy = policy or ToolPolicy()
+        self.policy.capabilities = dict(context.capabilities)
+        self.policy.tool_recovery_policy = context.tool_recovery_policy
         self.ownership_assertion = ownership_assertion
         self.history: list[ToolResult] = []
         self.claim_validator: Callable[[str, ToolCall], bool] | None = None
@@ -429,6 +444,8 @@ class ToolGateway:
     def specifications(self) -> list[ToolSpec]:
         self.policy.contract_version = self.context.tool_contract_version
         self.policy.todo_policy = self.context.todo_policy
+        self.policy.capabilities = dict(self.context.capabilities)
+        self.policy.tool_recovery_policy = self.context.tool_recovery_policy
         return [
             tool.specification(self.context.tool_contract_version, context=self.context)
             for tool in self._tools.values()
@@ -457,6 +474,8 @@ class ToolGateway:
 
         self.policy.contract_version = self.context.tool_contract_version
         self.policy.todo_policy = self.context.todo_policy
+        self.policy.capabilities = dict(self.context.capabilities)
+        self.policy.tool_recovery_policy = self.context.tool_recovery_policy
         if self.context.structured_failures:
             return self._prepare_recovery(task_id, call)
 
@@ -511,6 +530,7 @@ class ToolGateway:
             error is None
             and self.policy.require_plan_for_mutations
             and tool.permission in {PermissionLevel.WRITE, PermissionLevel.EXECUTE}
+            and self.context.legacy_limits_enforced
             and self.context.requires_replan
         ):
             error = f"update_plan is required after the previous failure before {call.name}"
@@ -660,11 +680,17 @@ class ToolGateway:
         )
 
     def execute(self, task_id: str, call: ToolCall) -> ToolResult:
+        return run_serial(self.execute_staged(task_id, call))
+
+    def execute_staged(self, task_id: str, call: ToolCall) -> Continuation[ToolResult]:
         self.policy.contract_version = self.context.tool_contract_version
         self.policy.todo_policy = self.context.todo_policy
+        self.policy.capabilities = dict(self.context.capabilities)
+        self.policy.tool_recovery_policy = self.context.tool_recovery_policy
         if self.context.structured_failures:
-            return self._execute_recovery(task_id, call)
+            return (yield from self._execute_recovery(task_id, call))
         started = perf_counter()
+        self.context.post_edit_diagnostic = None
         self.context.diagnostics = {}
         tool = self._tools.get(call.name)
         if tool is None:
@@ -675,7 +701,7 @@ class ToolGateway:
                 error_kind=ErrorKind.UNKNOWN_TOOL,
                 output=f"unknown tool: {call.name}",
             )
-            return self._finish(task_id, call, result, started)
+            return (yield from self._finish_staged(task_id, call, result, started))
         if not self.policy.allows(tool):
             result = ToolResult(
                 call_id=call.id,
@@ -684,7 +710,7 @@ class ToolGateway:
                 error_kind=ErrorKind.PERMISSION_DENIED,
                 output=f"permission denied for {tool.permission} tool: {call.name}",
             )
-            return self._finish(task_id, call, result, started)
+            return (yield from self._finish_staged(task_id, call, result, started))
         if call.arguments_error is not None:
             result = ToolResult(
                 call_id=call.id,
@@ -693,7 +719,7 @@ class ToolGateway:
                 error_kind=ErrorKind.INVALID_ARGUMENTS,
                 output=call.arguments_error,
             )
-            return self._finish(task_id, call, result, started)
+            return (yield from self._finish_staged(task_id, call, result, started))
         try:
             assert_executable_tool_arguments(call.arguments)
             tool.input_model_for_context(self.context).model_validate(call.arguments)
@@ -705,7 +731,7 @@ class ToolGateway:
                 error_kind=ErrorKind.INVALID_ARGUMENTS,
                 output=str(exc),
             )
-            return self._finish(task_id, call, result, started)
+            return (yield from self._finish_staged(task_id, call, result, started))
         if (
             self.policy.require_plan_for_mutations
             and tool.permission in {PermissionLevel.WRITE, PermissionLevel.EXECUTE}
@@ -719,10 +745,11 @@ class ToolGateway:
                 error_kind=ErrorKind.PERMISSION_DENIED,
                 output=f"an execution plan is required before using {call.name}",
             )
-            return self._finish(task_id, call, result, started)
+            return (yield from self._finish_staged(task_id, call, result, started))
         if (
             self.policy.require_plan_for_mutations
             and tool.permission in {PermissionLevel.WRITE, PermissionLevel.EXECUTE}
+            and self.context.legacy_limits_enforced
             and self.context.requires_replan
         ):
             plan_tool = (
@@ -737,7 +764,7 @@ class ToolGateway:
                 error_kind=ErrorKind.PERMISSION_DENIED,
                 output=f"{plan_tool} is required after the previous failure before {call.name}",
             )
-            return self._finish(task_id, call, result, started)
+            return (yield from self._finish_staged(task_id, call, result, started))
         assessment = self.policy.assess(task_id, call, tool, self.context)
         approval_consumed = (task_id, call.id) in self._consumed_approval_calls
         self._emit_security(
@@ -760,14 +787,14 @@ class ToolGateway:
                 ),
                 output=assessment.reason,
             )
-            return self._finish(task_id, call, result, started)
+            return (yield from self._finish_staged(task_id, call, result, started))
         if self.ownership_assertion is not None:
             self.ownership_assertion(tool.permission)
         try:
             arguments = tool.input_model_for_context(self.context).model_validate(call.arguments)
             self.context.call_id = call.id
             try:
-                output = self.context._run_policy_checked(tool, arguments)
+                output = yield from self._dispatch(tool, arguments, call.id)
             finally:
                 self.context.call_id = None
             output_error = tool.classify_output(output)
@@ -777,6 +804,14 @@ class ToolGateway:
                 success=output_error is None,
                 output=output,
                 error_kind=output_error,
+            )
+        except ReadCancelled:
+            result = ToolResult(
+                call_id=call.id,
+                tool_name=call.name,
+                success=False,
+                error_kind=ErrorKind.PERMISSION_DENIED,
+                output='{"effect_status":"cancelled","backend_invoked":true}',
             )
         except ToolContractError as exc:
             result = ToolResult(
@@ -829,10 +864,11 @@ class ToolGateway:
             and self.policy.failure_requires_replan(result, self.context)
         ):
             self.context.requires_replan = True
-        return self._finish(task_id, call, result, started)
+        return (yield from self._finish_staged(task_id, call, result, started))
 
-    def _execute_recovery(self, task_id: str, call: ToolCall) -> ToolResult:
+    def _execute_recovery(self, task_id: str, call: ToolCall) -> Continuation[ToolResult]:
         started = perf_counter()
+        self.context.post_edit_diagnostic = None
         self.context.diagnostics = {}
         prepared = self._prepare_recovery(task_id, call)
         tool = self._tools.get(call.name)
@@ -845,7 +881,7 @@ class ToolGateway:
                 output=prepared.failure.message,
                 failure=prepared.failure,
             )
-            return self._finish(task_id, call, result, started)
+            return (yield from self._finish_staged(task_id, call, result, started))
         assessment = prepared.policy_result
         resource_key = (
             prepared.action_descriptor.resources[0].value
@@ -868,7 +904,7 @@ class ToolGateway:
                 output=failure.message,
                 failure=failure,
             )
-            return self._finish(task_id, call, result, started)
+            return (yield from self._finish_staged(task_id, call, result, started))
         assert tool is not None
         if self.ownership_assertion is not None:
             self.ownership_assertion(tool.permission)
@@ -878,7 +914,7 @@ class ToolGateway:
             )
             self.context.call_id = call.id
             try:
-                output = self.context._run_policy_checked(tool, arguments)
+                output = yield from self._dispatch(tool, arguments, call.id)
             finally:
                 self.context.call_id = None
             output_error = tool.classify_output(output)
@@ -904,6 +940,14 @@ class ToolGateway:
                     if output_error is None and "resource_version" in self.context.diagnostics
                     else None
                 ),
+            )
+        except ReadCancelled:
+            result = ToolResult(
+                call_id=call.id,
+                tool_name=call.name,
+                success=False,
+                error_kind=ErrorKind.PERMISSION_DENIED,
+                output='{"effect_status":"cancelled","backend_invoked":true}',
             )
         except ToolContractError as exc:
             result = ToolResult(
@@ -987,7 +1031,7 @@ class ToolGateway:
             and self.policy.failure_requires_replan(result, self.context)
         ):
             self.context.requires_replan = True
-        return self._finish(task_id, call, result, started)
+        return (yield from self._finish_staged(task_id, call, result, started))
 
     def execute_claimed(
         self,
@@ -996,6 +1040,18 @@ class ToolGateway:
         *,
         approval_consumed: bool,
     ) -> ToolResult:
+        return run_serial(
+            self.execute_claimed_staged(task_id, call, approval_consumed=approval_consumed)
+        )
+
+    def execute_claimed_staged(
+        self,
+        task_id: str,
+        call: ToolCall,
+        *,
+        approval_consumed: bool,
+        staged: bool = False,
+    ) -> Continuation[ToolResult]:
         """Execute a store-claimed Effect, honoring only its consumed exact approval."""
 
         key = (task_id, call.id)
@@ -1010,10 +1066,65 @@ class ToolGateway:
         previous_effect_id = self.context.effect_id
         self.context.effect_id = previous_effect_id or call.id
         try:
+            if staged:
+                return (yield from self.execute_staged(task_id, call))
             return self.execute(task_id, call)
         finally:
             self.context.effect_id = previous_effect_id
             self._consumed_approval_calls.discard(key)
+
+    def parallel_safe(self, call: ToolCall) -> bool:
+        from patchloop.tools.readonly import ListFilesTool, ReadFileTool, SearchTextTool
+
+        tool = self._tools.get(call.name)
+        return (
+            tool is not None
+            and type(tool) in {ListFilesTool, ReadFileTool, SearchTextTool}
+            and tool.scheduling == "read_parallel"
+        )
+
+    def _dispatch(self, tool: Tool, arguments: BaseModel, call_id: str) -> Continuation[str]:
+        if not self.parallel_safe(ToolCall(id=call_id, name=tool.name)):
+            return self.context._run_policy_checked(tool, arguments)
+        snapshot = ReadSnapshot(
+            tool=tool,
+            arguments=arguments.model_copy(deep=True),
+            repository=self.context.repository,
+            call_id=call_id,
+            contract=self.context.tool_contract_version,
+            output_policy=self.context.tool_output_policy,
+            exploration=self.context.exploration_policy,
+            redactor=deepcopy(
+                self.context.state_store.redactor if self.context.state_store else SecretRedactor()
+            ),
+            cancellation=CancellationEvent(),
+        )
+        outcome = yield snapshot
+        assert outcome is not None
+        self.context.diagnostics = outcome.diagnostics
+        self.context.raw_history_capture = outcome.history_capture
+        for path in reversed(outcome.recent_paths):
+            self.context.remember_access(self.context.repository / path)
+        if outcome.error is not None:
+            raise outcome.error
+        return outcome.output
+
+    def _finish_staged(
+        self,
+        task_id: str,
+        call: ToolCall,
+        result: ToolResult,
+        started: float,
+    ) -> Continuation[ToolResult]:
+        # Save local fields while this continuation waits behind earlier calls.
+        diagnostics = self.context.diagnostics
+        capture = self.context.raw_history_capture
+        diagnostic = self.context.post_edit_diagnostic
+        yield FinishReady()
+        self.context.diagnostics = diagnostics
+        self.context.raw_history_capture = capture
+        self.context.post_edit_diagnostic = diagnostic
+        return self._finish(task_id, call, result, started)
 
     def reject_prepared(
         self,
@@ -1027,6 +1138,7 @@ class ToolGateway:
         """Record a preparation-time rejection without invoking the tool backend."""
 
         started = perf_counter()
+        self.context.post_edit_diagnostic = None
         self.context.diagnostics = {}
         preparation = None if failure is not None else self.prepare_call(task_id, call)
         if failure is None and preparation is not None:
@@ -1087,6 +1199,7 @@ class ToolGateway:
         """Create the Provider observation for an action whose backend was not called."""
 
         started = perf_counter()
+        self.context.post_edit_diagnostic = None
         self.context.diagnostics = {}
         result = self._unexecuted_result(
             call,
@@ -1167,6 +1280,28 @@ class ToolGateway:
         result: ToolResult,
         started: float,
     ) -> ToolResult:
+        if result.success and self.context.post_edit_diagnostic is not None:
+            from patchloop.domain import PostEditDiagnostics
+            from patchloop.tools.syntax import diagnostic_display
+
+            redactor = (
+                self.context.state_store.redactor if self.context.state_store else SecretRedactor()
+            )
+            result.post_edit_diagnostics = PostEditDiagnostics.model_validate(
+                redactor.redact(self.context.post_edit_diagnostic.model_dump(mode="json"))
+            )
+            result.output = json.dumps(
+                {
+                    "output": result.output,
+                    "post_edit_diagnostics": diagnostic_display(result.post_edit_diagnostics),
+                },
+                ensure_ascii=False,
+            )
+        self.context.post_edit_diagnostic = None
+        if "command_display" in self.context.diagnostics:
+            display = self.context.diagnostics.pop("command_display")
+            assert isinstance(display, dict)
+            result.output = json.dumps({"message": result.output, **display}, ensure_ascii=False)
         if call.name in {"run_tests", "run_command"}:
             if (
                 call.name == "run_command"
@@ -1201,6 +1336,7 @@ class ToolGateway:
         result.duration_ms = (perf_counter() - started) * 1_000
         self.history.append(result)
         diagnostics = self.context.diagnostics
+        self.context.post_edit_diagnostic = None
         self.context.diagnostics = {}
         if self.event_logger is not None:
             self.event_logger.emit(

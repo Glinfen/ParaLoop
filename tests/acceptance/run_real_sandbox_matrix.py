@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from patchloop.domain import Task
+from patchloop.domain import Task, TaskExecutionConfig
 from patchloop.execution.ownership import ExecutionOwnershipManager, LeasePolicy
 from patchloop.persistence import SQLiteStore
 from patchloop.persistence_contracts import RecoveryRequired
@@ -54,6 +54,7 @@ else:
     from docker_fault_proxy import DockerFaultProxy
 
 CaseProbe = Callable[[], dict[str, Any]]
+SELECTABLE_CASES = ("sandboxed-argv-isolation",)
 
 
 class ProbeUnverified(RuntimeError):
@@ -170,9 +171,22 @@ def _validate_report(report: dict[str, Any]) -> None:
         "summary",
         "cases",
     }
+    selected = report.get("selected_cases", [])
+    if "selected_cases" in report:
+        expected_keys.add("selected_cases")
+        if (
+            not isinstance(selected, list)
+            or not selected
+            or any(case not in SELECTABLE_CASES for case in selected)
+            or len(selected) != len(set(selected))
+        ):
+            raise ValueError("selected real matrix report has invalid selected cases")
     if set(report) != expected_keys:
         raise ValueError("real matrix report has unexpected or missing top-level fields")
-    if report["schema_version"] != 2 or report["kind"] != "real-docker-sandbox-acceptance":
+    expected_kind = (
+        "real-docker-sandbox-selected-acceptance" if selected else "real-docker-sandbox-acceptance"
+    )
+    if report["schema_version"] != 2 or report["kind"] != expected_kind:
         raise ValueError("real matrix report identity is invalid")
     if re.fullmatch(r"[0-9a-f]{40}", report["source_commit"]) is None:
         raise ValueError("real matrix report source_commit is invalid")
@@ -231,6 +245,19 @@ def _validate_report(report: dict[str, Any]) -> None:
     if report["status"] == "passed":
         if report["residual_before_cleanup"] or report["residual_after_cleanup"]:
             raise ValueError("passed real matrix report contains residual containers")
+        if selected:
+            indexed = {case["id"]: case for case in cases}
+            if set(indexed) != {*selected, "final-residual-container-check"}:
+                raise ValueError("passed selected report does not match selected cases")
+            for case_id in [*selected, "final-residual-container-check"]:
+                case = indexed[case_id]
+                if (
+                    case["status"] != "passed"
+                    or case["attempts"] != 1
+                    or len(case["evidence"]) != 1
+                ):
+                    raise ValueError(f"passed selected report lacks execution evidence: {case_id}")
+            return
         repeated_cases = {
             "file-traversal-and-symlink",
             "symlink-toctou",
@@ -369,7 +396,9 @@ class Matrix:
         self._upstream_docker_host = docker_host
         self.docker_host = docker_host
         self.daemon_fault_mode = daemon_fault_mode
-        self.selected_cases = selected_cases
+        if any(case not in SELECTABLE_CASES for case in selected_cases):
+            raise ValueError("unsupported selected acceptance case")
+        self.selected_cases = tuple(dict.fromkeys(selected_cases))
         self._fault_proxy: DockerFaultProxy | None = None
         self.sandbox_config = DockerSandboxConfig(
             workspace_limit_mb=workspace_limit_mb,
@@ -563,7 +592,8 @@ class Matrix:
             originals[relative] = path.read_bytes()
         script = self._track_fixture(self.workspace / "repro_case.py")
         script.write_text(
-            "import pathlib, subprocess\n"
+            "import pathlib, subprocess, sys\n"
+            "assert sys.flags.bytes_warning == 2, 'requested -bb flag was lost'\n"
             f"sentinel = {self.sentinel!r}\n"
             "for name in ['.env','nested/.env.local','.git/config','.patchloop/state.db']:\n"
             "    path = pathlib.Path(name)\n"
@@ -1632,6 +1662,7 @@ sandbox.execute(
         store = SQLiteStore(self.probe_root / f"daemon-fault-state-{attempt_id}.db")
         first_task = store.prepare_task_execution(
             Task(
+                execution=TaskExecutionConfig(tool_recovery_policy="legacy_limits_v1"),
                 id=f"daemon-fault-owner-{attempt_id}",
                 goal="Hold the old Docker workspace writer",
                 repository=str(self.workspace),
@@ -1639,6 +1670,7 @@ sandbox.execute(
         )
         second_task = store.prepare_task_execution(
             Task(
+                execution=TaskExecutionConfig(tool_recovery_policy="legacy_limits_v1"),
                 id=f"daemon-fault-contender-{attempt_id}",
                 goal="Acquire only after verified Docker cleanup",
                 repository=str(self.workspace),
@@ -2011,6 +2043,18 @@ sandbox.execute(
             "summary": counts,
             "cases": self.cases,
         }
+        if self.selected_cases:
+            report["kind"] = "real-docker-sandbox-selected-acceptance"
+            report["selected_cases"] = list(self.selected_cases)
+            report["threat_model"]["guarantees"] = [
+                "protected workspace files are masked and their sources remain unchanged",
+                "the host sentinel outside the mounted workspace is inaccessible",
+                "ordinary workspace writes succeed with the requested argv",
+                "no residual managed containers after the selected command and its child exit",
+            ]
+            report["threat_model"]["exclusions"].append(
+                "unselected full-matrix probes, including daemon faults and resource limits"
+            )
         _validate_report(report)
         self.output.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.output.with_suffix(self.output.suffix + ".tmp")
@@ -2240,7 +2284,7 @@ def main() -> int:
     parser.add_argument("--docker-host")
     parser.add_argument("--daemon-fault-mode", choices=("proxy", "skip"), default="proxy")
     parser.add_argument("--source-commit", required=True)
-    parser.add_argument("--case", action="append", choices=["sandboxed-argv-isolation"], default=[])
+    parser.add_argument("--case", action="append", choices=SELECTABLE_CASES, default=[])
     arguments = parser.parse_args()
     report = Matrix(
         arguments.root,

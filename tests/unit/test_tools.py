@@ -686,12 +686,32 @@ def test_run_tests_rejects_external_config_path(tmp_path: Path) -> None:
     assert result.error_kind is ErrorKind.EXECUTION_ERROR
 
 
-def test_run_tests_classifies_syntax_failure() -> None:
+@pytest.mark.parametrize("head_tail", [False, True])
+def test_run_tests_classifies_syntax_failure(head_tail) -> None:
     result = RunTestsTool().classify_output(
-        '{"exit_code": 1, "output": "SyntaxError: invalid syntax"}'
+        json.dumps(
+            {
+                "exit_code": 1,
+                "output": {"stderr": "SyntaxError: invalid syntax"}
+                if head_tail
+                else "SyntaxError: invalid syntax",
+            }
+        )
     )
 
     assert result is ErrorKind.SYNTAX_ERROR
+
+
+def test_local_test_runner_still_uses_host_interpreter(tmp_path):
+    import sys
+
+    context = ToolContext(tmp_path, LocalProcessSandbox())
+    assert RunTestsTool._normalize_command(["pytest", "-q"], context) == [
+        sys.executable,
+        "-m",
+        "pytest",
+        "-q",
+    ]
 
 
 def test_file_enumeration_does_not_follow_external_symlink(tmp_path: Path) -> None:
@@ -862,10 +882,13 @@ def test_harness_reallocation_preserves_lines_receipts_and_is_idempotent():
 
 
 @pytest.mark.parametrize("tool_name", ["run_tests", "run_command"])
+@pytest.mark.parametrize("head_tail", [False, True])
 @pytest.mark.parametrize(
     "source_truncated,trim_body", [(True, False), (True, True), (False, True), (False, False)]
 )
-def test_command_batch_preserves_source_truncation(tool_name, source_truncated, trim_body):
+def test_command_batch_preserves_source_truncation(
+    tool_name, source_truncated, trim_body, head_tail
+):
     from patchloop.context.tool_batch import bound_tool_batch, rebound_tool_batch
     from patchloop.domain import ToolResult
     from patchloop.security import SecretRedactor
@@ -880,6 +903,15 @@ def test_command_batch_preserves_source_truncation(tool_name, source_truncated, 
                 "output": "observed line\n" * (800 if trim_body else 1),
                 "output_truncated": source_truncated,
                 "sandbox": "fake",
+                **(
+                    {
+                        "history_capture_incomplete": source_truncated,
+                        "history_missing_bytes": 123 if source_truncated else 0,
+                        "display_omitted": source_truncated,
+                    }
+                    if head_tail
+                    else {}
+                ),
             }
         ),
     )
@@ -899,6 +931,9 @@ def test_command_batch_preserves_source_truncation(tool_name, source_truncated, 
     assert shown["history_ref"].startswith("history:")
     assert messages == rebound_tool_batch(messages, per_tool_chars=8000, fits=lambda _: True)
     assert result.model_dump_json() == saved
+    if head_tail:
+        assert shown["history_capture_incomplete"] is source_truncated
+        assert shown["history_missing_bytes"] == (123 if source_truncated else 0)
 
 
 @pytest.mark.parametrize(
@@ -946,3 +981,219 @@ def test_general_command_dispatch_requires_claim_and_keeps_exact_argv(tmp_path, 
     assert captured[0][0] == argv and captured[0][1] == tmp_path
     assert captured[0][2]["timeout_seconds"] == 60
     assert refreshed
+
+
+@pytest.mark.parametrize(
+    "tool_type", [CreateFileTool, WriteFileTool, ReplaceTextTool, ApplyPatchTool]
+)
+@pytest.mark.parametrize(
+    "source,path,status",
+    [
+        ("raise RuntimeError('must never execute')\n", "sample.py", "clean"),
+        ("value = (\n", "sample.py", "invalid"),
+        ("def f():\npass\n", "sample.py", "invalid"),
+        ("value = (\n", "sample.txt", "skipped"),
+        ("#" + "x" * (256 * 1024), "sample.py", "skipped"),
+    ],
+    ids=["clean", "syntax", "indentation", "non_python", "oversize"],
+)
+def test_post_edit_compile_is_feedback_only(tmp_path, tool_type, source, path, status):
+    import hashlib
+
+    context = ToolContext(tmp_path)
+    context.post_edit_diagnostics = "python_compile_v1"
+    context.tool_recovery_policy = "feedback_v1"
+    gateway = ToolGateway(
+        context, [tool_type()], policy=ToolPolicy(frozenset({PermissionLevel.WRITE}))
+    )
+    if tool_type is not CreateFileTool:
+        (tmp_path / path).write_text("old", encoding="utf-8")
+    if tool_type in {CreateFileTool, WriteFileTool}:
+        args = {"path": path, "content": source}
+    elif tool_type is ReplaceTextTool:
+        args = {"path": path, "old_text": "old", "new_text": source}
+    else:
+        args = {"path": path, "edits": [{"old_text": "old", "new_text": source}]}
+    result = gateway.execute("task", ToolCall(id="edit", name=tool_type.name, arguments=args))
+    assert result.success and result.error_kind is None and result.validation is None
+    evidence = result.post_edit_diagnostics
+    assert evidence.status == status and evidence.checker_python and evidence.call_id == "edit"
+    assert evidence.target_sha256 == hashlib.sha256(source.encode()).hexdigest()
+    assert (tmp_path / path).read_text(encoding="utf-8") == source
+    assert not list(tmp_path.rglob("*.pyc")) and not context.requires_replan
+    assert json.loads(result.output)["post_edit_diagnostics"]["tests_run"] is False
+
+
+def test_post_edit_unchanged_and_checker_error_do_not_fail_write(tmp_path, monkeypatch):
+    import builtins
+
+    context = ToolContext(tmp_path)
+    context.post_edit_diagnostics = "python_compile_v1"
+    context.tool_recovery_policy = "feedback_v1"
+    gateway = ToolGateway(
+        context, [WriteFileTool()], policy=ToolPolicy(frozenset({PermissionLevel.WRITE}))
+    )
+    (tmp_path / "a.py").write_text("unchanged")
+    result = gateway.execute(
+        "task", ToolCall(name="write_file", arguments={"path": "a.py", "content": "unchanged"})
+    )
+    assert result.post_edit_diagnostics.reason == "unchanged"
+    from patchloop.tools import syntax
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("internal failure")
+
+    monkeypatch.setattr(syntax, "compile", broken, raising=False)
+    result = gateway.execute(
+        "task", ToolCall(name="write_file", arguments={"path": "a.py", "content": "changed"})
+    )
+    assert result.success and result.post_edit_diagnostics.status == "unavailable"
+    assert builtins.compile("1", "x", "exec")
+
+
+@pytest.mark.parametrize("benchmark", [False, True], ids=["docker", "swebench"])
+def test_command_workdir_schema_approval_fingerprint_and_execution(
+    tmp_path, monkeypatch, benchmark
+):
+    from patchloop.evaluation.swebench import SWEBenchSandbox
+    from patchloop.sandbox import DockerSandbox, DockerSandboxConfig
+    from patchloop.tools.execute import WorkdirCommandInput
+
+    (tmp_path / "sub folder").mkdir()
+    sandbox_type = SWEBenchSandbox if benchmark else DockerSandbox
+    sandbox = sandbox_type(DockerSandboxConfig(user="1000:1000"))
+    command_root = "/testbed" if benchmark else "/workspace"
+    monkeypatch.setattr(
+        sandbox, "prepare_general_execution", lambda _: {"masks": [], "image": "sha256:test"}
+    )
+    captured = []
+
+    def execute(command, repository, **kwargs):
+        argv = sandbox.build_command(command, repository, workdir=kwargs.get("workdir"))
+        assert argv[argv.index("--workdir") + 1] == command_root + (
+            "/" + kwargs["workdir"] if kwargs.get("workdir") != "." else ""
+        )
+        captured.append((repository, kwargs))
+        return SandboxResult(exit_code=0, output="ok", backend="docker")
+
+    monkeypatch.setattr(sandbox, "execute", execute)
+    context = ToolContext(tmp_path, sandbox)
+    context.command_execution_policy = "sandboxed_argv_v1"
+    context.tool_recovery_policy = "feedback_v1"
+    tool = RunCommandTool()
+    assert "workdir" not in tool.specification(context=context).parameters["properties"]
+    context.command_workdir_policy = "repository_relative_v1"
+    assert "workdir" in tool.specification(context=context).parameters["properties"]
+    root = WorkdirCommandInput(command=["python", "-m", "pytest"], workdir=".")
+    sub = WorkdirCommandInput(command=root.command, workdir="./sub folder")
+    descriptors = [tool.policy_descriptor(arg, context, include_state=False) for arg in (root, sub)]
+    assert descriptors[0].arguments_fingerprint != descriptors[1].arguments_fingerprint
+    assert descriptors[0].resources != descriptors[1].resources
+    # Direct invocation only needs policy evaluation without an ownership scan.
+    monkeypatch.setattr(
+        tool, "policy_descriptor", lambda args, ctx, **kw: descriptors[args.workdir != "."]
+    )
+    gateway = ToolGateway(context, [tool], policy=ToolPolicy(frozenset({PermissionLevel.EXECUTE})))
+    gateway.claim_validator = lambda task_id, call: True
+    result = gateway.execute_claimed(
+        "t", ToolCall(name="run_command", arguments=sub.model_dump()), approval_consumed=True
+    )
+    assert result.success and result.validation.effective_cwd == command_root + "/sub folder"
+    assert result.validation.environment_ref["cwd"] == result.validation.effective_cwd
+    assert captured[0][0] == tmp_path and captured[0][1]["workdir"] == "sub folder"
+    root_result = gateway.execute_claimed(
+        "t", ToolCall(name="run_command", arguments=root.model_dump()), approval_consumed=True
+    )
+    assert root_result.validation.effective_cwd == command_root
+    from patchloop.verification import verification_summary
+
+    summary = verification_summary([result, root_result])
+    assert len(summary["observations"]) == 2
+
+
+@pytest.mark.parametrize("termination", ["normal", "nonzero", "oom", "timeout", "cancel"])
+def test_head_tail_command_history_keeps_independent_display_fragment(tmp_path, termination):
+    from patchloop.context.engine import ContextEngine
+    from patchloop.context.tool_batch import bound_tool_batch, rebound_tool_batch
+    from patchloop.security import SecretRedactor
+
+    capture = CapturedOutput(
+        stdout_head="FIRST" + "x" * 8000,
+        stdout_tail="x" * 8000 + "LAST",
+        stderr_head="ERROR_START" + "错误\n" * 4000,
+        stderr_tail="错误\n" * 4000 + "ERROR_END",
+        stderr_chars=3_000_000,
+        stderr_bytes=6_000_000,
+        stdout_chars=3_000_000,
+        stdout_bytes=3_000_000,
+        stdout_history="FIRST",
+        history_capture_incomplete=True,
+        history_missing_bytes=100,
+    )
+
+    class Sandbox:
+        def execute(self, *args, **kwargs):
+            if termination in {"timeout", "cancel"}:
+                error = (
+                    SandboxTimeoutError()
+                    if termination == "timeout"
+                    else SandboxInterruptedError("cancel")
+                )
+                error.captured = capture
+                raise error
+            return SandboxResult(
+                exit_code=0 if termination == "normal" else 137 if termination == "oom" else 1,
+                oom_killed=termination == "oom",
+                output="old tail",
+                backend="fake",
+                captured=capture,
+                history_stdout="FIRST",
+                history_capture_incomplete=True,
+                history_missing_bytes=100,
+            )
+
+    context = ToolContext(tmp_path, Sandbox())
+    context.layered_context = True
+    context.command_output_presentation = "head_tail_v1"
+    context.tool_output_policy = "bounded_evidence_v2"
+    gateway = ToolGateway(
+        context,
+        [RunCommandTool()],
+        policy=ToolPolicy(frozenset({PermissionLevel.EXECUTE}), require_plan_for_mutations=False),
+    )
+    result = gateway.execute(
+        "t", ToolCall(name="run_command", arguments={"command": ["git", "status"]})
+    )
+    body = json.loads(result.output)
+    assert "FIRST" in body["output"]["stdout"] and "LAST" in body["output"]["stdout"]
+    assert body["history_capture_incomplete"] and body["display_omitted"]
+    history = json.loads(context.raw_history_capture[0])
+    fragment = history["display_observation"]
+    assert fragment["projection"] == "head_tail_v1" and not fragment["part_of_capture_prefix"]
+    assert "LAST" in json.dumps(fragment)
+    messages = bound_tool_batch(
+        "t",
+        [result],
+        per_tool_chars=8000,
+        fits=lambda _: True,
+        redactor=SecretRedactor(),
+        tool_output_policy="bounded_evidence_v2",
+        tool_result_presentation="compact_v1",
+    )
+
+    def fits(items):
+        return sum(len(item.content) for item in items) <= 2800
+
+    reduced = rebound_tool_batch(messages, per_tool_chars=8000, fits=fits)
+    assert fits(reduced)
+    assert reduced == rebound_tool_batch(reduced, per_tool_chars=8000, fits=fits)
+    for message in [*messages, *reduced]:
+        shown = json.loads(message.content)
+        assert "FIRST" in shown["output"]["stdout"]
+        assert "LAST" in shown["output"]["stdout"]
+        assert "ERROR_START" in shown["output"]["stderr"]
+        assert "ERROR_END" in shown["output"]["stderr"]
+        assert shown["display_omitted"] and shown["history_capture_incomplete"]
+        assert shown["history_missing_bytes"] == body["history_missing_bytes"]
+        assert shown["success"] == result.success
+        assert len(message.content) <= 8000 and ContextEngine.estimate_message(message) <= 2500

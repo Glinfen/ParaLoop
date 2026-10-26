@@ -49,6 +49,7 @@ from patchloop.execution.policy import (
     PolicyEvaluation,
     PolicyRule,
 )
+from patchloop.execution.run_policies import PolicyFacts, ResultDecision, observe_result
 from patchloop.execution.runtime_contracts import ExecutionLease, PreparedStep, ToolExecutionReceipt
 from patchloop.execution.runtime_events import RuntimeEvents
 from patchloop.execution.tool_recovery import (
@@ -69,6 +70,7 @@ from patchloop.security import PolicyDecision
 from patchloop.tools.base import PermissionLevel
 from patchloop.tools.contracts import ToolContractError, policy_failure
 from patchloop.tools.gateway import ToolGateway
+from patchloop.tools.invocation import Continuation, FinishReady, run_serial
 
 
 class ToolExecutionStore(ApprovalFlowStore, Protocol):
@@ -210,8 +212,16 @@ class ToolExecutionService:
             effect = effects[position] if position < len(effects) else None
             if effect is None or self.state_store is None or call.id in paired_call_ids:
                 continue
+            if not task.execution.legacy_limits_enforced:
+                # Cancellation can settle a later call before execute_or_replay sees it.
+                # Register before either commit or replay so recovery can count its receipt.
+                self._register_call(task, call)
             persisted = self.state_store.get_tool_result(task.id, call.id)
             if persisted is not None:
+                if not task.execution.legacy_limits_enforced and all(
+                    result.call_id != call.id for result in self.gateway.history
+                ):
+                    self.gateway.history.append(persisted)
                 yield ToolExecutionReceipt(persisted, call.id, effect.id, replayed=True)
                 paired_call_ids.add(call.id)
                 continue
@@ -259,6 +269,19 @@ class ToolExecutionService:
     def reset_labels(self) -> None:
         self._labels = {}
 
+    def _register_call(self, task: Task, call: ToolCall) -> None:
+        if (
+            task.execution.append_only_optimization == "layered_v1"
+            or task.execution.tool_contract_version == "recovery_v1"
+            or (not task.execution.legacy_limits_enforced and self.state_store is not None)
+        ):
+            guard = self._lease.lease_guard()
+            if self.state_store is None or guard is None:
+                raise LeaseLost(task.id)
+            self._labels[call.id] = self.state_store.register_tool_call(
+                task.id, call, lease_guard=guard
+            )
+
     def commit_batch(
         self,
         task: Task,
@@ -285,17 +308,23 @@ class ToolExecutionService:
         effect: Effect | None = None,
         expected_input_sequence: int | None = None,
     ) -> ToolExecutionReceipt:
-        self._lease.assert_owned()
-        if (
-            task.execution.append_only_optimization == "layered_v1"
-            or task.execution.tool_contract_version == "recovery_v1"
-        ):
-            guard = self._lease.lease_guard()
-            if self.state_store is None or guard is None:
-                raise LeaseLost(task.id)
-            self._labels[call.id] = self.state_store.register_tool_call(
-                task.id, call, lease_guard=guard
+        return run_serial(
+            self.execution_stages(
+                task, call, effect=effect, expected_input_sequence=expected_input_sequence
             )
+        )
+
+    def execution_stages(
+        self,
+        task: Task,
+        call: ToolCall,
+        *,
+        effect: Effect | None = None,
+        expected_input_sequence: int | None = None,
+        staged: bool = False,
+    ) -> Continuation[ToolExecutionReceipt]:
+        self._lease.assert_owned()
+        self._register_call(task, call)
         claimed_effect: Effect | None = None
         approval_consumed = False
         executable_call = call
@@ -306,6 +335,7 @@ class ToolExecutionService:
             None if self.state_store is None else self.state_store.get_tool_result(task.id, call.id)
         )
         if persisted is not None:
+            yield from self._ordered_settlement(staged)
             if self.gateway.context.layered_context and self.state_store is not None:
                 committed = self.state_store.get_task(task.id).plan
                 if task.plan != committed or self.gateway.context.plan != committed:
@@ -349,6 +379,7 @@ class ToolExecutionService:
                 else self.gateway.history
             )
             if len({result.call_id for result in results}) >= logical_limit:
+                yield from self._ordered_settlement(staged)
                 result = self.gateway.reject_prepared(
                     task.id,
                     call,
@@ -368,8 +399,10 @@ class ToolExecutionService:
                     replayed=False,
                 )
         if (
-            effect is None or effect.retry_of_effect_id is None
+            task.execution.legacy_limits_enforced
+            and (effect is None or effect.retry_of_effect_id is None)
         ) and self._memory.is_known_failed_action(call):
+            yield from self._ordered_settlement(staged)
             return ToolExecutionReceipt(
                 result=self.block_repeated_effect(task, call),
                 call_id=call.id,
@@ -378,6 +411,7 @@ class ToolExecutionService:
             )
         if effect is not None and self.state_store is not None:
             if effect.status is EffectStatus.PREPARED and effect.preparation_failure is not None:
+                yield from self._ordered_settlement(staged)
                 result = self.gateway.reject_prepared(
                     task.id,
                     call,
@@ -392,6 +426,7 @@ class ToolExecutionService:
                     replayed=False,
                 )
             if effect.status in {EffectStatus.DENIED, EffectStatus.CANCELLED}:
+                yield from self._ordered_settlement(staged)
                 approval_failure = None
                 if effect.approval_id is not None and effect.status is EffectStatus.DENIED:
                     approval = self.state_store.get_approval(effect.approval_id)
@@ -424,6 +459,7 @@ class ToolExecutionService:
                     replayed=False,
                 )
             if effect.status is not EffectStatus.PREPARED:
+                yield from self._ordered_settlement(staged)
                 result = ToolResult(
                     call_id=call.id,
                     tool_name=call.name,
@@ -447,6 +483,7 @@ class ToolExecutionService:
             try:
                 assert_file_preconditions(effect, self.gateway)
             except ValueError as exc:
+                yield from self._ordered_settlement(staged)
                 result = self.gateway.observe_unexecuted(
                     task.id,
                     executable_call,
@@ -471,6 +508,7 @@ class ToolExecutionService:
             try:
                 executable_call = revalidate_effect_call(effect, call, self.gateway)
             except ValueError as exc:
+                yield from self._ordered_settlement(staged)
                 result = self.gateway.reject_prepared(
                     task.id,
                     call,
@@ -515,6 +553,7 @@ class ToolExecutionService:
             try:
                 assert_file_preconditions(effect, self.gateway)
             except ValueError as exc:
+                yield from self._ordered_settlement(staged)
                 result = ToolResult(
                     call_id=call.id,
                     tool_name=call.name,
@@ -530,7 +569,8 @@ class ToolExecutionService:
                     effect_id=None if effect is None else effect.id,
                     replayed=False,
                 )
-        if self._memory.has_read_call(call):
+        if task.execution.legacy_limits_enforced and self._memory.has_read_call(call):
+            yield from self._ordered_settlement(staged)
             raw_path = call.arguments.get("path")
             path = raw_path if isinstance(raw_path, str) else "the requested path"
             result = ToolResult(
@@ -571,15 +611,27 @@ class ToolExecutionService:
         self.gateway.context.raw_history_capture = None
         self.gateway.context.effect_id = None if claimed_effect is None else claimed_effect.id
         try:
-            result = (
-                self.gateway.execute_claimed(
-                    task.id,
-                    executable_call,
-                    approval_consumed=approval_consumed,
+            if staged:
+                result = yield from (
+                    self.gateway.execute_claimed_staged(
+                        task.id,
+                        executable_call,
+                        approval_consumed=approval_consumed,
+                        staged=True,
+                    )
+                    if claimed_effect is not None
+                    else self.gateway.execute_staged(task.id, call)
                 )
-                if claimed_effect is not None
-                else self.gateway.execute(task.id, call)
-            )
+            else:
+                result = (
+                    self.gateway.execute_claimed(
+                        task.id,
+                        executable_call,
+                        approval_consumed=approval_consumed,
+                    )
+                    if claimed_effect is not None
+                    else self.gateway.execute(task.id, call)
+                )
         finally:
             self.gateway.context.effect_id = None
         self._lease.assert_owned()
@@ -618,7 +670,11 @@ class ToolExecutionService:
             self.gateway.context.raw_history_capture = None
             raise
         if mutation is not None and mutation.next_plan is not None:
-            if mutation.changed and self.gateway.context.requires_replan:
+            if (
+                task.execution.legacy_limits_enforced
+                and mutation.changed
+                and self.gateway.context.requires_replan
+            ):
                 self.gateway.context.replan_count += 1
             committed = (
                 mutation.next_plan
@@ -650,6 +706,88 @@ class ToolExecutionService:
             replayed=False,
         )
 
+    def _ordered_settlement(self, staged: bool) -> Continuation[None]:
+        # Admission can become stale before revalidation. Early receipts must
+        # wait just like gateway results, before any history or store mutation.
+        if staged:
+            yield FinishReady()
+            self._lease.assert_owned()
+
+    def can_dispatch_read(
+        self,
+        task: Task,
+        call: ToolCall,
+        effect: Effect | None,
+        reserved: int,
+    ) -> bool:
+        if not self.gateway.parallel_safe(call):
+            return False
+        if task.execution.legacy_limits_enforced and (
+            self._memory.has_read_call(call) or self._memory.is_known_failed_action(call)
+        ):
+            return False
+        if self.state_store is not None:
+            if self.state_store.get_tool_result(task.id, call.id) is not None:
+                return False
+            if effect is not None and (
+                effect.status is not EffectStatus.PREPARED
+                or effect.preparation_failure is not None
+                or effect.approval_id is not None
+                or effect.retry_of_effect_id is not None
+            ):
+                return False
+        limit = task.budget.max_logical_tool_calls
+        if limit is None and task.execution.exploration_policy == "bounded_v1":
+            limit = 40
+        if limit is not None:
+            results = (
+                self.state_store.list_tool_results(task.id)
+                if self.state_store is not None
+                else self.gateway.history
+            )
+            if len({r.call_id for r in results}) + reserved >= limit:
+                return False
+        prepared = self.gateway.prepare_call(task.id, call)
+        return prepared.error is None and prepared.policy_result.decision is PolicyDecision.ALLOW
+
+    def committed_failure_statistics(self, task: Task) -> ResultDecision:
+        """Reconcile logical failure totals from receipts, excluding recovery placeholders."""
+        if self.state_store is None:
+            results = {result.call_id: result for result in self.gateway.history}
+        else:
+            effects = {e.provider_call_id: e for e in self.state_store.list_effects(task.id)}
+            results = {
+                call.id: result
+                for call, result in self.state_store.list_committed_tool_calls(task.id)
+                if not self.is_recovery_retry_placeholder(effects.get(call.id))
+            }
+        decision = ResultDecision(0, {})
+        facts = PolicyFacts.from_task(task)
+        for result in results.values():
+            if not result.success:
+                decision = observe_result(
+                    facts, result, decision.failures, decision.repeated_errors
+                )
+        return decision
+
+    def reportable_results(self) -> list[ToolResult]:
+        if self.gateway.context.legacy_limits_enforced:
+            return self.gateway.history
+        excluded = set()
+        if self.state_store is not None:
+            excluded = {
+                effect.provider_call_id
+                for effect in self.state_store.list_effects(self.gateway.context.task_id)
+                if self.is_recovery_retry_placeholder(effect)
+            }
+        return list(
+            {
+                result.call_id: result
+                for result in self.gateway.history
+                if result.call_id not in excluded
+            }.values()
+        )
+
     def replay_recovery_results(self, task: Task) -> bool:
         """Advance the independent cursor from durable results after a crash."""
 
@@ -658,7 +796,10 @@ class ToolExecutionService:
         effects = {item.provider_call_id: item for item in self.state_store.list_effects(task.id)}
         limit_reached = False
         for call, result in self.state_store.list_committed_tool_calls(task.id):
-            if call.id in self._recovery.counted_call_ids:
+            if call.id in self._recovery.counted_call_ids or (
+                not task.execution.legacy_limits_enforced
+                and self.is_recovery_retry_placeholder(effects.get(call.id))
+            ):
                 continue
             if self.observe_recovery_result(task, call, result, effects.get(call.id)):
                 limit_reached = True
@@ -692,7 +833,9 @@ class ToolExecutionService:
             call,
             result,
             evidence,
-            max_repeated_errors=task.budget.max_repeated_errors,
+            max_repeated_errors=task.budget.max_repeated_errors
+            if task.execution.legacy_limits_enforced
+            else None,
         )
         for event in events:
             self._emit("tool_recovery." + event.kind, task, event.model_dump(mode="json"))

@@ -22,7 +22,8 @@ from patchloop.context.compaction import (
 from patchloop.context.presentation import (
     semantic_hash,
 )
-from patchloop.context.prompts import SYSTEM_PROMPT, layered_system_prompt
+from patchloop.context.prompts import SYSTEM_PROMPT as SYSTEM_PROMPT
+from patchloop.context.prompts import layered_system_prompt, system_prompt
 from patchloop.context.runtime_contracts import (
     ContextRuntimeSnapshot,
 )
@@ -183,6 +184,7 @@ class AgentRuntime:
         )
         self._policy = RunPolicyState()
         self._task_scope_id: str | None = None
+        self._acknowledged_unknown_attempt_ids: frozenset[str] = frozenset()
         self._context_service = self._new_context_service()
         self._model_calls = self._new_model_calls()
         self._events = RuntimeEvents(event_logger)
@@ -278,6 +280,7 @@ class AgentRuntime:
             control=self._scope.provider_control,
             observer=self._provider_event_observer,
             clock=self._scope.clock,
+            acknowledged_unknown_attempt_ids=self._acknowledged_unknown_attempt_ids,
         )
 
     def _with_execution_ownership(self, task: Task, action: Callable[[Task], Task]) -> Task:
@@ -303,6 +306,7 @@ class AgentRuntime:
         return self._with_execution_ownership(task, self._run_owned)
 
     def _run_owned(self, task: Task) -> Task:
+        self._acknowledged_unknown_attempt_ids = frozenset()
         self._context_service = self._new_context_service()
         self._bridge.reset(self._context_service)
         validate_task_window(task, self.provider_binding)
@@ -341,9 +345,10 @@ class AgentRuntime:
                 task.execution.todo_policy,
                 task.execution.task_notes_policy,
                 task.execution.repair_scope_policy,
+                task.execution.tool_recovery_policy,
             )
             if task.execution.append_only_optimization == "layered_v1"
-            else SYSTEM_PROMPT,
+            else system_prompt(task.execution.tool_recovery_policy),
             self._inputs.present_user_content(task, task.goal, task.created_at),
             layout=task.execution.prompt_cache_layout,
             project_instructions=task.execution.project_instructions,
@@ -389,13 +394,31 @@ class AgentRuntime:
         self._writer.save_checkpoint(state)
         return self._execute(task, state)
 
-    def resume(self, task: Task, checkpoint: RuntimeCheckpoint) -> Task:
+    def resume(
+        self,
+        task: Task,
+        checkpoint: RuntimeCheckpoint,
+        *,
+        retry_provider_request_id: str | None = None,
+    ) -> Task:
+        if retry_provider_request_id is not None:
+            current = self.state_store.get_task(task.id) if self.state_store else task
+            if current.runtime_condition is not TaskRuntimeCondition.PAUSED:
+                raise ValueError("explicit retry requires a paused checkpoint")
         return self._with_execution_ownership(
             task,
-            lambda owned_task: self._resume_owned(owned_task, checkpoint),
+            lambda owned_task: self._resume_owned(
+                owned_task, checkpoint, retry_provider_request_id=retry_provider_request_id
+            ),
         )
 
-    def _resume_owned(self, task: Task, checkpoint: RuntimeCheckpoint) -> Task:
+    def _resume_owned(
+        self,
+        task: Task,
+        checkpoint: RuntimeCheckpoint,
+        *,
+        retry_provider_request_id: str | None = None,
+    ) -> Task:
         self._context_service = self._new_context_service()
         self._bridge.reset(self._context_service)
         validate_task_window(task, self.provider_binding)
@@ -412,6 +435,10 @@ class AgentRuntime:
                         "resume plan state consistency conflict", task_id=task.id
                     ),
                 )
+        if checkpoint.capabilities != task.execution.enabled_capabilities:
+            raise CheckpointSchemaError("checkpoint capability configuration mismatch")
+        if checkpoint.tool_recovery_policy != task.execution.tool_recovery_policy:
+            raise CheckpointSchemaError("tool recovery policy conflicts with checkpoint")
         if checkpoint.tool_contract_version != task.execution.tool_contract_version:
             raise CheckpointSchemaError("tool contract version conflicts with checkpoint")
         if task.execution.tool_contract_version == "recovery_v1" and self.state_store is None:
@@ -431,6 +458,27 @@ class AgentRuntime:
         if controlled is not None:
             return controlled
         self._model_calls = self._new_model_calls()
+        if retry_provider_request_id is not None:
+            if (
+                checkpoint.pending_provider_request_id != retry_provider_request_id
+                or checkpoint.pending_effect_ids
+            ):
+                raise ValueError("explicit retry does not match the paused checkpoint")
+            if any(
+                limit is not None
+                for limit in (
+                    task.budget.max_cost_usd,
+                    task.budget.max_input_tokens,
+                    task.budget.max_output_tokens,
+                )
+            ):
+                raise ValueError(
+                    "explicit unknown-usage retry requires uncapped cumulative budgets"
+                )
+            self._acknowledged_unknown_attempt_ids = self._model_calls.authorize_request_retry(
+                retry_provider_request_id,
+                task_id=task.id,
+            )
         reconciled = reconcile_pending_model_request(
             task,
             checkpoint,
@@ -529,19 +577,31 @@ class AgentRuntime:
 
     def _advance_once(self, task: Task, state: RuntimeCheckpoint) -> Task | RuntimeAdvance:
         self._policy.restore(state.exploration_state)
-        if task.execution.tool_contract_version == "recovery_v1":
+        if (
+            task.execution.tool_contract_version == "recovery_v1"
+            or not task.execution.legacy_limits_enforced
+        ):
             self._tools.restore(state.tool_recovery_state)
             if self._tools.replay_recovery_results(task):
                 return self._fail(
                     task, ErrorKind.NO_PROGRESS, "a tool failure group reached the retry limit"
                 )
+        failure_statistics = (
+            None
+            if task.execution.legacy_limits_enforced
+            else self._tools.committed_failure_statistics(task)
+        )
         progress = StepProgress(
             next_step_index=state.next_step_index,
             messages=list(state.messages),
             previous_fingerprint=state.previous_fingerprint,
             repeated_actions=state.repeated_actions,
-            repeated_errors=dict(state.repeated_errors),
-            tool_failures=state.tool_failures,
+            repeated_errors=dict(state.repeated_errors)
+            if failure_statistics is None
+            else failure_statistics.repeated_errors,
+            tool_failures=state.tool_failures
+            if failure_statistics is None
+            else failure_statistics.failures,
             elapsed_seconds=state.elapsed_seconds,
         )
         context_engine = self.context_engine or ContextEngine(
@@ -687,6 +747,10 @@ class AgentRuntime:
                     finalizing = decision.finalizing
                     if decision.error_kind is not None:
                         return self._fail(task, decision.error_kind, decision.reason or "")
+                if not replay_prompt and persisted_step is None:
+                    self._bridge.environment.prepare(
+                        task, self.gateway, step_index, state.consumed_input_sequence
+                    )
                 layered_memory = None
                 memory_projection = None
                 output_before_context = self.model_accounting.output_tokens
@@ -1082,6 +1146,37 @@ class AgentRuntime:
                 # A completed step can outlive its final checkpoint after a crash.
                 # Reconstruct this group's presentations from committed receipts once.
                 step.tool_results = []
+                from patchloop.execution.tool_batch import ToolBatchScheduler
+
+                def check_read_batch(step: AgentStep = step) -> None:
+                    self._scope.assert_owned()
+                    if self.state_store is not None:
+                        control = self.state_store.get_pending_control(task.id)
+                        if control is not None:
+                            raise ControlRequested(task.id, control.id)
+                    pending = self._inputs.pending(task, step.consumed_input_sequence)
+                    if pending:
+                        raise InputRevisionConflict(
+                            task.session_id or task.id,
+                            step.consumed_input_sequence,
+                            pending[-1].sequence,
+                        )
+                    if (
+                        progress.elapsed_seconds + self._scope.clock() - started
+                        > task.budget.max_seconds
+                    ):
+                        raise ProviderError(
+                            ProviderErrorKind.BUDGET_EXCEEDED, "tool batch deadline exceeded"
+                        )
+
+                tool_batch = ToolBatchScheduler(
+                    self._tools,
+                    task,
+                    response.tool_calls,
+                    effects,
+                    step.consumed_input_sequence,
+                    check_read_batch,
+                )
                 for position, call in enumerate(response.tool_calls):
                     controlled = self._apply_pending_control(task)
                     if controlled is not None:
@@ -1105,12 +1200,8 @@ class AgentRuntime:
                         )
                     effect = effects[position] if position < len(effects) else None
                     try:
-                        result = self._tools.execute_or_replay(
-                            task,
-                            call,
-                            effect=effect,
-                            expected_input_sequence=step.consumed_input_sequence,
-                        ).result
+                        tool_receipt = tool_batch.get(position)
+                        result = tool_receipt.result
                     except InputRevisionConflict:
                         return self._supersede_response_for_inputs(
                             task,
@@ -1182,7 +1273,10 @@ class AgentRuntime:
                             diff=self.gateway.context.changes.diff(),
                         )
                     if (
-                        task.execution.tool_contract_version == "recovery_v1"
+                        (
+                            task.execution.tool_contract_version == "recovery_v1"
+                            or not task.execution.legacy_limits_enforced
+                        )
                         and not self._tools.is_recovery_retry_placeholder(effect)
                         and self._tools.observe_recovery_result(task, call, result, effect)
                     ):
@@ -1191,7 +1285,11 @@ class AgentRuntime:
                             ErrorKind.NO_PROGRESS,
                             "a tool failure group reached the retry limit",
                         )
-                    if not result.success and not self._tools.is_recovery_retry_placeholder(effect):
+                    if (
+                        not result.success
+                        and not self._tools.is_recovery_retry_placeholder(effect)
+                        and (task.execution.legacy_limits_enforced or not tool_receipt.replayed)
+                    ):
                         outcome = observe_result(
                             PolicyFacts.from_task(task),
                             result,
@@ -1214,7 +1312,10 @@ class AgentRuntime:
                         progress.tool_specifications,
                         context_engine,
                     )
-                if self.gateway.context.replan_count > task.budget.max_replans:
+                if (
+                    task.execution.legacy_limits_enforced
+                    and self.gateway.context.replan_count > task.budget.max_replans
+                ):
                     return self._fail(
                         task,
                         ErrorKind.BUDGET_EXCEEDED,
@@ -1424,7 +1525,7 @@ class AgentRuntime:
                     )
                 ],
             )
-        self.gateway.context.requires_replan = True
+        self.gateway.context.requires_replan = task.execution.legacy_limits_enforced
         self._bridge.append_messages(
             task,
             progress.messages,
@@ -1600,7 +1701,9 @@ class AgentRuntime:
         return build_report(
             ReportInputs(
                 summary=summary,
-                facts=self._bridge.facts(),
+                facts=self._bridge.facts().model_copy(
+                    update={"tool_results": self._tools.reportable_results()}
+                ),
                 diff=self.gateway.context.changes.diff(),
                 replan_count=self.gateway.context.replan_count,
                 verification=self._bridge.verification_facts(),
@@ -1616,7 +1719,10 @@ class AgentRuntime:
                 if self._context_service.initialized
                 else empty_cache_usage(),
                 recovery=self._tools.snapshot(),
-                recovery_enabled=self.gateway.context.tool_contract_version == "recovery_v1",
+                recovery_enabled=self.gateway.context.tool_contract_version == "recovery_v1"
+                or not self.gateway.context.legacy_limits_enforced,
+                capabilities=self.gateway.context.capabilities,
+                tool_recovery_policy=self.gateway.context.tool_recovery_policy,
             )
         )
 

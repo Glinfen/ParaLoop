@@ -14,7 +14,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
 from enum import StrEnum
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 from uuid import uuid4
@@ -104,6 +104,7 @@ InterruptionProbe = Callable[[], str | None]
 
 
 class SandboxResult(BaseModel):
+    captured: CapturedOutput | None = Field(default=None, exclude=True)
     exit_code: int
     output: str
     backend: str
@@ -120,6 +121,26 @@ class SandboxResult(BaseModel):
     image_id: str | None = None
 
 
+def resolve_command_workdir(repository: Path, workdir: str) -> Path:
+    from patchloop.execution.policy import ResourceKind, ResourceSelector
+
+    root = repository.resolve(strict=True)
+    windows = PureWindowsPath(workdir)
+    posix = PurePosixPath(workdir.replace("\\", "/"))
+    if windows.drive or windows.root or posix.is_absolute() or ".." in posix.parts:
+        raise ValueError("workdir must be a repository-relative directory")
+    ResourceSelector(kind=ResourceKind.PATH, value=posix.as_posix())
+    if any(part.casefold() == ".venv" for part in posix.parts):
+        raise ValueError("host virtual environment is not a command workdir")
+    path = (root / posix).resolve(strict=True)
+    if not path.is_relative_to(root) or not path.is_dir():
+        raise ValueError("workdir escapes repository or is not a directory")
+    ResourceSelector(kind=ResourceKind.PATH, value=path.relative_to(root).as_posix())
+    if any(part.casefold() == ".venv" for part in path.relative_to(root).parts):
+        raise ValueError("host virtual environment is not a command workdir")
+    return path
+
+
 class CommandSandbox(Protocol):
     name: str
 
@@ -130,6 +151,7 @@ class CommandSandbox(Protocol):
         *,
         timeout_seconds: float,
         max_output_chars: int,
+        workdir: str | None = None,
     ) -> SandboxResult: ...
 
 
@@ -801,11 +823,12 @@ class LocalProcessSandbox(_ManagedSandboxBase):
         *,
         timeout_seconds: float,
         max_output_chars: int,
+        workdir: str | None = None,
     ) -> SandboxResult:
         creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
         process = subprocess.Popen(
             command,
-            cwd=repository,
+            cwd=repository if workdir is None else resolve_command_workdir(repository, workdir),
             env=_minimal_environment(),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -832,6 +855,7 @@ class LocalProcessSandbox(_ManagedSandboxBase):
             output_truncated=captured.truncated,
             stdout_bytes=captured.stdout_bytes,
             stderr_bytes=captured.stderr_bytes,
+            captured=captured,
             history_stdout=captured.stdout_history,
             history_stderr=captured.stderr_history,
             history_missing_bytes=captured.history_missing_bytes,
@@ -927,6 +951,7 @@ class _SupervisorHandle:
 
 class DockerSandbox(_ManagedSandboxBase):
     name = "docker"
+    command_root = "/workspace"
 
     def __init__(
         self,
@@ -1044,7 +1069,14 @@ class DockerSandbox(_ManagedSandboxBase):
             result[0] = "python"
         return result
 
-    def _sandbox_arguments(self, repository: Path) -> list[str]:
+    def effective_cwd(self, repository: Path, workdir: str | None = None) -> str:
+        if workdir is None:
+            return self.command_root
+        root = repository.resolve(strict=True)
+        relative = resolve_command_workdir(root, workdir).relative_to(root).as_posix()
+        return self.command_root + ("/" + relative if relative != "." else "")
+
+    def _sandbox_arguments(self, repository: Path, workdir: str | None = None) -> list[str]:
         repository = repository.resolve(strict=True)
         network = "bridge" if self.config.network_enabled else "none"
         arguments = [
@@ -1070,7 +1102,7 @@ class DockerSandbox(_ManagedSandboxBase):
             "--mount",
             f"type=bind,source={repository},target=/workspace,bind-recursive=disabled",
             "--workdir",
-            "/workspace",
+            self.effective_cwd(repository, workdir),
         ]
         user = self._effective_user()
         if user is not None:
@@ -1093,12 +1125,14 @@ class DockerSandbox(_ManagedSandboxBase):
                 )
         return arguments
 
-    def build_command(self, command: list[str], repository: Path) -> list[str]:
+    def build_command(
+        self, command: list[str], repository: Path, *, workdir: str | None = None
+    ) -> list[str]:
         return [
             "docker",
             "run",
             "--rm",
-            *self._sandbox_arguments(repository),
+            *self._sandbox_arguments(repository, workdir),
             self.config.image,
             *self._container_command(command),
         ]
@@ -1112,13 +1146,14 @@ class DockerSandbox(_ManagedSandboxBase):
         execution_id: str,
         image: str | None = None,
         purpose: Literal["workload", "preflight"] = "workload",
+        workdir: str | None = None,
     ) -> tuple[list[str], str]:
         container_name = f"patchloop-{command_id}"
         return (
             [
                 "docker",
                 "create",
-                *self._sandbox_arguments(repository),
+                *self._sandbox_arguments(repository, workdir),
                 "--name",
                 container_name,
                 "--label",
@@ -1161,6 +1196,7 @@ class DockerSandbox(_ManagedSandboxBase):
         *,
         timeout_seconds: float,
         max_output_chars: int,
+        workdir: str | None = None,
     ) -> SandboxResult:
         repository = repository.resolve(strict=True)
         capacity = self._verify_workspace_capacity(repository)
@@ -1179,6 +1215,7 @@ class DockerSandbox(_ManagedSandboxBase):
             max_output_chars=max_output_chars,
             purpose="workload",
             image=image,
+            **({"workdir": workdir} if workdir is not None else {}),
         )
 
     def _verify_workspace_capacity(self, repository: Path) -> WorkspaceCapacityEvidence | None:
@@ -1369,6 +1406,7 @@ class DockerSandbox(_ManagedSandboxBase):
         max_output_chars: int,
         purpose: Literal["workload", "preflight"],
         image: str | None = None,
+        workdir: str | None = None,
     ) -> SandboxResult:
         command_id = str(uuid4())
         execution_id = self._execution_id or f"standalone-{uuid4()}"
@@ -1379,6 +1417,7 @@ class DockerSandbox(_ManagedSandboxBase):
             execution_id=execution_id,
             image=image,
             purpose=purpose,
+            **({"workdir": workdir} if workdir is not None else {}),
         )
         control_dir = Path(tempfile.mkdtemp(prefix="patchloop-sandbox-control-"))
         if os.name != "nt":
@@ -1507,6 +1546,7 @@ class DockerSandbox(_ManagedSandboxBase):
                 stdout_bytes=captured.stdout_bytes,
                 stderr_bytes=captured.stderr_bytes,
                 oom_killed=outcome.oom_killed,
+                captured=captured,
                 history_stdout=captured.stdout_history,
                 history_stderr=captured.stderr_history,
                 history_missing_bytes=captured.history_missing_bytes,

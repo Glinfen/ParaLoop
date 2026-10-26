@@ -236,7 +236,20 @@ class LayeredWorkflow(ContextWorkflowHost):
         self._notes_checked_result_count = len(facts.tool_results)
         notes = checked_notes
         environment = None
-        if features.execution_environment:
+        if (
+            features.execution_environment
+            and task.execution.environment_observation == "workspace_v1"
+        ):
+            environment = None if facts.environment is None else dict(facts.environment)
+            if environment is not None:
+                # The optional 256-unit block prioritizes workspace and Git facts.
+                # Unknown target-language details remain in the detached observation.
+                for key in ("shell", "interpreter_version", "container_workspace"):
+                    if environment.get(key) == "unknown":
+                        environment.pop(key)
+                if environment.get("workspace_ref") == environment.get("cwd"):
+                    environment.pop("workspace_ref")
+        elif features.execution_environment:
             environment = ExecutionEnvironmentV1(
                 backend=task.execution.sandbox_backend,
                 workspace_ref=task.repository,

@@ -227,7 +227,10 @@ def test_memory_model_benchmark_requires_explicit_evaluation_credentials(
 
 
 @pytest.mark.parametrize("scope", ["off", "scope_check_v1"])
-def test_run_uses_provider_and_persists_result(tmp_path: Path, monkeypatch: object, scope) -> None:
+@pytest.mark.parametrize("recovery_policy", [None, "legacy_limits_v1"])
+def test_run_uses_provider_and_persists_result(
+    tmp_path: Path, monkeypatch: object, scope, recovery_policy
+) -> None:
     provider = FakeProvider(
         [
             ModelResponse(
@@ -253,6 +256,7 @@ def test_run_uses_provider_and_persists_result(tmp_path: Path, monkeypatch: obje
             "--repo",
             str(tmp_path),
             *(["--repair-scope-policy", scope] if scope != "off" else []),
+            *(["--tool-recovery-policy", recovery_policy] if recovery_policy else []),
         ],
     )
 
@@ -273,6 +277,10 @@ def test_run_uses_provider_and_persists_result(tmp_path: Path, monkeypatch: obje
     status_payload = json.loads(status.output)
     saved = SQLiteStore(tmp_path / ".patchloop/patchloop.db").get_task(payload["id"])
     assert saved.execution.repair_scope_policy == scope
+    assert saved.execution.tool_recovery_policy == (recovery_policy or "feedback_v1")
+    assert saved.report.tool_recovery_policy == saved.execution.tool_recovery_policy
+    expected_prompt = "not a" if recovery_policy is None else "Replan when verification fails"
+    assert expected_prompt in provider.requests[0][0][0].content
     assert status_payload["status"] == "completed"
     assert status_payload["report"]["cache_hit_rate"] == 0.8
     assert diff.exit_code == 0 and "No changes." in diff.output
@@ -523,3 +531,68 @@ def test_run_freezes_wide_configuration_and_explicit_cumulative_limit(tmp_path, 
     capacity = json.loads(status.output)["context_budget"]
     assert capacity["cumulative"]["input"] == {"enabled": False, "limit": None}
     assert capacity["command_execution_policy"] == "restricted_v1"
+
+
+@pytest.mark.parametrize("policy", ["legacy_limits_v1", "feedback_v1"])
+def test_tools_preview_selects_recovery_description(tmp_path, policy):
+    result = runner.invoke(
+        app, ["tools", "--repo", str(tmp_path), "--tool-recovery-policy", policy]
+    )
+    assert result.exit_code == 0, result.output
+    plan = next(item for item in json.loads(result.output) if item["name"] == "update_plan")
+    assert ("optional" in plan["description"]) == (policy == "feedback_v1")
+
+
+def test_cli_rejects_unknown_recovery_policy(tmp_path):
+    result = runner.invoke(
+        app, ["tools", "--repo", str(tmp_path), "--tool-recovery-policy", "unknown"]
+    )
+    assert result.exit_code != 0
+
+
+def test_run_freezes_explicit_capability_flags(tmp_path, monkeypatch):
+    provider = FakeProvider([ModelResponse(content="Done")])
+    monkeypatch.setattr("patchloop.cli._provider_from_env", lambda *_: provider)
+    result = runner.invoke(
+        app,
+        [
+            "run",
+            "Inspect",
+            "--repo",
+            str(tmp_path),
+            "--post-edit-diagnostics",
+            "python_compile_v1",
+            "--command-output-presentation",
+            "head_tail_v1",
+            "--environment-observation",
+            "workspace_v1",
+            "--tool-scheduling-policy",
+            "read_parallel_v1",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    saved = SQLiteStore(tmp_path / ".patchloop/patchloop.db").get_task(
+        json.loads(result.output)["id"]
+    )
+    assert len(saved.execution.enabled_capabilities) == 4
+    assert saved.report.capabilities == saved.execution.enabled_capabilities
+
+
+def test_tools_preview_only_exposes_workdir_when_enabled(tmp_path):
+    original = runner.invoke(app, ["tools", "--repo", str(tmp_path)])
+    enabled = runner.invoke(
+        app,
+        [
+            "tools",
+            "--repo",
+            str(tmp_path),
+            "--command-execution-policy",
+            "sandboxed_argv_v1",
+            "--command-workdir-policy",
+            "repository_relative_v1",
+        ],
+    )
+    assert original.exit_code == enabled.exit_code == 0
+    for result, expected in [(original, False), (enabled, True)]:
+        tool = next(x for x in json.loads(result.output) if x["name"] == "run_command")
+        assert ("workdir" in tool["parameters"]["properties"]) is expected

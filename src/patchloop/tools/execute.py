@@ -7,7 +7,7 @@ import sys
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import ClassVar
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from patchloop.domain import ErrorKind
 from patchloop.execution.policy import ActionDescriptor
@@ -81,16 +81,17 @@ class RunTestsTool(Tool):
             )
         except SandboxTimeoutError as exc:
             _end_validation(context, termination="timeout", output_truncated=True)
-            _record_timeout_capture(context, exc, command)
+            _record_timeout_capture(context, exc, command, min(request.max_output_chars, 8000))
             raise ToolTimeoutError(
                 f"test command timed out after {request.timeout_seconds:g} seconds"
             ) from exc
         except SandboxInterruptedError as exc:
             _end_validation(context, termination="cancelled", output_truncated=True)
-            _record_timeout_capture(context, exc, command)
+            _record_timeout_capture(context, exc, command, min(request.max_output_chars, 8000))
             raise ValueError(str(exc)) from exc
         except SandboxError as exc:
             raise ValueError(str(exc)) from exc
+        completed = _present_completed(context, completed, min(request.max_output_chars, 8000))
         completed = _safe_completed(context, completed)
         _record_history_capture(context, completed)
         _record_execution_identity(context, completed)
@@ -109,6 +110,7 @@ class RunTestsTool(Tool):
                 "output_truncated": completed.output_truncated,
                 "stdout_bytes": completed.stdout_bytes,
                 "stderr_bytes": completed.stderr_bytes,
+                **_capture_metadata(context, completed),
                 **(
                     {"command": command, "termination": "oom" if completed.oom_killed else "exited"}
                     if context.tool_output_policy == "bounded_evidence_v2"
@@ -125,6 +127,8 @@ class RunTestsTool(Tool):
             return ErrorKind.TEST_FAILURE
         if not isinstance(payload, dict) or payload.get("exit_code") != 0:
             details = payload.get("output", "") if isinstance(payload, dict) else output
+            if isinstance(details, dict):
+                details = "\n".join(str(value) for value in details.values())
             if isinstance(details, str) and (
                 "SyntaxError" in details or "IndentationError" in details
             ):
@@ -138,12 +142,17 @@ class RunTestsTool(Tool):
             raise ValueError("test command cannot be empty")
         executable = Path(command[0]).name.casefold()
         arguments = command[1:]
+        # A container cannot execute the host venv path. Choose its interpreter here,
+        # even after run_command enables Docker's verbatim argv execution mode.
+        python = (
+            "python" if context and isinstance(context.sandbox, DockerSandbox) else sys.executable
+        )
         if executable in {"python", "python.exe", "python3", "python3.exe", "py", "py.exe"}:
             if arguments[:2] not in (["-m", "pytest"], ["-m", "unittest"]):
                 raise ValueError("Python test command must use '-m pytest' or '-m unittest'")
-            normalized = [sys.executable, *arguments]
+            normalized = [python, *arguments]
         elif executable in {"pytest", "pytest.exe", "py.test", "py.test.exe"}:
-            normalized = [sys.executable, "-m", "pytest", *arguments]
+            normalized = [python, "-m", "pytest", *arguments]
         else:
             raise ValueError("only pytest and unittest test commands are allowed")
         for argument in normalized[3:]:
@@ -172,6 +181,27 @@ class SandboxedCommandInput(RunCommandInput):
     timeout_seconds: float = Field(default=60.0, gt=0, le=300)
 
 
+class WorkdirCommandInput(SandboxedCommandInput):
+    workdir: str = Field(default=".", min_length=1)
+
+    @field_validator("workdir")
+    @classmethod
+    def normalize_workdir(cls, value: str) -> str:
+        if not value or PureWindowsPath(value).drive or PureWindowsPath(value).root:
+            raise ValueError("workdir must be repository relative")
+        return PurePosixPath(value.replace("\\", "/")).as_posix()
+
+
+def command_workdir(context: ToolContext, value: str) -> str:
+    from patchloop.sandbox import resolve_command_workdir
+
+    return (
+        resolve_command_workdir(context.repository, value)
+        .relative_to(context.repository)
+        .as_posix()
+    )
+
+
 class RunCommandTool(Tool):
     name = "run_command"
     description = "Run one allowlisted diagnostic command: git status/diff or Python compileall."
@@ -179,6 +209,8 @@ class RunCommandTool(Tool):
     permission = PermissionLevel.EXECUTE
 
     def input_model_for_context(self, context: ToolContext) -> type[RunCommandInput]:
+        if context.command_workdir_policy == "repository_relative_v1":
+            return WorkdirCommandInput
         return (
             SandboxedCommandInput
             if context.command_execution_policy == "sandboxed_argv_v1"
@@ -196,6 +228,12 @@ class RunCommandTool(Tool):
                 "The command may modify ordinary workspace files. A successful command is evidence "
                 "about that command, not proof that the task is complete."
             )
+            if context.command_workdir_policy == "repository_relative_v1":
+                spec.description += (
+                    " Each call starts a new process. cd, export and venv activation do not "
+                    "persist across calls. Use repository-relative workdir (default .), explicit "
+                    "interpreter paths and argv; explicitly invoke a shell for compound commands."
+                )
         return spec
 
     def policy_descriptor(
@@ -214,6 +252,11 @@ class RunCommandTool(Tool):
 
         if not isinstance(context.sandbox, DockerSandbox):
             raise ValueError("sandboxed_argv_v1 requires Docker isolation")
+        cwd = (
+            command_workdir(context, WorkdirCommandInput.model_validate(arguments).workdir)
+            if context.command_workdir_policy == "repository_relative_v1"
+            else None
+        )
         identity = context.sandbox.prepare_general_execution(context.repository)
         if context.state_store is not None:
             store_path = context.state_store.path.resolve()
@@ -238,6 +281,7 @@ class RunCommandTool(Tool):
                     SandboxedCommandInput.model_validate(arguments).command
                 ),
                 ResourceSelector(kind=ResourceKind.WORKSPACE, value="."),
+                *((ResourceSelector(kind=ResourceKind.PATH, value=cwd),) if cwd else ()),
             ),
             arguments_fingerprint=digest(arguments.model_dump(mode="json")),
             resource_state_fingerprint=digest(
@@ -274,6 +318,17 @@ class RunCommandTool(Tool):
         else:
             command = self._normalize_command(request.command, context.repository)
         _begin_validation(context, request.command, command)
+        workdir = (
+            command_workdir(context, request.workdir)
+            if isinstance(request, WorkdirCommandInput)
+            else None
+        )
+        if workdir is not None:
+            metadata = context.diagnostics[METADATA_KEY]
+            assert isinstance(metadata, dict)
+            assert isinstance(context.sandbox, DockerSandbox)
+            metadata["effective_cwd"] = context.sandbox.effective_cwd(context.repository, workdir)
+            metadata["environment_ref"]["cwd"] = metadata["effective_cwd"]
         sandbox = context.sandbox
         if sandbox is None:
             raise ValueError("sandbox_not_configured")
@@ -282,6 +337,7 @@ class RunCommandTool(Tool):
             completed = sandbox.execute(
                 command,
                 context.repository,
+                **({"workdir": workdir} if workdir is not None else {}),
                 timeout_seconds=request.timeout_seconds,
                 max_output_chars=(
                     min(request.max_output_chars, 8000)
@@ -291,16 +347,17 @@ class RunCommandTool(Tool):
             )
         except SandboxTimeoutError as exc:
             _end_validation(context, termination="timeout", output_truncated=True)
-            _record_timeout_capture(context, exc, command)
+            _record_timeout_capture(context, exc, command, min(request.max_output_chars, 8000))
             raise ToolTimeoutError(
                 f"command timed out after {request.timeout_seconds:g} seconds"
             ) from exc
         except SandboxInterruptedError as exc:
             _end_validation(context, termination="cancelled", output_truncated=True)
-            _record_timeout_capture(context, exc, command)
+            _record_timeout_capture(context, exc, command, min(request.max_output_chars, 8000))
             raise ValueError(str(exc)) from exc
         except SandboxError as exc:
             raise ValueError(str(exc)) from exc
+        completed = _present_completed(context, completed, min(request.max_output_chars, 8000))
         completed = _safe_completed(context, completed)
         _record_history_capture(context, completed)
         _record_execution_identity(context, completed)
@@ -319,6 +376,7 @@ class RunCommandTool(Tool):
                 "output_truncated": completed.output_truncated,
                 "stdout_bytes": completed.stdout_bytes,
                 "stderr_bytes": completed.stderr_bytes,
+                **_capture_metadata(context, completed),
                 **(
                     {"command": command, "termination": "oom" if completed.oom_killed else "exited"}
                     if context.tool_output_policy == "bounded_evidence_v2"
@@ -424,7 +482,11 @@ def _record_history_capture(context: ToolContext, completed: SandboxResult) -> N
                 {
                     "display_observation": {
                         "text": completed.output,
-                        "projection": "display_tail",
+                        "projection": (
+                            "head_tail_v1"
+                            if context.command_output_presentation == "head_tail_v1"
+                            else "display_tail"
+                        ),
                         "part_of_capture_prefix": False,
                     }
                 }
@@ -446,13 +508,31 @@ def _record_timeout_capture(
     context: ToolContext,
     error: SandboxTimeoutError | SandboxInterruptedError,
     command: list[str],
+    limit: int = 8000,
 ) -> None:
+    if context.command_output_presentation == "head_tail_v1":
+        from patchloop.sandbox_output import head_tail_streams
+
+        output, omitted = (
+            head_tail_streams(error.captured, limit) if error.captured is not None else ({}, False)
+        )
+        context.diagnostics["command_display"] = {
+            "output": {name: _safe_command_text(context, text) for name, text in output.items()},
+            "output_presentation": "head_tail_v1",
+            "display_omitted": omitted,
+            "history_capture_incomplete": True,
+            "history_missing_bytes": "unknown",
+            "termination": (
+                error.reason if isinstance(error, SandboxInterruptedError) else "timeout"
+            ),
+        }
     if error.captured is not None:
         _end_validation(context, details=error.captured.stdout_tail + error.captured.stderr_tail)
     if (not context.layered_context and context.tool_contract_version != "recovery_v1") or (
         error.captured is None
     ):
         return
+    command_display = context.diagnostics.get("command_display")
     body = json.dumps(
         {
             "stdout": _safe_command_text(context, error.captured.stdout_history),
@@ -467,11 +547,26 @@ def _record_timeout_capture(
                     "display_observation": {
                         "stdout": _safe_command_text(context, error.captured.stdout_tail),
                         "stderr": _safe_command_text(context, error.captured.stderr_tail),
-                        "projection": "display_tail",
+                        "projection": (
+                            "head_tail_v1"
+                            if context.command_output_presentation == "head_tail_v1"
+                            else "display_tail"
+                        ),
                         "part_of_capture_prefix": False,
                     },
                 }
                 if context.tool_output_policy == "bounded_evidence_v2"
+                else {}
+            ),
+            **(
+                {
+                    "display_observation": {
+                        **command_display,
+                        "projection": "head_tail_v1",
+                        "part_of_capture_prefix": False,
+                    }
+                }
+                if isinstance(command_display, dict)
                 else {}
             ),
         },
@@ -518,3 +613,34 @@ def _record_execution_identity(context: ToolContext, completed: SandboxResult) -
             "execution_id": completed.execution_id,
             "managed_command_id": completed.managed_command_id,
         }
+
+
+def _present_completed(context: ToolContext, completed: SandboxResult, limit: int) -> SandboxResult:
+    if context.command_output_presentation != "head_tail_v1" or completed.captured is None:
+        return completed
+    from patchloop.sandbox_output import head_tail_streams, render_head_tail
+
+    output, omitted = render_head_tail(completed.captured, limit)
+    context.diagnostics["command_output_streams"] = {
+        name: _safe_command_text(context, text)
+        for name, text in head_tail_streams(completed.captured, limit)[0].items()
+    }
+    return completed.model_copy(update={"output": output, "output_truncated": omitted})
+
+
+def _capture_metadata(context: ToolContext, completed: SandboxResult) -> dict[str, object]:
+    if context.command_output_presentation != "head_tail_v1":
+        return {}
+    return {
+        **(
+            {
+                "output": context.diagnostics.pop("command_output_streams"),
+                "output_presentation": "head_tail_v1",
+            }
+            if "command_output_streams" in context.diagnostics
+            else {}
+        ),
+        "display_omitted": completed.output_truncated,
+        "history_capture_incomplete": completed.history_capture_incomplete,
+        "history_missing_bytes": completed.history_missing_bytes,
+    }

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -30,6 +30,12 @@ from patchloop.providers.base import (
 
 
 class RuntimeCheckpoint(BaseModel):
+    capabilities: dict[str, str] = Field(
+        default_factory=dict, frozen=True, exclude_if=lambda v: not v
+    )
+    tool_recovery_policy: Literal["legacy_limits_v1", "feedback_v1"] = Field(
+        default="legacy_limits_v1", frozen=True, exclude_if=lambda v: v == "legacy_limits_v1"
+    )
     exploration_state: dict[str, Any] = Field(
         default_factory=dict, exclude_if=lambda value: not value
     )

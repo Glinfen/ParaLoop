@@ -103,6 +103,120 @@ class GitAdapter:
         self.executable = executable
         self.timeout = timeout
 
+    @staticmethod
+    def _environment() -> dict[str, str]:
+        env = {
+            key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")
+        }
+        env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", GIT_LITERAL_PATHSPECS="1")
+        return env
+
+    def observe_workspace(self, repository: Path) -> dict[str, object]:
+        """One bounded observation, sharing a deadline and byte allowance."""
+        import threading
+        from time import monotonic
+
+        from patchloop.sandbox_output import (
+            OutputCollectionError,
+            OutputCollectionInterrupted,
+            collect_process_output,
+        )
+
+        result: dict[str, object] = dict.fromkeys(
+            ("head", "branch", "staged", "unstaged", "conflicts", "untracked"), "unknown"
+        )
+        result["availability"] = "unknown"
+        deadline = monotonic() + 1.0
+        remaining = 256 * 1024
+
+        def run(args: list[str], *, first: bool = False) -> tuple[str, bool]:
+            nonlocal remaining
+            if monotonic() >= deadline or remaining <= 0:
+                return "", False
+            record = threading.Event()
+            try:
+                process = subprocess.Popen(
+                    [
+                        self.executable,
+                        "-c",
+                        f"core.hooksPath={os.devnull}",
+                        "-c",
+                        "core.fsmonitor=false",
+                        "-c",
+                        "core.untrackedCache=false",
+                        *args,
+                    ],
+                    cwd=repository,
+                    env=self._environment(),
+                    shell=False,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+            except OSError:
+                return "", False
+
+            def terminate(reason: str) -> None:
+                if process.poll() is None:
+                    process.kill()
+                process.wait()
+
+            try:
+                captured = collect_process_output(
+                    process,
+                    max_output_chars=1,
+                    deadline=deadline,
+                    history_limit_bytes=remaining,
+                    first_stdout_record=record if first else None,
+                    interruption_probe=lambda: (
+                        "first_record" if first and record.is_set() else None
+                    ),
+                    terminate=terminate,
+                )
+            except OutputCollectionInterrupted as exc:
+                if exc.captured is None:
+                    return "", False
+                captured = exc.captured
+            except OutputCollectionError:
+                return "", False
+            finally:
+                terminate("cleanup")
+            remaining -= min(remaining, captured.stdout_bytes + captured.stderr_bytes)
+            complete = process.returncode == 0 and not captured.history_capture_incomplete
+            return captured.stdout_history, complete
+
+        status, complete = run(
+            ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=no"]
+        )
+        # Header facts remain useful even when the path listing was truncated.
+        for record in status.split("\0")[:-1]:
+            if record.startswith("# branch.oid "):
+                head = record.removeprefix("# branch.oid ")
+                if head == "(initial)" or re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head):
+                    result["head"] = "unborn" if head == "(initial)" else head
+            elif record.startswith("# branch.head "):
+                result["branch"] = record.removeprefix("# branch.head ")
+        if complete:
+            try:
+                state = parse_status(status.encode("utf-8"))
+            except GitParseError:
+                pass
+            else:
+                result.update(
+                    staged=sum(p.index != "." and not p.conflicted for p in state.paths),
+                    unstaged=sum(p.worktree != "." and not p.conflicted for p in state.paths),
+                    conflicts=sum(p.conflicted for p in state.paths),
+                )
+        untracked, complete = run(["ls-files", "--others", "--exclude-standard", "-z"], first=True)
+        if "\0" in untracked:
+            result["untracked"] = True
+        elif complete:
+            result["untracked"] = False
+        known = [v != "unknown" for k, v in result.items() if k != "availability"]
+        result["availability"] = (
+            "available" if all(known) else "partial" if any(known) else "unknown"
+        )
+        return result
+
     def _run(
         self,
         repository: Path,
@@ -111,10 +225,7 @@ class GitAdapter:
         input_data: bytes | None = None,
         index_file: Path | None = None,
     ) -> bytes:
-        env = {
-            key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")
-        }
-        env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", GIT_LITERAL_PATHSPECS="1")
+        env = self._environment()
         if index_file is not None:
             env["GIT_INDEX_FILE"] = str(index_file.resolve())
         try:

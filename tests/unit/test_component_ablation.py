@@ -208,8 +208,9 @@ def seal_cell(driver, directory):
 
 
 @pytest.mark.parametrize("stage,count", [("diagnostic", 16), ("confirmation", 20)])
+@pytest.mark.parametrize("recovery_policy", ["legacy_limits_v1", "feedback_v1"])
 def test_scope_plan_is_offline_and_only_policy_differs(
-    scope_driver, monkeypatch, capsys, tmp_path, stage, count
+    scope_driver, monkeypatch, capsys, tmp_path, stage, count, recovery_policy
 ):
     def forbidden(*args, **kwargs):
         pytest.fail("offline plan attempted credentials, Docker or network")
@@ -226,7 +227,7 @@ def test_scope_plan_is_offline_and_only_policy_differs(
         "--work-root",
         str(tmp_path),
         "--model",
-        "gpt-6.1-sol",
+        "gpt-6-luna",
         "--no-cost-limit",
         "--provider-config",
         str(tmp_path / "missing.toml"),
@@ -235,6 +236,8 @@ def test_scope_plan_is_offline_and_only_policy_differs(
         "--harness-python",
         "missing-python",
     ]
+    if recovery_policy == "feedback_v1":
+        argv += ["--tool-recovery-policy", recovery_policy]
     monkeypatch.setattr(sys, "argv", argv)
     assert scope_driver.main() == 0
     plan = json.loads(capsys.readouterr().out)
@@ -242,6 +245,13 @@ def test_scope_plan_is_offline_and_only_policy_differs(
     assert len({(c["instance_id"], c["arm"]) for c in plan["cells"]}) == count
     assert [c["arm"] for c in plan["cells"][:4]] == list("ABBA")
     a, b = plan["effective_arms"]["A"], plan["effective_arms"]["B"]
+    assert (
+        a.get("tool_recovery_policy", "legacy_limits_v1")
+        == b.get("tool_recovery_policy", "legacy_limits_v1")
+        == recovery_policy
+    )
+    assert a["execution"].get("tool_recovery_policy", "legacy_limits_v1") == recovery_policy
+    assert ("--tool-recovery-policy" in plan["common_argv"]) == (recovery_policy == "feedback_v1")
     assert a["budget"] == b["budget"]
     assert a["budget"]["max_seconds"] == 7200
     assert a["budget"]["max_input_tokens"] is None
@@ -378,7 +388,7 @@ def test_scope_execution_reuses_runner_and_refuses_changed_resume(
     binding = SimpleNamespace(
         model_dump=lambda **kwargs: {
             "profile_id": "openai-wide",
-            "model": "gpt-6.1-sol",
+            "model": "gpt-6-luna",
             "generation": frozen["generation"],
             "transport": frozen["transport"],
         }
@@ -401,7 +411,7 @@ def test_scope_execution_reuses_runner_and_refuses_changed_resume(
         "--work-root",
         str(work),
         "--model",
-        "gpt-6.1-sol",
+        "gpt-6-luna",
         "--no-cost-limit",
         "--execute-real",
         "--provider-config",
@@ -776,3 +786,25 @@ def test_scope_cost_ratios_all_unknown_stay_null(scope_driver, tmp_path):
         "seconds": {"median": None, "unknown": 1},
         "total_tokens": {"median": None, "unknown": 1},
     }
+
+
+@pytest.mark.parametrize(
+    "option,value",
+    [
+        ("post-edit-diagnostics", "python_compile_v1"),
+        ("command-output-presentation", "head_tail_v1"),
+        ("environment-observation", "workspace_v1"),
+        ("command-workdir-policy", "repository_relative_v1"),
+        ("tool-scheduling-policy", "read_parallel_v1"),
+    ],
+)
+def test_capability_runner_dry_run_freezes_one_option(runner, monkeypatch, capsys, option, value):
+    options = ["--command-execution-policy", "sandboxed_argv_v1"] if "workdir" in option else []
+    options += ["--append-only-optimization", "layered_v1", "--compression-policy", "harness_v1"]
+    monkeypatch.setattr(
+        sys, "argv", ["runner", "plan", "--no-cost-limit", "--" + option, value, *options]
+    )
+    assert runner.main() == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["execution"][option.replace("-", "_")] == value
+    assert result["model_calls"] == 0

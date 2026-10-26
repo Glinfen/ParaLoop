@@ -88,6 +88,68 @@ def test_compact_command_projection_preserves_archive_and_short_envelope():
     assert ContextEngine.estimate_message(messages[0]) < 500
 
 
+@pytest.mark.parametrize("long_output", [False, True], ids=["short", "long"])
+def test_head_tail_batch_preserves_each_stream_under_shared_budget(long_output):
+    from patchloop.context.tool_batch import bound_tool_batch, rebound_tool_batch
+    from patchloop.security import SecretRedactor
+
+    streams = {
+        "stdout": "OUT_START\n" + ("[stderr]\n" * 600 if long_output else "") + "OUT_END",
+        "stderr": "ERR_START\n" + ("detail\n" * 800 if long_output else "") + "ERR_END",
+    }
+    results = [
+        ToolResult(
+            call_id=str(index),
+            tool_name="run_command",
+            success=True,
+            output=json.dumps(
+                {
+                    "output": streams,
+                    "output_presentation": "head_tail_v1",
+                    "exit_code": 0,
+                    "display_omitted": False,
+                    "history_capture_incomplete": False,
+                    "history_missing_bytes": 0,
+                }
+            ),
+        )
+        for index in range(3)
+    ]
+    originals = [result.model_dump_json() for result in results]
+    messages = bound_tool_batch(
+        "task",
+        results,
+        per_tool_chars=8000,
+        fits=lambda _: True,
+        redactor=SecretRedactor(),
+        tool_output_policy="bounded_evidence_v2",
+        tool_result_presentation="compact_v1",
+    )
+
+    def fits(items):
+        return sum(len(item.content) for item in items) <= 3600
+
+    reduced = rebound_tool_batch(messages, per_tool_chars=8000, fits=fits)
+    assert fits(reduced)
+    assert reduced == rebound_tool_batch(reduced, per_tool_chars=8000, fits=fits)
+    minimum = rebound_tool_batch(messages, per_tool_chars=8000, fits=lambda _: False)
+    assert all(json.loads(message.content)["display_omitted"] for message in minimum)
+    for batch in (messages, reduced):
+        assert ContextEngine.estimate_messages(batch) <= 4000
+        for message in batch:
+            shown = json.loads(message.content)
+            assert shown["output"]["stdout"].startswith("OUT_START")
+            assert shown["output"]["stdout"].endswith("OUT_END")
+            assert shown["output"]["stderr"].startswith("ERR_START")
+            assert shown["output"]["stderr"].endswith("ERR_END")
+            assert shown["display_omitted"] is long_output
+            assert shown["history_capture_incomplete"] is False
+            assert shown["history_missing_bytes"] == 0
+            if not long_output:
+                assert shown["output"] == streams and not shown["output_truncated"]
+    assert [result.model_dump_json() for result in results] == originals
+
+
 def test_all_feature_combinations_are_serializable_and_bounded() -> None:
     task = Task(goal="Inspect", repository="repo")
     result = ToolResult(

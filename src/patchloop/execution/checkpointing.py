@@ -73,6 +73,7 @@ class ExecutionStateWriter:
     ) -> RuntimeCheckpoint:
         return RuntimeCheckpoint.model_validate(
             {
+                "capabilities": task.execution.enabled_capabilities,
                 "task_id": task.id,
                 "session_id": task.session_id,
                 "consumed_input_sequence": consumed_input_sequence,
@@ -98,14 +99,19 @@ class ExecutionStateWriter:
         event_sequence: int,
     ) -> dict[str, object]:
         return {
+            "capabilities": task.execution.enabled_capabilities,
             "tool_contract_version": task.execution.tool_contract_version,
+            "tool_recovery_policy": task.execution.tool_recovery_policy,
             "exploration_state": dict(exploration),
             "tool_recovery_state": recovery
             if task.execution.tool_contract_version == "recovery_v1"
+            or not task.execution.legacy_limits_enforced
             else None,
             "plan": execution.plan,
-            "requires_replan": execution.requires_replan,
-            "replan_count": execution.replan_count,
+            "requires_replan": execution.requires_replan
+            if task.execution.legacy_limits_enforced
+            else False,
+            "replan_count": execution.replan_count if task.execution.legacy_limits_enforced else 0,
             "change_snapshot": execution.change_snapshot,
             "tool_history": execution.tool_history,
             "event_sequence": event_sequence,
@@ -128,6 +134,7 @@ class ExecutionStateWriter:
             {
                 **context.checkpoint_fields(),
                 **accounting.checkpoint_fields(),
+                "capabilities": task.execution.enabled_capabilities,
                 "task_id": task.id,
                 "session_id": task.session_id,
                 "next_step_index": progress.next_step_index,

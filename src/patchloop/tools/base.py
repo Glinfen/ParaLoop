@@ -8,12 +8,13 @@ from contextvars import ContextVar
 from enum import StrEnum
 from functools import wraps
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from threading import Event
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
 from patchloop.changes import FileChangeTracker
-from patchloop.domain import ErrorKind, Plan
+from patchloop.domain import ErrorKind, Plan, PostEditDiagnostics
 from patchloop.execution.policy import (
     ActionDescriptor,
     PolicyAction,
@@ -25,7 +26,7 @@ from patchloop.execution.policy import (
     normalize_path,
 )
 from patchloop.providers.base import ToolSpec
-from patchloop.security import RiskLevel
+from patchloop.security import RiskLevel, SecretRedactor
 
 if TYPE_CHECKING:
     from patchloop.context.mutations import PreparedTaskMutation
@@ -44,6 +45,10 @@ class PathDeniedError(ValueError):
 
 class ToolTimeoutError(TimeoutError):
     pass
+
+
+class ReadCancelled(BaseException):
+    """Cooperative control signal, never normalized to an ordinary tool failure."""
 
 
 class PermissionLevel(StrEnum):
@@ -87,16 +92,30 @@ class ToolContext:
         self.command_execution_policy = "restricted_v1"
         self.tool_contract_version = "legacy_v1"
         self.todo_policy = "legacy_v1"
+        self.tool_recovery_policy: Literal["legacy_limits_v1", "feedback_v1"] = "legacy_limits_v1"
         self.task_notes_policy = "legacy_v1"
+        self.post_edit_diagnostics = "off"
+        self.command_output_presentation = "legacy_tail_v1"
+        self.environment_observation = "legacy_v1"
+        self.command_workdir_policy = "repository_root_v1"
+        self.tool_scheduling_policy = "serial_v1"
+        self.capabilities: dict[str, str] = {}
         self.diagnostic_read_allowed = False
         self.prepared_mutation: PreparedTaskMutation | None = None
         self.call_id: str | None = None
+        self.post_edit_diagnostic: PostEditDiagnostics | None = None
+        self.read_redactor: SecretRedactor | None = None
+        self.cancellation: Event | None = None
         self.raw_history_capture: tuple[str, bool, int] | None = None
         # Invocation-local trace evidence, never part of the model-facing tool output.
         self.diagnostics: dict[str, object] = {}
         self.restored_validation_call_ids: set[str] = set()
         if workspace is not None and workspace.effective_root.resolve() != self.repository:
             raise ValueError("workspace does not match tool repository")
+
+    @property
+    def legacy_limits_enforced(self) -> bool:
+        return self.tool_recovery_policy == "legacy_limits_v1"
 
     @property
     def structured_failures(self) -> bool:
@@ -129,12 +148,17 @@ class ToolContext:
             :20
         ]
 
+    def check_cancelled(self) -> None:
+        if self.cancellation is not None and self.cancellation.is_set():
+            raise ReadCancelled()
+
 
 class Tool(ABC):
     name: str
     description: str
     input_model: type[BaseModel]
     permission: PermissionLevel = PermissionLevel.READ
+    scheduling: Literal["exclusive", "read_parallel"] = "exclusive"
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)

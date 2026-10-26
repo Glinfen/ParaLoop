@@ -31,6 +31,7 @@ IGNORED_DIRECTORIES = {
 def _matches_pattern(path: Path, root: Path, repository: Path, pattern: str) -> bool:
     if "/" not in pattern:
         return fnmatch.fnmatch(path.name, pattern)
+
     # **/ also matches zero directories; ordinary * remains within one component.
     def match(parts: tuple[str, ...], glob: tuple[str, ...]) -> bool:
         if not glob:
@@ -40,12 +41,16 @@ def _matches_pattern(path: Path, root: Path, repository: Path, pattern: str) -> 
         return bool(parts and fnmatch.fnmatch(parts[0], glob[0]) and match(parts[1:], glob[1:]))
 
     base = root if root.is_dir() else root.parent
-    return any(match(path.relative_to(scope).parts, tuple(pattern.split("/")))
-               for scope in (repository, base))
+    return any(
+        match(path.relative_to(scope).parts, tuple(pattern.split("/")))
+        for scope in (repository, base)
+    )
 
 
 def _safe_observation(text: str, context: ToolContext) -> str:
-    redactor = context.state_store.redactor if context.state_store else SecretRedactor()
+    redactor = context.read_redactor or (
+        context.state_store.redactor if context.state_store else SecretRedactor()
+    )
     return UntrustedContentGuard(redactor).inspect(text).safe_text
 
 
@@ -84,7 +89,8 @@ def _observation_page(
 
 def _files_under(root: Path, context: ToolContext) -> list[Path]:
     files: list[Path] = []
-    for path in ([root] if root.is_file() else root.rglob("*")):
+    for path in [root] if root.is_file() else root.rglob("*"):
+        context.check_cancelled()
         relative = path.relative_to(context.repository)
         if not path.is_file() or any(part in IGNORED_DIRECTORIES for part in relative.parts):
             continue
@@ -113,6 +119,7 @@ class RecoveryListFilesInput(ListFilesInput):
 
 
 class ListFilesTool(Tool):
+    scheduling = "read_parallel"
     name = "list_files"
     description = "List files inside the repository, optionally filtered by a glob pattern."
     input_model = ListFilesInput
@@ -191,6 +198,7 @@ class BoundedReadFileInput(RecoveryReadFileInput):
 
 
 class ReadFileTool(Tool):
+    scheduling = "read_parallel"
     name = "read_file"
     description = "Read a UTF-8 text file or a selected inclusive line range."
     input_model = ReadFileInput
@@ -220,7 +228,7 @@ class ReadFileTool(Tool):
         context.remember_access(path)
         if request.end_line is not None and request.end_line < request.start_line:
             raise ValueError("end_line must be greater than or equal to start_line")
-        raw_content = path.read_bytes()
+        raw_content = _read_bytes(path, context)
         content = raw_content.decode("utf-8")
         file_version = hashlib.sha256(raw_content).hexdigest()
         if context.tool_contract_version == "recovery_v1":
@@ -248,6 +256,7 @@ class ReadFileTool(Tool):
             used = 0
             display_limit = min(request.max_chars, 4000)
             for index, line in enumerate(safe_lines):
+                context.check_cancelled()
                 number = request.start_line + index
                 offset = getattr(request, "start_offset", 0) if index == 0 else 0
                 if offset > len(line):
@@ -262,11 +271,15 @@ class ReadFileTool(Tool):
                     {
                         "text": piece,
                         "line": number,
-                        **({
-                            "start_offset": offset,
-                            "end_offset": offset + len(piece),
-                            "partial_line": partial,
-                        } if offset or partial else {}),
+                        **(
+                            {
+                                "start_offset": offset,
+                                "end_offset": offset + len(piece),
+                                "partial_line": partial,
+                            }
+                            if offset or partial
+                            else {}
+                        ),
                         "next_start_line": number if partial else number + 1,
                         "next_start_offset": offset + len(piece) if partial else 0,
                     }
@@ -282,8 +295,10 @@ class ReadFileTool(Tool):
                 from patchloop.intelligence.index import python_scopes
 
                 source["code_scopes"] = python_scopes(
-                    content, path.relative_to(context.repository).as_posix(),
-                    rows[0]["line"], rows[-1]["line"],
+                    content,
+                    path.relative_to(context.repository).as_posix(),
+                    rows[0]["line"],
+                    rows[-1]["line"],
                 )
             _capture_observation(context, requested_text, source)
             return _observation_page(
@@ -330,6 +345,7 @@ class RecoverySearchTextInput(SearchTextInput):
 
 
 class SearchTextTool(Tool):
+    scheduling = "read_parallel"
     name = "search_text"
     description = "Search UTF-8 repository files and return file, line, and matching text."
     input_model = SearchTextInput
@@ -349,11 +365,12 @@ class SearchTextTool(Tool):
             if not _matches_pattern(path, root, context.repository, request.pattern):
                 continue
             try:
-                raw_content = path.read_bytes()
+                raw_content = _read_bytes(path, context)
                 lines = raw_content.decode("utf-8").splitlines()
             except (UnicodeDecodeError, OSError):
                 continue
             for line_number, line in enumerate(lines, start=1):
+                context.check_cancelled()
                 candidate = line if request.case_sensitive else line.casefold()
                 if query in candidate:
                     relative = path.relative_to(context.repository).as_posix()
@@ -419,3 +436,15 @@ def _search_page(
         scan_incomplete=incomplete,
         missing_size_known=not incomplete,
     )
+
+
+def _read_bytes(path: Path, context: ToolContext) -> bytes:
+    chunks = []
+    with path.open("rb") as stream:
+        while True:
+            context.check_cancelled()
+            chunk = stream.read(64 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    return b"".join(chunks)

@@ -63,8 +63,9 @@ def _replace_response(*, path: str = "README.md") -> ModelResponse:
 
 
 @pytest.mark.parametrize("layout", [PromptCacheLayout.LEGACY, PromptCacheLayout.APPEND_ONLY])
+@pytest.mark.parametrize("recovery_policy", ["legacy_limits_v1", "feedback_v1"])
 def test_runtime_persists_approval_and_yields_without_tool_failure(
-    tmp_path: Path, layout: PromptCacheLayout
+    tmp_path: Path, layout: PromptCacheLayout, recovery_policy
 ) -> None:
     repository = tmp_path / "repository"
     repository.mkdir()
@@ -82,7 +83,9 @@ def test_runtime_persists_approval_and_yields_without_tool_failure(
         id="task-1",
         goal="Update README",
         repository=str(repository),
-        execution=TaskExecutionConfig(prompt_cache_layout=layout),
+        execution=TaskExecutionConfig(
+            prompt_cache_layout=layout, tool_recovery_policy=recovery_policy
+        ),
     )
 
     result = AgentRuntime(

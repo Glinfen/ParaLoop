@@ -20,7 +20,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from patchloop.context.prompts import SYSTEM_PROMPT, layered_system_prompt
+from patchloop.context.prompts import layered_system_prompt, system_prompt
 from patchloop.domain import (
     ContextFeaturesV1,
     PromptCacheLayout,
@@ -46,7 +46,8 @@ from patchloop.evaluation.swebench import (
     verify_base_checkout,
     write_json,
 )
-from patchloop.events import EventLogger
+from patchloop.events import Event, EventLogger
+from patchloop.execution.approvals import ApprovalService
 from patchloop.persistence import SQLiteStore
 from patchloop.providers import CredentialResolver, ProfileResolver, ProviderFactory
 from patchloop.providers.transport import HttpxTransport
@@ -362,12 +363,27 @@ def run_agent(
     command_execution_policy: str = "restricted_v1",
     repair_scope_policy: str = "off",
     execution_config: TaskExecutionConfig | None = None,
+    tool_recovery_policy: str = "legacy_limits_v1",
+    post_edit_diagnostics: str = "off",
+    command_output_presentation: str = "legacy_tail_v1",
+    environment_observation: str = "legacy_v1",
+    command_workdir_policy: str = "repository_root_v1",
+    tool_scheduling_policy: str = "serial_v1",
+    benchmark_approval: str = "manual",
+    resume_task: Task | None = None,
+    retry_provider_request_id: str | None = None,
 ) -> Task:
     execution = execution_config or TaskExecutionConfig.for_new_task(
         prompt_cache_layout=PromptCacheLayout.APPEND_ONLY,
         append_only_optimization=optimization,
         context_features=context_features,
         tool_contract_version=tool_contract_version,
+        tool_recovery_policy=tool_recovery_policy,
+        post_edit_diagnostics=post_edit_diagnostics,
+        command_output_presentation=command_output_presentation,
+        environment_observation=environment_observation,
+        command_workdir_policy=command_workdir_policy,
+        tool_scheduling_policy=tool_scheduling_policy,
         harness_summary_mid_units=harness_summary_mid_units,
         python_navigation=python_navigation,
         compression_policy=compression_policy,
@@ -405,14 +421,322 @@ def run_agent(
             frozenset({PermissionLevel.READ, PermissionLevel.WRITE, PermissionLevel.EXECUTE})
         ),
     )
-    task = Task(
+    task = resume_task or Task(
         id="swe-" + uuid4().hex,
         goal=public_problem(instance, row, execution.command_execution_policy),
         repository=str(workspace),
         budget=budget,
         execution=execution,
     )
-    return AgentRuntime(provider, gateway, trace, store).run(task)
+    if resume_task is not None and (
+        task.repository != str(workspace)
+        or task.goal != public_problem(instance, row, execution.command_execution_policy)
+        or task.execution != execution
+        or task.budget != budget
+    ):
+        raise ValueError("approval resume task configuration differs from frozen run")
+    return drive_benchmark_runtime(
+        AgentRuntime(provider, gateway, trace, store),
+        task,
+        gateway,
+        store,
+        trace,
+        benchmark_approval=benchmark_approval,
+        resume=resume_task is not None,
+        retry_provider_request_id=retry_provider_request_id,
+    )
+
+
+def drive_benchmark_runtime(
+    runtime,
+    task: Task,
+    gateway,
+    store,
+    trace,
+    *,
+    benchmark_approval: str = "manual",
+    resume: bool = False,
+    retry_provider_request_id: str | None = None,
+) -> Task:
+    """Honor explicit unattended sandbox authorization through exact, once-only approvals."""
+    if benchmark_approval not in {"manual", "sandboxed_benchmark_v1"}:
+        raise ValueError("unknown benchmark approval mode")
+    result = (
+        runtime.resume(
+            store.get_task(task.id),
+            store.get_checkpoint(task.id),
+            **(
+                {"retry_provider_request_id": retry_provider_request_id}
+                if retry_provider_request_id
+                else {}
+            ),
+        )
+        if resume
+        else runtime.run(task)
+    )
+    approved_calls = set()
+    while (
+        benchmark_approval == "sandboxed_benchmark_v1"
+        and result.runtime_condition.value == "waiting_for_approval"
+    ):
+        pending = [a for a in store.list_approvals(task.id) if a.status.value == "pending"]
+        if len(pending) != 1:
+            break
+        approval = pending[0]
+        effect = store.get_effect(approval.effect_id)
+        descriptor = effect.action_descriptor
+        if (
+            result.execution.command_execution_policy != "sandboxed_argv_v1"
+            or not isinstance(gateway.context.sandbox, SWEBenchSandbox)
+            or effect.task_id != result.id
+            or effect.status.value != "waiting_for_approval"
+            or effect.tool_name != "run_command"
+            or effect.provider_call_id in approved_calls
+            or descriptor is None
+            or descriptor.workspace_ref != result.repository
+            or descriptor.session_id != result.session_id
+            or effect.policy_evaluation is None
+            or effect.policy_evaluation.matched_rule_ids
+        ):
+            break
+        # The yield released Runtime's lease. Resume revalidates workspace/isolation under
+        # a fresh lease; the outer decision only authorizes this exact persisted binding.
+        config_version = store.get_session(result.session_id).config_version
+        current = gateway.policy.engine.evaluate(
+            descriptor,
+            rules=(*gateway.policy.rules, *store.list_policy_rules(result.repository)),
+            policy_version=gateway.policy.version,
+            config_version=config_version,
+        )
+        if (
+            current.decision.value != "require_approval"
+            or current.matched_rule_ids
+            or current.policy_version != approval.policy_version
+            or current.config_version != approval.config_version
+            or not approval.matches_execution_conditions(
+                effect,
+                workspace_ref=result.repository,
+                policy_version=current.policy_version,
+                config_version=config_version,
+            )
+        ):
+            break
+        ApprovalService(store).decide_current(
+            approval.id,
+            approved=True,
+            source="benchmark:sandboxed_benchmark_v1",
+            reason="Explicit unattended benchmark authorization; exact isolated run_command only",
+        )
+        approved_calls.add(effect.provider_call_id)
+        trace.emit(
+            Event(
+                type="benchmark.approval.authorized",
+                task_id=result.id,
+                data={
+                    "approval_id": approval.id,
+                    "effect_id": effect.id,
+                    "arguments_fingerprint": effect.arguments_fingerprint,
+                    "mode": benchmark_approval,
+                    "scope": "once",
+                },
+            )
+        )
+        result = runtime.resume(store.get_task(task.id), store.get_checkpoint(task.id))
+    return result
+
+
+EVALUABLE_FAILURES = {"no_progress", "budget_exceeded"}
+OFFICIAL_OUTCOMES = {"resolved", "unresolved", "empty_patch", "patch_apply_failed"}
+
+
+def evaluable_task(task: Task) -> bool:
+    """A stopped agent can still produce a scoreable patch; infrastructure pauses cannot."""
+    return task.runtime_condition.value == "ended" and (
+        task.status.value == "completed"
+        or (
+            task.status.value == "failed"
+            and task.report is not None
+            and task.report.termination_kind in EVALUABLE_FAILURES
+        )
+    )
+
+
+def evaluated_cell(item: dict) -> bool:
+    # Existing completed-task records predate the explicit evaluation marker.
+    return item.get("task_status") == "completed" or (
+        item.get("task_status") == "failed"
+        and item.get("runtime_condition") == "ended"
+        and (item.get("metrics") or {}).get("termination_kind") in EVALUABLE_FAILURES
+        and item.get("evaluation_complete") is True
+        and item.get("terminal_grading_policy") == "failed_task_v1"
+        and item.get("outcome") in OFFICIAL_OUTCOMES
+    )
+
+
+def task_stop_reason(task: Task, *, usage_known: bool, recovered: bool) -> str | None:
+    """Preserve the operational cause; missing final usage is secondary to an approval wait."""
+    if task.runtime_condition.value == "waiting_for_approval":
+        return "approval_required"
+    if not evaluable_task(task):
+        return "task_not_completed"
+    if not usage_known and not recovered:
+        return "incomplete_usage_or_cost"
+    return None
+
+
+def grade_saved_failure(
+    root: Path,
+    run_dir: Path,
+    instance,
+    row: dict,
+    task_id: str,
+    execution,
+    budget,
+    binding,
+    harness_python: Path,
+    grading_proxy: str | None,
+) -> int:
+    """Grade the sealed final patch only. Never enter Runtime, tools, or ProviderFactory."""
+    marker = json.loads((run_dir / "terminal-grade.json").read_text(encoding="utf-8"))
+    original = root / "interruptions" / (run_dir.name + "-before-terminal-grade")
+    if marker.get("original_cell") != str(original) or marker.get("task_id") != task_id:
+        raise ValueError("terminal grading requires the preserved failed cell")
+    manifest_file = original / "cell-manifest.json"
+    if sha256_file(manifest_file) != marker.get("original_manifest_sha256"):
+        raise ValueError("terminal grading manifest identity changed")
+    manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+    for name, digest in manifest.items():
+        if not (original / name).resolve().is_relative_to(original.resolve()):
+            raise ValueError("terminal grading manifest path escapes its cell")
+        if sha256_file(original / name) != digest or sha256_file(run_dir / name) != digest:
+            raise ValueError("terminal grading evidence changed")
+    config = json.loads((run_dir / "configuration.json").read_text(encoding="utf-8"))
+    if (
+        config.get("instances") != [instance.instance_id]
+        or config.get("execution") != execution.model_dump(mode="json")
+        or config.get("budget") != budget.model_dump(mode="json")
+        or config.get("provider_binding") != binding.model_dump(mode="json")
+    ):
+        raise ValueError("terminal grading configuration differs from the original task")
+    saved = json.loads((run_dir / "results.json").read_text(encoding="utf-8"))
+    if saved.get("complete") or len(saved["results"]) != 1:
+        raise ValueError("terminal grading requires one unevaluated failed task")
+    item = saved["results"][0]
+    task = Task.model_validate_json(
+        (run_dir / f"{instance.instance_id}.task.json").read_text(encoding="utf-8")
+    )
+    if (
+        task.id != task_id
+        or item.get("task_id") != task_id
+        or task.repository != str(run_dir / "workspaces" / instance.instance_id)
+        or item.get("instance_id") != instance.instance_id
+        or task.status.value != "failed"
+        or not evaluable_task(task)
+        or item.get("task_status") != "failed"
+        or item.get("runtime_condition") != "ended"
+        or item.get("metrics") != task.report.model_dump(mode="json")
+        or item.get("outcome") != "not_evaluated"
+    ):
+        raise ValueError("terminal grading task is not an eligible saved failure")
+    predictions = [
+        json.loads(line)
+        for line in (run_dir / "predictions.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    if len(predictions) != 1 or predictions[0]["instance_id"] != instance.instance_id:
+        raise ValueError("terminal grading prediction identity mismatch")
+    prediction = predictions[0]
+    if hashlib.sha256(prediction["model_patch"].encode()).hexdigest() != item["patch_sha256"]:
+        raise ValueError("terminal grading patch differs from the original export")
+    started = time.monotonic()
+    try:
+        item["outcome"] = grade(
+            root, run_dir, instance, row, prediction, harness_python, grading_proxy
+        )
+    except Exception as exc:
+        item["outcome"] = "evaluation_error"
+        item["grading_error"] = f"{type(exc).__name__}: {exc}"[:4000]
+    item["evaluation_complete"] = item["outcome"] in OFFICIAL_OUTCOMES
+    item["terminal_grading_policy"] = "failed_task_v1"
+    item["terminal_failure_reason"] = task.report.termination_kind.value
+    item["posthoc_grading_seconds"] = time.monotonic() - started
+    # Preserve original execution time and unknown usage. No new model work occurred.
+    recovered = recovered_usage_can_continue(
+        task, binding, run_dir / "workspaces" / instance.instance_id / ".patchloop/trace.jsonl"
+    )
+    item["continued_after_recovered_request"] = recovered
+    reason = task_stop_reason(
+        task, usage_known=item.get("usage_complete") is True, recovered=recovered
+    )
+    if not item["evaluation_complete"]:
+        reason = "evaluation_error"
+    item.pop("stop_reason", None)
+    if reason:
+        item["stop_reason"] = reason
+    saved.update(
+        complete=reason is None,
+        resolved=int(item["outcome"] == "resolved"),
+        resolved_fraction=float(item["outcome"] == "resolved"),
+    )
+    write_json(
+        run_dir / "terminal-grading-result.json",
+        {
+            "task_id": task_id,
+            "source_sha256": source_digest(),
+            "model_calls": 0,
+            "task_status_preserved": "failed",
+            "original_manifest_sha256": marker["original_manifest_sha256"],
+            "patch_sha256": item["patch_sha256"],
+            "outcome": item["outcome"],
+        },
+    )
+    write_json(run_dir / "results.json", saved)
+    print(
+        json.dumps(
+            {"instance_id": instance.instance_id, "outcome": item["outcome"], "model_calls": 0}
+        )
+    )
+    return 0 if saved["complete"] else 1
+
+
+def load_approval_resume(
+    run_dir: Path,
+    instance_id: str,
+    execution,
+    budget,
+    binding,
+    *,
+    provider_request_id: str | None = None,
+) -> tuple:
+    """Resume the original task/store/workspace, never recreate an interrupted attempt."""
+    config = json.loads((run_dir / "configuration.json").read_text(encoding="utf-8"))
+    previous = json.loads((run_dir / "results.json").read_text(encoding="utf-8"))
+    items = previous.get("results", [])
+    if (
+        previous.get("complete")
+        or len(items) != 1
+        or items[0].get("instance_id") != instance_id
+        or items[0].get("runtime_condition")
+        != ("paused" if provider_request_id else "waiting_for_approval")
+        or config.get("instances") != [instance_id]
+        or config.get("execution") != execution.model_dump(mode="json")
+        or config.get("budget") != budget.model_dump(mode="json")
+        or config.get("provider_binding") != binding.model_dump(mode="json")
+    ):
+        raise ValueError(
+            "approval resume requires the original paused task and frozen configuration"
+        )
+    workspace = run_dir / "workspaces" / instance_id
+    store = SQLiteStore(workspace / ".patchloop/patchloop.db")
+    task = store.get_task(items[0]["task_id"])
+    if task.runtime_condition.value != (
+        "paused" if provider_request_id else "waiting_for_approval"
+    ) or task.repository != str(workspace):
+        raise ValueError("approval resume store no longer matches the paused task")
+    checkpoint = store.get_checkpoint(task.id)
+    if provider_request_id and checkpoint.pending_provider_request_id != provider_request_id:
+        raise ValueError("provider resume request differs from paused checkpoint")
+    return task, items[0]
 
 
 def grade(
@@ -546,11 +870,9 @@ def recovered_usage_can_continue(task, binding, trace: Path) -> bool:
     report = task.report
     if (
         task.budget.max_cost_usd is not None
-        or not binding.transport.retry_ambiguous_transport_errors
-        or task.status.value != "completed"
+        or not evaluable_task(task)
         or report is None
         or not report.unknown_usage_attempts
-        or report.unknown_model_usage_calls
         or report.reserved_cost_usd
     ):
         return False
@@ -560,13 +882,28 @@ def recovered_usage_can_continue(task, binding, trace: Path) -> bool:
     completed = {
         e["data"]["request_id"] for e in events if e["type"] == "provider.request.completed"
     }
+    authorized = {
+        e["data"]["request_id"] for e in events if e["type"] == "provider.request.retry_authorized"
+    }
+    if report.unknown_model_usage_calls:
+        steps = {
+            e["data"]["step"]
+            for e in events
+            if e["type"] == "provider.request.started"
+            and e["data"]["request_id"] in authorized & completed
+        }
+        unknown_steps = {e["data"]["step"] for e in events if e["type"] == "model.usage_unknown"}
+        if len(unknown_steps) != report.unknown_model_usage_calls or not unknown_steps <= steps:
+            return False
     unknown = {
         e["data"]["attempt_id"]: e["data"]["request_id"]
         for e in events
         if e["type"] == "provider.attempt.finished" and e["data"].get("usage_unknown")
     }
     return len(unknown) == report.unknown_usage_attempts and all(
-        request_id in completed for request_id in unknown.values()
+        request_id in completed
+        and (binding.transport.retry_ambiguous_transport_errors or request_id in authorized)
+        for request_id in unknown.values()
     )
 
 
@@ -605,13 +942,21 @@ def component_observations(trace: Path, report=None) -> dict:
 def workflow_archive(execution: TaskExecutionConfig) -> dict:
     prompt = (
         layered_system_prompt(
-            execution.todo_policy, execution.task_notes_policy, execution.repair_scope_policy
+            execution.todo_policy,
+            execution.task_notes_policy,
+            execution.repair_scope_policy,
+            execution.tool_recovery_policy,
         )
         if execution.append_only_optimization == "layered_v1"
-        else SYSTEM_PROMPT
+        else system_prompt(execution.tool_recovery_policy)
     )
     return {
         "repair_scope_policy": execution.repair_scope_policy,
+        **(
+            {"tool_recovery_policy": execution.tool_recovery_policy}
+            if not execution.legacy_limits_enforced
+            else {}
+        ),
         "workflow_prompt": prompt,
         "workflow_prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
     }
@@ -639,6 +984,7 @@ def validate_readiness(
     public_checks,
     grading_proxy,
     image_registry,
+    excluded_repos=(),
 ) -> None:
     if not report.get("passed") or report.get("source_sha256") != source:
         raise ValueError("matching environment controls must pass before paid model calls")
@@ -649,6 +995,10 @@ def validate_readiness(
     ):
         if report.get(key) != value:
             raise ValueError(f"{key} must match the validated environment controls")
+    if report.get("excluded_repos", []) != list(excluded_repos):
+        raise ValueError("excluded repositories must match the validated environment controls")
+    if any(i.repo in excluded_repos for i in instances):
+        raise ValueError("requested instances include an excluded repository")
     controls = report.get("controls", [])
     ids = [c.get("instance_id") for c in controls]
     selected = report.get("kind") == "patchloop.swebench.selected-controls.v1"
@@ -657,8 +1007,10 @@ def validate_readiness(
             raise ValueError("selected controls must cover exactly the requested instance")
         if report.get("harness_revision") != lock.harness_revision:
             raise ValueError("selected controls harness identity mismatch")
-    elif set(ids) != set(lock.smoke_ids) or len(ids) != 3:
-        raise ValueError("smoke controls require all three smoke instances")
+    else:
+        expected = {i.instance_id for i in lock.selected("smoke") if i.repo not in excluded_repos}
+        if not expected or set(ids) != expected or len(ids) != len(expected):
+            raise ValueError("smoke controls require all non-excluded smoke instances")
     by_id = {i.instance_id: i for i in lock.instances}
     for control in controls:
         instance = by_id.get(control.get("instance_id"))
@@ -694,6 +1046,14 @@ def main(argv: list[str] | None = None) -> int:
         "--image-registry", help="Optional pull-through mirror; digest stays pinned"
     )
     parser.add_argument("--execute-real", action="store_true")
+    parser.add_argument(
+        "--benchmark-approval", choices=["manual", "sandboxed_benchmark_v1"], default="manual"
+    )
+    parser.add_argument("--resume-approval", action="store_true")
+    parser.add_argument("--resume-provider-request", help="Explicitly retry this paused request ID")
+    parser.add_argument(
+        "--grade-failed-task", help="Grade this saved failed task without rerunning it"
+    )
     parser.add_argument("--task-cost-usd", type=float)
     parser.add_argument("--batch-cost-usd", type=float)
     parser.add_argument("--no-cost-limit", action="store_true")
@@ -714,6 +1074,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--python-navigation", choices=["disabled", "jedi_v1"], default="disabled")
     parser.add_argument("--instance-id", help="One member of the selected fixed split")
+    parser.add_argument(
+        "--exclude-repo",
+        action="append",
+        default=[],
+        help="Exclude a repository from both the run and its smoke controls; repeatable",
+    )
     parser.add_argument("--run-label", help="Unique output directory name; never overwrite")
     parser.add_argument(
         "--keep-images", action="store_true", help="Reuse pinned images across arms"
@@ -735,6 +1101,30 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--harness-python", type=Path, default=Path("/data/PatchLoop/harness-venv/bin/python")
     )
+    parser.add_argument(
+        "--post-edit-diagnostics", choices=["off", "python_compile_v1"], default="off"
+    )
+    parser.add_argument(
+        "--command-output-presentation",
+        choices=["legacy_tail_v1", "head_tail_v1"],
+        default="legacy_tail_v1",
+    )
+    parser.add_argument(
+        "--environment-observation", choices=["legacy_v1", "workspace_v1"], default="legacy_v1"
+    )
+    parser.add_argument(
+        "--command-workdir-policy",
+        choices=["repository_root_v1", "repository_relative_v1"],
+        default="repository_root_v1",
+    )
+    parser.add_argument(
+        "--tool-scheduling-policy", choices=["serial_v1", "read_parallel_v1"], default="serial_v1"
+    )
+    parser.add_argument(
+        "--tool-recovery-policy",
+        choices=["legacy_limits_v1", "feedback_v1"],
+        default="legacy_limits_v1",
+    )
     args = parser.parse_args(argv)
     selected_features = (
         None
@@ -750,6 +1140,12 @@ def main(argv: list[str] | None = None) -> int:
         append_only_optimization=args.append_only_optimization,
         context_features=selected_features,
         tool_contract_version=args.tool_contract_version,
+        tool_recovery_policy=args.tool_recovery_policy,
+        post_edit_diagnostics=args.post_edit_diagnostics,
+        command_output_presentation=args.command_output_presentation,
+        environment_observation=args.environment_observation,
+        command_workdir_policy=args.command_workdir_policy,
+        tool_scheduling_policy=args.tool_scheduling_policy,
         harness_summary_mid_units=args.harness_summary_mid_units,
         python_navigation=args.python_navigation,
         compression_policy=args.compression_policy,
@@ -767,6 +1163,24 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.no_cost_limit and (args.task_cost_usd is not None or args.batch_cost_usd is not None):
         raise ValueError("--no-cost-limit cannot be combined with dollar caps")
+    if (
+        sum(
+            bool(x)
+            for x in (args.resume_approval, args.resume_provider_request, args.grade_failed_task)
+        )
+        > 1
+    ):
+        raise ValueError("select one resume mode")
+    resuming = bool(args.resume_approval or args.resume_provider_request)
+    if (resuming or args.grade_failed_task) and (
+        args.action != "run"
+        or not args.execute_real
+        or not args.instance_id
+        or not args.run_label
+        or args.benchmark_approval != "sandboxed_benchmark_v1"
+        or not args.no_cost_limit
+    ):
+        raise ValueError("approval resume requires an explicit uncapped sandboxed benchmark cell")
     if args.run_label and (
         not all(c.isalnum() or c in "-_" for c in args.run_label) or len(args.run_label) > 160
     ):
@@ -775,6 +1189,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.stage == "holdout" and (not args.allow_holdout or not args.instance_id):
         raise ValueError("holdout requires --allow-holdout and exactly one --instance-id")
     instances = lock.selected(args.stage, allow_holdout=args.allow_holdout)
+    excluded_repos = sorted(set(args.exclude_repo))
+    if set(excluded_repos) - {i.repo for i in lock.instances}:
+        raise ValueError("excluded repository is not in the fixed suite")
+    skipped_ids = [i.instance_id for i in instances if i.repo in excluded_repos]
+    instances = [i for i in instances if i.repo not in excluded_repos]
+    if not instances:
+        raise ValueError("repository exclusions leave no selected instances")
+    scope_archive = (
+        {"excluded_repos": excluded_repos, "skipped_instances": skipped_ids}
+        if excluded_repos
+        else {}
+    )
     if args.instance_id:
         instances = [i for i in instances if i.instance_id == args.instance_id]
         if not instances:
@@ -841,6 +1267,7 @@ def main(argv: list[str] | None = None) -> int:
                     "model": args.model,
                     "provider_binding_status": "not_resolved_offline",
                     "instances": [i.instance_id for i in instances],
+                    **scope_archive,
                     "layout": "append_only",
                     "optimization": args.append_only_optimization,
                     "context_features": args.context_features,
@@ -863,6 +1290,7 @@ def main(argv: list[str] | None = None) -> int:
                     "source_sha256": source_digest(),
                     "model_calls": 0,
                     "public_checks": public_archive or "not_configured",
+                    "benchmark_approval": args.benchmark_approval,
                 },
                 indent=2,
             )
@@ -962,6 +1390,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.stage == "holdout"
             else "patchloop.swebench.smoke-controls.v1",
             "harness_revision": lock.harness_revision,
+            **scope_archive,
             **lock_hashes,
             "source_sha256": source_digest(),
             "controls_dir": str(controls_dir),
@@ -995,6 +1424,7 @@ def main(argv: list[str] | None = None) -> int:
         public_checks=public_archive,
         grading_proxy=args.grading_proxy,
         image_registry=args.image_registry,
+        excluded_repos=excluded_repos,
     )
     if not args.provider or not args.model:
         raise ValueError("real runs require provider and model")
@@ -1013,12 +1443,69 @@ def main(argv: list[str] | None = None) -> int:
     ):
         raise ValueError("a nonzero, reviewed Provider pricing configuration is required")
     run_dir = root / "runs" / (args.run_label or args.stage + "-" + uuid4().hex)
-    run_dir.mkdir(parents=True)
+    if args.grade_failed_task:
+        return grade_saved_failure(
+            root,
+            run_dir,
+            instances[0],
+            rows[instances[0].instance_id],
+            args.grade_failed_task,
+            execution,
+            budget,
+            binding,
+            harness_python,
+            args.grading_proxy,
+        )
+    resume_task = None
+    previous_result = None
+    if resuming:
+        evidence_name = (
+            "provider-resume.json" if args.resume_provider_request else "approval-resume.json"
+        )
+        evidence = json.loads((run_dir / evidence_name).read_text(encoding="utf-8"))
+        if (
+            args.resume_provider_request
+            and evidence.get("provider_request_id") != args.resume_provider_request
+        ):
+            raise ValueError("provider resume request differs from preserved interruption")
+        original = root / "interruptions" / run_dir.name
+        if evidence.get("original_cell") != str(original) or sha256_file(
+            original / "cell-manifest.json"
+        ) != evidence.get("original_manifest_sha256"):
+            raise ValueError("approval resume requires the preserved original cell manifest")
+        resume_task, previous_result = load_approval_resume(
+            run_dir,
+            instances[0].instance_id,
+            execution,
+            budget,
+            binding,
+            **(
+                {"provider_request_id": args.resume_provider_request}
+                if args.resume_provider_request
+                else {}
+            ),
+        )
+        if resume_task.id != evidence.get("task_id"):
+            raise ValueError("approval resume task differs from preserved interruption")
+        shutil.copyfile(
+            run_dir / "configuration.json", run_dir / "configuration-before-resume.json"
+        )
+        if (run_dir / "grading").exists():
+            (run_dir / "grading").rename(run_dir / "grading-before-resume")
+        prior_evidence = run_dir / f"{instances[0].instance_id}.evidence.json"
+        if prior_evidence.exists():
+            preserved = prior_evidence.with_suffix(".before-resume.json")
+            if preserved.exists():
+                raise ValueError("approval resume evidence was already preserved")
+            prior_evidence.rename(preserved)
+    else:
+        run_dir.mkdir(parents=True)
     write_json(
         run_dir / "configuration.json",
         {
             "stage": args.stage,
             "instances": [i.instance_id for i in instances],
+            **scope_archive,
             "execution": execution.model_dump(mode="json"),
             **workflow_archive(execution),
             **lock_hashes,
@@ -1038,6 +1525,9 @@ def main(argv: list[str] | None = None) -> int:
             "grading_proxy": args.grading_proxy,
             "image_registry": args.image_registry,
             "policy": "existing coding benchmark permissions",
+            "benchmark_approval": args.benchmark_approval,
+            "resume_task_id": resume_task.id if resume_task is not None else None,
+            "resume_provider_request_id": args.resume_provider_request,
             "sandbox": {"cpus": 4, "memory_mb": 6144, "pids_limit": 512, "network": "none"},
         },
     )
@@ -1053,14 +1543,30 @@ def main(argv: list[str] | None = None) -> int:
         try:
             if not check_host(root, initial=False)["passed"]:
                 raise RuntimeError("host resources below minimum before next task")
-            digest, image_id = prepare_workspace(root, instance, workspace, args.image_registry)
+            if resume_task is not None:
+                digest, image_id = (
+                    previous_result["image_digest"],
+                    previous_result["agent_image_id"],
+                )
+                ensure_pinned_image(digest)
+                if (
+                    command(["docker", "image", "inspect", "--format", "{{.Id}}", image_id])
+                    != image_id
+                ):
+                    raise ValueError("approval resume image identity changed")
+            else:
+                digest, image_id = prepare_workspace(root, instance, workspace, args.image_registry)
             result["image_digest"] = digest
             # No credential is resolved until the exact image passes the managed sandbox probe.
             result["agent_image_id"] = image_id
-            public = run_public_checks(
-                public_config.entry_for(instance.instance_id) if public_config else None,
-                workspace,
-                sandbox_for(image_id),
+            public = (
+                previous_result["public_checks"]
+                if resume_task is not None
+                else run_public_checks(
+                    public_config.entry_for(instance.instance_id) if public_config else None,
+                    workspace,
+                    sandbox_for(image_id),
+                )
             )
             result["public_checks"] = public
             write_json(run_dir / f"{instance.instance_id}.public-checks.json", public)
@@ -1097,7 +1603,15 @@ def main(argv: list[str] | None = None) -> int:
                 harness_summary_tiers_units=execution.harness_summary_tiers_units,
                 harness_compaction_max_output_tokens=execution.harness_compaction_max_output_tokens,
                 command_execution_policy=execution.command_execution_policy,
+                post_edit_diagnostics=execution.post_edit_diagnostics,
+                command_output_presentation=execution.command_output_presentation,
+                environment_observation=execution.environment_observation,
+                command_workdir_policy=execution.command_workdir_policy,
+                tool_scheduling_policy=execution.tool_scheduling_policy,
                 execution_config=execution,
+                benchmark_approval=args.benchmark_approval,
+                resume_task=resume_task,
+                retry_provider_request_id=args.resume_provider_request,
             )
             result["task_id"] = task.id
             result["task_status"] = task.status.value
@@ -1108,6 +1622,9 @@ def main(argv: list[str] | None = None) -> int:
                 if binding.pricing is not None and binding.pricing.input_per_million > 0
                 else "unknown"
             )
+            result["benchmark_approval"] = args.benchmark_approval
+            result["resumed_from_approval"] = bool(args.resume_approval)
+            result["resumed_provider_request_id"] = args.resume_provider_request
             result["components"] = component_observations(
                 workspace / ".patchloop/trace.jsonl", task.report
             )
@@ -1134,7 +1651,9 @@ def main(argv: list[str] | None = None) -> int:
                 "model_name_or_path": "patchloop",
                 "model_patch": patch,
             }
-            with (run_dir / "predictions.jsonl").open("a", encoding="utf-8") as stream:
+            with (run_dir / "predictions.jsonl").open(
+                "w" if resuming else "a", encoding="utf-8"
+            ) as stream:
                 stream.write(json.dumps(prediction) + "\n")
             result["patch_sha256"] = hashlib.sha256(patch.encode()).hexdigest()
             result["patch_evidence"] = {
@@ -1147,25 +1666,32 @@ def main(argv: list[str] | None = None) -> int:
                 else [],
                 "semantics": "exported artifact identity; not a tested tree fingerprint",
             }
-            result["outcome"] = grade(
-                root,
-                run_dir,
-                instance,
-                rows[instance.instance_id],
-                prediction,
-                harness_python,
-                args.grading_proxy,
+            result["outcome"] = (
+                "not_evaluated"
+                if not evaluable_task(task)
+                else grade(
+                    root,
+                    run_dir,
+                    instance,
+                    rows[instance.instance_id],
+                    prediction,
+                    harness_python,
+                    args.grading_proxy,
+                )
             )
             recovered = recovered_usage_can_continue(
                 task, binding, workspace / ".patchloop/trace.jsonl"
             )
             result["usage_complete"] = usage_known
+            result["usage_status"] = "final_report" if task.report else "task_report_unavailable"
             result["continued_after_recovered_request"] = recovered
-            if task.status.value != "completed":
-                result["stop_reason"] = "task_not_completed"
-                stop = True
-            if not usage_known and not recovered:
-                result["stop_reason"] = "incomplete_usage_or_cost"
+            if task.status.value == "failed" and evaluable_task(task):
+                result["terminal_grading_policy"] = "failed_task_v1"
+                result["terminal_failure_reason"] = task.report.termination_kind.value
+                result["evaluation_complete"] = result["outcome"] in OFFICIAL_OUTCOMES
+            reason = task_stop_reason(task, usage_known=usage_known, recovered=recovered)
+            if reason is not None:
+                result["stop_reason"] = reason
                 stop = True
             if result["outcome"] == "evaluation_error":
                 stop = True
@@ -1180,7 +1706,11 @@ def main(argv: list[str] | None = None) -> int:
             result["outcome"] = "infrastructure_error"
             result["error"] = f"{type(exc).__name__}: {exc}"[:4000]
             stop = True  # Keep evidence; never silently replace or retry a task.
-        result["seconds"] = time.monotonic() - started
+        result["seconds"] = (
+            time.monotonic()
+            - started
+            + (previous_result["seconds"] if previous_result is not None else 0)
+        )
         results.append(result)
         write_json(run_dir / "results.json", {"results": results, "expected": len(instances)})
         print(

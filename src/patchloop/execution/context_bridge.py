@@ -43,6 +43,7 @@ from patchloop.domain import (
 from patchloop.execution.checkpointing import ExecutionStateWriter
 from patchloop.execution.context_commit import ContextCommitAdapter
 from patchloop.execution.context_memory import ContextMemoryAdapter
+from patchloop.execution.environment import WorkspaceObserver
 from patchloop.execution.memory_runtime import MemoryRuntimeSnapshot
 from patchloop.execution.model_call_contracts import ModelCallPolicy
 from patchloop.execution.model_calls import ModelCallService
@@ -99,10 +100,12 @@ class ExecutionContextBridge:
         self.engine = engine
         self._emit = events
         self.commit: ContextCommitAdapter | None = None
+        self.environment = WorkspaceObserver()
 
     def reset(self, service: ContextService) -> None:
         self.service = service
         self.commit = None
+        self.environment = WorkspaceObserver()
 
     def accept_committed(self, checkpoint: RuntimeCheckpoint) -> None:
         if self.commit is not None:
@@ -114,7 +117,8 @@ class ExecutionContextBridge:
             plan=None
             if self.gateway.context.plan is None
             else self.gateway.context.plan.model_copy(deep=True),
-            requires_replan=self.gateway.context.requires_replan,
+            requires_replan=self.gateway.context.legacy_limits_enforced
+            and self.gateway.context.requires_replan,
             replan_count=self.gateway.context.replan_count,
             change_snapshot=dict(self.gateway.context.changes.snapshot()),
             tool_history=[r.model_copy(deep=True) for r in self.gateway.history],
@@ -207,8 +211,10 @@ class ExecutionContextBridge:
             tool_results=self.gateway.history,
             restored_call_ids=self.gateway.context.restored_validation_call_ids,
             workspace=workspace_observation(self.gateway.context),
-            requires_replan=self.gateway.context.requires_replan,
+            requires_replan=self.gateway.context.legacy_limits_enforced
+            and self.gateway.context.requires_replan,
             changed_paths=self.gateway.context.changes.changed_paths(),
+            environment=self.environment.current,
         ).model_copy(deep=True)
 
     def authority(self) -> ContextAuthoritySnapshot:
@@ -243,6 +249,23 @@ class ExecutionContextBridge:
         return self.verification_observation(task, result, self.present_tool_body(task, result))
 
     def verification_observation(self, task: Task, result: ToolResult, rendered: str) -> str:
+        if (
+            task.execution.post_edit_diagnostics == "python_compile_v1"
+            and result.tool_name in WRITE_TOOLS
+            and result.success
+            and result.post_edit_diagnostics is None
+        ):
+            rendered = json.dumps(
+                {
+                    "output": rendered,
+                    "post_edit_diagnostics": {
+                        "status": "skipped",
+                        "reason": "not_checked",
+                        "tests_run": False,
+                    },
+                },
+                ensure_ascii=False,
+            )
         summary = None
         if (
             result.validation is not None

@@ -24,17 +24,52 @@ from patchloop.runtime import AgentRuntime
 from patchloop.security import PolicyDecision
 from patchloop.session import SessionService
 from patchloop.tools import ListFilesTool, ToolContext, ToolGateway
-from tests.support.layered_harness_fixtures import bound_fake
 
 runner = CliRunner()
 
 
+def test_session_start_freezes_capability_flags(tmp_path, monkeypatch):
+    provider = FakeProvider([ModelResponse(content="Done")])
+    monkeypatch.setattr(cli_module, "_provider_from_env", lambda: provider)
+    prefix = ["session", "--repo", str(tmp_path)]
+    created = runner.invoke(app, [*prefix, "create"])
+    session_id = json.loads(created.stdout)["id"]
+    started = runner.invoke(
+        app,
+        [
+            *prefix,
+            "start",
+            session_id,
+            "Inspect",
+            "--post-edit-diagnostics",
+            "python_compile_v1",
+            "--command-output-presentation",
+            "head_tail_v1",
+            "--environment-observation",
+            "workspace_v1",
+            "--tool-scheduling-policy",
+            "read_parallel_v1",
+            "--command-execution-policy",
+            "sandboxed_argv_v1",
+            "--command-workdir-policy",
+            "repository_relative_v1",
+        ],
+    )
+    assert started.exit_code == 0, started.output
+    task = SQLiteStore(tmp_path / ".patchloop/patchloop.db").get_task(
+        json.loads(started.stdout)["task_id"]
+    )
+    assert len(task.execution.enabled_capabilities) == 5
+    assert task.report.capabilities == task.execution.enabled_capabilities
+
+
+@pytest.mark.parametrize("recovery_policy", [None, "legacy_limits_v1"])
 def test_session_start_persists_sandbox_capacity_configuration(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recovery_policy
 ) -> None:
     monkeypatch.setattr(
         "patchloop.cli._provider_from_env",
-        lambda: bound_fake([ModelResponse(content="Done")]),
+        lambda: FakeProvider([ModelResponse(content="Done")]),
     )
     prefix = ["session", "--repo", str(tmp_path)]
     created = runner.invoke(app, [*prefix, "create"])
@@ -51,6 +86,7 @@ def test_session_start_persists_sandbox_capacity_configuration(
             "128",
             "--sandbox-workspace-inode-limit",
             "4096",
+            *(["--tool-recovery-policy", recovery_policy] if recovery_policy else []),
         ],
     )
 
@@ -59,6 +95,7 @@ def test_session_start_persists_sandbox_capacity_configuration(
     persisted = SQLiteStore(tmp_path / ".patchloop" / "patchloop.db").get_task(task_id)
     assert persisted.execution.sandbox_workspace_limit_mb == 128
     assert persisted.execution.sandbox_workspace_inode_limit == 4096
+    assert persisted.execution.tool_recovery_policy == (recovery_policy or "feedback_v1")
 
 
 def test_session_start_rejects_local_backend_with_workspace_limit(

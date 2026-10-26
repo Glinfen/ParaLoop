@@ -91,13 +91,21 @@ def test_public_prompt_does_not_expose_gold_test_targets_or_hints(policy):
         public_problem(instance, row)
 
 
-def test_swe_sandbox_preserves_isolation_and_editable_install_path(tmp_path):
+@pytest.mark.parametrize("workdir", [None, ".", "pkg", "sub folder"])
+def test_swe_sandbox_preserves_isolation_and_editable_install_path(tmp_path, workdir):
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "sub folder").mkdir()
     sandbox = SWEBenchSandbox(
         DockerSandboxConfig(image="sha256:" + "a" * 64, cpus=4, memory_mb=6144)
     )
-    argv = sandbox.build_command(["python", "-m", "pytest", "-q"], tmp_path)
+    argv = sandbox.build_command(["python", "-m", "pytest", "-q"], tmp_path, workdir=workdir)
+    created, _ = sandbox.build_create_command(
+        ["pwd"], tmp_path, command_id="test", execution_id="execution", workdir=workdir
+    )
+    expected = "/testbed" + ("/" + workdir if workdir not in {None, "."} else "")
     assert argv[argv.index("--network") + 1] == "none"
-    assert argv[argv.index("--workdir") + 1] == "/testbed"
+    assert argv[argv.index("--workdir") + 1] == expected
+    assert created[created.index("--workdir") + 1] == expected
     assert "--read-only" in argv
     assert "no-new-privileges" in argv
     assert any("target=/workspace" in arg for arg in argv)
@@ -667,6 +675,92 @@ def test_selected_controls_require_exact_coverage(scope_runner, invalid):
             validate()
     else:
         validate()
+
+
+@pytest.mark.parametrize("stage,expected,skipped", [("diagnostic", 16, 4), ("smoke", 2, 1)])
+def test_repository_exclusion_plan_preserves_fixed_order(
+    scope_runner, capsys, stage, expected, skipped
+):
+    lock = SuiteLock.model_validate_json(scope_runner.LOCK_PATH.read_text())
+    assert scope_runner.main(["plan", "--stage", stage, "--exclude-repo", "sphinx-doc/sphinx"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["instances"] == [
+        i.instance_id for i in lock.selected(stage) if i.repo != "sphinx-doc/sphinx"
+    ]
+    assert len(plan["instances"]) == expected
+    assert len(plan["skipped_instances"]) == skipped
+    assert plan["excluded_repos"] == ["sphinx-doc/sphinx"]
+    assert plan["model_calls"] == 0
+    with pytest.raises(ValueError, match="not in the fixed suite"):
+        scope_runner.main(["plan", "--exclude-repo", "sphinx-doc/typo"])
+    args = ["plan", "--stage", "smoke"]
+    for repo in ("pytest-dev/pytest", "sphinx-doc/sphinx", "sympy/sympy"):
+        args.extend(["--exclude-repo", repo])
+    with pytest.raises(ValueError, match="no selected instances"):
+        scope_runner.main(args)
+
+
+@pytest.mark.parametrize(
+    "invalid", [None, "scope", "missing", "duplicate", "gold", "excluded_instance"]
+)
+def test_excluded_smoke_controls_still_require_matching_evidence(scope_runner, invalid):
+    lock = SuiteLock.model_validate_json(scope_runner.LOCK_PATH.read_text())
+    instances = [i for i in lock.selected("diagnostic") if i.repo != "sphinx-doc/sphinx"]
+    controls = [
+        {
+            "instance_id": i.instance_id,
+            "image_digest": i.image_reference,
+            "gold": "resolved",
+            "noop": "unresolved",
+        }
+        for i in lock.selected("smoke")
+        if i.repo != "sphinx-doc/sphinx"
+    ]
+    report = {
+        "kind": "patchloop.swebench.smoke-controls.v1",
+        "passed": True,
+        "source_sha256": "source",
+        "excluded_repos": ["sphinx-doc/sphinx"],
+        "controls": controls,
+    }
+    if invalid == "scope":
+        report.pop("excluded_repos")
+    elif invalid == "missing":
+        controls.pop()
+    elif invalid == "duplicate":
+        controls.append(controls[0])
+    elif invalid == "gold":
+        controls[0]["gold"] = "unresolved"
+    elif invalid == "excluded_instance":
+        instances = lock.selected("diagnostic")
+
+    def validate():
+        scope_runner.validate_readiness(
+            report,
+            lock,
+            instances,
+            source="source",
+            public_checks=None,
+            grading_proxy=None,
+            image_registry=None,
+            excluded_repos=["sphinx-doc/sphinx"],
+        )
+
+    if invalid:
+        with pytest.raises(ValueError):
+            validate()
+    else:
+        validate()
+        with pytest.raises(ValueError, match="excluded repositories"):
+            scope_runner.validate_readiness(
+                report,
+                lock,
+                lock.selected("diagnostic"),
+                source="source",
+                public_checks=None,
+                grading_proxy=None,
+                image_registry=None,
+            )
 
 
 def test_single_holdout_controls_archive_each_instance_independently(

@@ -710,7 +710,10 @@ def test_unrecoverable_capacity_and_budget_pause_with_bounded_attempts(tmp_path,
 
 
 @pytest.mark.parametrize("boundary", ["before_commit", "after_commit", "checkpoint"])
-def test_plan_transaction_crash_keeps_authoritative_revision_and_replays_once(tmp_path, boundary):
+@pytest.mark.parametrize("recovery_policy", ["legacy_limits_v1", "feedback_v1"])
+def test_plan_transaction_crash_keeps_authoritative_revision_and_replays_once(
+    tmp_path, boundary, recovery_policy
+):
     from patchloop.domain import TaskStatus
 
     class CrashStore(SQLiteStore):
@@ -752,7 +755,9 @@ def test_plan_transaction_crash_keeps_authoritative_revision_and_replays_once(tm
         goal="Inspect",
         repository=str(tmp_path),
         budget=TaskBudget(max_steps=3),
-        execution=TaskExecutionConfig(append_only_optimization="layered_v1"),
+        execution=TaskExecutionConfig(
+            append_only_optimization="layered_v1", tool_recovery_policy=recovery_policy
+        ),
     )
     with pytest.raises(KeyboardInterrupt):
         AgentRuntime(
@@ -775,6 +780,8 @@ def test_plan_transaction_crash_keeps_authoritative_revision_and_replays_once(tm
     assert store.get_checkpoint(task.id).plan == gateway.context.plan == result.plan
     assert len(store.list_task_history(task.id, kind="plan_revision")) == 1
     assert len(provider.requests) == 1
+    assert not gateway.context.requires_replan
+    assert result.report.plan_revision_updates == 0
 
 
 def test_internal_plan_conflict_preserves_checkpoint_and_reports_state_error(tmp_path, monkeypatch):

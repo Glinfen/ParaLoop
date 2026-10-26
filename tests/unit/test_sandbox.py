@@ -463,3 +463,28 @@ def test_failed_outcome_callback_is_retried_without_regressing_status(tmp_path: 
 
     assert len(attempts) == 2
     assert attempts[0].status is attempts[1].status is ManagedCommandStatus.EXITED
+
+
+def test_docker_workdir_preserves_mount_root(tmp_path):
+    (tmp_path / "sub folder").mkdir()
+    sandbox = DockerSandbox(DockerSandboxConfig(user="1000:1000"))
+    command = sandbox.build_command(["python", "check.py"], tmp_path, workdir="sub folder")
+    assert command[command.index("--workdir") + 1] == "/workspace/sub folder"
+    assert f"type=bind,source={tmp_path},target=/workspace,bind-recursive=disabled" in command
+    created, _ = sandbox.build_create_command(
+        ["pwd"], tmp_path, command_id="test", execution_id="execution", workdir="sub folder"
+    )
+    assert created[created.index("--workdir") + 1] == "/workspace/sub folder"
+
+
+@pytest.mark.parametrize(
+    "workdir", ["../escape", "/absolute", "C:\\absolute", ".git", ".venv", "file.txt"]
+)
+def test_workdir_rejects_escape_protected_and_non_directory(tmp_path, workdir):
+    from patchloop.sandbox import resolve_command_workdir
+
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".venv").mkdir()
+    (tmp_path / "file.txt").write_text("x")
+    with pytest.raises(ValueError):
+        resolve_command_workdir(tmp_path, workdir)

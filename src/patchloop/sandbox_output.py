@@ -13,6 +13,10 @@ from pydantic import BaseModel, Field
 
 
 class CapturedOutput(BaseModel):
+    stdout_head: str = ""
+    stderr_head: str = ""
+    stdout_chars: int = 0
+    stderr_chars: int = 0
     stdout_tail: str = ""
     stderr_tail: str = ""
     stdout_bytes: int = Field(default=0, ge=0)
@@ -42,6 +46,7 @@ class _TailBuffer:
     def __init__(self, limit: int) -> None:
         self.limit = limit
         self.tail = ""
+        self.head = ""
         self.byte_count = 0
         self.char_count = 0
         self.lock = threading.Lock()
@@ -51,12 +56,14 @@ class _TailBuffer:
             self.byte_count += len(raw)
             self.char_count += len(decoded)
             if decoded:
+                self.head += decoded[: max(0, self.limit - len(self.head))]
                 self.tail = (self.tail + decoded)[-self.limit :]
 
     def finish(self, decoded: str) -> None:
         with self.lock:
             self.char_count += len(decoded)
             if decoded:
+                self.head += decoded[: max(0, self.limit - len(self.head))]
                 self.tail = (self.tail + decoded)[-self.limit :]
 
     def snapshot(self) -> tuple[str, int, int]:
@@ -65,12 +72,13 @@ class _TailBuffer:
 
 
 class _HistoryCapture:
-    def __init__(self, limit: int) -> None:
+    def __init__(self, limit: int, first_record: threading.Event | None = None) -> None:
         self.limit = limit
         self.stdout = bytearray()
         self.stderr = bytearray()
         self.missing_bytes = 0
         self.lock = threading.Lock()
+        self.first_record = first_record
 
     def append(self, stream_name: str, raw: bytes) -> None:
         with self.lock:
@@ -78,6 +86,8 @@ class _HistoryCapture:
             available = max(0, self.limit - len(self.stdout) - len(self.stderr))
             target.extend(raw[:available])
             self.missing_bytes += len(raw) - min(len(raw), available)
+            if stream_name == "stdout" and b"\0" in raw and self.first_record is not None:
+                self.first_record.set()
 
     def snapshot(self) -> tuple[str, str, int]:
         with self.lock:
@@ -98,7 +108,7 @@ def _read_stream(
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     try:
         while True:
-            raw = stream.read(16 * 1024)
+            raw = getattr(stream, "read1", stream.read)(16 * 1024)
             if not raw:
                 break
             history.append(stream_name, raw)
@@ -116,6 +126,8 @@ def collect_process_output(
     interruption_probe: Callable[[], str | None] | None,
     terminate: Callable[[str], None],
     readers_started: threading.Event | None = None,
+    history_limit_bytes: int = 2 * 1024 * 1024,
+    first_stdout_record: threading.Event | None = None,
 ) -> CapturedOutput:
     """Drain both pipes with a bounded tail and 2 MiB shared history capture.
 
@@ -131,7 +143,7 @@ def collect_process_output(
 
     stdout_buffer = _TailBuffer(max_output_chars)
     stderr_buffer = _TailBuffer(max_output_chars)
-    history = _HistoryCapture(2 * 1024 * 1024)
+    history = _HistoryCapture(history_limit_bytes, first_stdout_record)
     reader_errors: list[BaseException] = []
     readers = [
         threading.Thread(
@@ -190,6 +202,10 @@ def collect_process_output(
         stderr_tail, stderr_bytes, stderr_chars = stderr_buffer.snapshot()
         stdout_history, stderr_history, missing_bytes = history.snapshot()
         captured = CapturedOutput(
+            stdout_head=stdout_buffer.head,
+            stderr_head=stderr_buffer.head,
+            stdout_chars=stdout_chars,
+            stderr_chars=stderr_chars,
             stdout_tail=stdout_tail,
             stderr_tail=stderr_tail,
             stdout_bytes=stdout_bytes,
@@ -208,3 +224,59 @@ def collect_process_output(
         if not any(reader.is_alive() for reader in readers):
             process.stdout.close()
             process.stderr.close()
+
+
+def render_head_tail(captured: CapturedOutput, limit: int) -> tuple[str, bool]:
+    """Allocate both streams fairly, counting labels and omission markers."""
+    streams, omitted = head_tail_streams(captured, limit)
+    result = "\n".join(f"[{name}]\n{text}" for name, text in streams.items())
+    return result[:limit], omitted or len(result) > limit
+
+
+def head_tail_streams(captured: CapturedOutput, limit: int) -> tuple[dict[str, str], bool]:
+    """Keep stream identity available to later message-budget allocation."""
+    streams = [
+        ("stdout", captured.stdout_head, captured.stdout_tail, captured.stdout_chars),
+        ("stderr", captured.stderr_head, captured.stderr_tail, captured.stderr_chars),
+    ]
+    streams = [item for item in streams if item[3]]
+    if not streams:
+        return {}, False
+    labels = [f"[{name}]\n" for name, *_ in streams]
+    available = max(0, limit - sum(map(len, labels)) - (len(streams) - 1))
+    budgets = [available // len(streams)] * len(streams)
+    budgets[-1] += available - sum(budgets)
+    if len(streams) == 2:
+        for index in range(2):
+            spare = max(0, budgets[index] - streams[index][3])
+            budgets[index] -= spare
+            budgets[1 - index] += spare
+    bodies = []
+    omitted = False
+    for (_, head, tail, count), budget in zip(streams, budgets, strict=True):
+        if count <= budget:
+            # A complete short stream is in the head buffer; no overlap duplication.
+            bodies.append(head[:count])
+        else:
+            omitted = True
+            marker = "\n[… omitted …]\n"
+            if budget <= len(marker):
+                bodies.append(marker[:budget])
+            else:
+                content_budget = budget - len(marker)
+                front = (content_budget + 1) // 2
+                back = content_budget - front
+                bodies.append(head[:front] + marker + (tail[-back:] if back else ""))
+    return {stream[0]: body for stream, body in zip(streams, bodies, strict=True)}, omitted
+
+
+def resize_head_tail_streams(streams: dict[str, str], limit: int) -> dict[str, str]:
+    """Shrink only visible text, without recovering any previously omitted bytes."""
+    captured = CapturedOutput.model_validate(
+        {
+            f"{name}_{field}": len(text) if field == "chars" else text
+            for name, text in streams.items()
+            for field in ("head", "tail", "chars")
+        }
+    )
+    return head_tail_streams(captured, limit)[0]

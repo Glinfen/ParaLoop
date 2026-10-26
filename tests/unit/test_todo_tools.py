@@ -484,3 +484,52 @@ def test_corrupt_plan_is_not_classified_as_model_input(tmp_path):
     )
     assert not result.success and result.failure.code == "execution_error"
     assert context.prepared_mutation is None
+
+
+@pytest.mark.parametrize("entry", ["prepare", "execute"])
+@pytest.mark.parametrize("todo_policy", ["legacy_v1", "adaptive_v1"])
+def test_feedback_gateway_has_no_todo_gate_but_preserves_permissions(tmp_path, entry, todo_policy):
+    context = ToolContext(tmp_path)
+    context.todo_policy = todo_policy
+    context.tool_recovery_policy = "feedback_v1"
+    context.requires_replan = True  # Even a stale marker cannot gate execution.
+    gateway = ToolGateway(
+        context, [CreateFileTool()], policy=ToolPolicy(frozenset({PermissionLevel.WRITE}))
+    )
+    for name in ["a.py", "b.py"]:
+        call = ToolCall(name="create_file", arguments={"path": name, "content": "x"})
+        if entry == "prepare":
+            assert gateway.prepare_call("task", call).error is None
+        result = gateway.execute("task", call)
+        assert result.success, result
+    denied = ToolGateway(context, [CreateFileTool()]).execute(
+        "task", ToolCall(name="create_file", arguments={"path": "c.py", "content": "x"})
+    )
+    assert not denied.success
+    assert not (tmp_path / "c.py").exists()
+    escaped = gateway.execute(
+        "task", ToolCall(name="create_file", arguments={"path": "../escape.py", "content": "x"})
+    )
+    assert not escaped.success
+
+
+def test_feedback_policy_fingerprint_preserves_legacy_hash(tmp_path):
+    import hashlib
+
+    policy = ToolPolicy()
+    payload = {
+        "allowed_permissions": ["read"],
+        "approval_threshold": None,
+        "require_plan_for_mutations": True,
+    }
+    expected = (
+        "tool-policy-v1:"
+        + hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+    )
+    assert policy.version == expected
+    context = ToolContext(tmp_path)
+    context.tool_recovery_policy = "feedback_v1"
+    ToolGateway(context, [CreateFileTool()], policy=policy).specifications()
+    assert policy.version != expected

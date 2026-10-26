@@ -192,6 +192,7 @@ class ContextPreparationState(ContextRuntimeSnapshot):
 
 
 class ContextExecutionFacts(BaseModel):
+    environment: dict[str, object] | None = None
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     plan: Plan | None

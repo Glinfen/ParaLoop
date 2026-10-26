@@ -108,7 +108,7 @@ def observe_committed_result(
     result: ToolResult,
     evidence: RecoveryEvidenceV1,
     *,
-    max_repeated_errors: int,
+    max_repeated_errors: int | None,
 ) -> tuple[ToolRecoveryStateV1, list[RecoveryEventV1]]:
     """Consume one committed logical call once; never infer progress from text."""
 
@@ -153,7 +153,7 @@ def observe_committed_result(
                 diagnostic_ref=group.last_diagnostic_ref,
             )
         )
-        if group.failure_count >= max_repeated_errors:
+        if max_repeated_errors is not None and group.failure_count >= max_repeated_errors:
             emitted.append(
                 RecoveryEventV1(
                     kind="retry_limit_reached",

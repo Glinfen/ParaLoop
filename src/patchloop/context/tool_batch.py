@@ -109,6 +109,20 @@ def bound_tool_batch(
             body = _verified_evidence(body)
         previous: dict[str, Any] = {}
         critical: dict[str, object] = {}
+        if isinstance(body, dict):
+            critical.update(
+                {
+                    key: body[key]
+                    for key in ("history_capture_incomplete", "history_missing_bytes")
+                    if key in body
+                }
+            )
+        if result.post_edit_diagnostics is not None:
+            from patchloop.tools.syntax import diagnostic_display
+
+            critical["post_edit_diagnostics"] = redactor.redact(
+                diagnostic_display(result.post_edit_diagnostics)
+            )
         call = next((call for call in calls if call.id == result.call_id), None)
         if exploration_policy == "bounded_v1" and call is not None:
             critical["source"] = redactor.redact(
@@ -131,7 +145,13 @@ def bound_tool_batch(
             critical.update(
                 {
                     key: previous[key]
-                    for key in ("metadata", "verification", "verification_state", "_tool_contract")
+                    for key in (
+                        "metadata",
+                        "verification",
+                        "verification_state",
+                        "_tool_contract",
+                        "post_edit_diagnostics",
+                    )
                     if key in previous
                 }
             )
@@ -235,6 +255,7 @@ def bound_tool_batch(
                         "termination",
                         "exit_code",
                         "output",
+                        "output_presentation",
                         "stdout",
                         "stderr",
                         "output_truncated",
@@ -333,6 +354,14 @@ def allocate_tool_bodies(
         and "next_offset" in body
         for result, body in zip(results, bodies, strict=True)
     ]
+    command_streams = [
+        result.tool_name in {"run_command", "run_tests"}
+        and envelope.get("output_presentation") == "head_tail_v1"
+        and isinstance(body, dict)
+        and body.keys() <= {"stdout", "stderr"}
+        and all(isinstance(text, str) for text in body.values())
+        for result, envelope, body in zip(results, envelopes, bodies, strict=True)
+    ]
 
     def render(values: Sequence[dict[str, object]]) -> list[ModelMessage]:
         return [
@@ -364,6 +393,8 @@ def allocate_tool_bodies(
 
     for index, envelope in enumerate(envelopes):
         envelope["output_truncated"] = True
+        if command_streams[index]:
+            envelope["display_omitted"] = original_omissions[index] or bool(bodies[index])
         if history_pages[index]:
             # Even a fully omitted body must retain the original ref and retry cursor.
             envelope["output"] = _history_page_prefix(cast(dict, bodies[index]), 0)
@@ -397,7 +428,15 @@ def allocate_tool_bodies(
     units: list[list[Any]] = []
     bases: list[object] = []
     for index, body in enumerate(bodies):
-        if history_pages[index]:
+        if command_streams[index]:
+            bases.append({})
+            # Grow each command's two streams together, preserving their ends even
+            # when a single long line or another tool consumes most of the budget.
+            size = sum(
+                len(text) + len(name) + 4 for name, text in cast(dict[str, str], body).items()
+            )
+            units.append([*range(256, size, 256), size])
+        elif history_pages[index]:
             bases.append(_history_page_prefix(cast(dict, body), 0))
             units.append([body])
         elif isinstance(body, dict) and isinstance(body.get("hits"), list):
@@ -429,6 +468,8 @@ def allocate_tool_bodies(
         candidate = deepcopy(envelopes)
         candidate[index]["output"] = base
         candidate[index]["output_truncated"] = prior_truncation[index] or base != bodies[index]
+        if command_streams[index]:
+            candidate[index]["display_omitted"] = original_omissions[index] or base != bodies[index]
         if len(render(candidate)[index].content) <= per_tool_chars and within(candidate):
             envelopes = candidate
     stopped = set()
@@ -438,7 +479,11 @@ def allocate_tool_bodies(
                 continue
             value = deepcopy(envelopes[index].get("output"))
             unit = items[round_index]
-            if isinstance(value, dict) and "hits" in value:
+            if command_streams[index]:
+                from patchloop.sandbox_output import resize_head_tail_streams
+
+                value = resize_head_tail_streams(cast(dict[str, str], bodies[index]), unit)
+            elif isinstance(value, dict) and "hits" in value:
                 existing = next(
                     (
                         hit
@@ -464,6 +509,10 @@ def allocate_tool_bodies(
             candidate = deepcopy(envelopes)
             candidate[index]["output"] = value
             candidate[index]["output_truncated"] = prior_truncation[index] or value != bodies[index]
+            if command_streams[index]:
+                candidate[index]["display_omitted"] = (
+                    original_omissions[index] or value != bodies[index]
+                )
             if history_pages[index]:
                 # Apply the existing adaptive paging rule to the final batch budget too.
                 # Read only the visible prefix, so reallocation never reloads omitted text.

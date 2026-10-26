@@ -123,3 +123,58 @@ def test_ambient_git_overrides_are_removed(
 ) -> None:
     monkeypatch.setenv("GIT_DIR", str(repository / "nonexistent"))
     assert not GitAdapter().status(repository).dirty
+
+
+def test_bounded_workspace_observation_tracks_dirty_detached_and_unborn(repository, tmp_path):
+    adapter = GitAdapter()
+    initial = adapter.observe_workspace(repository)
+    assert initial["availability"] == "available"
+    assert initial["staged"] == initial["unstaged"] == initial["conflicts"] == 0
+    assert initial["untracked"] is False
+    (repository / "tracked.txt").write_text("staged")
+    git(repository, "add", "tracked.txt")
+    (repository / "tracked.txt").write_text("unstaged")
+    (repository / "new.txt").write_text("new")
+    dirty = adapter.observe_workspace(repository)
+    assert dirty["staged"] == dirty["unstaged"] == 1 and dirty["untracked"] is True
+    git(repository, "checkout", "--detach")
+    assert adapter.observe_workspace(repository)["branch"] == "(detached)"
+    unborn = tmp_path / "unborn"
+    unborn.mkdir()
+    git(unborn, "init")
+    assert adapter.observe_workspace(unborn)["head"] == "unborn"
+    assert (
+        GitAdapter(executable="missing-patchloop-git").observe_workspace(repository)["staged"]
+        == "unknown"
+    )
+
+
+def test_bounded_workspace_observation_never_counts_truncated_status(repository, monkeypatch):
+    from patchloop import sandbox_output
+
+    collect = sandbox_output.collect_process_output
+
+    def bounded(*args, **kwargs):
+        captured = collect(*args, **kwargs)
+        return captured.model_copy(update={"history_capture_incomplete": True})
+
+    monkeypatch.setattr(sandbox_output, "collect_process_output", bounded)
+    assert GitAdapter().observe_workspace(repository)["staged"] == "unknown"
+
+
+def test_bounded_workspace_observation_timeout_and_non_repository_are_unknown(
+    tmp_path, monkeypatch
+):
+    from patchloop import sandbox_output
+
+    # A broken gitdir prevents parent discovery when pytest's base lives in a repo.
+    (tmp_path / ".git").write_text("gitdir: missing\n")
+    assert GitAdapter().observe_workspace(tmp_path)["availability"] == "unknown"
+
+    def timeout(*args, **kwargs):
+        raise sandbox_output.OutputCollectionTimeout()
+
+    monkeypatch.setattr(sandbox_output, "collect_process_output", timeout)
+    observed = GitAdapter().observe_workspace(tmp_path)
+    assert observed["availability"] == "unknown"
+    assert observed["staged"] == observed["untracked"] == "unknown"

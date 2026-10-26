@@ -268,6 +268,7 @@ class ValidationRecord(BaseModel):
     call_id: str | None = Field(default=None, exclude_if=lambda v: v is None)
     requested_command: list[str] | None = Field(default=None, exclude_if=lambda v: v is None)
     effective_command: list[str] | None = Field(default=None, exclude_if=lambda v: v is None)
+    effective_cwd: str | None = Field(default=None, exclude_if=lambda v: v is None)
     command_kind: str = Field(default="unknown", exclude_if=lambda v: v == "unknown")
     termination: str = Field(default="unknown", exclude_if=lambda v: v == "unknown")
     command_outcome: str = Field(default="unknown", exclude_if=lambda v: v == "unknown")
@@ -316,6 +317,12 @@ class ValidationRecord(BaseModel):
 
 class TaskReport(BaseModel):
     summary: str
+    capabilities: dict[str, str] = Field(default_factory=dict, exclude_if=lambda v: not v)
+    tool_recovery_policy: Literal["legacy_limits_v1", "feedback_v1"] = Field(
+        default="legacy_limits_v1", exclude_if=lambda v: v == "legacy_limits_v1"
+    )
+    legacy_limits_enforced: bool = Field(default=True, exclude_if=lambda v: v is True)
+    plan_revision_updates: int = Field(default=0, ge=0, exclude_if=lambda v: v == 0)
     termination_kind: ErrorKind | None = Field(default=None, exclude_if=lambda value: value is None)
     changed_files: list[str] = Field(default_factory=list)
     diff: str = ""
@@ -441,7 +448,43 @@ class TaskBudget(BaseModel):
         return single_window_tokens(self.max_context_tokens)
 
 
+CAPABILITY_DEFAULTS = {
+    "post_edit_diagnostics": "off",
+    "command_output_presentation": "legacy_tail_v1",
+    "environment_observation": "legacy_v1",
+    "command_workdir_policy": "repository_root_v1",
+    "tool_scheduling_policy": "serial_v1",
+}
+
+
 class TaskExecutionConfig(BaseModel):
+    post_edit_diagnostics: Literal["off", "python_compile_v1"] = Field(
+        default="off", frozen=True, exclude_if=lambda v: v == "off"
+    )
+    command_output_presentation: Literal["legacy_tail_v1", "head_tail_v1"] = Field(
+        default="legacy_tail_v1", frozen=True, exclude_if=lambda v: v == "legacy_tail_v1"
+    )
+    environment_observation: Literal["legacy_v1", "workspace_v1"] = Field(
+        default="legacy_v1", frozen=True, exclude_if=lambda v: v == "legacy_v1"
+    )
+    command_workdir_policy: Literal["repository_root_v1", "repository_relative_v1"] = Field(
+        default="repository_root_v1", frozen=True, exclude_if=lambda v: v == "repository_root_v1"
+    )
+    tool_scheduling_policy: Literal["serial_v1", "read_parallel_v1"] = Field(
+        default="serial_v1", frozen=True, exclude_if=lambda v: v == "serial_v1"
+    )
+
+    @property
+    def enabled_capabilities(self) -> dict[str, str]:
+        return {
+            name: getattr(self, name)
+            for name, default in CAPABILITY_DEFAULTS.items()
+            if getattr(self, name) != default
+        }
+
+    tool_recovery_policy: Literal["legacy_limits_v1", "feedback_v1"] = Field(
+        default="legacy_limits_v1", frozen=True, exclude_if=lambda v: v == "legacy_limits_v1"
+    )
     repair_scope_policy: Literal["off", "scope_check_v1"] = Field(
         default="off", frozen=True, exclude_if=lambda v: v == "off"
     )
@@ -529,8 +572,10 @@ class TaskExecutionConfig(BaseModel):
         values = {
             key: value
             for key, value in values.items()
-            if value is not None or key not in {"append_only_optimization", "compression_policy"}
+            if value is not None
+            or key not in {"append_only_optimization", "compression_policy", "tool_recovery_policy"}
         }
+        values.setdefault("tool_recovery_policy", "feedback_v1")
         layout = PromptCacheLayout(values.get("prompt_cache_layout", DEFAULT_PROMPT_CACHE_LAYOUT))
         if layout is PromptCacheLayout.APPEND_ONLY and "append_only_optimization" not in values:
             values["append_only_optimization"] = "layered_v1"
@@ -544,8 +589,27 @@ class TaskExecutionConfig(BaseModel):
             values.setdefault("tool_output_policy", "bounded_evidence_v2")
         return cls.model_validate(values)
 
+    @property
+    def legacy_limits_enforced(self) -> bool:
+        return self.tool_recovery_policy == "legacy_limits_v1"
+
     @model_validator(mode="after")
     def validate_append_only_optimization(self) -> Self:
+        if (
+            self.command_output_presentation == "head_tail_v1"
+            and self.tool_output_policy != "bounded_evidence_v2"
+        ):
+            raise ValueError("head_tail_v1 requires bounded_evidence_v2")
+        if self.environment_observation == "workspace_v1" and not (
+            self.prompt_cache_layout is PromptCacheLayout.APPEND_ONLY
+            and self.append_only_optimization == "layered_v1"
+        ):
+            raise ValueError("workspace_v1 requires append_only/layered_v1")
+        if self.command_workdir_policy == "repository_relative_v1" and not (
+            self.command_execution_policy == "sandboxed_argv_v1"
+            and self.sandbox_backend == "docker"
+        ):
+            raise ValueError("repository_relative_v1 requires Docker sandboxed_argv_v1")
         if self.repair_scope_policy != "off" and not (
             self.prompt_cache_layout is PromptCacheLayout.APPEND_ONLY
             and self.append_only_optimization == "layered_v1"
@@ -873,7 +937,25 @@ class ToolCall(BaseModel):
     arguments_error: str | None = None
 
 
+class PostEditDiagnostics(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    call_id: str
+    path: str
+    target_sha256: str
+    checker: Literal["python_compile_v1"] = "python_compile_v1"
+    checker_python: str
+    status: Literal["clean", "invalid", "skipped", "unavailable"]
+    reason: str | None = None
+    error_type: str | None = None
+    line: int | None = None
+    column: int | None = None
+    message: str | None = None
+
+
 class ToolResult(BaseModel):
+    post_edit_diagnostics: PostEditDiagnostics | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     validation: ValidationRecord | None = Field(default=None, exclude_if=lambda v: v is None)
     _captured_stack: str | None = PrivateAttr(default=None)
     _available_tools: set[str] = PrivateAttr(default_factory=set)

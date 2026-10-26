@@ -74,8 +74,8 @@ def test_memory_observation_collects_diff_only_when_enabled(tmp_path, monkeypatc
         assert diff.call_count == 4  # Three enabled memory observations plus the report.
 
 
-@pytest.mark.parametrize("scenario", ["ordinary", "layered_harness"])
-def test_frozen_runtime_trace(tmp_path, monkeypatch, scenario):
+def capture_runtime_trace(tmp_path, monkeypatch, scenario):
+    """Share the existing scenarios with the offline compatibility audit."""
     freeze_runtime_sources(monkeypatch)
     events = EventLogger(tmp_path / "events.jsonl")
     if scenario == "ordinary":
@@ -110,7 +110,12 @@ def test_frozen_runtime_trace(tmp_path, monkeypatch, scenario):
         gateway.event_logger = events
     result = runtime.run(task)
     checkpoint = None if store is None else store.get_checkpoint(task.id)
-    observed = trace(result, provider, gateway, events, tmp_path, checkpoint)
+    return trace(result, provider, gateway, events, tmp_path, checkpoint)
+
+
+@pytest.mark.parametrize("scenario", ["ordinary", "layered_harness"])
+def test_frozen_runtime_trace(tmp_path, monkeypatch, scenario):
+    observed = capture_runtime_trace(tmp_path, monkeypatch, scenario)
     expected = json.loads((FIXTURES / f"{scenario}.json").read_text(encoding="utf-8"))
     assert observed == expected
 

@@ -375,6 +375,16 @@ def _parse_context_features(value: str | None) -> ContextFeaturesV1 | None:
         raise CliUsageError(f"invalid --context-features JSON: {exc}") from exc
 
 
+def _parse_tool_recovery_policy(
+    value: str | None,
+) -> Literal["legacy_limits_v1", "feedback_v1"] | None:
+    if value is None:
+        return None
+    if value not in {"legacy_limits_v1", "feedback_v1"}:
+        raise CliUsageError("tool recovery policy must be legacy_limits_v1 or feedback_v1")
+    return cast(Literal["legacy_limits_v1", "feedback_v1"], value)
+
+
 def _parse_tool_contract_version(value: str) -> ToolContractVersion:
     if value not in {"legacy_v1", "recovery_v1"}:
         raise CliUsageError("tool contract version must be legacy_v1 or recovery_v1")
@@ -1182,6 +1192,27 @@ def start_session_task(
         str | None,
         typer.Option("--context-features", help="JSON object of layered display switches."),
     ] = None,
+    post_edit_diagnostics: Annotated[str, typer.Option("--post-edit-diagnostics")] = "off",
+    command_output_presentation: Annotated[
+        str, typer.Option("--command-output-presentation")
+    ] = "legacy_tail_v1",
+    environment_observation: Annotated[
+        str, typer.Option("--environment-observation")
+    ] = "legacy_v1",
+    command_workdir_policy: Annotated[
+        str, typer.Option("--command-workdir-policy")
+    ] = "repository_root_v1",
+    tool_scheduling_policy: Annotated[str, typer.Option("--tool-scheduling-policy")] = "serial_v1",
+    command_execution_policy: Annotated[
+        str, typer.Option("--command-execution-policy")
+    ] = "restricted_v1",
+    tool_recovery_policy: Annotated[
+        str | None,
+        typer.Option(
+            "--tool-recovery-policy",
+            help="legacy_limits_v1 or feedback_v1 (new tasks default to feedback_v1).",
+        ),
+    ] = None,
     tool_contract_version: Annotated[
         str,
         typer.Option("--tool-contract-version", help="legacy_v1 or recovery_v1."),
@@ -1251,6 +1282,13 @@ def start_session_task(
                 python_navigation="jedi_v1" if jedi_navigation else "disabled",
                 context_features=_parse_context_features(context_features),
                 tool_contract_version=_parse_tool_contract_version(tool_contract_version),
+                tool_recovery_policy=_parse_tool_recovery_policy(tool_recovery_policy),
+                post_edit_diagnostics=post_edit_diagnostics,
+                command_output_presentation=command_output_presentation,
+                environment_observation=environment_observation,
+                command_workdir_policy=command_workdir_policy,
+                tool_scheduling_policy=tool_scheduling_policy,
+                command_execution_policy=command_execution_policy,
                 allowed_permissions=permissions,
                 non_interactive=True,
                 sandbox_backend=sandbox,
@@ -1966,6 +2004,27 @@ def list_tools(
     jedi_navigation: Annotated[
         bool, typer.Option("--jedi-navigation", help="Include optional Python navigation.")
     ] = False,
+    post_edit_diagnostics: Annotated[str, typer.Option("--post-edit-diagnostics")] = "off",
+    command_output_presentation: Annotated[
+        str, typer.Option("--command-output-presentation")
+    ] = "legacy_tail_v1",
+    environment_observation: Annotated[
+        str, typer.Option("--environment-observation")
+    ] = "legacy_v1",
+    command_workdir_policy: Annotated[
+        str, typer.Option("--command-workdir-policy")
+    ] = "repository_root_v1",
+    tool_scheduling_policy: Annotated[str, typer.Option("--tool-scheduling-policy")] = "serial_v1",
+    command_execution_policy: Annotated[
+        str, typer.Option("--command-execution-policy")
+    ] = "restricted_v1",
+    tool_recovery_policy: Annotated[
+        str | None,
+        typer.Option(
+            "--tool-recovery-policy",
+            help="legacy_limits_v1 or feedback_v1 (new tasks default to feedback_v1).",
+        ),
+    ] = None,
     tool_contract_version: Annotated[
         str,
         typer.Option("--tool-contract-version", help="legacy_v1 or recovery_v1."),
@@ -1974,6 +2033,27 @@ def list_tools(
     version = _parse_tool_contract_version(tool_contract_version)
     tool_context = ToolContext(repo)
     tool_context.tool_contract_version = version
+    tool_context.tool_recovery_policy = (
+        _parse_tool_recovery_policy(tool_recovery_policy) or "feedback_v1"
+    )
+    execution = _new_task_execution(
+        post_edit_diagnostics=post_edit_diagnostics,
+        command_output_presentation=command_output_presentation,
+        environment_observation=environment_observation,
+        command_workdir_policy=command_workdir_policy,
+        tool_scheduling_policy=tool_scheduling_policy,
+        command_execution_policy=command_execution_policy,
+    )
+    for name in (
+        "post_edit_diagnostics",
+        "command_output_presentation",
+        "environment_observation",
+        "command_workdir_policy",
+        "tool_scheduling_policy",
+        "command_execution_policy",
+    ):
+        setattr(tool_context, name, getattr(execution, name))
+    tool_context.capabilities = execution.enabled_capabilities
     gateway = ToolGateway(
         tool_context,
         _all_tools(recovery=version == "recovery_v1", jedi_navigation=jedi_navigation),
@@ -2123,6 +2203,13 @@ def benchmark_code_tasks(
         typer.Option(dir_okay=False, resolve_path=True),
     ] = Path("benchmarks/results/code_benchmark_latest.json"),
     repeats: Annotated[int, typer.Option(min=1, max=20)] = 1,
+    tool_recovery_policy: Annotated[
+        str | None,
+        typer.Option(
+            "--tool-recovery-policy",
+            help="legacy_limits_v1 or feedback_v1 (new tasks default to feedback_v1).",
+        ),
+    ] = None,
     tool_contract_version: Annotated[
         str,
         typer.Option("--tool-contract-version", help="legacy_v1 or recovery_v1."),
@@ -2155,6 +2242,10 @@ def benchmark_code_tasks(
             lambda: _create_sandbox(sandbox, sandbox_image),
             repeats=repeats,
             tool_contract_version=_parse_tool_contract_version(tool_contract_version),
+            execution=_new_task_execution(
+                tool_contract_version=_parse_tool_contract_version(tool_contract_version),
+                tool_recovery_policy=_parse_tool_recovery_policy(tool_recovery_policy),
+            ),
         ).run(task_manifest)
     except (OSError, ValueError) as exc:
         typer.echo(str(exc), err=True)
@@ -2890,6 +2981,24 @@ def run_task(
         str | None,
         typer.Option("--context-features", help="JSON object of layered display switches."),
     ] = None,
+    post_edit_diagnostics: Annotated[str, typer.Option("--post-edit-diagnostics")] = "off",
+    command_output_presentation: Annotated[
+        str, typer.Option("--command-output-presentation")
+    ] = "legacy_tail_v1",
+    environment_observation: Annotated[
+        str, typer.Option("--environment-observation")
+    ] = "legacy_v1",
+    command_workdir_policy: Annotated[
+        str, typer.Option("--command-workdir-policy")
+    ] = "repository_root_v1",
+    tool_scheduling_policy: Annotated[str, typer.Option("--tool-scheduling-policy")] = "serial_v1",
+    tool_recovery_policy: Annotated[
+        str | None,
+        typer.Option(
+            "--tool-recovery-policy",
+            help="legacy_limits_v1 or feedback_v1 (new tasks default to feedback_v1).",
+        ),
+    ] = None,
     tool_contract_version: Annotated[
         str,
         typer.Option("--tool-contract-version", help="legacy_v1 or recovery_v1."),
@@ -2966,6 +3075,12 @@ def run_task(
         python_navigation="jedi_v1" if jedi_navigation else "disabled",
         context_features=_parse_context_features(context_features),
         tool_contract_version=_parse_tool_contract_version(tool_contract_version),
+        tool_recovery_policy=_parse_tool_recovery_policy(tool_recovery_policy),
+        post_edit_diagnostics=post_edit_diagnostics,
+        command_output_presentation=command_output_presentation,
+        environment_observation=environment_observation,
+        command_workdir_policy=command_workdir_policy,
+        tool_scheduling_policy=tool_scheduling_policy,
         retrieval_profile=_parse_retrieval_profile(retrieval_profile),
         exploration_policy=_parse_exploration_policy(exploration_policy),
         provider=binding,

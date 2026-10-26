@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Protocol, cast
 
 from patchloop.domain import (
+    CAPABILITY_DEFAULTS,
     AgentStep,
     Task,
     utc_now,
@@ -243,11 +244,20 @@ def validate_task_window(task: Task, binding: ProviderBinding) -> None:
 def reset_tool_context(task: Task, gateway: ToolGateway, previous_task_id: str | None) -> None:
     switching_tasks = previous_task_id not in {None, task.id}
     gateway.context.task_id = task.id
+    for name in CAPABILITY_DEFAULTS:
+        setattr(gateway.context, name, getattr(task.execution, name))
+    gateway.context.capabilities = task.execution.enabled_capabilities
+    gateway.policy.capabilities = task.execution.enabled_capabilities
+    gateway.context.tool_recovery_policy = task.execution.tool_recovery_policy
+    gateway.policy.tool_recovery_policy = task.execution.tool_recovery_policy
     gateway.context.exploration_policy = task.execution.exploration_policy
     gateway.context.tool_output_policy = task.execution.tool_output_policy
     gateway.context.command_execution_policy = task.execution.command_execution_policy
     gateway.context.layered_context = task.execution.append_only_optimization == "layered_v1"
     gateway.context.plan = task.plan
+    if not task.execution.legacy_limits_enforced:
+        gateway.context.requires_replan = False
+        gateway.context.replan_count = 0
     if switching_tasks:
         gateway.context.requires_replan = False
         gateway.context.replan_count = 0
@@ -258,13 +268,23 @@ def reset_tool_context(task: Task, gateway: ToolGateway, previous_task_id: str |
 
 
 def restore_tool_context(task: Task, checkpoint: RuntimeCheckpoint, gateway: ToolGateway) -> None:
+    for name in CAPABILITY_DEFAULTS:
+        setattr(gateway.context, name, getattr(task.execution, name))
+    gateway.context.capabilities = task.execution.enabled_capabilities
+    gateway.policy.capabilities = task.execution.enabled_capabilities
+    gateway.context.tool_recovery_policy = task.execution.tool_recovery_policy
+    gateway.policy.tool_recovery_policy = task.execution.tool_recovery_policy
     gateway.context.exploration_policy = task.execution.exploration_policy
     gateway.context.tool_output_policy = task.execution.tool_output_policy
     gateway.context.command_execution_policy = task.execution.command_execution_policy
     gateway.context.layered_context = task.execution.append_only_optimization == "layered_v1"
     gateway.context.plan = checkpoint.plan
-    gateway.context.requires_replan = checkpoint.requires_replan
-    gateway.context.replan_count = checkpoint.replan_count
+    gateway.context.requires_replan = (
+        checkpoint.requires_replan if task.execution.legacy_limits_enforced else False
+    )
+    gateway.context.replan_count = (
+        checkpoint.replan_count if task.execution.legacy_limits_enforced else 0
+    )
     gateway.context.changes.restore(checkpoint.change_snapshot)
     gateway.history = list(checkpoint.tool_history)
     gateway.context.restored_validation_call_ids = {result.call_id for result in gateway.history}

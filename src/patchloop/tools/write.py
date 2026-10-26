@@ -97,27 +97,42 @@ def supports_file_mutation_preview(tool_name: str) -> bool:
     }
 
 
-def _atomic_write(path: Path, content: str) -> None:
+def _atomic_write(path: Path, content: str, *, exact_utf8: bool = False) -> None:
     temporary = path.with_name(f".{path.name}.patchloop-{uuid4().hex}.tmp")
     try:
-        temporary.write_text(content, encoding="utf-8")
+        temporary.write_text(content, encoding="utf-8", newline="" if exact_utf8 else None)
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
 
 
-def _write_with_ownership(context: ToolContext, path: Path, content: str) -> None:
+def _write_with_ownership(
+    context: ToolContext, path: Path, content: str, *, changed: bool = True
+) -> None:
     from patchloop.workspace.ownership import file_state, safe_path
 
     ledger = context.ledger
     if ledger is None:
-        _atomic_write(path, content)
-        return
-    ledger.assert_owned()
-    safe_path(context.repository, path.relative_to(context.repository).as_posix())
-    before = file_state(path)
-    _atomic_write(path, content)
-    ledger.record_effect(context.effect_id or uuid4().hex, path, before, file_state(path))
+        _atomic_write(
+            path, content, exact_utf8=context.post_edit_diagnostics == "python_compile_v1"
+        )
+    else:
+        ledger.assert_owned()
+        safe_path(context.repository, path.relative_to(context.repository).as_posix())
+        before = file_state(path)
+        _atomic_write(
+            path, content, exact_utf8=context.post_edit_diagnostics == "python_compile_v1"
+        )
+        ledger.record_effect(context.effect_id or uuid4().hex, path, before, file_state(path))
+    if context.post_edit_diagnostics == "python_compile_v1":
+        from patchloop.tools.syntax import check_python_edit
+
+        context.post_edit_diagnostic = check_python_edit(
+            context.call_id or "unknown",
+            path.relative_to(context.repository).as_posix(),
+            content,
+            changed=changed,
+        )
 
 
 @dataclass(frozen=True)
@@ -297,7 +312,12 @@ class CreateFileTool(Tool):
         request = CreateFileInput.model_validate(arguments)
         preview = preview_file_mutation(self.name, request, context)
         context.changes.capture_original(preview.path, preview.original_content)
-        _write_with_ownership(context, preview.path, preview.target_content)
+        _write_with_ownership(
+            context,
+            preview.path,
+            preview.target_content,
+            changed=preview.original_content != preview.target_content,
+        )
         return f"created {request.path} ({len(request.content)} characters)"
 
 
@@ -319,7 +339,12 @@ class WriteFileTool(Tool):
         request = WriteFileInput.model_validate(arguments)
         preview = preview_file_mutation(self.name, request, context)
         context.changes.capture_original(preview.path, preview.original_content)
-        _write_with_ownership(context, preview.path, preview.target_content)
+        _write_with_ownership(
+            context,
+            preview.path,
+            preview.target_content,
+            changed=preview.original_content != preview.target_content,
+        )
         return f"wrote {request.path} ({len(request.content)} characters)"
 
 
@@ -343,7 +368,12 @@ class ReplaceTextTool(Tool):
             raise ValueError(f"file does not exist: {request.path}")
         occurrences = preview.original_content.count(request.old_text)
         context.changes.capture_original(preview.path, preview.original_content)
-        _write_with_ownership(context, preview.path, preview.target_content)
+        _write_with_ownership(
+            context,
+            preview.path,
+            preview.target_content,
+            changed=preview.original_content != preview.target_content,
+        )
         return f"updated {request.path} ({occurrences} replacement(s))"
 
 
@@ -372,7 +402,12 @@ class ApplyPatchTool(Tool):
         preview = preview_file_mutation(self.name, request, context)
         replacement_count = sum(edit.expected_occurrences for edit in request.edits)
         context.changes.capture_original(preview.path, preview.original_content)
-        _write_with_ownership(context, preview.path, preview.target_content)
+        _write_with_ownership(
+            context,
+            preview.path,
+            preview.target_content,
+            changed=preview.original_content != preview.target_content,
+        )
         return (
             f"patched {request.path} ({len(request.edits)} edit(s), "
             f"{replacement_count} replacement(s))"

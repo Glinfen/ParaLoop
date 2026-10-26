@@ -20,7 +20,7 @@ from patchloop.context.models import (
 )
 from patchloop.context.observation import layered_observation, recovery_observation
 from patchloop.context.presentation import timestamp_label
-from patchloop.context.prompts import SYSTEM_PROMPT, layered_system_prompt
+from patchloop.context.prompts import layered_system_prompt, system_prompt
 from patchloop.context.runtime_contracts import (
     ContextCommitPort,
     ContextFactsPort,
@@ -549,6 +549,9 @@ class ContextService(HarnessWorkflow, LayeredWorkflow, TieredWorkflow):
             "state_cap": 512,
             "stale_ratio": 0.20,
         }
+        payload.update(task.execution.enabled_capabilities)
+        if not task.execution.legacy_limits_enforced:
+            payload["tool_recovery_policy"] = task.execution.tool_recovery_policy
         if task.execution.tool_contract_version != "legacy_v1":
             payload["tool_contract_version"] = task.execution.tool_contract_version
         if task.execution.task_notes_policy != "legacy_v1":
@@ -558,7 +561,8 @@ class ContextService(HarnessWorkflow, LayeredWorkflow, TieredWorkflow):
         if task.execution.repair_scope_policy != "off":
             payload["repair_scope_policy"] = task.execution.repair_scope_policy
         if (
-            task.execution.todo_policy != "legacy_v1"
+            not task.execution.legacy_limits_enforced
+            or task.execution.todo_policy != "legacy_v1"
             or task.execution.task_notes_policy != "legacy_v1"
             or task.execution.repair_scope_policy != "off"
         ):
@@ -567,6 +571,7 @@ class ContextService(HarnessWorkflow, LayeredWorkflow, TieredWorkflow):
                     task.execution.todo_policy,
                     task.execution.task_notes_policy,
                     task.execution.repair_scope_policy,
+                    task.execution.tool_recovery_policy,
                 ).encode()
             ).hexdigest()
         if task.execution.context_retention_policy != "managed_v1":
@@ -958,9 +963,10 @@ class ContextService(HarnessWorkflow, LayeredWorkflow, TieredWorkflow):
                     task.execution.todo_policy,
                     task.execution.task_notes_policy,
                     task.execution.repair_scope_policy,
+                    task.execution.tool_recovery_policy,
                 )
                 if task.execution.append_only_optimization == "layered_v1"
-                else SYSTEM_PROMPT
+                else system_prompt(task.execution.tool_recovery_policy)
             ),
             task_project_snapshot={
                 "goal": task.goal,

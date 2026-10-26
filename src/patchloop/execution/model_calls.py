@@ -66,6 +66,7 @@ class ModelCallService:
         control: Callable[[], ControlAction | None],
         observer: ProviderEventObserver | None = None,
         clock: Callable[[], float] = monotonic,
+        acknowledged_unknown_attempt_ids: frozenset[str] = frozenset(),
     ) -> None:
         self._provider_gateway = gateway
         self.provider_binding = binding
@@ -77,6 +78,32 @@ class ModelCallService:
         self._provider_event_observer = observer
         self._clock = clock
         self._accounting = ModelAccountingState()
+        self._authorized_retry_request_id: str | None = None
+        self._acknowledged_unknown_attempt_ids = acknowledged_unknown_attempt_ids
+
+    def authorize_request_retry(self, request_id: str, *, task_id: str) -> frozenset[str]:
+        """Authorize one explicit resume, without changing the failed attempt or its usage."""
+        self._assert_ownership()
+        request = self.get_request(request_id)
+        attempts = self.list_attempts(request_id)
+        if (
+            request.task_id != task_id
+            or request.purpose is not ProviderRequestPurpose.AGENT_STEP
+            or request.status is not ProviderRequestStatus.PENDING
+            or request.response is not None
+            or not attempts
+            or any(a.status is ProviderAttemptStatus.RUNNING for a in attempts)
+            or attempts[-1].status
+            not in {
+                ProviderAttemptStatus.FAILED,
+                ProviderAttemptStatus.INTERRUPTED,
+            }
+            or attempts[-1].error_kind not in {"timeout", "connection", "truncated"}
+        ):
+            raise ValueError("explicit provider retry requires the exact failed transport request")
+        self._authorized_retry_request_id = request_id
+        self._acknowledged_unknown_attempt_ids |= frozenset(a.attempt_id for a in attempts)
+        return self._acknowledged_unknown_attempt_ids
 
     def snapshot(self) -> ModelAccountingState:
         return self._accounting.model_copy(deep=True)
@@ -283,18 +310,31 @@ class ModelCallService:
                         for attempt in prior_attempts
                     )
                 ):
-                    self.state_store.invalidate_provider_request(
-                        request.request_id, lease_guard=guard
-                    )
-                    self.account_attempts(request.request_id)
-                    raise ProviderError(
-                        ProviderErrorKind.TRUNCATED,
-                        "prior provider request has no committed response; reconciliation required",
-                        request_sent=False,
-                        usage_unknown=any(
-                            attempt.usage is None or attempt.usage.cost_status == "unknown"
-                            for attempt in prior_attempts
-                        ),
+                    if self._authorized_retry_request_id != request.request_id:
+                        self.state_store.invalidate_provider_request(
+                            request.request_id, lease_guard=guard
+                        )
+                        self.account_attempts(request.request_id)
+                        raise ProviderError(
+                            ProviderErrorKind.TRUNCATED,
+                            "prior provider request has no committed response; "
+                            "reconciliation required",
+                            request_sent=False,
+                            usage_unknown=any(
+                                attempt.usage is None or attempt.usage.cost_status == "unknown"
+                                for attempt in prior_attempts
+                            ),
+                        )
+                    self._authorized_retry_request_id = None
+                    emit(
+                        "provider.request.retry_authorized",
+                        {
+                            "request_id": request.request_id,
+                            "prior_attempt_ids": [a.attempt_id for a in prior_attempts],
+                            "input_digest": prior.input_digest,
+                            "source": "explicit_resume",
+                            "usage_remains_unknown": True,
+                        },
                     )
             stored = self.state_store.begin_provider_request(record, lease_guard=guard)
             if stored.status in {
@@ -717,6 +757,12 @@ class ModelCallService:
                 elif (
                     prior.usage_status is ProviderUsageStatus.UNKNOWN
                     and (prior.request_sent is not False)
+                    and not (
+                        prior.attempt_id in self._acknowledged_unknown_attempt_ids
+                        and policy.budget.max_cost_usd is None
+                        and policy.budget.max_input_tokens is None
+                        and policy.budget.max_output_tokens is None
+                    )
                     and (
                         self._provider_name != "fake"
                         or (

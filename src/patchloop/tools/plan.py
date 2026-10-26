@@ -16,6 +16,7 @@ from patchloop.domain import (
     ToolFailureV1,
     utc_now,
 )
+from patchloop.providers.base import ToolSpec
 from patchloop.tools.base import Tool, ToolContext, ToolInputModel
 from patchloop.tools.contracts import ToolContractError
 
@@ -474,6 +475,23 @@ class UpdatePlanTool(Tool):
     )
     input_model = UpdatePlanInput
 
+    def specification(
+        self, version: str = "legacy_v1", *, context: ToolContext | None = None
+    ) -> ToolSpec:
+        spec = super().specification(version, context=context)
+        if context is not None and not context.legacy_limits_enforced:
+            return spec.model_copy(
+                update={
+                    "description": (
+                        "Create or replace an optional concise plan. Update when direction or "
+                        "progress changes. A plan update is not required for editing or testing, "
+                        "and TODO status "
+                        "is not verification evidence. Keep at most one item running."
+                    )
+                }
+            )
+        return spec
+
     def run(self, arguments: BaseModel, context: ToolContext) -> str:
         request = UpdatePlanInput.model_validate(arguments)
         if context.layered_context:
@@ -514,7 +532,7 @@ class UpdatePlanTool(Tool):
             context.prepared_mutation = mutation
             return output
         revision = 1 if context.plan is None else context.plan.revision + 1
-        if context.requires_replan:
+        if context.legacy_limits_enforced and context.requires_replan:
             context.replan_count += 1
         context.plan = Plan(
             items=[

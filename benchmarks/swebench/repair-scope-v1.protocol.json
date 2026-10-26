@@ -20,8 +20,8 @@
   "order": "AB/BA alternating in frozen instance order",
   "arms": {"A": "off", "B": "scope_check_v1"},
   "provider": "openai-wide",
-  "model": "gpt-6.1-sol",
-  "generation": {"max_output_tokens": 65536, "reasoning_enabled": true, "reasoning_effort": "high"},
+  "model": "gpt-6-luna",
+  "generation": {"max_output_tokens": 65536, "reasoning_enabled": true, "reasoning_effort": "none"},
   "transport": {
     "max_retries": 2, "retry_delay_seconds": 60,
     "connect_timeout_seconds": 10, "write_timeout_seconds": 30,

@@ -1,6 +1,6 @@
 # Phase 3 实施记录
 
-对应方案：`PHASE_3_CONTEXT_CAPACITY_AND_EXECUTION_PLAN.md`。日期：2026-10-16。
+对应方案：`PHASE_3_CONTEXT_CAPACITY_AND_EXECUTION_PLAN.md`。初次实施：2026-10-16；Docker 专项验收更新：2026-10-18。
 
 ## 实施范围
 
@@ -10,7 +10,7 @@
 - TASK-06：必要 suffix 或最小 envelope 放不下时停止，不发送无望的压缩请求。失败身份包含来源、epoch、suffix、配置、预算和实际 G，恢复不重复付费；输出截断不发布。
 - TASK-07：新任务累计 input/output 默认为 null；旧默认不变，费用、时间、步数仍独立生效。有限输出预算保留结尾额度，普通步骤不能耗尽这部分预留。发送前根据配置、模型能力和累计余额冻结实际 G；usage 未知仍暂停。
 - TASK-08：新 Provider 配置使用 idle=300、attempt=1200、request=3720、retry=2、delay=60 秒，connect=10、write=30 秒。逻辑 deadline 包括尝试和等待；trace 分开记录 timeout 层及剩余时间。
-- TASK-09：通用 argv 接线、精确审批、Docker 原生遮罩、链接布局拒绝、工作区观察刷新和验证失效已实现；**真实隔离验收待完成；按用户决定保留待验收项，默认保持 `restricted_v1`**。通用模式要求 Docker、非 root、无网络、已有 ownership ledger；不支持的环境会拒绝执行。
+- TASK-09：通用 argv 接线、精确审批、Docker 原生遮罩、链接布局拒绝、工作区观察刷新和验证失效已实现；**2026-10-18 已在 lab-pc 通过 `sandboxed-argv-isolation` 专项及残留容器检查；完整矩阵未在本次运行，默认保持 `restricted_v1`**。通用模式要求 Docker、非 root、无网络、已有 ownership ledger；不支持的环境会拒绝执行。
 - TASK-10：工具验证提示、CLI/runner 参数、配置归档、容量/预算/超时 trace 和去重诊断计数已贯通。未启动服务器、真实模型或 benchmark；保留原有 runner 和测试修改。
 
 ## 脱敏配置与运行入口
@@ -45,7 +45,7 @@ uv run --frozen patchloop run "你的任务" --repo . --provider deepseek --mode
 uv run --frozen python tests/acceptance/run_real_sandbox_matrix.py --root . --source-commit <当前完整提交哈希> --output <新的验收JSON路径> --case sandboxed-argv-isolation --daemon-fault-mode skip
 ```
 
-在受支持的 Linux 非 root Docker 环境执行。它检查复现脚本、保护文件遮罩、宿主哨兵、普通文件写入及残留子进程容器。当前 Windows 主机 Docker Desktop Linux 引擎不可连接：`open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified`。mock 回归不替代该验收；因此尚未启用新主线默认通用执行。用户已明确选择保留待验收、保持通用执行非默认；本次不连接 lab-pc，不把 mock 通过视为真实隔离通过。
+在受支持的 Linux 非 root Docker 环境执行。它检查复现脚本、保护文件遮罩、宿主哨兵、普通文件写入及残留子进程容器。2026-10-16 本地尝试时，Windows 主机 Docker Desktop Linux 引擎不可连接：`open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified`。mock 回归不替代该验收；因此尚未启用新主线默认通用执行。当时按用户决定保留待验收。2026-10-18 用户授权在 lab-pc 测试后，已完成下述真实专项；通用执行仍保持非默认。
 
 本次定向验证记录（批次之间有交集，不相加作为唯一用例数）：
 
@@ -78,3 +78,47 @@ uv run --frozen python tests/acceptance/run_real_sandbox_matrix.py --root . --so
 - 本次修改的 4 个源文件定向 mypy（`--follow-imports=silent`）通过；修改文件 Ruff、格式检查和 `git diff --check` 通过。
 
 本次不重跑未受影响的测试，不运行 benchmark、真实模型或服务器实验；没有改变持久化 schema、Provider 账本及 Effect 提交事务。
+
+
+## lab-pc Docker 专项验收与修复（2026-10-18）
+
+用户授权连接 lab-pc 执行原先未验收的 Docker 专项，并根据结果修复。使用 `/data/PatchLoop/phase3-docker-20261018` 独立代码副本，源提交为 `b02ffc7a8eeae12eae53469b0bea0b7a5a646f8f`，安装锁定依赖；没有传输 API key，没有调用模型或 benchmark，也未修改通用执行默认值。
+
+首次运行暴露报告校验缺陷：`--case sandboxed-argv-isolation` 完成后，校验器仍按完整矩阵要求检查全部重复竞态用例，抛出 `passed real matrix report is missing repeated race cases`，因而无法保存报告。首次日志保存在 [initial.log](../artifacts/phase3-docker-lab-pc-20261018-initial.log)。
+
+修复为专项报告使用独立 kind `real-docker-sandbox-selected-acceptance`，显式记录 `selected_cases`，只声明实际覆盖的保证；必须具有所选用例的执行证据和通过的最终清理检查。完整矩阵仍保留三次竞态、daemon 故障、存储容量等原有校验要求，专项通过不能冒充完整矩阵通过。另外在容器内直接断言 `sys.flags.bytes_warning == 2`，验证请求的 `python -bb` 参数确实保留。
+
+修复后的 [真实验收报告](../artifacts/phase3-docker-lab-pc-20261018.json) 为 **passed，2 项通过**：
+
+- `sandboxed-argv-isolation`：`.env`、嵌套 `.env.local`、`.git/config`、`.patchloop/state.db` 均不能泄露哨兵或被改写，宿主外部哨兵不可访问，普通工作区文件写入成功，原保护文件保持不变，复现命令及子进程实际执行。
+- `final-residual-container-check`：补偿清理前后均无残留容器，清理和查询错误均为空。
+
+环境为 Linux 6.8、Docker 29.1.3、验收进程 Python 3.14.7，使用已有 `patchloop-sandbox:py313` 镜像，镜像 ID、源码差异指纹和脚本 SHA-256 均随报告保存。报告的 `source_dirty=true` 对应本次脚本修复；取回后已核对脚本 SHA-256 与本地一致。
+
+定向回归 `tests/unit/test_real_sandbox_matrix.py`：**16 passed**，包括专项报告持久化，以及缺失用例、未执行、not_applicable、残留容器和伪装完整矩阵等拒绝场景；Ruff、格式和 `git diff --check` 通过。本次未重跑完整破坏性矩阵、daemon 故障注入和资源上限验收，相关 assurance 字段保持 false。本次发现的问题在验收脚本中，未修改 Docker 运行时实现。
+
+## Coding Agent 工具执行与反馈能力（2026-10-22）
+
+按 [能力补齐开发方案](PHASE_3_CODING_AGENT_CAPABILITIES_PLAN.md) 完成 TASK-01～08 的初次实现与离线验证。2026-10-23 已修复后续审查补录的 TASK-04 环境 cwd 错报、TASK-07 拒绝路径乱序提交两项 P2，相关离线回归通过；2026-10-26 服务器真实 Docker cwd 专项四项通过，单配置十六题真实测试已完成，官方结果为 **8 resolved / 8 unresolved（50%）**。详细实现位置、逐批结果和独立验证命令见该方案第 7 节；本次保留实施前工作区已有修改。
+
+| 能力 | 状态 | 显式启用配置 |
+| --- | --- | --- |
+| 写入后 Python 语法反馈 | 已实现；诊断随收据恢复，无诊断的恢复写入显示未检查，不产生测试通过证据 | `post_edit_diagnostics=python_compile_v1` |
+| 命令首尾与捕获完整性 | 已实现并修复最终裁剪丢尾；双流结构贯穿批次/再次裁剪，保留 2 MiB 历史上限和独立展示片段 | `command_output_presentation=head_tail_v1` |
+| 有界 Git/工作区环境观察 | 已实现采样、节流/写后刷新及 pending request 冻结；已修复环境默认 cwd：Docker / SWE-bench 复用沙箱解析，与宿主引用分开；无 preflight 证据的映射仍为 unknown | `environment_observation=workspace_v1` |
+| 仓库内显式 cwd | 已实现并修复 SWE-bench 覆盖 cwd；两种沙箱共用解析结果构造命令和记录验证范围，构造/审批测试通过；2026-10-26 服务器默认目录与含空格子目录四项真实验收通过 | `command_workdir_policy=repository_relative_v1` |
+| 隔离调用状态与只读并行 | 已实现三种内建读取最多 4 并发；已修复重校验拒绝及其他提前返回的顺序结算，历史与收据均等待前项，恢复结算时复查租约；写入屏障、预算、输入作废、权限、租约、不可取消阻塞及恢复定向覆盖通过 | `tool_scheduling_policy=read_parallel_v1` |
+
+五项在产品和 benchmark 中均维持旧默认。配置贯穿 CLI、Session、runner、checkpoint、身份哈希和 report；默认序列化省略，恢复配置错配拒绝。没有新增依赖或真实模型调用，没有运行 benchmark、full_evaluation 或服务器实验，没有修改冻结的修复范围提示词。
+
+审查修复前快照中，默认关闭的七条离线轨迹与实施前固定源码 **7/7 相等**，报告位于 [兼容性证据](../artifacts/coding-agent-capabilities-20261022/compatibility/summary.json)。旧 golden 漂移单独记录，未覆盖 fixture。定向测试覆盖新增功能及原有审批/恢复；其中一条旧 Session 用例仍在 `memory_manager is not None` 处失败，已用实施前源码复现，未更改旧断言。该快照修改文件 Ruff、格式、diff 检查通过；全包 mypy 为实施前已有的 **85 个错误 / 8 个文件**，新增诊断为 0。后续审查修复没有重跑或覆盖这两份全局证据。
+
+同日交付审查发现并修复了两项缺口：SWE-bench 无条件将 `workdir` 覆盖回 `/testbed`，以及最终消息按前缀裁剪使首尾展示丢失尾部。修复后 `/testbed/子目录` 与验证记录一致；启用首尾展示时，stdout/stderr 作为结构化输出共同参与最终预算分配和再次裁剪。直接回归 **13 passed**，受影响回归 **51 passed**；补充最小包络省略标记断言后，对应 2 项再次通过。9 个 Python 文件 Ruff/格式及差异空白检查通过；5 个生产模块的定向 mypy 保留原有 8 项诊断，无新增。实现说明、用例范围与 XML/类型检查证据见[方案第 7.4 节](PHASE_3_CODING_AGENT_CAPABILITIES_PLAN.md#74-交付审查修复2026-10-22)。
+
+本机 Docker daemon 不可连接（`//./pipe/docker_engine` 不存在，另有 Docker 配置访问受限），未执行真实 cwd workload；2026-10-18 的专项不覆盖这次新增 cwd。未把构造/模拟测试或并发执行重叠作为真实隔离、模型效果或官方 resolved 改善的证明。
+
+2026-10-23 补录的后续交付审查最初将两项问题标记为待修复，触发条件及原始证据保留在[方案第 7.5 节](PHASE_3_CODING_AGENT_CAPABILITIES_PLAN.md#75-后续交付审查问题2026-10-23-补录已修复)。2026-10-22 的相关回归为 **31 passed**、默认关闭兼容性 **7/7 一致**，新增边界复现 **3 failed**；这些历史证据未覆盖。
+
+随后已完成两项修复及正式回归，见[方案第 7.6 节](PHASE_3_CODING_AGENT_CAPABILITIES_PLAN.md#76-后续审查问题修复2026-10-23)。最终定向集合 **43 项通过**：重校验拒绝覆盖两种契约及租约丢失，环境 cwd 覆盖 Docker / SWE-bench、有/无 preflight 证据及最终 layered 投影；复用调度、取消、恢复和 pending request 冻结用例。首轮唯一失败来自新测试误判既有错误分类，修正契约预期并补充租约场景后只重跑相关 4 项，全部通过。5 个 Python 文件 Ruff/格式与差异空白检查、3 个生产模块定向 mypy 均通过。未重跑全包 mypy、兼容轨迹或旧 Session 失败；真实 Docker cwd 验收仍待完成，未运行真实模型、benchmark、full_evaluation 或服务器实验。
+
+2026-10-26 按用户要求完成服务器单配置真实测试：沿用下载好的二十题与最新工作区实现，启用全部五项能力；随后按用户指示跳过四道因评分网络受影响的 Sphinx，实际范围为其余十六题。官方结果为 **8 resolved / 8 unresolved（50%）**：Astropy 1/4、xarray 2/4、pytest 3/4、SymPy 2/4。13 道 Agent 正常完成，3 道耗尽步数后仍完成官方评分；无基础设施/评分错误或未运行项。真实 cwd 专项 **4/4 通过**；runner 补充显式排除范围及对应 readiness 一致性检查，定向回归最终 **18 项通过**。临时凭据、独立代理及转发已清理，源码和十六份官方报告核对通过。配置、逐题结果、失败分类与证据见[方案第 7.7 节](PHASE_3_CODING_AGENT_CAPABILITIES_PLAN.md#77-服务器真实验收与单配置实验2026-10-26已完成)及[结果汇总](../artifacts/capabilities20-lab-pc-20261026/run-summary.json)。未执行对比实验，不作单项能力因果归因。此前各日期的未验收/未运行陈述保留为当时的历史状态。

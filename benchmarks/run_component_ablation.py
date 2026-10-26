@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import shutil
 import statistics
 import subprocess
 import sys
@@ -101,8 +102,171 @@ def verify_completed_cell(run_dir: Path, *, require_manifest: bool) -> None:
         )
     if require_manifest:
         items = result.get("results", [])
-        if len(items) != 1 or items[0].get("task_status") != "completed":
+        if len(items) != 1 or not runner.evaluated_cell(items[0]):
             raise ValueError(f"incomplete cell task requires investigation: {run_dir.name}")
+
+
+def accept_runner_maintenance(
+    root: Path,
+    previous: dict,
+    current: dict,
+    *,
+    provider_resume: bool = False,
+    terminal_task_id: str | None = None,
+) -> None:
+    """Audit a narrow recovery repair; prompts, binding and experiment identity stay frozen."""
+
+    def comparable(value):
+        value = json.loads(json.dumps(value))
+        for key in ("source_sha256", "driver_sha256"):
+            value.pop(key, None)
+        argv = value["common_argv"]
+        if "--benchmark-approval" in argv:
+            index = argv.index("--benchmark-approval")
+            del argv[index : index + 2]
+        for preview in value.get("effective_arms", {}).values():
+            preview.pop("source_sha256", None)
+            preview.pop("benchmark_approval", None)
+        return value
+
+    if previous.get("version") != "repair-scope-v1" or comparable(previous) != comparable(current):
+        raise ValueError("runner maintenance cannot change experiment or provider identity")
+    manifest = json.loads((root / "source-manifest.json").read_text(encoding="utf-8"))
+    files = {p.relative_to(runner.ROOT).as_posix(): sha256_file(p) for p in runner.source_files()}
+    if set(files) != set(manifest["files"]):
+        raise ValueError("runner maintenance cannot add/remove frozen runtime files")
+    for name, expected in manifest["files"].items():
+        if sha256_file(root / "source" / name) != expected:
+            raise ValueError("archived source evidence changed")
+    changed = sorted(name for name in files if files[name] != manifest["files"][name])
+    allowed = {
+        "benchmarks/run_swebench.py",
+        "benchmarks/run_component_ablation.py",
+    }
+    if provider_resume:
+        allowed |= {"src/patchloop/runtime.py", "src/patchloop/execution/model_calls.py"}
+    if not changed or not set(changed) <= allowed:
+        raise ValueError("maintenance changes exceed the explicitly allowed recovery files")
+    carried = {}
+    for cell in previous["cells"]:
+        label = f"{cell['instance_id']}-r{cell['repeat']}-{cell['arm']}"
+        path = root / "runs" / label
+        if not path.exists():
+            continue
+        result, status = read_scope_cell(path, cell["instance_id"])
+        if status != "verified":
+            raise ValueError("maintenance requires verified existing cell evidence")
+        if result.get("complete"):
+            verify_completed_cell(path, require_manifest=True)
+            carried[label] = sha256_file(path / "cell-manifest.json")
+        elif terminal_task_id:
+            item = result.get("results", [{}])[0]
+            if (
+                item.get("task_id") != terminal_task_id
+                or item.get("task_status") != "failed"
+                or item.get("runtime_condition") != "ended"
+                or (item.get("metrics") or {}).get("termination_kind")
+                not in runner.EVALUABLE_FAILURES
+                or item.get("outcome") != "not_evaluated"
+            ):
+                raise ValueError("maintenance requires the exact saved terminal failure")
+        elif result.get("results", [{}])[0].get("runtime_condition") != (
+            "paused" if provider_resume else "waiting_for_approval"
+        ):
+            raise ValueError("maintenance cannot retry a different kind of interruption")
+    archive = (
+        root
+        / "maintenance"
+        / (
+            "terminal-grading-v1"
+            if terminal_task_id
+            else "provider-resume-v1"
+            if provider_resume
+            else "approval-resume-v1"
+        )
+    )
+    archive.mkdir(parents=True, exist_ok=False)
+    for name in ("component-protocol.json", "source-manifest.json", "source-dirty.diff"):
+        shutil.copyfile(root / name, archive / name)
+    shutil.copytree(root / "source", archive / "source")
+    write_json(
+        archive / "change.json",
+        {
+            "reason": "Explicit user-authorized checkpoint recovery; no completed task rerun",
+            "changed_files": changed,
+            "carried_completed_cells": carried,
+            "old_source_sha256": previous["source_sha256"],
+            "new_source_sha256": current["source_sha256"],
+            "previous_protocol_sha256": sha256_file(archive / "component-protocol.json"),
+            "approval_mode": "sandboxed_benchmark_v1",
+            "provider_resume": provider_resume,
+            "terminal_task_id": terminal_task_id,
+        },
+    )
+    runner.archive_source(root)
+    write_json(root / "component-protocol.json", current)
+
+
+def archive_approval_interruption(
+    root: Path,
+    run_dir: Path,
+    instance_id: str,
+    *,
+    provider_request_id: str | None = None,
+) -> None:
+    result, status = read_scope_cell(run_dir, instance_id)
+    if (
+        status != "verified"
+        or result.get("complete")
+        or len(result.get("results", [])) != 1
+        or result["results"][0].get("runtime_condition")
+        != ("paused" if provider_request_id else "waiting_for_approval")
+    ):
+        raise ValueError("only a verified approval interruption can resume")
+    archive = root / "interruptions" / run_dir.name
+    shutil.copytree(run_dir, archive, symlinks=True)
+    verify_cell_manifest(archive, required=True)
+    write_json(
+        run_dir / ("provider-resume.json" if provider_request_id else "approval-resume.json"),
+        {
+            "original_cell": str(archive),
+            "original_manifest_sha256": sha256_file(archive / "cell-manifest.json"),
+            "task_id": result["results"][0]["task_id"],
+            "mode": "resume_existing_checkpoint",
+            "original_seconds": result["results"][0]["seconds"],
+            "provider_request_id": provider_request_id,
+        },
+    )
+    # The previous manifest remains immutable in interruptions; resumed files get a new manifest.
+    (run_dir / "cell-manifest.json").unlink()
+
+
+def archive_terminal_failure(root: Path, run_dir: Path, instance_id: str, task_id: str) -> None:
+    result, status = read_scope_cell(run_dir, instance_id)
+    item = result.get("results", [{}])[0]
+    if (
+        status != "verified"
+        or result.get("complete")
+        or item.get("task_id") != task_id
+        or item.get("task_status") != "failed"
+        or item.get("runtime_condition") != "ended"
+        or (item.get("metrics") or {}).get("termination_kind") not in runner.EVALUABLE_FAILURES
+        or item.get("outcome") != "not_evaluated"
+    ):
+        raise ValueError("only the exact verified terminal failure can be graded")
+    archive = root / "interruptions" / (run_dir.name + "-before-terminal-grade")
+    shutil.copytree(run_dir, archive, symlinks=True)
+    verify_cell_manifest(archive, required=True)
+    write_json(
+        run_dir / "terminal-grade.json",
+        {
+            "original_cell": str(archive),
+            "task_id": task_id,
+            "original_manifest_sha256": sha256_file(archive / "cell-manifest.json"),
+            "mode": "grade_saved_failure_without_agent_execution",
+        },
+    )
+    (run_dir / "cell-manifest.json").unlink()
 
 
 def scope_summary_context(root: Path, cells: list[dict] | None, stage: str | None) -> dict:
@@ -326,7 +490,7 @@ def summarize_scope(
             row.update(items[0])
             row["complete"] = (
                 bool(result.get("complete"))
-                and row.get("task_status") == "completed"
+                and runner.evaluated_cell(row)
                 and evidence_status == "verified"
             )
             row["run_complete"] = bool(result.get("complete"))
@@ -542,6 +706,30 @@ def write_scope_review(root: Path, cells: list[dict], summary: dict, rubric: dic
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work-root", type=Path, required=True)
+    parser.add_argument(
+        "--post-edit-diagnostics", choices=["off", "python_compile_v1"], default="off"
+    )
+    parser.add_argument(
+        "--command-output-presentation",
+        choices=["legacy_tail_v1", "head_tail_v1"],
+        default="legacy_tail_v1",
+    )
+    parser.add_argument(
+        "--environment-observation", choices=["legacy_v1", "workspace_v1"], default="legacy_v1"
+    )
+    parser.add_argument(
+        "--command-workdir-policy",
+        choices=["repository_root_v1", "repository_relative_v1"],
+        default="repository_root_v1",
+    )
+    parser.add_argument(
+        "--tool-scheduling-policy", choices=["serial_v1", "read_parallel_v1"], default="serial_v1"
+    )
+    parser.add_argument(
+        "--tool-recovery-policy",
+        choices=["legacy_limits_v1", "feedback_v1"],
+        default="legacy_limits_v1",
+    )
     parser.add_argument("--experiment", choices=["components_v1", "repair_scope_v1"])
     parser.add_argument("--scope-stage", choices=["diagnostic", "confirmation"])
     parser.add_argument("--suite-lock", type=Path, default=runner.LOCK_PATH)
@@ -561,6 +749,13 @@ def main() -> int:
         "--retain-ab-pair", nargs=2, action="append", default=[], metavar=("INSTANCE_ID", "REPEAT")
     )
     parser.add_argument("--execute-real", action="store_true")
+    parser.add_argument(
+        "--benchmark-approval", choices=["manual", "sandboxed_benchmark_v1"], default="manual"
+    )
+    parser.add_argument("--resume-approval", action="store_true")
+    parser.add_argument("--resume-provider-request")
+    parser.add_argument("--grade-failed-task")
+    parser.add_argument("--accept-runner-maintenance", action="store_true")
     parser.add_argument("--no-cost-limit", action="store_true")
     args = parser.parse_args()
     if args.summary_only:
@@ -588,6 +783,23 @@ def main() -> int:
         if not getattr(args, option):
             parser.error(f"--{option.replace('_', '-')} is required for execution/planning")
     scope = args.experiment == "repair_scope_v1"
+    if (
+        sum(
+            bool(x)
+            for x in (args.resume_approval, args.resume_provider_request, args.grade_failed_task)
+        )
+        > 1
+    ):
+        raise ValueError("select one resume mode")
+    if (
+        args.resume_approval
+        or args.resume_provider_request
+        or args.grade_failed_task
+        or args.accept_runner_maintenance
+    ) and (
+        not scope or not args.execute_real or args.benchmark_approval != "sandboxed_benchmark_v1"
+    ):
+        raise ValueError("approval continuation requires explicit real sandboxed scope execution")
     args.provider = args.provider or ("openai-wide" if scope else "local-openai")
     repeats = args.repeats if args.repeats is not None else (1 if scope else 2)
     runner.TaskExecutionConfig(
@@ -654,6 +866,20 @@ def main() -> int:
         common += ["--image-registry", args.image_registry]
     if args.public_checks:
         common += ["--public-checks", str(args.public_checks)]
+    if args.benchmark_approval != "manual":
+        common += ["--benchmark-approval", args.benchmark_approval]
+    if args.post_edit_diagnostics != "off":
+        common += ["--post-edit-diagnostics", args.post_edit_diagnostics]
+    if args.command_output_presentation != "legacy_tail_v1":
+        common += ["--command-output-presentation", args.command_output_presentation]
+    if args.environment_observation != "legacy_v1":
+        common += ["--environment-observation", args.environment_observation]
+    if args.command_workdir_policy != "repository_root_v1":
+        common += ["--command-workdir-policy", args.command_workdir_policy]
+    if args.tool_scheduling_policy != "serial_v1":
+        common += ["--tool-scheduling-policy", args.tool_scheduling_policy]
+    if args.tool_recovery_policy != "legacy_limits_v1":
+        common += ["--tool-recovery-policy", args.tool_recovery_policy]
     protocol = {
         "version": "p306-components-v1",
         "source_sha256": runner.source_digest(),
@@ -668,6 +894,18 @@ def main() -> int:
         "arms": {a: arm_options(a, args.mid_units) for a in "ABC"},
         "primary": "official resolved; all attempts retained, no best-of",
     }
+    if args.post_edit_diagnostics != "off":
+        protocol["post_edit_diagnostics"] = args.post_edit_diagnostics
+    if args.command_output_presentation != "legacy_tail_v1":
+        protocol["command_output_presentation"] = args.command_output_presentation
+    if args.environment_observation != "legacy_v1":
+        protocol["environment_observation"] = args.environment_observation
+    if args.command_workdir_policy != "repository_root_v1":
+        protocol["command_workdir_policy"] = args.command_workdir_policy
+    if args.tool_scheduling_policy != "serial_v1":
+        protocol["tool_scheduling_policy"] = args.tool_scheduling_policy
+    if args.tool_recovery_policy != "legacy_limits_v1":
+        protocol["tool_recovery_policy"] = args.tool_recovery_policy
     if scope:
         protocol.update(
             {
@@ -743,7 +981,15 @@ def main() -> int:
     path = args.work_root / "component-protocol.json"
     if path.exists():
         if json.loads(path.read_text()) != protocol:
-            raise ValueError("frozen protocol changed; use a new experiment root")
+            if not args.accept_runner_maintenance:
+                raise ValueError("frozen protocol changed; use a new experiment root")
+            accept_runner_maintenance(
+                args.work_root,
+                json.loads(path.read_text()),
+                protocol,
+                **({"provider_resume": True} if args.resume_provider_request else {}),
+                **({"terminal_task_id": args.grade_failed_task} if args.grade_failed_task else {}),
+            )
     else:
         write_json(path, protocol)
         if scope:
@@ -774,9 +1020,36 @@ def main() -> int:
             raise ValueError("frozen source or provider changed during experiment")
         label = f"{cell['instance_id']}-r{cell['repeat']}-{cell['arm']}"
         run_dir = args.work_root / "runs" / label
+        resume_approval = False
+        resume_provider = False
+        grade_failed = False
         if run_dir.exists():
-            verify_completed_cell(run_dir, require_manifest=scope)
-            continue
+            result, _ = read_scope_cell(run_dir, cell["instance_id"]) if scope else ({}, None)
+            if scope and args.grade_failed_task and not result.get("complete"):
+                archive_terminal_failure(
+                    args.work_root, run_dir, cell["instance_id"], args.grade_failed_task
+                )
+                grade_failed = True
+            elif (
+                scope
+                and (args.resume_approval or args.resume_provider_request)
+                and not result.get("complete")
+            ):
+                archive_approval_interruption(
+                    args.work_root,
+                    run_dir,
+                    cell["instance_id"],
+                    **(
+                        {"provider_request_id": args.resume_provider_request}
+                        if args.resume_provider_request
+                        else {}
+                    ),
+                )
+                resume_provider = bool(args.resume_provider_request)
+                resume_approval = bool(args.resume_approval)
+            else:
+                verify_completed_cell(run_dir, require_manifest=scope)
+                continue
         write_json(args.work_root / "component-progress.json", {"status": "running", **cell})
         log = args.work_root / "logs" / f"{label}.log"
         log.parent.mkdir(parents=True, exist_ok=True)
@@ -791,8 +1064,17 @@ def main() -> int:
             "--run-label",
             label,
             *protocol["arms"][cell["arm"]],
+            *(["--resume-approval"] if resume_approval else []),
+            *(["--grade-failed-task", args.grade_failed_task] if grade_failed else []),
+            *(
+                ["--resume-provider-request", args.resume_provider_request]
+                if resume_provider
+                else []
+            ),
         ]
-        with log.open("w", encoding="utf-8") as stream:
+        with log.open(
+            "a" if resume_approval or resume_provider or grade_failed else "w", encoding="utf-8"
+        ) as stream:
             result = subprocess.run(argv, stdout=stream, stderr=subprocess.STDOUT, check=False)
         if scope and run_dir.exists():
             if (run_dir / "cell-manifest.json").exists():
