@@ -1,0 +1,9 @@
+{
+  "experiment_variant": "repair-latest-256k-v1",
+  "patchloop_execution_overrides": {
+    "repair_scope_policy": "scope_check_v1"
+  },
+  "patchloop_budget_overrides": {
+    "max_context_tokens": 256000
+  }
+}

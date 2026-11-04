@@ -707,6 +707,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work-root", type=Path, required=True)
     parser.add_argument(
+        "--output-recovery-policy", choices=["legacy_v1", "history_hint_v1"], default="legacy_v1"
+    )
+    parser.add_argument("--edit-recovery-policy", choices=["off", "last_edit_v1"], default="off")
+    parser.add_argument(
+        "--repair-feedback-policy", choices=["off", "repeat_check_v1"], default="off"
+    )
+    parser.add_argument(
         "--post-edit-diagnostics", choices=["off", "python_compile_v1"], default="off"
     )
     parser.add_argument(
@@ -783,6 +790,17 @@ def main() -> int:
         if not getattr(args, option):
             parser.error(f"--{option.replace('_', '-')} is required for execution/planning")
     scope = args.experiment == "repair_scope_v1"
+    if not scope and any(
+        (
+            args.output_recovery_policy != "legacy_v1",
+            args.edit_recovery_policy != "off",
+            args.repair_feedback_policy != "off",
+        )
+    ):
+        raise ValueError(
+            "recovery policies require a bounded layered configuration; use run_swebench plan "
+            "for E1/E2/E3 or the layered repair_scope_v1 preset"
+        )
     if (
         sum(
             bool(x)
@@ -868,6 +886,12 @@ def main() -> int:
         common += ["--public-checks", str(args.public_checks)]
     if args.benchmark_approval != "manual":
         common += ["--benchmark-approval", args.benchmark_approval]
+    if args.output_recovery_policy != "legacy_v1":
+        common += ["--output-recovery-policy", args.output_recovery_policy]
+    if args.edit_recovery_policy != "off":
+        common += ["--edit-recovery-policy", args.edit_recovery_policy]
+    if args.repair_feedback_policy != "off":
+        common += ["--repair-feedback-policy", args.repair_feedback_policy]
     if args.post_edit_diagnostics != "off":
         common += ["--post-edit-diagnostics", args.post_edit_diagnostics]
     if args.command_output_presentation != "legacy_tail_v1":
@@ -894,6 +918,12 @@ def main() -> int:
         "arms": {a: arm_options(a, args.mid_units) for a in "ABC"},
         "primary": "official resolved; all attempts retained, no best-of",
     }
+    if args.output_recovery_policy != "legacy_v1":
+        protocol["output_recovery_policy"] = args.output_recovery_policy
+    if args.edit_recovery_policy != "off":
+        protocol["edit_recovery_policy"] = args.edit_recovery_policy
+    if args.repair_feedback_policy != "off":
+        protocol["repair_feedback_policy"] = args.repair_feedback_policy
     if args.post_edit_diagnostics != "off":
         protocol["post_edit_diagnostics"] = args.post_edit_diagnostics
     if args.command_output_presentation != "legacy_tail_v1":

@@ -5,7 +5,7 @@ from __future__ import annotations
 from time import monotonic
 
 from patchloop.domain import Task
-from patchloop.sandbox import DockerSandbox
+from patchloop.sandbox import GeneralCommandSandbox
 from patchloop.security import SecretRedactor, UntrustedContentGuard
 from patchloop.tools.gateway import ToolGateway
 from patchloop.workspace.git import GitAdapter
@@ -36,6 +36,7 @@ class WorkspaceObserver:
                 "write_file",
                 "replace_text",
                 "apply_patch",
+                "restore_file",
                 "run_command",
                 "run_tests",
             }
@@ -55,7 +56,7 @@ class WorkspaceObserver:
         # The default command directory is configuration, not mount evidence.
         # Keep the host workspace reference separate from the target directory.
         cwd = str(context.repository) if backend == "local" else "unknown"
-        if backend == "docker" and isinstance(context.sandbox, DockerSandbox):
+        if isinstance(context.sandbox, GeneralCommandSandbox):
             cwd = context.sandbox.effective_cwd(context.repository)
         # A successful existing sandbox preflight is evidence for the mount mapping.
         mapping = (

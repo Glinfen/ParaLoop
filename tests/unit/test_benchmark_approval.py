@@ -22,6 +22,10 @@ from tests.integration.test_provider_runtime import _binding, _ScriptedGateway, 
 ROOT = Path(__file__).parents[2]
 
 
+class SimulatedWorkerCrash(BaseException):
+    pass
+
+
 @pytest.fixture
 def modules(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / "benchmarks"))
@@ -104,7 +108,19 @@ def agent_case(modules, monkeypatch, tmp_path):
     )
     command = response("run_command", {"command": ["python", "-c", "print(1)"]}, "repro-1")
 
-    def run(responses, *, mode="manual", resume=None, fail_after=None, retry_request=None):
+    def run(
+        responses,
+        *,
+        mode="manual",
+        resume=None,
+        fail_after=None,
+        crash_after=None,
+        retry_request=None,
+        task_goal=None,
+        sandbox_override=None,
+        state_directory=None,
+        execution_override=None,
+    ):
         provider_number = len(providers)
 
         class Gateway(_ScriptedGateway):
@@ -129,6 +145,12 @@ def agent_case(modules, monkeypatch, tmp_path):
                         )
                     if on_event:
                         on_event(event)
+                    if (
+                        crash_after is not None
+                        and event.type.value == "attempt_started"
+                        and len(self.requests) > crash_after
+                    ):
+                        raise SimulatedWorkerCrash()
 
                 return super().complete_request(request, control=control, on_event=observe)
 
@@ -142,10 +164,13 @@ def agent_case(modules, monkeypatch, tmp_path):
             binding,
             budget,
             None,
-            execution_config=execution,
+            execution_config=execution_override or execution,
             benchmark_approval=mode,
             resume_task=resume,
             retry_provider_request_id=retry_request,
+            task_goal=task_goal,
+            sandbox_override=sandbox_override,
+            state_directory=state_directory,
         )
         return task, provider
 
@@ -196,6 +221,31 @@ def test_runner_approves_each_new_command_once(agent_case):
     assert result.status.value == "completed", result.error
     assert len(provider.requests) == 4 and len(c.executions) == 2
     assert len(c.store().list_approvals(result.id)) == 2
+
+
+def test_custom_benchmark_goal_preserves_exact_resume_identity(agent_case, modules, monkeypatch):
+    c = agent_case
+    runner, _ = modules
+    sandbox = runner.sandbox_for("unused")
+    monkeypatch.setattr(
+        runner, "public_problem", lambda *a: pytest.fail("legacy task wrapper used")
+    )
+    goal = "Fix the Go project using its existing toolchain."
+    paused, _ = c.run([c.plan, c.command], task_goal=goal, sandbox_override=sandbox)
+    assert paused.goal == goal
+    with pytest.raises(ValueError, match="differs from frozen run"):
+        c.run([c.done], resume=paused, task_goal=goal + " changed", sandbox_override=sandbox)
+    result, provider = c.run(
+        [c.done],
+        resume=paused,
+        mode="sandboxed_benchmark_v1",
+        task_goal=goal,
+        sandbox_override=sandbox,
+    )
+    assert result.status.value == "completed"
+    assert len(provider.requests) == 1
+    assert c.executions == [["python", "-c", "print(1)"]]
+    assert len(c.store().list_approvals(result.id)) == 1
 
 
 @pytest.mark.parametrize("retry_fails", [False, True])
@@ -270,6 +320,32 @@ def test_explicit_retry_rejects_completed_task(agent_case):
     task, first = c.run([c.done])
     with pytest.raises(ValueError, match="paused checkpoint"):
         c.run([c.done], resume=task, retry_request=first.requests[0].request_id)
+
+
+def test_explicit_resume_after_worker_crash_keeps_history_and_unknown_receipt(agent_case):
+    c = agent_case
+    with pytest.raises(SimulatedWorkerCrash):
+        c.run([c.plan, c.done], crash_after=1)
+    task_id = EventLogger(c.repo / ".patchloop/trace.jsonl").read()[0].task_id
+    store = c.store()
+    interrupted = store.get_task(task_id)
+    assert interrupted.runtime_condition.value in {"idle", "running"}
+    history_before = store.list_tool_results(task_id)
+    assert len(history_before) == 1
+    request_id = store.get_checkpoint(task_id).pending_provider_request_id
+    original = store.get_provider_request(request_id)
+    old_attempt = store.list_provider_attempts(request_id)[0]
+    assert old_attempt.status.value == "running"
+    result, provider = c.run([c.done], resume=interrupted, retry_request=request_id)
+    assert result.id == task_id and result.status.value == "completed"
+    assert len(provider.requests) == 1 and provider.requests[0].request_id == request_id
+    attempts = store.list_provider_attempts(request_id)
+    assert len(attempts) == 2 and attempts[0].attempt_id == old_attempt.attempt_id
+    assert attempts[0].status.value == "interrupted"
+    assert attempts[0].usage is None
+    assert store.get_provider_request(request_id).input_digest == original.input_digest
+    assert result.report.unknown_usage_attempts == 1
+    assert store.list_tool_results(task_id) == history_before
 
 
 @pytest.mark.parametrize("command", [["pytest", "-q"], ["python", "-m", "unittest"]])

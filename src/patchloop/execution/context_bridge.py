@@ -67,6 +67,7 @@ from patchloop.verification import WRITE_TOOLS, verification_summary, workspace_
 
 
 class ContextBridgeStore(VerificationStore, Protocol):
+    def list_committed_tool_calls(self, task_id: str) -> list[tuple[ToolCall, ToolResult]]: ...
     def list_task_history(
         self, task_id: str, *, kind: HistoryKind | None = None
     ) -> list[HistoryEntry]: ...
@@ -206,7 +207,41 @@ class ExecutionContextBridge:
         )
 
     def facts(self) -> ContextExecutionFacts:
+        committed = []
+        if (
+            self.gateway.context.repair_feedback_policy == "repeat_check_v1"
+            and self.state_store is not None
+        ):
+            committed = [
+                result
+                for _, result in self.state_store.list_committed_tool_calls(
+                    self.gateway.context.task_id
+                )
+            ]
+        restore_access: dict[str, dict[str, Any]] = {}
+        if self.gateway.context.edit_recovery_policy == "last_edit_v1":
+            from patchloop.tools.contracts import ToolContractError
+            from patchloop.tools.write import RestoreFileInput, restore_source
+
+            available = any(spec.name == "restore_file" for spec in self.gateway.specifications())
+            for result in self.gateway.history:
+                if not result.success or result.edit_observation is None:
+                    continue
+                if not available:
+                    restore_access[result.call_id] = {"unavailable": "tool_unavailable"}
+                    continue
+                request = RestoreFileInput(
+                    path=result.edit_observation.path, source_call_id=result.call_id
+                )
+                try:
+                    restore_source(request, self.gateway.context)
+                except ToolContractError as exc:
+                    restore_access[result.call_id] = {"unavailable": exc.failure.code}
+                else:
+                    restore_access[result.call_id] = {"arguments": request.model_dump(mode="json")}
         return ContextExecutionFacts(
+            committed_results=committed,
+            edit_restore_access=restore_access,
             plan=self.gateway.context.plan,
             tool_results=self.gateway.history,
             restored_call_ids=self.gateway.context.restored_validation_call_ids,

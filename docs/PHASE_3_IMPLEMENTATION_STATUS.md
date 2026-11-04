@@ -1,6 +1,24 @@
 # Phase 3 实施记录
 
-对应方案：`PHASE_3_CONTEXT_CAPACITY_AND_EXECUTION_PLAN.md`。初次实施：2026-10-16；Docker 专项验收更新：2026-10-18。
+对应原始方案：`PHASE_3_CONTEXT_CAPACITY_AND_EXECUTION_PLAN.md`。初次实施：2026-10-16；后续专项记录按日期保留。
+
+## 编辑恢复、输出回查与失败反馈（2026-10-26）
+
+已按[编辑恢复与反馈方案](PHASE_3_EDIT_RECOVERY_AND_FEEDBACK_PLAN.md)完成 TASK-01～07 的实现、离线验证与实验配置入口。三个能力独立、冻结且默认关闭：
+
+| 能力 | 显式配置 | 行为 |
+| --- | --- | --- |
+| 输出回查 | `output_recovery_policy=history_hint_v1` | 限制新命令 schema 的展示请求为 1000～8000；在最终有界消息中提供真实可见长度、采集/历史状态及可执行分页参数 |
+| 编辑观察与恢复 | `edit_recovery_policy=last_edit_v1` | 成功编辑附有界结构统计；`restore_file` 仅恢复最近一次已提交的受管理文本编辑，复用审批、Effect、原子写入及 ownership，恢复后验证需要重检 |
+| 重复失败提醒 | `repair_feedback_policy=repeat_check_v1` | 同一检查自上次成功后的第 3 次正常退出失败提示一次，每任务最多两次；从已提交收据推导，无额外计数状态或硬门禁 |
+
+三项要求 `bounded_evidence_v2` 和对应持久化能力；编辑恢复另需 `recovery_v1`，提醒另需 `feedback_v1`。CLI、工具工厂、checkpoint mismatch、runner 和配置归档已贯通。恢复拒绝外部修改、过期/未提交来源、损坏/脱敏/超限快照；提示省略不阻塞原本可发送的请求。
+
+[离线验证汇总](../artifacts/edit-recovery-20261026/verification-summary.json)记录 **152 个唯一参数化用例最终通过**，覆盖组合修复、实际历史分页、审批复核、崩溃重放和直接受影响的旧边界。开发中两项测试夹具错误和 Windows 超长参数化 ID 已修正，历史报告及复验结果见[方案第 7 节](PHASE_3_EDIT_RECOVERY_AND_FEEDBACK_PLAN.md#7-交付记录2026-10-26)。28 个 Python 文件 Ruff/格式和差异空白检查通过；21 个生产模块定向 mypy 保留原有 8 项诊断，无新增错误。
+
+默认关闭的 schema、审批身份和规范化请求轨迹与实施前快照一致，仅排除夹具未冻结的剩余秒数；冻结的范围核对提示词文件哈希不变。SymPy-13551 归档文本通过 31 页完整回查，未重新执行命令。E1/E2/E3 仅生成离线 `plan` 配置示例；未运行真实模型、服务器、Docker workload、benchmark 或 `full_evaluation`，模型收益尚未验证。旧 `components_v1` 实验臂不满足新能力前置条件时明确拒绝，已有 layered 实验和单独 runner 入口可用。
+
+复审修复（2026-10-26）：失败提醒已改用 Context 验证可读的真实 `history:h-…` 引用，不再直接发布内部 `tool-result:…` 标识；输出回查严格核对主记录，短展示记录不能替代主记录的可读性。引用不可用时省略回查入口，不改变失败计数或后续执行权限。新增及受影响的定向回归 **18 passed**，四个修改的 Python 文件通过 Ruff/格式检查；未重跑未受影响的测试或启动真实实验。问题、边界及独立验证证据见[原方案第 7.4 节](PHASE_3_EDIT_RECOVERY_AND_FEEDBACK_PLAN.md#74-复审发现与修复2026-10-26)。前述 152 项及原源码清单保留为初次交付记录，本次修订另行归档。
 
 ## 实施范围
 

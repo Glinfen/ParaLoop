@@ -192,6 +192,8 @@ class ContextPreparationState(ContextRuntimeSnapshot):
 
 
 class ContextExecutionFacts(BaseModel):
+    committed_results: list[ToolResult] = Field(default_factory=list)
+    edit_restore_access: dict[str, dict[str, Any]] = Field(default_factory=dict)
     environment: dict[str, object] | None = None
     model_config = ConfigDict(frozen=True, extra="forbid")
 

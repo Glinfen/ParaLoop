@@ -86,19 +86,35 @@ class ModelCallService:
         self._assert_ownership()
         request = self.get_request(request_id)
         attempts = self.list_attempts(request_id)
+        guard = self._lease_guard()
+        # A crash can leave the old attempt RUNNING. Ownership has already been
+        # acquired here, so a different execution ID cannot still hold the lease.
+        # begin_provider_attempt atomically records that old attempt as interrupted.
+        stale_running = bool(
+            attempts
+            and guard is not None
+            and attempts[-1].status is ProviderAttemptStatus.RUNNING
+            and attempts[-1].execution_id != guard.execution_id
+        )
         if (
             request.task_id != task_id
             or request.purpose is not ProviderRequestPurpose.AGENT_STEP
             or request.status is not ProviderRequestStatus.PENDING
             or request.response is not None
             or not attempts
-            or any(a.status is ProviderAttemptStatus.RUNNING for a in attempts)
-            or attempts[-1].status
-            not in {
-                ProviderAttemptStatus.FAILED,
-                ProviderAttemptStatus.INTERRUPTED,
-            }
-            or attempts[-1].error_kind not in {"timeout", "connection", "truncated"}
+            or any(
+                a.status is ProviderAttemptStatus.RUNNING
+                and (guard is None or a.execution_id == guard.execution_id)
+                for a in attempts
+            )
+            or (
+                not stale_running
+                and (
+                    attempts[-1].status
+                    not in {ProviderAttemptStatus.FAILED, ProviderAttemptStatus.INTERRUPTED}
+                    or attempts[-1].error_kind not in {"timeout", "connection", "truncated"}
+                )
+            )
         ):
             raise ValueError("explicit provider retry requires the exact failed transport request")
         self._authorized_retry_request_id = request_id
@@ -686,12 +702,15 @@ class ModelCallService:
                     and attempt.request_sent is not False
                     and (attempt.usage is None or attempt.usage.cost_status == "unknown")
                 ):
-                    self._accounting.unknown_usage_attempts += 1
                     self._accounting.cost_status = "unknown"
-                    self._accounting.reserved_cost_usd += attempt.budget_reservation_usd
-                    self._accounting.attempt_reservations[attempt.attempt_id] = (
-                        attempt.budget_reservation_usd
-                    )
+                    # Response reconciliation can already have reserved this stale
+                    # attempt before its terminal receipt is accounted below.
+                    if attempt.attempt_id not in self._accounting.attempt_reservations:
+                        self._accounting.unknown_usage_attempts += 1
+                        self._accounting.reserved_cost_usd += attempt.budget_reservation_usd
+                        self._accounting.attempt_reservations[attempt.attempt_id] = (
+                            attempt.budget_reservation_usd
+                        )
                 self._accounting.accounted_provider_attempt_ids.append(attempt.attempt_id)
 
     def _release_succeeded_reservations(self, request_id: str) -> None:
@@ -757,11 +776,13 @@ class ModelCallService:
                 elif (
                     prior.usage_status is ProviderUsageStatus.UNKNOWN
                     and (prior.request_sent is not False)
-                    and not (
-                        prior.attempt_id in self._acknowledged_unknown_attempt_ids
-                        and policy.budget.max_cost_usd is None
-                        and policy.budget.max_input_tokens is None
-                        and policy.budget.max_output_tokens is None
+                    and any(
+                        limit is not None
+                        for limit in (
+                            policy.budget.max_cost_usd,
+                            policy.budget.max_input_tokens,
+                            policy.budget.max_output_tokens,
+                        )
                     )
                     and (
                         self._provider_name != "fake"

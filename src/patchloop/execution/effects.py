@@ -144,7 +144,7 @@ def persist_model_response_batch(
                 )
         descriptor = preparation.action_descriptor
         evaluation = preparation.policy_evaluation
-        if descriptor is not None and preconditions:
+        if descriptor is not None and preconditions and call.name != "restore_file":
             descriptor = descriptor.model_copy(
                 update={
                     "resource_state_fingerprint": digest(
@@ -331,6 +331,34 @@ def reconcile_effect(
                 }
             )
         if targets_match:
+            observation = None
+            if (
+                gateway.context.edit_recovery_policy == "last_edit_v1"
+                and len(effect.file_preconditions) == 1
+            ):
+                from patchloop.domain import EditObservation
+                from patchloop.tools.edit_observation import observe_edit
+
+                saved = effect.file_preconditions[0]
+                current = gateway.context.resolve_path(saved.path).read_text(encoding="utf-8")
+                if (
+                    (
+                        saved.original_content is not None
+                        and _content_fingerprint(saved.original_content) == saved.original_sha256
+                    )
+                    or not saved.existed
+                ) and _content_fingerprint(current) == saved.target_sha256:
+                    observation = observe_edit(
+                        effect.provider_call_id, saved.path, saved.original_content, current
+                    )
+                else:
+                    observation = EditObservation(
+                        call_id=effect.provider_call_id,
+                        path=saved.path,
+                        before_sha256=saved.original_sha256,
+                        after_sha256=saved.target_sha256,
+                        analysis_status="not_checked",
+                    )
             return EffectReconciliation(
                 outcome=ReconcileOutcome.CONFIRMED_RESULT,
                 evidence={"source": "file_target_digest", "files": observations},
@@ -338,6 +366,7 @@ def reconcile_effect(
                     call_id=effect.provider_call_id,
                     tool_name=effect.tool_name,
                     success=True,
+                    edit_observation=observation,
                     output="Recovered completed file action from its persisted target digest.",
                 ),
             )

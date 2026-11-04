@@ -596,3 +596,30 @@ def test_tools_preview_only_exposes_workdir_when_enabled(tmp_path):
     for result, expected in [(original, False), (enabled, True)]:
         tool = next(x for x in json.loads(result.output) if x["name"] == "run_command")
         assert ("workdir" in tool["parameters"]["properties"]) is expected
+
+
+def test_recovery_flags_archive_and_expose_restore_file(tmp_path, monkeypatch):
+    provider = FakeProvider([ModelResponse(content="Done")])
+    monkeypatch.setattr("patchloop.cli._provider_from_env", lambda *_: provider)
+    flags = [
+        "--tool-contract-version",
+        "recovery_v1",
+        "--output-recovery-policy",
+        "history_hint_v1",
+        "--edit-recovery-policy",
+        "last_edit_v1",
+        "--repair-feedback-policy",
+        "repeat_check_v1",
+    ]
+    result = runner.invoke(app, ["run", "Inspect", "--repo", str(tmp_path), *flags])
+    assert result.exit_code == 0, result.output
+    saved = SQLiteStore(tmp_path / ".patchloop/patchloop.db").get_task(
+        json.loads(result.output)["id"]
+    )
+    assert saved.execution.enabled_capabilities == {
+        "output_recovery_policy": "history_hint_v1",
+        "edit_recovery_policy": "last_edit_v1",
+        "repair_feedback_policy": "repeat_check_v1",
+    }
+    assert saved.report.capabilities == saved.execution.enabled_capabilities
+    assert "restore_file" in {spec.name for spec in provider.requests[0][1]}

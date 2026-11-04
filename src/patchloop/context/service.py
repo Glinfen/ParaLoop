@@ -12,6 +12,7 @@ from typing import Any
 from patchloop.context import tiered
 from patchloop.context.engine import ContextBudgetError, ContextEngine
 from patchloop.context.harness_workflow import HarnessWorkflow
+from patchloop.context.history import history_id
 from patchloop.context.layered_workflow import LayeredWorkflow
 from patchloop.context.models import (
     ContextCompactionIntent,
@@ -858,13 +859,52 @@ class ContextService(HarnessWorkflow, LayeredWorkflow, TieredWorkflow):
             if self._history is not None
             else []
         )
-        recoverable = {
-            entry.call_id
+        verify_recovery_refs = (
+            task.execution.output_recovery_policy == "history_hint_v1"
+            or task.execution.repair_feedback_policy == "repeat_check_v1"
+        )
+        if verify_recovery_refs:
+            # A display record shares its call ID with the primary capture, but it
+            # cannot establish that the primary history_ref is readable.
+            history = [
+                entry
+                for entry in history
+                if entry.call_id is not None
+                and entry.task_id == task.id
+                and entry.source_key == f"tool-result:{entry.call_id}"
+                and entry.history_id == history_id(task.id, entry.source_key)
+            ]
+        has_history_tool = any(spec.name == "read_history" for spec in specifications)
+        readable_refs = {
+            entry.call_id: entry.ref
             for entry in history
             if entry.readable
             and entry.call_id is not None
-            and any(spec.name == "read_history" for spec in specifications)
+            and has_history_tool
+            and (
+                not verify_recovery_refs
+                or (
+                    entry.content is not None
+                    and hashlib.sha256(entry.content.encode("utf-8")).hexdigest()
+                    == entry.content_sha256
+                )
+            )
         }
+        recoverable = set(readable_refs)
+        feedback = {}
+        restore_access = {}
+        if (
+            task.execution.repair_feedback_policy == "repeat_check_v1"
+            or task.execution.edit_recovery_policy == "last_edit_v1"
+        ):
+            facts = self._facts.execution()
+            restore_access = facts.edit_restore_access
+            if task.execution.repair_feedback_policy == "repeat_check_v1":
+                from patchloop.verification import repeat_check_feedback
+
+                feedback = repeat_check_feedback(
+                    task.id, facts.committed_results, readable_refs=readable_refs
+                )
         try:
             bounded_messages = bound_tool_batch(
                 task.id,
@@ -883,6 +923,9 @@ class ContextService(HarnessWorkflow, LayeredWorkflow, TieredWorkflow):
                 },
                 fits=lambda incoming: True,
                 recoverable_calls=recoverable,
+                output_recovery_policy=task.execution.output_recovery_policy,
+                repair_feedback=feedback,
+                edit_restore_access=restore_access,
             )
         except ContextBudgetError as exc:
             self._emit(
@@ -895,6 +938,21 @@ class ContextService(HarnessWorkflow, LayeredWorkflow, TieredWorkflow):
                 },
             )
             raise
+        for result, message in zip(results, bounded_messages, strict=True):
+            if result.call_id in feedback:
+                self._emit(
+                    "context.repeat_check",
+                    task,
+                    {
+                        **feedback[result.call_id],
+                        "call_id": result.call_id,
+                        "stage": "tool_batch",
+                        "presented": "repair_feedback" in json.loads(message.content),
+                        "omission_reason": None
+                        if "repair_feedback" in json.loads(message.content)
+                        else "presentation_budget",
+                    },
+                )
         # These complete JSON objects have already been guarded and redacted.
         self._truncated_tool_outputs += sum(
             json.loads(message.content)["output_truncated"] for message in bounded_messages

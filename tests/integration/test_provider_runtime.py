@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.domain import TaskRuntimeCondition, TaskStatus
+from patchloop.domain import TaskBudget, TaskExecutionConfig, TaskRuntimeCondition, TaskStatus
 from patchloop.persistence import SQLiteStore
 from patchloop.persistence_contracts import ProviderAttemptStatus, ProviderRequestStatus
 from patchloop.providers.base import (
@@ -252,7 +252,15 @@ def test_retry_reservation_releases_only_a_confirmed_unsent_attempt(
         ),
     )
     session = service.create(str(repository), session_id=f"session-retry-{first_request_sent}")
-    service.start_task(session.id, "answer", task_id=f"task-retry-{first_request_sent}")
+    service.start_task(
+        session.id,
+        "answer",
+        task_id=f"task-retry-{first_request_sent}",
+        # This original test covers the legacy monetary reservation contract;
+        # layered cumulative-budget admission has its own cases below.
+        execution=TaskExecutionConfig(append_only_optimization="baseline_v1"),
+        budget=TaskBudget(max_context_tokens=10000),
+    )
 
     result = service.resume(session.id)
 
@@ -262,6 +270,52 @@ def test_retry_reservation_releases_only_a_confirmed_unsent_attempt(
     assert result.report.provider_attempts == 2
     assert result.report.unknown_usage_attempts == int(first_request_sent)
     assert (result.report.reserved_cost_usd > 0) is first_request_sent
+
+
+@pytest.mark.parametrize("limit", [None, "input", "output", "cost"])
+def test_layered_retry_keeps_unknown_usage_without_inventing_an_unlimited_budget_gate(
+    tmp_path, limit
+):
+    repository = tmp_path / "repo"
+    repository.mkdir()
+    store = SQLiteStore(tmp_path / "task.sqlite")
+    binding = _billable(_binding(ProviderProtocol.CHAT_COMPLETIONS))
+    service = SessionService(
+        store,
+        AgentRuntime(
+            _RetryGateway(binding, first_request_sent=True),
+            ToolGateway(ToolContext(repository), []),
+            state_store=store,
+        ),
+    )
+    session = service.create(str(repository))
+    task = service.start_task(
+        session.id,
+        "Answer the question",
+        budget=TaskBudget.for_new_task(
+            max_context_tokens=10000,
+            max_cost_usd=10 if limit == "cost" else None,
+            max_input_tokens=100000 if limit == "input" else None,
+            max_output_tokens=100000 if limit == "output" else None,
+        ),
+        execution=TaskExecutionConfig.for_new_task(
+            append_only_optimization="layered_v1",
+            compression_policy="harness_v1",
+            context_budget_policy="harness_window_v2",
+        ),
+    )
+    result = service.resume(session.id)
+    assert result.report.unknown_usage_attempts == 1
+    assert not result.report.model_usage_exact
+    attempts = store.list_task_provider_attempts(task.id)
+    assert attempts[0].usage_status.value == "unknown"
+    if limit is None:
+        assert result.status is TaskStatus.COMPLETED, result.error
+        assert len(attempts) == 2
+    else:
+        assert result.runtime_condition is TaskRuntimeCondition.PAUSED
+        assert "usage is unknown" in result.report.summary
+        assert len(attempts) == 1
 
 
 @pytest.mark.parametrize(

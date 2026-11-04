@@ -1,0 +1,1078 @@
+{
+  "schema_version": "patchloop.swerebench.v1",
+  "status": "selected_pending_environment_preflight",
+  "dataset": "ibragim-badertdinov/swe-rebench-07-2026",
+  "dataset_revision": 1,
+  "dataset_content_hash": "e2e357045bf03e4900d2506c36562f6eaff7acd37f63780600967ea3aecdcd79",
+  "seed": "patchloop-swerebench30-multilang-v1-20261027",
+  "selection": "SHA-256 seeded rank per language and repo; one task per repo; first 2 development, next 4 holdout",
+  "instances": [
+    {
+      "instance_id": "mvanhorn__cli-printing-press-2002",
+      "package_org": "ibragim-badertdinov",
+      "task_version_id": "b6ccf307-a772-49c0-9629-22ad72a26db0",
+      "task_content_hash": "d544e5130e5c5648188ad6aecefddf90290eb7cc5b344f48f3f7137de8f3f451",
+      "archive_sha256": "f6e2187cc083e39c18cf7ce5ae44c7e545408e6fab0588631dff0ab4b38bdceb",
+      "files": {
+        "environment/Dockerfile": "bfcd142670998cbb70469398150ab27db11fa2f33d9bad97f96ae81db11a1338",
+        "instruction.md": "457340ec019ca613443c374238e0e83cd473b53af289601b4e4ea91d6c64fb93",
+        "solution/solve.sh": "37c0f1e4c60aa5576ede94ba34867743cd281a69ac2c2dfe29672fb9b638526e",
+        "task.toml": "4a842300ba43d64c421137f0165ac62fe75140a80ce4f169b6efe0ca614354ac",
+        "tests/config.json": "cf99c805390c053967a87802896b97475930e3489ee736bd9ce04e709953c734",
+        "tests/swan_log_parsers.py": "3bd13777a0e303178e76fc3a135e7ccd303b6496e59a973c4503fefd6a0dd114",
+        "tests/test.sh": "57fd37b77881ae4f1e31dd8cc8edd5104fb2d0bc384643d59622b60c85258130"
+      },
+      "repo": "mvanhorn/cli-printing-press",
+      "base_commit": "13f5d99b1e538ab90500f9312380d97bb093af0e",
+      "created_at": 1779575258000,
+      "language": "go",
+      "image": "docker.io/swerebenchv2/mvanhorn__cli-printing-press-2002:v0.1.0",
+      "split": "development",
+      "agent_order": [
+        "patchloop",
+        "codex"
+      ],
+      "image_digest": null
+    },
+    {
+      "instance_id": "kubernetes-sigs__kueue-11559",
+      "package_org": "ibragim-badertdinov",
+      "task_version_id": "13399cf4-dab8-47fb-ab93-068ca2f5603f",
+      "task_content_hash": "fc886c070f38efa7b9ba25b4ddfb814894948f63eb3f4740502fed22b0413b99",
+      "archive_sha256": "25e6eb331b5f99722d9f56e6b626d9188ce4bf568f56500ed590e4d5c70bb1e9",
+      "files": {
+        "environment/Dockerfile": "67c83ae203cf2d42334c25e4bc54a1746814c7a7699e7ecce5397700c8d4a603",
+        "instruction.md": "d3fb4f12b8c455fef200c565f65347ab78ceb52609775f2e98a752ebd1a69e1e",
+        "solution/solve.sh": "c3c96563fe56ab3d017fdda40c18725bee5f65590a2cbb575cfe2d174807fdad",
+        "task.toml": "412cfedc7ec0667bd570a181f9875c081c3fb77c3cf41dc2988d9ebd13993ae9",
+        "tests/config.json": "b00841a324dd5b281ce20f794b69a32a29b4b3debcd93c88fdf04b4aa433f428",
+        "tests/swan_log_parsers.py": "3bd13777a0e303178e76fc3a135e7ccd303b6496e59a973c4503fefd6a0dd114",
+        "tests/test.sh": "a3753d49181489b2ab5e6818e194981c7528c75b17da9fd865677ecf086c152f"
+      },
+      "repo": "kubernetes-sigs/kueue",
+      "base_commit": "8078525295edb6717ccbfa9343c06834eb675a3b",
+      "created_at": "2026-05-23 03:28:16",
+      "language": "go",
+      "image": "docker.io/swerebenchv2/kubernetes-sigs__kueue-11559:v0.1.0",
+      "split": "development",
+      "agent_order": [
+        "codex",
+        "patchloop"
+      ],
+      "image_digest": null
+    },
+    {
+      "instance_id": "floci-io__floci-1032",
+      "package_org": "ibragim-badertdinov",
+      "task_version_id": "c8cae216-fdf8-489a-80ca-04057b1717a0",
+      "task_content_hash": "40b71c61441393aada68ede71592b6f21b07466de4f3af254827637173904269",
+      "archive_sha256": "3f508a3a6cc04add232da1c09f07824e804b87939157666c640b52dd06053416",
+      "files": {
+        "environment/Dockerfile": "a2e0edfc64f48f94c06b1e32f7a3f04bade590ce915d2667e043fe395009d681",
+        "instruction.md": "7c3d504c6d458d7c663d36951d9f24a2f7ee17ae8ca1033f61ffd465ced58933",
+        "solution/solve.sh": "5267fa0ed118388f9cd6f9eb03cf45ce2cb335047db34e52427cbddc8d3555fe",
+        "task.toml": "69b49918e397574e2033de14727563fc4bc3dd3bd4dc1044b17145eaca517c7f",
+        "tests/config.json": "fc896f2fa424689ca211099117311a7ec3d83e98034e92aa2d9dab9884680d10",
+        "tests/swan_log_parsers.py": "3bd13777a0e303178e76fc3a135e7ccd303b6496e59a973c4503fefd6a0dd114",
+        "tests/test.sh": "033843d33c5501615ff81c8f722081b097fb61995f9bbc22b717fd654317bbbc"
+      },
+      "repo": "floci-io/floci",
+      "base_commit": "bd5ba4a22445ebf35f67c02072f5adb4905c8e81",
+      "created_at": "2026-05-25 14:15:30",
+      "language": "java",
+      "image": "docker.io/swerebenchv2/floci-io__floci-1032:v0.1.0",
+      "split": "development",
+      "agent_order": [
+        "patchloop",
+        "codex"
+      ],
+      "image_digest": null
+    },
+    {
+      "instance_id": "apache__pulsar-25865",
+      "package_org": "ibragim-badertdinov",
+      "task_version_id": "6e810325-fa14-436b-b448-987df515a77f",
+      "task_content_hash": "a27b543aefab5be27d42fc0e2f0335aff9999ef884ca7c0ee92dda317f0ba319",
+      "archive_sha256": "03cce899f5a087e023b0cc6c4ec4a431ec0d4a73b8869c69ac293443b97dbfd2",
+      "files": {
+        "environment/Dockerfile": "d20a4422ca82a07babbccf417de6fe5dea284852804e9be30d5da93ce847222a",
+        "instruction.md": "5967f2961cd69644f1bd00b2d76fcdf142e1e3e8712a58c222d3c026e03595d9",
+        "solution/solve.sh": "b7235bdc4a9044727ce798496ae4a960aa8b5518461bd549c9452a428ef20ad1",
+        "task.toml": "10d1553b642abaa2ccf3cf378076739fb95c8b6f8bc54d9e0d56cbadca6b9e56",
+        "tests/config.json": "55b38e53201613fb7e5f537e20849e83fa710e6ff8a25432005ba37793effc86",
+        "tests/swan_log_parsers.py": "3bd13777a0e303178e76fc3a135e7ccd303b6496e59a973c4503fefd6a0dd114",
+        "tests/test.sh": "d6d5684fb33f8eae7176b9396310e7d491e4f3364647808e09cb60e39c92c682"
+      },
+      "repo": "apache/pulsar",
+      "base_commit": "09035ffddada146f3ef014777ee5e5766f01f3f2",
+      "created_at": 1779648392000,
+      "language": "java",
+      "image": "docker.io/swerebenchv2/apache__pulsar-25865:v0.1.0",
+      "split": "development",
+      "agent_order": [
+        "codex",
+        "patchloop"
+      ],
+      "image_digest": null
+    },
+    {
+      "instance_id": "HKUDS__nanobot-4048",
+      "package_org": "ibragim-badertdinov",
+      "task_version_id": "d06f018f-eb89-4dae-8038-92ae5d398eba",
+      "task_content_hash": "e56f838c3431756f1ad00ffa2b210b437b3357a654fbe5c8fb51837e5c04c40a",
+      "archive_sha256": "8a8904c595faee8f949f99a8150d514b31e27cd64d3d36bd8055b1431eb7e350",
+      "files": {
+        "environment/Dockerfile": "523528f7a9192f118244dca07b2345ab0db07d59704c962c605ace88faeb709b",
+        "instruction.md": "3e96f53c30f8af3e4a3f50b22899adc89e887d3603448c206afaaf6e6e7b1325",
+        "solution/solve.sh": "9e7cba9257f3fda8b51baf2c0c950db11a8baa4414625aaedec692fc6636a01f",
+        "task.toml": "8a6a1a0e16db92271fda94ddbd81ecd7da7a5df717d8549be2f713f1f549d33b",
+        "tests/config.json": "fa12626875408eaea5a026fa7445cd991040e3964b13f4b7fbf5f61226a12c59",
+        "tests/swan_log_parsers.py": "3bd13777a0e303178e76fc3a135e7ccd303b6496e59a973c4503fefd6a0dd114",
+        "tests/test.sh": "b402f37190ac133098e69604b31b051cd38dd342e4a4fb2a1842dcdddbc3968b"
+      },
+      "repo": "HKUDS/nanobot",
+      "base_commit": "3a420136bbce81f80065b3edfc2dcc8f5ef0fdcb",
+      "created_at": 1780020701000,
+      "language": "python",
+      "image": "docker.io/swerebenchv2/hkuds__nanobot-4048:v0.1.0",
+      "split": "development",
+      "agent_order": [
+        "patchloop",
+        "codex"
+      ],
+      "image_digest": null
+    },
+    {
+      "instance_id": "open-jarvis__OpenJarvis-465",
+      "package_org": "ibragim-badertdinov",
+      "task_version_id": "be493d6a-c8f8-499d-997d-5c0e448ce182",
+      "task_content_hash": "ad5dcbcb26246c881faca79e07bebcbaddf6bdb9326ff3c92232bd16595cc154",
+      "archive_sha256": "61a151de6ddb069fd839c206f2b19c7162f0bf4f39fb9079d022e670afb1869c",
+      "files": {
+        "environment/Dockerfile": "eec8366a53a407fe2a0d7d7b96345e4b86b52c1224835dd87608b486679c5fa5",
+        "instruction.md": "a67483f79ae0ea8ef26c337de264801830ed86671977e0257546f443003d8daf",
+        "solution/solve.sh": "fe3cdf515952fa359e4eefe70a6a565554ee06c227c7cb9b4cb61757bb259e75",
+        "task.toml": "77c1aa59c753aca1a858c0645bcb3bf7b4d56d3538e8c8eff3f3a24827dc3be4",
+        "tests/config.json": "cae2921426c0253d6069bba55c343ea2c639d36113b5deffbf0ca903c115a11e",
+        "tests/swan_log_parsers.py": "3bd13777a0e303178e76fc3a135e7ccd303b6496e59a973c4503fefd6a0dd114",
+        "tests/test.sh": "70bb1de287b03371fbb2e0e5480e328629cd406e9e40e0d7e6736d6c32b6c1a3"
+      },
+      "repo": "open-jarvis/OpenJarvis",
+      "base_commit": "5270149ea59f5c9eb4be23e4ab3e037a7cab8b31",
+      "created_at": 1780331384000,
+      "language": "python",
+      "image": "docker.io/swerebenchv2/open-jarvis__openjarvis-465:v0.1.0",
+      "split": "development",
+      "agent_order": [
+        "codex",
+        "patchloop"
+      ],
+      "image_digest": null
+    },
+    {
+      "instance_id": "fallow-rs__fallow-913",
+      "package_org": "ibragim-badertdinov",
+      "task_version_id": "7dd18861-971b-4234-9e7a-3fc93760c572",
+      "task_content_hash": "b4845b59fbb03832cc1b39907390e29378db52f96838d59d986621b214339ae6",
+      "archive_sha256": "ac3a6c9ba6e73e25f1f477283b1b3aaeedbe747cc1014170d9459b4c12818d81",
+      "files": {
+        "environment/Dockerfile": "ce4e71517df6aa549837b980e3f5b2c87415c62ee17e655a0aa71998a6c2fed5",
+        "instruction.md": "784f79143a50b61ef04e17688cbd30de129af445f94526bd098ca7fa99705595",
+        "solution/solve.sh": "7715c9b6c7fb9b9bff0190669c6d7056433d91b10f4c93aa2d5e3e6efb9f1382",
+        "task.toml": "95d52918ee7eb229f7ee1ac7abef874bd5ffdab9f79f30790aac073172cfa6b8",
+        "tests/config.json": "5db4e5e1d036984282f405af8eab6ef85eeb15b863ba0ee07c4b4ec1bfe79e19",
+        "tests/swan_log_parsers.py": "3bd13777a0e303178e76fc3a135e7ccd303b6496e59a973c4503fefd6a0dd114",
+        "tests/test.sh": "a46b966167940cfd106e63e02f6e66ae52992ea1032dc3e26fdddacf4d379a29"
+      },
+      "repo": "fallow-rs/fallow",
+      "base_commit": "ceb814de08396de70d02b393f54be8b358dba1cb",
+      "created_at": 1780474732000,
+      "language": "rust",
+      "image": "docker.io/swerebenchv2/fallow-rs__fallow-913:v0.1.0",
+      "split": "development",
+      "agent_order": [
+        "patchloop",
+        "codex"
+      ],
+      "image_digest": null
+    },
+    {
+      "instance_id": "gleam-lang__gleam-5797",
+      "package_org": "ibragim-badertdinov",
+      "task_version_id": "8af5a8a3-11ad-4e64-976d-661fd0369ccd",
+      "task_content_hash": "52027b9ebe597de352fb68f55014b48bf978332a49de12717a1969a69086bdb8",
+      "archive_sha256": "ba724b498eebba86923ac266e2bc1e01dfba1e966d02f2d7a3d14753f351958a",
+      "files": {
+        "environment/Dockerfile": "eecfbb40a1337e7e39009fb3a065051f59d9cfe9b0f7b916e95a9319777b7736",
+        "instruction.md": "3146a71898e55b47e14fbfa6dee83d01b82f3f4a03a8e6f0bd6bfb3f7afdb6be",
+        "solution/solve.sh": "fd5e6b7f5edd78a750c0f5a989f1d71524f42b8aeaf0188d0a4204bdcb1ed224",
+        "task.toml": "fe79712fce72f377f3eaa2a372552b20c019822b5982da3dd219042278daa369",
+        "tests/config.json": "19d4ca8f78bdae7450fef2bda56ca7b6aea7f7aaea3df7c8179ee46ae21e6c09",
+        "tests/swan_log_parsers.py": "3bd13777a0e303178e76fc3a135e7ccd303b6496e59a973c4503fefd6a0dd114",
+        "tests/test.sh": "8a43c3b2879e7388257fcdc4d6f0582fdcd494bfd3b654fb8c63fd9c024fa1a5"
+      },
+      "repo": "gleam-lang/gleam",
+      "base_commit": "d11fd2a0085ecb36ab5f7073229eac0cb40b5ad6",
+      "created_at": 1780451272000,
+      "language": "rust",
+      "image": "docker.io/swerebenchv2/gleam-lang__gleam-5797:v0.1.0",
+      "split": "development",
+      "agent_order": [
+        "codex",
+        "patchloop"
+      ],
+      "image_digest": null
+    },
+    {
+      "instance_id": "cloudflare__vinext-1837",
+      "package_org": "ibragim-badertdinov",
+      "task_version_id": "1b0e3530-62ab-447a-92ee-701cc9680c4c",
+      "task_content_hash": "08440fb709fc255adcb0e156119d69ffa45730c14c5b9e0476ec09fb8691e7d4",
+      "archive_sha256": "3e45ff754f6424260164e9d5d30951aa183dc07de88bfcfc65272a4e60438311",
+      "files": {
+        "environment/Dockerfile": "be36e794339eff3427edf1bb9e57ff5046a888060af725bc5f253f69e10318cd",
+        "instruction.md": "70b49d23e939a1f30f51c743f89514945fec8caf012e3823cc86f371058f9bc9",
+        "solution/solve.sh": "5598659e0b73feb008d210094bf8d9b159ff28a88e1d12d12fa80dd257557d4e",
+        "task.toml": "79b1891f1379698a16d33849a31c4f2e49b16430ab9ff3338adbbc196c21e11e",
+        "tests/config.json": "7b4e9dd66f3d4df465a652c10e1885a359cefeee2a96b5972b6766a8133cfdba",
+        "tests/swan_log_parsers.py": "3bd13777a0e303178e76fc3a135e7ccd303b6496e59a973c4503fefd6a0dd114",
+        "tests/test.sh": "bcdb34bd6714bb7db9440aa290507a1184c2c786115c829597da80c2c95e9d9d"
+      },
+      "repo": "cloudflare/vinext",
+      "base_commit": "6005541c195b84d5a473c7f32421f16acafeed24",
+      "created_at": "2026-06-08 13:24:14",
+      "language": "typescript",
+      "image": "docker.io/swerebenchv2/cloudflare__vinext-1837:v0.1.0",
+      "split": "development",
+      "agent_order": [
+        "patchloop",
+        "codex"
+      ],
+      "image_digest": null
+    },
+    {
+      "instance_id": "intellectronica__ruler-556",
+      "package_org": "ibragim-badertdinov",
+      "task_version_id": "6da9ec39-0310-48bc-8fab-d3c4b6be63e8",
+      "task_content_hash": "0dd83c99f2a961e8727ce4603f4f6750b8df98b5a2fa07a742e17a2b69fd8e42",
+      "archive_sha256": "c34b40e24d1d0adc69d4471b7b6739f35ac305415e7fb65f2685c1e5311001cf",
+      "files": {
+        "environment/Dockerfile": "c8a4c57e9cca4495dc9ff3323f7a69040da80be402eb98899e8f671c629d3244",
+        "instruction.md": "e11e157186da3d1737caabe2134d3926c699fdd3db9b7b07fe41cf288401a45e",
+        "solution/solve.sh": "097f476a0fffdd6ba37bbaa2d3537b9356c692fcf7fe2707f7ac3898f9507f93",
+        "task.toml": "a38d820ab154ea7f06ae271e48725886a3d53e37b5e3e30cb0ebe02357f6faaf",
+        "tests/config.json": "aaa4b0aa3bbb48ee4c2571bb01c0c7dc97347a70a6514bfb0a136b3e2d9bf966",
+        "tests/swan_log_parsers.py": "3bd13777a0e303178e76fc3a135e7ccd303b6496e59a973c4503fefd6a0dd114",
+        "tests/test.sh": "eee96f98cb09fa0ba30d52ce87a04c9620ce2524c5f6e4f7a8f2ce419fdbea07"
+      },
+      "repo": "intellectronica/ruler",
+      "base_commit": "95642fc61c1ec5626142bb77247017f2c9390231",
+      "created_at": 1780618683000,
+      "language": "typescript",
+      "image": "docker.io/swerebenchv2/intellectronica__ruler-556:v0.1.0",
+      "split": "development",
+      "agent_order": [
+        "codex",
+        "patchloop"
+      ],
+      "image_digest": null
+    },
+    {
+      "instance_id": "docker__docker-agent-2992",
+      "package_org": "ibragim-badertdinov",
+      "task_version_id": "cffb5449-0786-451f-9a96-e28c2dcf6abd",
+      "task_content_hash": "252ca366418d857d2c202ddf19f48d01527313c170f75482b0f15ec17a5727a7",
+      "archive_sha256": "90b64caa021e339e29f8026766e5433dfd13b47a58b91930965b31295864d50a",
+      "files": {
+        "environment/Dockerfile": "8e2821026d61d7091d8550b50637b8d470e3f3bf0c0d31aeb1fc6e252bbdfa2c",
+        "instruction.md": "f9d53fe6d10819a6906abf30af7de561ced13453dfd97135b6e89f73bc250d6f",
+        "solution/solve.sh": "9606bd3a33c7b563ce89dd24e18622a484cf13acc6c9b6de774b05692ac5afe8",
+        "task.toml": "2a1f4c77dc583d4d1758b1cc766667b0373aa193ddc5a311199eba1f22c74c72",
+        "tests/config.json": "6af0d9285a4ed478f373608abbdc8f31ce721015b0e666755bbc656231de8139",
+        "tests/swan_log_parsers.py": "3bd13777a0e303178e76fc3a135e7ccd303b6496e59a973c4503fefd6a0dd114",
+        "tests/test.sh": "6a93f4120446a0cdbd4ec0658115fa83b65a9d076ade26f8f9f2016546d93fe5"
+      },
+      "repo": "docker/docker-agent",
+      "base_commit": "2b369cebe7b8d3bc80f135a4498995d9d57da61a",
+      "created_at": 1780495563000,
+      "language": "go",
+      "image": "docker.io/swerebenchv2/docker__docker-agent-2992:v0.1.0",
+      "split": "holdout",
+      "agent_order": [
+        "patchloop",
+        "codex"
+      ],
+      "image_digest": null
+    },
+    {
+      "instance_id": "Gentleman-Programming__gentle-ai-595",
+      "package_org": "ibragim-badertdinov",
+      "task_version_id": "ceaccb3e-8f2d-4d06-9040-ddbe48096c5b",
+      "task_content_hash": "ac8d8cc7da11430deec59921f513d1fcd91a0c36c5d9fa36294baeede8d58fd6",
+      "archive_sha256": "a2957ccbb42af095c516e01b1e927de33cebcd7c6693416883d9357bc0e064b9",
+      "files": {
+        "environment/Dockerfile": "4d043435cced3194f43eb194934e80cae11c159535e4b1eedfa363c6b2844334",
+        "instruction.md": "ed30f7bcf909ca5ba322c67ebe1d3268eeff84d95aa398a1999729d51b0aa07e",
+        "solution/solve.sh": "c489b3035b54c8b5dedbf08915a117c133b598f3665c53d327dca516362c8318",
+        "task.toml": "f43c9704c1b8f61622482b208b1760b396904cf3a19805ac8310e751878c31fc",
+        "tests/config.json": "b57b74ca95373f3c8b41e6e1df5b48ac632107923b30ea96600d5f6a19e2c732",
+        "tests/swan_log_parsers.py": "3bd13777a0e303178e76fc3a135e7ccd303b6496e59a973c4503fefd6a0dd114",
+        "tests/test.sh": "b476376ea874e772e03db5905681b23bd125242b5695395ba30e95494a92de65"
+      },
+      "repo": "Gentleman-Programming/gentle-ai",
+      "base_commit": "36051a1b41d879b1bf76f4aa9aa984d74e54c26d",
+      "created_at": 1779267537000,
+      "language": "go",
+      "image": "docker.io/swerebenchv2/gentleman-programming__gentle-ai-595:v0.1.0",
+      "split": "holdout",
+      "agent_order": [
+        "codex",
+        "patchloop"
+      ],
+      "image_digest": null
+    },
+    {
+      "instance_id": "woodpecker-ci__woodpecker-6623",
+      "package_org": "ibragim-badertdinov",
+      "task_version_id": "81db6dfd-f4b7-4b9e-8024-ae285dc24321",
+      "task_content_hash": "b651a3cd557e91e833ed5633df9e7dec83c709169aa7ed5b0573c3016c408388",
+      "archive_sha256": "7b5c16fea3d085ccce932b4b81bdc5e21be196d4281d7bf15653c66798cc132e",
+      "files": {
+        "environment/Dockerfile": "955b25032d6fdaf422de2e522709dec720ac779fd1d735d5c2c2a1566159e05b",
+        "instruction.md": "9fb5c72f82252f4b37cf6fe38a1364457db16481393950949f460be2c77092aa",
+        "solution/solve.sh": "7134f838a42738bec93cd7fd007e8c3dcf2e65dd7064c82717d535723c2f613a",
+        "task.toml": "7ce8150a1bed38632997938bd5009033ad7afa0dd456bcc1df6bc0b84b07c04a",
+        "tests/config.json": "b6e02acebf4c3bc042b517bd737a4505d78dc8448fb07618c12407b3587ff4f5",
+        "tests/swan_log_parsers.py": "3bd13777a0e303178e76fc3a135e7ccd303b6496e59a973c4503fefd6a0dd114",
+        "tests/test.sh": "9327f23383a96a05cdeacd92a107b87777f89d9da04f70346c8a8fbbe46f1a97"
+      },
+      "repo": "woodpecker-ci/woodpecker",
+      "base_commit": "6a1094b6f038ed3ea3fc88a380dc019b10300527",
+      "created_at": 1779441923000,
+      "language": "go",
+      "image": "docker.io/swerebenchv2/woodpecker-ci__woodpecker-6623:v0.1.0",
+      "split": "holdout",
+      "agent_order": [
+        "patchloop",
+        "codex"
+      ],
+      "image_digest": null
+    },
+    {
+      "instance_id": "apache__dubbo-go-3357",
+      "package_org": "ibragim-badertdinov",
+      "task_version_id": "1122047c-228b-4998-a2a7-3429b4b9acce",
+      "task_content_hash": "d25a8c026f05855252784e4f4f457ea9f768454f5b6219caf5bd58f892369766",
+      "archive_sha256": "5e705d6662de88c4e9b97e27bede92033f6dfc7b29a0851a9181a6bfec51d827",
+      "files": {
+        "environment/Dockerfile": "8b036169a4e8b945f8c5a4338bba19a3447c380f58fef4daacda7b5c61c3ff1c",
+        "instruction.md": "692a0bcdf484e7906bd339f9bed636302ff446aaee4711483674fc6926a8e248",
+        "solution/solve.sh": "bbdc29fb97e15ffb333def2a8b5b628bb1424f4e7f5de22e6432e350353bd596",
+        "task.toml": "5215cce428fa7f2e5743fd704db6ad4c649db040790ed1473ffcfd1cb9e9e95c",
+        "tests/config.json": "df532c5eca5b268a0c2e47f0308daf346217d1780e4c00cfab7240f82dc9018f",
+        "tests/swan_log_parsers.py": "3bd13777a0e303178e76fc3a135e7ccd303b6496e59a973c4503fefd6a0dd114",
+        "tests/test.sh": "2fc0450b4d285a4fa1f998f1cab91242fe01b9e0afb003ebe7a0265b247bf63a"
+      },
+      "repo": "apache/dubbo-go",
+      "base_commit": "fd79da266ed61726ec0ef0e874e2d72cc2bd2a76",
+      "created_at": "2026-05-30 12:03:27",
+      "language": "go",
+      "image": "docker.io/swerebenchv2/apache__dubbo-go-3357:v0.1.0",
+      "split": "holdout",
+      "agent_order": [
+        "codex",
+        "patchloop"
+      ],
+      "image_digest": null
+    },
+    {
+      "instance_id": "ArcadeData__arcadedb-4281",
+      "package_org": "ibragim-badertdinov",
+      "task_version_id": "75b6daf0-8c43-45ed-b39a-22bfed5bb7a2",
+      "task_content_hash": "e86f27a30f51100666b895c863cee80c97d8da709ba582ccfafd52e398ed884f",
+      "archive_sha256": "9958bafc97f1789538aa6cdcdd215b08ea0036b33f042cd744d7bc1c1617a117",
+      "files": {
+        "environment/Dockerfile": "ac67e2e65173e650ea4e058ee74c5880165d1bc570614f1e50f95c55881047f5",
+        "instruction.md": "43e40cf8d74e0e7dfc3d12532332857f1f8e8c415b4d6d084c63e07c01e48799",
+        "solution/solve.sh": "3c237e87c0e542e1b81f1a3ce9c50a05a00a35f30bca214ec6573981ec970f17",
+        "task.toml": "54e6196ef387f23ca878846e1bef2f355c07dee51f0c3fcdeac994e1fb3a01b6",
+        "tests/config.json": "058e7954a30cf4ece42edeb484017b45ac3041297d944f085ec5fe2894144232",
+        "tests/swan_log_parsers.py": "3bd13777a0e303178e76fc3a135e7ccd303b6496e59a973c4503fefd6a0dd114",
+        "tests/test.sh": "8489d53c2ed35af6d28f70fa0e5a12958a11d5f03629c7bb9d526dc9a1129d54"
+      },
+      "repo": "ArcadeData/arcadedb",
+      "base_commit": "8d169627b2cab041e346e0b79569f734ed94267d",
+      "created_at": 1779427616000,
+      "language": "java",
+      "image": "docker.io/swerebenchv2/arcadedata__arcadedb-4281:v0.1.0",
+      "split": "holdout",
+      "agent_order": [
+        "patchloop",
+        "codex"
+      ],
+      "image_digest": null
+    },
+    {
+      "instance_id": "kestra-io__kestra-16067",
+      "package_org": "ibragim-badertdinov",
+      "task_version_id": "1e463120-3aaf-40ce-97d5-26d65399b5e3",
+      "task_content_hash": "4aac8b504898c4832398daa05a5f9db6b0e624968758cbfff19c3b22e0258323",
+      "archive_sha256": "fb7ffb18bef26565fc2bb2c21cf0099b4c801b0da50c127321ba342e3f288c3f",
+      "files": {
+        "environment/Dockerfile": "2e8f41e64960e1ad939541fad03830aaf1201b0e026fec4baf2a356d6eca548a",
+        "instruction.md": "4b776a85ff70948625e947bb6185c9867258b6c096b5afdc0ae4452b8c46c86b",
+        "solution/solve.sh": "ab7512db24b48d69bdbfa8c2ce7ce549e57291096eca68a5a94304ccbc995f91",
+        "task.toml": "352ae235a8d0d248d09a89a58de5068b2f3950d1cf7f79a0cda9affb0c674e10",
+        "tests/config.json": "64e7877c72a51595a04d29742f09a6969d46fef81c07c9e8de330e857ec89743",
+        "tests/swan_log_parsers.py": "3bd13777a0e303178e76fc3a135e7ccd303b6496e59a973c4503fefd6a0dd114",
+        "tests/test.sh": "921ed4f367f8e7c638f7b9423d4f7a83d9afa5b524af0c41e9fe5536f37af52d"
+      },
+      "repo": "kestra-io/kestra",
+      "base_commit": "547816626a7f42f44286a21c3f97d1c1f9ed57a7",
+      "created_at": 1779038639000,
+      "language": "java",
+      "image": "docker.io/swerebenchv2/kestra-io__kestra-16067:v0.1.0",
+      "split": "holdout",
+      "agent_order": [
+        "codex",
+        "patchloop"
+      ],
+      "image_digest": null
+    },
+    {
+      "instance_id": "helidon-io__helidon-11979",
+      "package_org": "ibragim-badertdinov",
+      "task_version_id": "9f34452c-56a9-4b49-89d9-ac5a040cdc5d",
+      "task_content_hash": "29d6dcc5d91ef57549fd73c5d2c45834441becef62bd699e1ce6a80ab0a942c4",
+      "archive_sha256": "ac697530685e02905bbc30b518cc73cc28bc95d7bc423a99fda494f2c1ef9019",
+      "files": {
+        "environment/Dockerfile": "31843b327523b91d879f76b59349af2c464e0c03c70688f0d2d087c7566d67b9",
+        "instruction.md": "9659f195228802f924ff3a9e8dd3ba826f9e006d53b3c7a2972d9e3f42704581",
+        "solution/solve.sh": "dbad00c3d4b1625e0de66d64d62e706c8d0f929c2e64ae073b8ed094e35f9a4d",
+        "task.toml": "9f89a701bdc76b52b90ea388728c4e430bebe0740cda4a4d48981a2643d02b05",
+        "tests/config.json": "83582b8aab91e370979cd6521b1e47cf9ad62826e40c0d0cf47bcecf8dd0d84a",
+        "tests/swan_log_parsers.py": "3bd13777a0e303178e76fc3a135e7ccd303b6496e59a973c4503fefd6a0dd114",
+        "tests/test.sh": "49361b2be489e5b37a1491d323e092fa2a46fc56e61348ffa83d57333e2c067d"
+      },
+      "repo": "helidon-io/helidon",
+      "base_commit": "b23639c6f553c908e7d963e75c4a4a587d6581d9",
+      "created_at": 1779144321000,
+      "language": "java",
+      "image": "docker.io/swerebenchv2/helidon-io__helidon-11979:v0.1.0",
+      "split": "holdout",
+      "agent_order": [
+        "patchloop",
+        "codex"
+      ],
+      "image_digest": null
+    },
+    {
+      "instance_id": "openrewrite__rewrite-7784",
+      "package_org": "ibragim-badertdinov",
+      "task_version_id": "67fd31f0-42c7-45d1-a122-0089441d6031",
+      "task_content_hash": "8d7330fad84044c2ee06f1e802b034a10448fc05a9fddaeb58644f4b917b0f4a",
+      "archive_sha256": "9f01c6da448d145c3f5b8bf623e0147509d87b22189617a6ee19ec7a472c335f",
+      "files": {
+        "environment/Dockerfile": "b5bffe4a9199e7ceff575a18fcdc3773a42aff2b74d019151c0e97085826723b",
+        "instruction.md": "2a3bbdf5f1370278c5c06f7c85642838feb867813b1f3bbe0742be5697e671fd",
+        "solution/solve.sh": "5b67ea5b93eb45fbb5492b341facf32074d920e5c062ad526a85581c1fee56b8",
+        "task.toml": "19cafccf025ed8fa05ed4728b6705d5ea396b5f89e05f56a80ec641bde7c9b1d",
+        "tests/config.json": "dfe31f6a713bf27ad9f92a00a0bc97dd445d124f2ea7c6891453402363aa2fa3",
+        "tests/swan_log_parsers.py": "3bd13777a0e303178e76fc3a135e7ccd303b6496e59a973c4503fefd6a0dd114",
+        "tests/test.sh": "3fbc1ddd469557a4f58b2d579c2c192952763b10f3959be1868a96bab18e6a63"
+      },
+      "repo": "openrewrite/rewrite",
+      "base_commit": "2d625133cc0797cf91dca8dca5dfd70400bf5cfe",
+      "created_at": 1779796150000,
+      "language": "java",
+      "image": "docker.io/swerebenchv2/openrewrite__rewrite-7784:v0.1.0",
+      "split": "holdout",
+      "agent_order": [
+        "codex",
+        "patchloop"
+      ],
+      "image_digest": null
+    },
+    {
+      "instance_id": "agno-agi__agno-8148",
+      "package_org": "ibragim-badertdinov",
+      "task_version_id": "e51965d3-6e1d-49c0-acaf-4440bfbd1404",
+      "task_content_hash": "bc76bee2924fe6fb14e1afd7e4b4f771552781b2cb27ef7f1573fe52c8a4a7a5",
+      "archive_sha256": "d3abcef43f93dbef255adb73eff1844b5b32bd6a3fafb5f98313d01abf12c209",
+      "files": {
+        "environment/Dockerfile": "ce31b902e6866c3d47db5167cb927d1e903a8d80916ad9e384a1a9e4853e8c52",
+        "instruction.md": "1ca2066691a2b7904eeb20c5df036de474cc977bdc02aba16e601ee4ec2b5da0",
+        "solution/solve.sh": "47f99b358ccfd76685b379c4a7b118fd3420e6a78369a85d9c924bae63a210a4",
+        "task.toml": "28711d5f847d09c7918579d4134322c340a50e09b432bd65cf833c80eedb6190",
+        "tests/config.json": "73c07741a8e37e1b788741e51f68541d06fd9632cbbca53060ac2439e4993f38",
+        "tests/swan_log_parsers.py": "3bd13777a0e303178e76fc3a135e7ccd303b6496e59a973c4503fefd6a0dd114",
+        "tests/test.sh": "ef0853d97e5f4e267ba5ccaeab3219a7caad044f2f803ef802b72c436aab3313"
+      },
+      "repo": "agno-agi/agno",
+      "base_commit": "cc97d85ab82b8f90950164abe1e3a19b2af0eb9a",
+      "created_at": 1780001218000,
+      "language": "python",
+      "image": "docker.io/swerebenchv2/agno-agi__agno-8148:v0.1.0",
+      "split": "holdout",
+      "agent_order": [
+        "patchloop",
+        "codex"
+      ],
+      "image_digest": null
+    },
+    {
+      "instance_id": "harbor-framework__harbor-1764",
+      "package_org": "ibragim-badertdinov",
+      "task_version_id": "fed66c41-9b8b-448b-acbb-9a1847201b2f",
+      "task_content_hash": "946a56fbf81fdaea5a14e0d99e5b39b194dbe7006f33d622b568ea3f0575bf37",
+      "archive_sha256": "2660abcf4e6a58830849a60f423728f3b269dd7affc4bd85e430c2494b080823",
+      "files": {
+        "environment/Dockerfile": "eb5ca6e5532fe2113f4fa1a3bf9b666a0d47e2cb53b8d707414c323637545b76",
+        "instruction.md": "d8b3f9f8c2ada77d1ad7c3a0dc4909392091bb76545346d38084032fbe502ef5",
+        "solution/solve.sh": "4028eab7e94474cdb7b1984f230347496aa5101e8d6def96c03a99c392c4c508",
+        "task.toml": "bbc730d8ce4cc0318bbd2270dc6925802773e9d4c4cd38216fe6c3810811c584",
+        "tests/config.json": "4f17d71c4dd69181d53381325014cc0169258be5356c43bb9513cb44732173ca",
+        "tests/swan_log_parsers.py": "3bd13777a0e303178e76fc3a135e7ccd303b6496e59a973c4503fefd6a0dd114",
+        "tests/test.sh": "c333d7fa40020853ba5b6dcf03874475f3ad745630a2ae7df4e516e4cc52fa6d"
+      },
+      "repo": "harbor-framework/harbor",
+      "base_commit": "eecd142931b36f9a4e857265c672066e243fda20",
+      "created_at": 1780162990000,
+      "language": "python",
+      "image": "docker.io/swerebenchv2/harbor-framework__harbor-1764:v0.1.0",
+      "split": "holdout",
+      "agent_order": [
+        "codex",
+        "patchloop"
+      ],
+      "image_digest": null
+    },
+    {
+      "instance_id": "verl-project__verl-6506",
+      "package_org": "ibragim-badertdinov",
+      "task_version_id": "7393893c-7cea-452a-9c83-4ee1ed319472",
+      "task_content_hash": "b0442ab59039f7a2eb30ae39068e307a77353e5ba1b3f49eeb03ae70a3f1763b",
+      "archive_sha256": "e04eb6b88b472fa87221969a18d6f02799e481cc0ea5c910e09b7fe817440482",
+      "files": {
+        "environment/Dockerfile": "0283a6903a1cf30b75ea00cca6245d7f109abedff587f8c52bc5fc2d6c14f496",
+        "instruction.md": "72c281e43a4f13486198ae5af56a9c51bc632010ea0a6a9103c9fc2a13ffce5b",
+        "solution/solve.sh": "c3e89b08593ca811f6578c4480dfc1d9ac7fe614cdd1d25c9b1227aea5ade3ed",
+        "task.toml": "e47cdf0119467f823a67efe2db37177cb1da2b2037f7f9c8f2d89ffd7853c8da",
+        "tests/config.json": "f9496b0ca2186f6b107b97a0eec4b70350ab2fb2b88a294cbd13791ce381f1ee",
+        "tests/swan_log_parsers.py": "3bd13777a0e303178e76fc3a135e7ccd303b6496e59a973c4503fefd6a0dd114",
+        "tests/test.sh": "5334f6d82846cc07b1f00e849c61f79339f63d12331bb2347a7901ce31102b56"
+      },
+      "repo": "verl-project/verl",
+      "base_commit": "75be454b7d8511823ff3730e3fe4138cbd3e4764",
+      "created_at": 1779887492000,
+      "language": "python",
+      "image": "docker.io/swerebenchv2/verl-project__verl-6506:v0.1.0",
+      "split": "holdout",
+      "agent_order": [
+        "patchloop",
+        "codex"
+      ],
+      "image_digest": null
+    },
+    {
+      "instance_id": "microsoft__apm-1553",
+      "package_org": "ibragim-badertdinov",
+      "task_version_id": "ea76d9b3-9eae-4af7-ab44-7417084bf1fa",
+      "task_content_hash": "0987b21d3bb54ee1bdbd16db3f3a090405b7975e27fbe01745a0cf23a2534e69",
+      "archive_sha256": "c66de84a55804d76db3b8c1db8f0b10e0e7fbf1f09d5fa5fed60368b65beaa01",
+      "files": {
+        "environment/Dockerfile": "3550b456de18bc6249e4f91b1bead51c02eae2e6a187c00fc554d05e24570c66",
+        "instruction.md": "4414bf8813e2867a26358ea6caa17c4fd5ebfeec5e0f9eca28fedb8a393a1f27",
+        "solution/solve.sh": "430cc064f092a8a1d93466ea6ee81dd85a3d1a2d05df1f82a791ef03f8b04dee",
+        "task.toml": "249f7c8a05fa92cf7e078695f706380079301b14bb34d48b90e50ef97a184a05",
+        "tests/config.json": "c461ededd82be141988a9e8e5aa75198a6f276ce593986ebfa8b2e807961999f",
+        "tests/swan_log_parsers.py": "3bd13777a0e303178e76fc3a135e7ccd303b6496e59a973c4503fefd6a0dd114",
+        "tests/test.sh": "057ff60619a177c6f64eda3f38ff54a24c49a8bffd2288f093638ac6d13b36e7"
+      },
+      "repo": "microsoft/apm",
+      "base_commit": "549e55aeaae2fb2e86a9ae8dfe996e1e1b3709e9",
+      "created_at": 1780088960000,
+      "language": "python",
+      "image": "docker.io/swerebenchv2/microsoft__apm-1553:v0.1.0",
+      "split": "holdout",
+      "agent_order": [
+        "codex",
+        "patchloop"
+      ],
+      "image_digest": null
+    },
+    {
+      "instance_id": "astral-sh__ruff-25567",
+      "package_org": "ibragim-badertdinov",
+      "task_version_id": "4b5b1fd3-ac9e-45b8-ab34-35b510e020da",
+      "task_content_hash": "4cdfd37ee91bc782318dc4fd34c9f2082c7c18a3e5b885162a9f40829d8b19d5",
+      "archive_sha256": "0a6fef1efe1b0ed54e32262ed7ae193990ee7f41a5c287b349110b7d873316d7",
+      "files": {
+        "environment/Dockerfile": "d6aa8c65b43e416cf477908538a5208f44e4eefc27d09ec5b32919205ae7e040",
+        "instruction.md": "503da61abfa3110677f561f23b9d65aa196f52c9b2870ccc84dc0d4b759d9a1c",
+        "solution/solve.sh": "36678755403f61761f690202fd3ed927685db7b29da36283ec7e0e3a57c81961",
+        "task.toml": "999cffb67a4772ae8cf09575c4137f476e88171982ea718217932a715a5fc9da",
+        "tests/config.json": "30e5b2b5a2de26e7d38100aad33a10a6a346117e2a5f83f21e3106ad3152b3a3",
+        "tests/swan_log_parsers.py": "3bd13777a0e303178e76fc3a135e7ccd303b6496e59a973c4503fefd6a0dd114",
+        "tests/test.sh": "a2ed7f21faab49c75f3c875fbd310530b40b0cfe7023898859556c2114f41250"
+      },
+      "repo": "astral-sh/ruff",
+      "base_commit": "2965c98cb5b4fbce65aa9a271da1c38b6730ba80",
+      "created_at": 1780445030000,
+      "language": "rust",
+      "image": "docker.io/swerebenchv2/astral-sh__ruff-25567:v0.1.0",
+      "split": "holdout",
+      "agent_order": [
+        "patchloop",
+        "codex"
+      ],
+      "image_digest": null
+    },
+    {
+      "instance_id": "nearai__ironclaw-3694",
+      "package_org": "ibragim-badertdinov",
+      "task_version_id": "07b66c5a-05da-4822-951c-fac4bce24ab0",
+      "task_content_hash": "aaf3e155840197ce1ea86c927b9b19610fd8561fca8992e0ab7ba9ce7e8519cf",
+      "archive_sha256": "74d64ba10b39d11b5fcb49f9fd8a5c92f4d930af79061da6e40acd5250095622",
+      "files": {
+        "environment/Dockerfile": "6892ca737bf8ef61b53d5f977e6448a009835d10925276f0cf312da929b01d37",
+        "instruction.md": "5f4f999cdd755215f5650a5ca07e97743e169fec9e21611d3a14c94f9f94b521",
+        "solution/solve.sh": "bc4e4df93bbd4e07e35bada817b1eb5f830f21785b5f963996e8f8c57a39bd1a",
+        "task.toml": "64287ecb5c603da01c2d0f2e9d82e557fba21fad6271711923a2a75e42758fee",
+        "tests/config.json": "6f0ca38c73b8f83aa332380dac638f966433ac8dea79aad1b16d71e26c2752d3",
+        "tests/swan_log_parsers.py": "3bd13777a0e303178e76fc3a135e7ccd303b6496e59a973c4503fefd6a0dd114",
+        "tests/test.sh": "6ae58a99941b35824277b00e7cc2e32155e839f96df921d70385ff094491dbd3"
+      },
+      "repo": "nearai/ironclaw",
+      "base_commit": "1e5c87c6c7f7ff39024c7da24a4c7d29a4065339",
+      "created_at": 1778872037000,
+      "language": "rust",
+      "image": "docker.io/swerebenchv2/nearai__ironclaw-3694:v0.1.0",
+      "split": "holdout",
+      "agent_order": [
+        "codex",
+        "patchloop"
+      ],
+      "image_digest": null
+    },
+    {
+      "instance_id": "withcoral__coral-1186",
+      "package_org": "ibragim-badertdinov",
+      "task_version_id": "b943db3d-8b60-4428-84e6-165f24837ef2",
+      "task_content_hash": "8b42e97c4a03689b4cd1539ba62304ef761bb66ef145dfe22ddd783a25d1ab8b",
+      "archive_sha256": "57357740150fcdaff210aba057797c0fff07c3542ea39249217eb2fb75a08425",
+      "files": {
+        "environment/Dockerfile": "0b290dac1f2990219fd41e7d41182970acdea8f89643964190f90e33f82efd5b",
+        "instruction.md": "307e60200963860a8fc1a1318ab3f8a73aa1371b2240088a51adfedc822b9dc0",
+        "solution/solve.sh": "838db0e24cba9d288e6981870556de81d3f66638ac0908defde0ca57e80252eb",
+        "task.toml": "182057db7e578185f252250827b1e7893cbb4f67abf51aa32bae811234d24b40",
+        "tests/config.json": "18a7ad681f50759abcbed67db04e95ba852554edd49b85623559961b4223d19e",
+        "tests/swan_log_parsers.py": "3bd13777a0e303178e76fc3a135e7ccd303b6496e59a973c4503fefd6a0dd114",
+        "tests/test.sh": "e8e7cea1ef66080c277f5b5419d1f7437ee5d701ca91fea13f642085bf961235"
+      },
+      "repo": "withcoral/coral",
+      "base_commit": "fe925f9f996fc32a423857e2ac9ac41750569dbc",
+      "created_at": 1780570077000,
+      "language": "rust",
+      "image": "docker.io/swerebenchv2/withcoral__coral-1186:v0.1.0",
+      "split": "holdout",
+      "agent_order": [
+        "patchloop",
+        "codex"
+      ],
+      "image_digest": null
+    },
+    {
+      "instance_id": "rust-lang__rust-analyzer-22397",
+      "package_org": "ibragim-badertdinov",
+      "task_version_id": "f3036b59-8ea1-445f-b00d-693728e552e1",
+      "task_content_hash": "1b87100250efe17fcbfdede0fbc804eab11d45391f342eebdb1068468db2358e",
+      "archive_sha256": "f616678b97d924c1436070abd772a5a3a446a4be5928d10533be04089187ee67",
+      "files": {
+        "environment/Dockerfile": "8ebd81f3b32e97aee967e40ce66a663ed3ae2a1a5e8802986226a84b1648907d",
+        "instruction.md": "6c02932763652839c059e4dacf02cafc78210e009e13619b24f5a5d6fbeb4718",
+        "solution/solve.sh": "43eab1991739fa83ccc6dfb27a5473cf29660aed7236288b966d2164103853cd",
+        "task.toml": "d432ee262af1ca32593703caab958a194fb5b842ada2beb959ec539f49e1a1a4",
+        "tests/config.json": "e41061cde553ccea340ab888c795337f52924aab16d06b22fc6927d9124e3f9f",
+        "tests/swan_log_parsers.py": "3bd13777a0e303178e76fc3a135e7ccd303b6496e59a973c4503fefd6a0dd114",
+        "tests/test.sh": "610e19cd5899c631f8ee423eb8a7bacdcabe6d75940745df724f4a756af2af49"
+      },
+      "repo": "rust-lang/rust-analyzer",
+      "base_commit": "ce81cf65580fb7a52d9f9a896092746356f39320",
+      "created_at": 1779066080000,
+      "language": "rust",
+      "image": "docker.io/swerebenchv2/rust-lang__rust-analyzer-22397:v0.1.0",
+      "split": "holdout",
+      "agent_order": [
+        "codex",
+        "patchloop"
+      ],
+      "image_digest": null
+    },
+    {
+      "instance_id": "Martian-Engineering__lossless-claw-814",
+      "package_org": "ibragim-badertdinov",
+      "task_version_id": "326dba6c-2182-45f0-aa19-d1ab9b7bbc41",
+      "task_content_hash": "5904d14189c33a39e30c6a06ba74ea77259ac393036bd2d204990df3f01ea6db",
+      "archive_sha256": "1484f7ed79e8ae101657e43e43eec93315407175275068e96555754dd80a858d",
+      "files": {
+        "environment/Dockerfile": "fd949ab796d33716fe545b64a5a616b258f0115815b872042e4e3e141b854b48",
+        "instruction.md": "1bc2260e7fef6e7b1d3d1ad2d0a033e7f01917db508f444fdaf48d6823f5007c",
+        "solution/solve.sh": "8ea73303d2c1c2e365e3bda5fcada103ed5afefa217c3e8d5bc6a4975d00e31b",
+        "task.toml": "4d0ccb138bf680a355619728339443a9e5208e5031c98e125060f039a555b50f",
+        "tests/config.json": "d7e7f1e3901435c9b5c2540bd4d867efd6526eda080690d99ddc1040a2fca707",
+        "tests/swan_log_parsers.py": "3bd13777a0e303178e76fc3a135e7ccd303b6496e59a973c4503fefd6a0dd114",
+        "tests/test.sh": "466b4c2c7eda92506b77e0a990659ec9c13657efaca81b0509a45470b6841ceb"
+      },
+      "repo": "Martian-Engineering/lossless-claw",
+      "base_commit": "c80c57f39e658e1b207b7bb7fa51cf0a629cf856",
+      "created_at": "2026-06-03 21:40:15",
+      "language": "typescript",
+      "image": "docker.io/swerebenchv2/martian-engineering__lossless-claw-814:v0.1.0",
+      "split": "holdout",
+      "agent_order": [
+        "patchloop",
+        "codex"
+      ],
+      "image_digest": null
+    },
+    {
+      "instance_id": "better-auth__better-auth-9756",
+      "package_org": "ibragim-badertdinov",
+      "task_version_id": "aa85d7f2-ccd2-448b-b6a9-3ca1bc99387a",
+      "task_content_hash": "78f9c845b0ab23e05e30132ba52d573ac2bcb489d137b3395acce632f21c13f5",
+      "archive_sha256": "1e287d7c5416c78be771c3e7f42c2ac5a3310625a0e8d45391e9899d8ea189c7",
+      "files": {
+        "environment/Dockerfile": "ad47611885e93b7ff6ba8b82fd9be737cd988d09eae529e366aa83443901a2c6",
+        "instruction.md": "b06836957f61ea8fde386b1f1164087dc676b35c0f217ddc2f93f2cb4c1f8124",
+        "solution/solve.sh": "1324fabb134d494da1103dc9686f5331515485d8179b31e6d7a0b18896d15f4f",
+        "task.toml": "9d4d39bdaeca66d342fa2f9bd91e5b8afbc62da3d4e3f2863664bc996b1d6839",
+        "tests/config.json": "15c93115c9eb712f2ba09670cf811ab572a2364fc244f6d9abc2a19f2fdabea7",
+        "tests/swan_log_parsers.py": "3bd13777a0e303178e76fc3a135e7ccd303b6496e59a973c4503fefd6a0dd114",
+        "tests/test.sh": "c3c4d9e42931d9d50bee1dcc9e7aa6e9b164888242eb1549932c0a30fb3c2a98"
+      },
+      "repo": "better-auth/better-auth",
+      "base_commit": "8907c7df9cf330f36ded6fa3cd588faf6ca8e568",
+      "created_at": 1779803432000,
+      "language": "typescript",
+      "image": "docker.io/swerebenchv2/better-auth__better-auth-9756:v0.1.0",
+      "split": "holdout",
+      "agent_order": [
+        "codex",
+        "patchloop"
+      ],
+      "image_digest": null
+    },
+    {
+      "instance_id": "react-hook-form__react-hook-form-13464",
+      "package_org": "ibragim-badertdinov",
+      "task_version_id": "cac8ec31-c450-4a24-8d74-761aee265942",
+      "task_content_hash": "28b01395692d8d9dbbe2af24e6c3abcd8ca9dbf68dc7dc72db6f5e3b6dea02db",
+      "archive_sha256": "3c56727f097772133a3e4495d6cf0df186a0fd8d80e58f25d7929936b6d5fe7d",
+      "files": {
+        "environment/Dockerfile": "f4951aef3a3fa269e75be9638c74cbf0fa5ae6c65db08c253788829d45e95cfc",
+        "instruction.md": "d5cf7e7947aa2541dca2771967871fee2deba5c30273798b01147565d416ae5b",
+        "solution/solve.sh": "d84553dc4d2827bfedc49b22622600d47ce815080cfb544201767ade3324ef51",
+        "task.toml": "d8112876487278fd945f9e1e46a0a72f5a3fcca70ee2c98dcd21b34f28ff2f56",
+        "tests/config.json": "d3ccadd57b40fb62bdc5f015b3bf10a99c517f29f5362bdf3d634ffbb2c1b966",
+        "tests/swan_log_parsers.py": "3bd13777a0e303178e76fc3a135e7ccd303b6496e59a973c4503fefd6a0dd114",
+        "tests/test.sh": "9b8bf93481e1ee5cd0fcc7c6af4bac1f90b7f96586f43b3e328969ab0c5dc66a"
+      },
+      "repo": "react-hook-form/react-hook-form",
+      "base_commit": "831721f88be37efc4098fb9f2ceed9f30d6bed67",
+      "created_at": 1779411374000,
+      "language": "typescript",
+      "image": "docker.io/swerebenchv2/react-hook-form__react-hook-form-13464:v0.1.0",
+      "split": "holdout",
+      "agent_order": [
+        "patchloop",
+        "codex"
+      ],
+      "image_digest": null
+    },
+    {
+      "instance_id": "mui__base-ui-4903",
+      "package_org": "ibragim-badertdinov",
+      "task_version_id": "0b7142a1-f39b-4f40-80cc-2def960ca832",
+      "task_content_hash": "3b444ac844119273638556625cab178f838a0545f6ad3738faeb17b2f0cdf9da",
+      "archive_sha256": "aa1d54041f140297d712f3c4b14e49229c32f5e032dded58e588c2a6b712921e",
+      "files": {
+        "environment/Dockerfile": "de2eeaa6770372659643825c68b15a9f2b303f0c8c9288f5ba3baee6a038d17f",
+        "instruction.md": "b6943a154eed23109a00c5dcb960266ad1f36b0bac21efc836e01033b7ff2667",
+        "solution/solve.sh": "4830bbdbafac084e48e28b95035845f27e6328c9b34f4b42e3198edaf3afe5ec",
+        "task.toml": "f69fba16ebb8cfa4a6941fe27cca093c47fdf85e2240eb67c59ff7e04fb77d3d",
+        "tests/config.json": "fdb6dbfb71140d69bdcb15b1c827fa7ee73e1f54b2714a747c9e44dcd545364a",
+        "tests/swan_log_parsers.py": "3bd13777a0e303178e76fc3a135e7ccd303b6496e59a973c4503fefd6a0dd114",
+        "tests/test.sh": "4a31825fb822c45caaf46cfe276c6c5669241429c900647d40904267ecd82171"
+      },
+      "repo": "mui/base-ui",
+      "base_commit": "37fb6da5d8ea2147386d6a6936eceac37ab8b515",
+      "created_at": 1779689062000,
+      "language": "typescript",
+      "image": "docker.io/swerebenchv2/mui__base-ui-4903:v0.1.0",
+      "split": "holdout",
+      "agent_order": [
+        "codex",
+        "patchloop"
+      ],
+      "image_digest": null
+    }
+  ],
+  "reserves": {
+    "go": [
+      {
+        "instance_id": "sipeed__picoclaw-2928",
+        "repo": "sipeed/picoclaw",
+        "task_content_hash": "11a2a05c5fb2af49905748acb220ef06bf2fc1f432f16919cb2056f2723f8eeb",
+        "task_version_id": "753f77b1-453a-480d-891c-cd0b862986af",
+        "image": "docker.io/swerebenchv2/sipeed__picoclaw-2928:v0.1.0"
+      },
+      {
+        "instance_id": "matrixorigin__matrixone-24632",
+        "repo": "matrixorigin/matrixone",
+        "task_content_hash": "9f16e73c0085de6707e36b9e40d6254b32c578b725d536b483223551b128c00a",
+        "task_version_id": "44afbc49-c691-4d88-827c-1bc7f29df278",
+        "image": "docker.io/swerebenchv2/matrixorigin__matrixone-24632:v0.1.0"
+      },
+      {
+        "instance_id": "microsoft__waza-247",
+        "repo": "microsoft/waza",
+        "task_content_hash": "dd5e9d4da8ec80677f6422062efbf0c1cd07d4df52cd90ed3ab8e9baf7e183bd",
+        "task_version_id": "85a728e6-4b0d-4d1f-a13d-28c71f78034b",
+        "image": "docker.io/swerebenchv2/microsoft__waza-247:v0.1.0"
+      },
+      {
+        "instance_id": "cloudnative-pg__cloudnative-pg-10747",
+        "repo": "cloudnative-pg/cloudnative-pg",
+        "task_content_hash": "2ef5a0f820302c2fe77faca79cc6d5dc8428cc65262bf3a7f04434f7b6822587",
+        "task_version_id": "e45a297b-3506-4f8b-a23c-36e534f44c8f",
+        "image": "docker.io/swerebenchv2/cloudnative-pg__cloudnative-pg-10747:v0.1.0"
+      },
+      {
+        "instance_id": "kenn-io__agentsview-602",
+        "repo": "kenn-io/agentsview",
+        "task_content_hash": "256a8b5a7d58e6fed41ab8701749cf84ff0a90827fb608000862500f958026c4",
+        "task_version_id": "ef14a33d-33b7-482f-a559-2dcd13adadda",
+        "image": "docker.io/swerebenchv2/kenn-io__agentsview-602:v0.1.0"
+      },
+      {
+        "instance_id": "tailscale__tailscale-19847",
+        "repo": "tailscale/tailscale",
+        "task_content_hash": "7a83ab8841b80027a41bd016ad27a2c46134dc1a43275fed1adc175c93020f29",
+        "task_version_id": "a10fffcf-dce7-4fec-b145-56eacbe5f806",
+        "image": "docker.io/swerebenchv2/tailscale__tailscale-19847:v0.1.0"
+      },
+      {
+        "instance_id": "rest-sh__restish-337",
+        "repo": "rest-sh/restish",
+        "task_content_hash": "52548ec843fb92a2bc07b8e1fe76d8286ea89f381815f2088dbb31fc8e51ba43",
+        "task_version_id": "17d47a3a-33d1-48ff-8ea8-d2518fcc9910",
+        "image": "docker.io/swerebenchv2/rest-sh__restish-337:v0.1.0"
+      },
+      {
+        "instance_id": "ludo-technologies__pyscn-548",
+        "repo": "ludo-technologies/pyscn",
+        "task_content_hash": "1964a00c7ed423631206a32deccc7657372322fb929dd493559cac2066caf373",
+        "task_version_id": "6746bf4c-35b3-4d02-9e7e-7ebefe36588e",
+        "image": "docker.io/swerebenchv2/ludo-technologies__pyscn-548:v0.1.0"
+      },
+      {
+        "instance_id": "microsoft__typescript-go-4062",
+        "repo": "microsoft/typescript-go",
+        "task_content_hash": "3d7993c72de23b7aa2b41bd9e96c3a9b8ceab62a8e8ab8202c8653fbcdcfe6d0",
+        "task_version_id": "fbdd30a4-32ab-4760-be35-4092d32b2bd5",
+        "image": "docker.io/swerebenchv2/microsoft__typescript-go-4062:v0.1.0"
+      },
+      {
+        "instance_id": "gotd__td-1759",
+        "repo": "gotd/td",
+        "task_content_hash": "e555bdae3a1178e9aa4e29d6d6f33abb25d875ac5eaf6a969eb4d4d230da6051",
+        "task_version_id": "0e435db6-721d-48dc-afa5-568040aad926",
+        "image": "docker.io/swerebenchv2/gotd__td-1759:v0.1.0"
+      }
+    ],
+    "java": [
+      {
+        "instance_id": "apache__hugegraph-3037",
+        "repo": "apache/hugegraph",
+        "task_content_hash": "918667967ee034ef62abbee775613b156c3d576da96e8b6f3e1856488488a408",
+        "task_version_id": "6960cf7e-1d2d-445f-8d39-9572ea7029e7",
+        "image": "docker.io/swerebenchv2/apache__hugegraph-3037:v0.1.0"
+      },
+      {
+        "instance_id": "langchain4j__langchain4j-5328",
+        "repo": "langchain4j/langchain4j",
+        "task_content_hash": "3e3ac812547d42302f64ce7194b68484ebc04a10995d8c18cb0d237db2706584",
+        "task_version_id": "b76d990b-fc4e-4ecc-bbb2-358018a3b18f",
+        "image": "docker.io/swerebenchv2/langchain4j__langchain4j-5328:v0.1.0"
+      }
+    ],
+    "python": [
+      {
+        "instance_id": "Soju06__codex-lb-744",
+        "repo": "Soju06/codex-lb",
+        "task_content_hash": "93b2eeeac96b0f92782c92b90eef5f00f07b2a8e49780ecb4e1d2e642af58f81",
+        "task_version_id": "62acca27-3cec-4d70-ba1d-8db82be7ad73",
+        "image": "docker.io/swerebenchv2/soju06__codex-lb-744:v0.1.0"
+      },
+      {
+        "instance_id": "marimo-team__marimo-9766",
+        "repo": "marimo-team/marimo",
+        "task_content_hash": "6bc665a56458d94515951a274f9e5ffb27ee2534f0b9b882e13479fee903b9ed",
+        "task_version_id": "7aeb2c33-378e-480c-83c4-e433bcc3bf54",
+        "image": "docker.io/swerebenchv2/marimo-team__marimo-9766:v0.1.0"
+      },
+      {
+        "instance_id": "nesquena__hermes-webui-3069",
+        "repo": "nesquena/hermes-webui",
+        "task_content_hash": "02e585d886205d4732e373b96197df3de25373a5c8571de72dcad7f1ce945e4b",
+        "task_version_id": "a3152d9f-fa18-4ab2-8b91-17d89958f2a8",
+        "image": "docker.io/swerebenchv2/nesquena__hermes-webui-3069:v0.1.0"
+      },
+      {
+        "instance_id": "langchain-ai__deepagents-3866",
+        "repo": "langchain-ai/deepagents",
+        "task_content_hash": "6b0ed4ad2f028b242e69af0d1cbe0fa2ef0c8aadaa9093e7c6dd9cf6246ef6f7",
+        "task_version_id": "02a29647-74ea-4cb1-a50a-38f3f3a6e426",
+        "image": "docker.io/swerebenchv2/langchain-ai__deepagents-3866:v0.1.0"
+      },
+      {
+        "instance_id": "mozilla-ai__any-llm-1121",
+        "repo": "mozilla-ai/any-llm",
+        "task_content_hash": "9645bb3f13dd5141d647ffee4bf9c6d214431352bd5d2f8913292a2e15778eab",
+        "task_version_id": "1d2a8669-4e5e-404d-aaa5-616f966c4ccf",
+        "image": "docker.io/swerebenchv2/mozilla-ai__any-llm-1121:v0.1.0"
+      },
+      {
+        "instance_id": "raullenchai__Rapid-MLX-426",
+        "repo": "raullenchai/Rapid-MLX",
+        "task_content_hash": "1afc0a5210c9470532f8c4cfa39fe358b80bd27bb4bff7d66ae1f71fcaa18f8c",
+        "task_version_id": "02a79203-641e-47b8-8eb9-56954f242031",
+        "image": "docker.io/swerebenchv2/raullenchai__rapid-mlx-426:v0.1.0"
+      },
+      {
+        "instance_id": "livekit__agents-5944",
+        "repo": "livekit/agents",
+        "task_content_hash": "143ccd913e99918c8ffc0436f524ca8dd5a2a65fd58ff421fac7d0085eb08474",
+        "task_version_id": "1d1a6bfd-a19d-4929-bafc-75f38024071f",
+        "image": "docker.io/swerebenchv2/livekit__agents-5944:v0.1.0"
+      },
+      {
+        "instance_id": "teng-lin__notebooklm-py-826",
+        "repo": "teng-lin/notebooklm-py",
+        "task_content_hash": "a5e72b0b2f48f412c2d737749f337ef10ff40779d91c071d732720843176df1d",
+        "task_version_id": "24f73107-f7e7-4903-bd83-4c8a6cb91ebd",
+        "image": "docker.io/swerebenchv2/teng-lin__notebooklm-py-826:v0.1.0"
+      },
+      {
+        "instance_id": "pydantic__pydantic-ai-5580",
+        "repo": "pydantic/pydantic-ai",
+        "task_content_hash": "983b92a446e2371854f81f30b441068ad6fd5e49aa9c21586ca0008e2153df4c",
+        "task_version_id": "9d1973b3-fe07-42fe-ada1-5bed8a584033",
+        "image": "docker.io/swerebenchv2/pydantic__pydantic-ai-5580:v0.1.0"
+      }
+    ],
+    "rust": [
+      {
+        "instance_id": "oxc-project__oxc-22623",
+        "repo": "oxc-project/oxc",
+        "task_content_hash": "f63330fca247b8a40f9c9cac3d996f519f73d4bab38a966ee15f12eefd5b9c72",
+        "task_version_id": "3cfe97d6-4631-49b9-80ea-4c4abd6f3dae",
+        "image": "docker.io/swerebenchv2/oxc-project__oxc-22623:v0.1.0"
+      },
+      {
+        "instance_id": "tursodatabase__turso-7117",
+        "repo": "tursodatabase/turso",
+        "task_content_hash": "a1c64fb58ee91476a9b5916aa088b5c581b2d802e08e5ad347b53f894c54715a",
+        "task_version_id": "eafada19-1892-431c-9183-e7f0309f8d8e",
+        "image": "docker.io/swerebenchv2/tursodatabase__turso-7117:v0.1.0"
+      },
+      {
+        "instance_id": "ubugeeei-prod__vize-1265",
+        "repo": "ubugeeei-prod/vize",
+        "task_content_hash": "17406aed871e4c3890c50b83e9a71e0f1664536125aa9efccd7a78e5bbf6a253",
+        "task_version_id": "60d6c56c-7c30-4e31-9ff3-f944c836f4e1",
+        "image": "docker.io/swerebenchv2/ubugeeei-prod__vize-1265:v0.1.0"
+      },
+      {
+        "instance_id": "ivov__lisette-627",
+        "repo": "ivov/lisette",
+        "task_content_hash": "2b4345a98fb12dad848fe9e217a8168f5b2865d7ecfa3d457ddf05893f521f5f",
+        "task_version_id": "54544270-c80a-4fda-b9c1-26109eb83190",
+        "image": "docker.io/swerebenchv2/ivov__lisette-627:v0.1.0"
+      },
+      {
+        "instance_id": "PerryTS__perry-3982",
+        "repo": "PerryTS/perry",
+        "task_content_hash": "9d7f40794b97badaa0dbed4b2f1f32bd6ae3fa521abb0ae078933b9f9c0cffd1",
+        "task_version_id": "9a584682-3b86-4821-8d74-32e451517dbf",
+        "image": "docker.io/swerebenchv2/perryts__perry-3982:v0.1.0"
+      }
+    ],
+    "typescript": [
+      {
+        "instance_id": "ueberdosis__tiptap-7896",
+        "repo": "ueberdosis/tiptap",
+        "task_content_hash": "2a05c1cf788f2117f7d5d5f5f9bcaa5fdfbb797707770e466a361d16da681035",
+        "task_version_id": "3ff29e1d-03b2-47d9-8b8a-4b741ca3b7b2",
+        "image": "docker.io/swerebenchv2/ueberdosis__tiptap-7896:v0.1.0"
+      },
+      {
+        "instance_id": "promptfoo__promptfoo-9313",
+        "repo": "promptfoo/promptfoo",
+        "task_content_hash": "96f9a4dbf84f336c2fddd31d967e17802762556555cb32cf9f8a8e59a801602c",
+        "task_version_id": "7d8d2007-097a-4963-aef8-a22ae1266ab0",
+        "image": "docker.io/swerebenchv2/promptfoo__promptfoo-9313:v0.1.0"
+      },
+      {
+        "instance_id": "vuejs__core-14877",
+        "repo": "vuejs/core",
+        "task_content_hash": "c96f402e439ccdff0717a88a3c523e3682a12ea74cc2f918398329c1f2c2b594",
+        "task_version_id": "97acce0a-7326-43bc-919c-6ebcf6e766b6",
+        "image": "docker.io/swerebenchv2/vuejs__core-14877:v0.1.0"
+      },
+      {
+        "instance_id": "fathah__hermes-desktop-268",
+        "repo": "fathah/hermes-desktop",
+        "task_content_hash": "e6cde6ef2c72ec2f8584e0f6536bf2b325be2c9ce8036445c7c12a8023a57ed3",
+        "task_version_id": "80459a15-60e6-4ee6-9b68-8e68fe738b73",
+        "image": "docker.io/swerebenchv2/fathah__hermes-desktop-268:v0.1.0"
+      },
+      {
+        "instance_id": "tashfeenahmed__freellmapi-289",
+        "repo": "tashfeenahmed/freellmapi",
+        "task_content_hash": "a047a2b6a8dfe488f2b3708bb81fb5cac492efeccc6153f7bf470270c5b2fb6c",
+        "task_version_id": "0893312b-c0b8-4981-8954-dde877cbd087",
+        "image": "docker.io/swerebenchv2/tashfeenahmed__freellmapi-289:v0.1.0"
+      },
+      {
+        "instance_id": "mikro-orm__mikro-orm-7799",
+        "repo": "mikro-orm/mikro-orm",
+        "task_content_hash": "4e7f4d2eb19c75d8e98d3041ea6e4c62570828f9fc4389f2b1ed7f6a5308fc44",
+        "task_version_id": "2034056b-9c92-4e07-ad10-2c3d85961538",
+        "image": "docker.io/swerebenchv2/mikro-orm__mikro-orm-7799:v0.1.0"
+      },
+      {
+        "instance_id": "facebook__lexical-8676",
+        "repo": "facebook/lexical",
+        "task_content_hash": "fcbbc07906bc1c6704e339aacdc359ecae120043c4e2635769b5f9440b0f42d1",
+        "task_version_id": "b3e6f031-18e3-407e-b344-4a5e04c73033",
+        "image": "docker.io/swerebenchv2/facebook__lexical-8676:v0.1.0"
+      },
+      {
+        "instance_id": "stablyai__orca-1934",
+        "repo": "stablyai/orca",
+        "task_content_hash": "42e1323bcb857ef31ccb5612d35aa1ec05c4336c7b25ca998a73526ffc3968d3",
+        "task_version_id": "aab21559-dcb6-4fe2-b253-14afb3e2a372",
+        "image": "docker.io/swerebenchv2/stablyai__orca-1934:v0.1.0"
+      },
+      {
+        "instance_id": "danny-avila__LibreChat-13166",
+        "repo": "danny-avila/LibreChat",
+        "task_content_hash": "788b29ac79d0582203ab3959a9ecab38111adb55da3f7eff9eb95738ebb264e4",
+        "task_version_id": "97b32010-174f-4a96-bd31-fe6df8731a33",
+        "image": "docker.io/swerebenchv2/danny-avila__librechat-13166:v0.1.0"
+      }
+    ]
+  }
+}

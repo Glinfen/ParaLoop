@@ -204,7 +204,7 @@ class ToolPolicy:
         parsed = parsed or tool.input_model_for_context(context).model_validate(call.arguments)
         descriptor = (
             tool.policy_descriptor(parsed, context, include_state=include_state)
-            if type(tool).policy_descriptor is Tool.policy_descriptor
+            if type(tool).policy_descriptor is Tool.policy_descriptor or tool.policy_state_optional
             else tool.policy_descriptor(parsed, context)
         )
         if (
@@ -449,6 +449,7 @@ class ToolGateway:
         return [
             tool.specification(self.context.tool_contract_version, context=self.context)
             for tool in self._tools.values()
+            if tool.name != "restore_file" or self.context.edit_recovery_policy == "last_edit_v1"
         ]
 
     def normalize_observed_arguments(self, call: ToolCall) -> dict[str, object] | None:
@@ -1280,6 +1281,14 @@ class ToolGateway:
         result: ToolResult,
         started: float,
     ) -> ToolResult:
+        observation = self.context.diagnostics.pop("edit_observation", None)
+        if result.success and isinstance(observation, dict):
+            from patchloop.domain import EditObservation
+
+            redactor = (
+                self.context.state_store.redactor if self.context.state_store else SecretRedactor()
+            )
+            result.edit_observation = EditObservation.model_validate(redactor.redact(observation))
         if result.success and self.context.post_edit_diagnostic is not None:
             from patchloop.domain import PostEditDiagnostics
             from patchloop.tools.syntax import diagnostic_display
@@ -1327,8 +1336,19 @@ class ToolGateway:
             except json.JSONDecodeError:
                 payload = None
             if isinstance(payload, dict):
+                if "output_access" in self.context.diagnostics:
+                    payload["output_access"] = self.context.diagnostics.pop("output_access")
                 payload["validation"] = brief(result.validation)
                 result.output = json.dumps(payload, ensure_ascii=False)
+            elif "output_access" in self.context.diagnostics:
+                result.output = json.dumps(
+                    {
+                        "message": result.output,
+                        "output": "",
+                        "output_access": self.context.diagnostics.pop("output_access"),
+                    },
+                    ensure_ascii=False,
+                )
         if self.context.structured_failures and result.failure is not None:
             reference = f"history:{history_id(task_id, f'tool-diagnostic:{call.id}')}"
             result.failure = result.failure.model_copy(update={"diagnostic_ref": reference})

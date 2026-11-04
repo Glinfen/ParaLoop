@@ -230,6 +230,10 @@ class ToolFailureV1(BaseModel):
             "not_a_file": "file",
             "file_exists": "file",
             "file_precondition_changed": "file",
+            "source_not_committed": "file",
+            "snapshot_unavailable": "file",
+            "restore_conflict": "file",
+            "unsupported_restore": "file",
             "edit_match_missing": "edit_match",
             "edit_match_ambiguous": "edit_match",
             "timeout": "backend",
@@ -449,6 +453,9 @@ class TaskBudget(BaseModel):
 
 
 CAPABILITY_DEFAULTS = {
+    "output_recovery_policy": "legacy_v1",
+    "edit_recovery_policy": "off",
+    "repair_feedback_policy": "off",
     "post_edit_diagnostics": "off",
     "command_output_presentation": "legacy_tail_v1",
     "environment_observation": "legacy_v1",
@@ -458,6 +465,15 @@ CAPABILITY_DEFAULTS = {
 
 
 class TaskExecutionConfig(BaseModel):
+    output_recovery_policy: Literal["legacy_v1", "history_hint_v1"] = Field(
+        default="legacy_v1", frozen=True, exclude_if=lambda v: v == "legacy_v1"
+    )
+    edit_recovery_policy: Literal["off", "last_edit_v1"] = Field(
+        default="off", frozen=True, exclude_if=lambda v: v == "off"
+    )
+    repair_feedback_policy: Literal["off", "repeat_check_v1"] = Field(
+        default="off", frozen=True, exclude_if=lambda v: v == "off"
+    )
     post_edit_diagnostics: Literal["off", "python_compile_v1"] = Field(
         default="off", frozen=True, exclude_if=lambda v: v == "off"
     )
@@ -548,7 +564,7 @@ class TaskExecutionConfig(BaseModel):
     )
     allowed_permissions: list[str] = Field(default_factory=lambda: ["read"])
     non_interactive: bool = True
-    sandbox_backend: str = Field(default="docker", pattern=r"^(docker|local)$")
+    sandbox_backend: str = Field(default="docker", pattern=r"^(docker|local|managed)$")
     sandbox_image: str = Field(
         default="patchloop-sandbox:py313",
         pattern=r"^[A-Za-z0-9._/:@-]+$",
@@ -596,6 +612,27 @@ class TaskExecutionConfig(BaseModel):
     @model_validator(mode="after")
     def validate_append_only_optimization(self) -> Self:
         if (
+            any(
+                (
+                    self.output_recovery_policy != "legacy_v1",
+                    self.edit_recovery_policy != "off",
+                    self.repair_feedback_policy != "off",
+                )
+            )
+            and self.tool_output_policy != "bounded_evidence_v2"
+        ):
+            raise ValueError("recovery observations require bounded_evidence_v2")
+        if (
+            self.edit_recovery_policy == "last_edit_v1"
+            and self.tool_contract_version != "recovery_v1"
+        ):
+            raise ValueError("last_edit_v1 requires recovery_v1")
+        if (
+            self.repair_feedback_policy == "repeat_check_v1"
+            and self.tool_recovery_policy != "feedback_v1"
+        ):
+            raise ValueError("repeat_check_v1 requires feedback_v1")
+        if (
             self.command_output_presentation == "head_tail_v1"
             and self.tool_output_policy != "bounded_evidence_v2"
         ):
@@ -607,7 +644,7 @@ class TaskExecutionConfig(BaseModel):
             raise ValueError("workspace_v1 requires append_only/layered_v1")
         if self.command_workdir_policy == "repository_relative_v1" and not (
             self.command_execution_policy == "sandboxed_argv_v1"
-            and self.sandbox_backend == "docker"
+            and self.sandbox_backend in {"docker", "managed"}
         ):
             raise ValueError("repository_relative_v1 requires Docker sandboxed_argv_v1")
         if self.repair_scope_policy != "off" and not (
@@ -635,7 +672,7 @@ class TaskExecutionConfig(BaseModel):
                 raise ValueError("compaction generation exceeds client/model output allowance")
         if (
             self.command_execution_policy == "sandboxed_argv_v1"
-            and self.sandbox_backend != "docker"
+            and self.sandbox_backend not in {"docker", "managed"}
         ):
             raise ValueError("sandboxed_argv_v1 requires Docker isolation")
         if self.task_notes_policy != "legacy_v1" and self.append_only_optimization != "layered_v1":
@@ -715,7 +752,7 @@ class TaskExecutionConfig(BaseModel):
             raise ValueError("retrieval candidates require append_only/layered_v1/recovery_v1")
         if self.exploration_policy == "bounded_v1" and set(self.allowed_permissions) != {"read"}:
             raise ValueError("bounded_v1 is restricted to read-only exploration")
-        if self.sandbox_backend == "local" and self.sandbox_workspace_limit_mb is not None:
+        if self.sandbox_backend != "docker" and self.sandbox_workspace_limit_mb is not None:
             raise ValueError("workspace limits require the Docker sandbox")
         if (
             self.append_only_optimization in {"balanced_v1", "layered_v1", "harness_v1"}
@@ -952,7 +989,29 @@ class PostEditDiagnostics(BaseModel):
     message: str | None = None
 
 
+class EditObservation(BaseModel):
+    """Committed structural facts, separate from syntax and verification results."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    call_id: str
+    path: str
+    before_sha256: str | None
+    after_sha256: str
+    before_lines: int | None = None
+    after_lines: int | None = None
+    added_lines: int | None = None
+    deleted_lines: int | None = None
+    removed_definitions: list[str] = Field(default_factory=list, max_length=8)
+    removed_definition_count: int | None = None
+    analysis_status: Literal["checked", "skipped", "unavailable", "not_checked"]
+    definition_status: Literal["checked", "not_python", "unparseable", "not_checked"] = (
+        "not_checked"
+    )
+    large_reduction: bool = False
+
+
 class ToolResult(BaseModel):
+    edit_observation: EditObservation | None = Field(default=None, exclude_if=lambda v: v is None)
     post_edit_diagnostics: PostEditDiagnostics | None = Field(
         default=None, exclude_if=lambda v: v is None
     )

@@ -378,6 +378,24 @@ class HarnessWorkflow(ContextWorkflowHost):
                     "omitted_calls": sum(
                         json.loads(m.content)["output_truncated"] for m in reduced
                     ),
+                    **(
+                        {
+                            "repair_feedback_presentation": [
+                                {
+                                    "id": json.loads(old.content)["repair_feedback"]["id"],
+                                    "call_id": old.tool_call_id,
+                                    "presented": "repair_feedback" in json.loads(new.content),
+                                    "omission_reason": None
+                                    if "repair_feedback" in json.loads(new.content)
+                                    else "presentation_budget",
+                                }
+                                for old, new in zip(normalized, reduced, strict=True)
+                                if "repair_feedback" in json.loads(old.content)
+                            ]
+                        }
+                        if task.execution.repair_feedback_policy == "repeat_check_v1"
+                        else {}
+                    ),
                 },
             )
             # Publication is still a preview. Persist the reduced transcript; the

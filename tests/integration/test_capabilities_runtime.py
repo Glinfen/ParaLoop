@@ -306,6 +306,9 @@ def test_workspace_observation_refreshes_once_after_write_and_preserves_prefix(
         ("environment_observation", "workspace_v1"),
         ("command_workdir_policy", "repository_relative_v1"),
         ("tool_scheduling_policy", "read_parallel_v1"),
+        ("output_recovery_policy", "history_hint_v1"),
+        ("edit_recovery_policy", "last_edit_v1"),
+        ("repair_feedback_policy", "repeat_check_v1"),
     ],
 )
 def test_checkpoint_capability_mismatch_rejected_before_provider(tmp_path, field, value):

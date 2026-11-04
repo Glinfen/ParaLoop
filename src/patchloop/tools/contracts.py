@@ -34,6 +34,10 @@ ERROR_KINDS: dict[str, ErrorKind] = {
     "not_a_file": ErrorKind.EXECUTION_ERROR,
     "file_exists": ErrorKind.EXECUTION_ERROR,
     "file_precondition_changed": ErrorKind.EXECUTION_ERROR,
+    "source_not_committed": ErrorKind.EXECUTION_ERROR,
+    "snapshot_unavailable": ErrorKind.EXECUTION_ERROR,
+    "restore_conflict": ErrorKind.EXECUTION_ERROR,
+    "unsupported_restore": ErrorKind.EXECUTION_ERROR,
     "edit_match_missing": ErrorKind.EXECUTION_ERROR,
     "edit_match_ambiguous": ErrorKind.EXECUTION_ERROR,
     "timeout": ErrorKind.TIMEOUT,
@@ -167,6 +171,15 @@ def validate_arguments(
             if code == "invalid_line_range"
             else str(exc)
         )
+        if any(
+            error["loc"] == ("max_output_chars",) and error.get("ctx", {}).get("le") == 8000
+            for error in errors
+        ):
+            message = (
+                "max_output_chars must be between 1000 and 8000. This is the first "
+                "display limit; context budgets may reduce it further. Narrow the query "
+                "or use read_history for a previous result instead of rerunning it."
+            )
         return None, argument_failure(
             code,
             message,

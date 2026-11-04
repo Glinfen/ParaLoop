@@ -183,7 +183,8 @@ class DeterministicSemanticExtractor:
         if event.call.name == "update_plan" and event.result.success:
             facts.extend(self._plan_facts(event))
         if (
-            event.call.name in {"apply_patch", "write_file", "replace_text", "create_file"}
+            event.call.name
+            in {"apply_patch", "write_file", "replace_text", "create_file", "restore_file"}
             and event.result.success
         ):
             facts.extend(self._diff_facts(event, FactEpistemicStatus.OBSERVED, confidence=0.95))

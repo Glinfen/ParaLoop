@@ -796,10 +796,17 @@ def test_scope_cost_ratios_all_unknown_stay_null(scope_driver, tmp_path):
         ("environment-observation", "workspace_v1"),
         ("command-workdir-policy", "repository_relative_v1"),
         ("tool-scheduling-policy", "read_parallel_v1"),
+        ("output-recovery-policy", "history_hint_v1"),
+        ("edit-recovery-policy", "last_edit_v1"),
+        ("repair-feedback-policy", "repeat_check_v1"),
     ],
 )
 def test_capability_runner_dry_run_freezes_one_option(runner, monkeypatch, capsys, option, value):
     options = ["--command-execution-policy", "sandboxed_argv_v1"] if "workdir" in option else []
+    if option == "edit-recovery-policy":
+        options += ["--tool-contract-version", "recovery_v1"]
+    if option == "repair-feedback-policy":
+        options += ["--tool-recovery-policy", "feedback_v1"]
     options += ["--append-only-optimization", "layered_v1", "--compression-policy", "harness_v1"]
     monkeypatch.setattr(
         sys, "argv", ["runner", "plan", "--no-cost-limit", "--" + option, value, *options]
@@ -808,3 +815,46 @@ def test_capability_runner_dry_run_freezes_one_option(runner, monkeypatch, capsy
     result = json.loads(capsys.readouterr().out)
     assert result["execution"][option.replace("-", "_")] == value
     assert result["model_calls"] == 0
+
+
+def test_recovery_component_driver_archives_arguments(monkeypatch, tmp_path, capsys):
+    monkeypatch.syspath_prepend(str(ROOT / "benchmarks"))
+    driver = importlib.import_module("run_component_ablation")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "driver",
+            "--work-root",
+            str(tmp_path),
+            "--experiment",
+            "repair_scope_v1",
+            "--model",
+            "gpt-6-luna",
+            "--no-cost-limit",
+            "--provider-config",
+            str(tmp_path / "missing.toml"),
+            "--env-file",
+            str(tmp_path / "missing.env"),
+            "--harness-python",
+            "missing-python",
+            "--output-recovery-policy",
+            "history_hint_v1",
+            "--edit-recovery-policy",
+            "last_edit_v1",
+            "--repair-feedback-policy",
+            "repeat_check_v1",
+            "--tool-recovery-policy",
+            "feedback_v1",
+        ],
+    )
+    assert driver.main() == 0
+    protocol = json.loads(capsys.readouterr().out)
+    assert protocol["edit_recovery_policy"] == "last_edit_v1"
+    assert protocol["repair_feedback_policy"] == "repeat_check_v1"
+    assert protocol["output_recovery_policy"] == "history_hint_v1"
+    assert "--edit-recovery-policy" in protocol["common_argv"]
+    assert all(
+        arm["execution"]["edit_recovery_policy"] == "last_edit_v1"
+        for arm in protocol["effective_arms"].values()
+    )

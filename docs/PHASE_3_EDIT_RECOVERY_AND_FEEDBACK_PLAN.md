@@ -1,6 +1,6 @@
 # 编辑恢复、输出回查与失败反馈优化开发方案
 
-状态：方案完成，待开发；本文不代表已经实现或验证收益。
+状态：TASK-01～07 的实现、离线验证和实验入口已完成；复审发现的两项历史引用接线问题已修复，18 项定向回归通过。真实模型实验未启动，默认开关保持关闭。交付证据见第 7 节。
 
 日期：2026-10-26
 前置：[五项 Coding Agent 能力方案](PHASE_3_CODING_AGENT_CAPABILITIES_PLAN.md)、[失败反馈与 TODO 门禁优化](PHASE_3_TOOL_FAILURE_RECOVERY_OPTIMIZATION_PLAN.md)。
@@ -57,6 +57,14 @@
 新 CLI / benchmark 参数分别使用 `--output-recovery-policy`、`--edit-recovery-policy`、`--repair-feedback-policy`。产品默认和实验默认本轮都不切换，后续验收通过再明确决定。
 
 ### 2.3 职责与事务边界
+
+实施核对（2026-10-26）：
+
+- `list_effects` 按 `step_id, batch_position` 排序，step ID 不代表提交先后；最近写入及重复检查统一使用已有 `list_committed_tool_calls` 的注册序号投影。执行端串行提交，读并发也沿原调用序提交。只取已有成功收据，不能把 prepared/unknown 当作完成。
+- `restore_file` 保持通用参数摘要协议；精确授权的资源状态摘要组合当前文件状态、源调用和已验证的源快照摘要。Effect 准备保留该组合摘要，并沿用统一预览验证同批次 projected_files，不能用普通写入的文件摘要覆盖源快照绑定。
+- 编辑结构分析放在 `tools/edit_observation.py` 的纯函数中；Context 只生成有界视图。恢复使用现有写入函数，既不另存未脱敏快照，也不新增版本表。
+- 新反馈是可裁剪元数据。编辑统计最多 256 本地估算单位、恢复建议最多 128、软提醒最多 192；预算不足时依次省略软提醒、恢复建议、编辑细节，必要时仅保留原工具事实及历史引用。完整统计和配置仍留在收据中，不因提示扩大最小包络。
+- 输出的 complete 必须同时具备采集证据与可读历史；只有成功退出而没有采集正文证据时标 unknown。分页偏移始终指向历史序列化内容。
 
 ```text
 完整模型回复落盘 → Effect 准备与文件预览 → 策略/审批/文件前置条件复核
@@ -143,7 +151,7 @@ tests/integration/test_context_history.py, test_capabilities_runtime.py
 ```
 
 4. `visible_body_chars` 统计最后一版正文字符串，stdout/stderr 分开计数后求和，不包括 JSON、提示和验证元数据；不能把它称为 token 数。`capture_status` 使用 `complete / partial / unavailable / unknown`：仅在采集与存储证据均足够时标 complete，脱敏后的可读历史也不等于原始字节归档。沿用 `capture_incomplete`、`history_missing_bytes` 和存储配额信息。
-5. 仅当正文被省略或采集不完整时附一次短说明和 `next_read`。复用当前 `recoverable_calls` 与 `HistoryEntry.readable`；无工具、无正文、配额淘汰或损坏时不承诺可以读完整记录。提示示例：“本次展示受 8000 字符及上下文预算限制。使用给出的 read_history 参数读取已保存部分；之后使用返回的 next_offset。提高原命令的输出参数不会取回省略部分。”
+5. 仅当正文被省略或采集不完整时附一次短说明和 `next_read`。复用当前 `recoverable_calls` 与 `HistoryEntry.readable`，但必须核对最终引用对应的 `tool-result:<call_id>` 主记录及其 task、source key、history ID、正文和摘要，不能因同 call ID 的 `tool-display` 记录可读就承诺主记录可读。无工具、无正文、配额淘汰或损坏时不提供主记录的分页入口。提示示例：“本次展示受 8000 字符及上下文预算限制。使用给出的 read_history 参数读取已保存部分；之后使用返回的 next_offset。提高原命令的输出参数不会取回省略部分。”
 6. `next_read.offset=0` 指向该历史条目的实际序列化内容起点，不冒充 stdout 的字符偏移。后续分页沿用既有 `next_offset` 和 `_history_page_prefix`，包括再次裁剪后的游标；不创建新 ref 或改写历史主体。
 7. 再分配预算时重算可见字符数和省略状态，保留历史引用、采集缺失事实。将计数字段本身计入预算，避免边界处无限重算；可预留十进制计数的固定空间并做一次最终适配。长解释可省略，机器可用的引用/游标优先。
 8. stdout/stderr 首尾分配、超时/取消结果、2 MiB 采集限制和 64 MiB 历史配额保持不变。普通小输出不附大段说明。
@@ -262,10 +270,10 @@ tests/e2e/test_tool_recovery_runtime.py
 1. 首版仅覆盖 `ValidationRecord.command_kind=test`、正常退出、outcome=failed 且 `reason_code=nonzero_exit` 的已提交命令。超时、取消、collection、runner/usage/no_tests、参数错误、审批拒绝和普通打印脚本不混入。`run_command` 中确实被现有分类识别为测试的命令可以纳入；不新增跨框架日志解析器。
 2. 用相同 `effective_command + cwd_key + workspace_ref + environment_scope` 识别同一个检查，排除执行 ID、时间、已知修改摘要等每次变化字段。`cwd_key` 优先使用已记录的 `effective_cwd`；当前 `run_tests` 通常不记录该字段，但其契约固定在仓库默认工作目录，因此对它使用 task 内的符号键 `run_tests:repository_default`，结合同 task/workspace/backend/image 确定范围，不能填成宿主路径或猜 `/testbed`。其他必要身份未知则不合并。失败只表示“同一检查未通过”，不表述为“同一个断言”“没有进展”。同一检查里不同失败也可能合并，这是已知的启发式边界。
 3. 同一检查在上次成功之后的第 3 次失败提示一次；中间读取、修改代码或 TODO 不清零，同一检查成功才开始新段。每个 task 最多提示两次，按已提交顺序确定。阈值首版冻结，实验前不多档调参。
-4. 示例建议：“同一检查已连续 3 次未通过，期间可能已有修改。请核对最近失败证据和修复假设；若测试是本轮新增，也检查其预期。必要时缩小复现或恢复一次错误编辑。”附最近两次已有证据引用。建议不能要求强制重规划、扩大全量测试或修改测试以追求通过。
+4. 示例建议：“同一检查已连续 3 次未通过，期间可能已有修改。请核对最近失败证据和修复假设；若测试是本轮新增，也检查其预期。必要时缩小复现或恢复一次错误编辑。”附最近两次失败中可读的 `history:h-…` 引用；Context 按 TASK-02 的主记录规则验证后，将 call ID 到真实引用的映射交给纯投影函数。收据的 `ValidationRecord.output_ref` 保持兼容，内部 `tool-result:…` 标识不能直接作为模型回查参数。缺失、损坏或无读取工具的引用省略，允许 `evidence_refs=[]`；不以更早记录补位，也不改变失败计数、触发身份或继续执行权限。建议不能要求强制重规划、扩大全量测试或修改测试以追求通过。
 5. **不增加第二份计数状态。** 从当前调用之前、含当前调用的已提交收据前缀，按既有提交顺序和 call ID 去重推导；每个提示身份由 task、触发 call、规则版本决定。可用现有恢复证据定位引用，但不能直接使用按 tool/resource 聚合的粗粒度 failure_count 作为“同一检查”计数。
 6. 提醒只附到触发调用的未发送工具呈现，最多 192 本地估算单位。纯函数不得读取未来结果；批次内多条、审批重放、恢复重建与再次裁剪得到相同身份和内容。旧结果已发送后不补发提醒，不改任务笔记或状态栏。
-7. 实验 trace 记录身份、触发调用、检查身份、失败次数、实际呈现/因预算省略；这是观察事件，不是可改变权限或执行次数的恢复指令。若预算不足优先保留工具事实、验证结果和回查入口，省略提示不能阻塞请求。
+7. 实验 trace 记录身份、触发调用、检查身份、失败次数、实际呈现/因预算省略；初次批次事件带 `stage=tool_batch`，未发送组再次分配时在 `context.tool_batch` 记录提醒的保留/省略，最终发送内容以冻结请求为准。这是观察事件，不是可改变权限或执行次数的恢复指令。若预算不足优先保留工具事实、验证结果和回查入口，省略提示不能阻塞请求。
 
 **Tests / Done When**
 
@@ -324,17 +332,23 @@ TASK-01 → TASK-02 → 对应 TASK-06
 
 ## 5. Final Verification
 
-实施时以新增/受影响的具体 node ID 为主，不默认全量跑下列文件。示例入口均使用仓库现有工具链：
+新增专项集中在 `tests/unit/test_edit_recovery.py` 和 `tests/integration/test_edit_recovery_runtime.py`。以变更涉及的 node ID 为主；以下是独立复验入口，交付时已经按受影响范围执行，无需重复整组运行：
 
 ```powershell
-# 输出与分页：在这些文件中选择本轮新增及直接受影响用例
-uv run --frozen pytest tests/unit/test_tools.py tests/unit/test_context_presentation.py tests/integration/test_context_history.py -k "output_access or history_hint or head_tail or history_page"
+$env:UV_CACHE_DIR = Join-Path (Get-Location) '.patchloop/uv-cache'
 
-# 编辑与恢复：新增用例统一包含 edit_observation / restore_file 命名
-uv run --frozen pytest tests/unit/test_tools.py tests/e2e/test_effect_recovery.py tests/e2e/test_approval_recovery.py tests/integration/test_capabilities_runtime.py -k "edit_observation or restore_file"
+# 输出与分页
+uv run --frozen pytest tests/unit/test_edit_recovery.py tests/integration/test_edit_recovery_runtime.py -k "output_access or history_hint"
 
-# 软提醒：新增用例统一包含 repeat_check 命名
-uv run --frozen pytest tests/unit/test_tool_recovery.py tests/unit/test_context_presentation.py tests/e2e/test_tool_recovery_runtime.py -k repeat_check
+# 编辑统计、恢复、审批与崩溃重放
+uv run --frozen pytest tests/unit/test_edit_recovery.py tests/integration/test_edit_recovery_runtime.py -k "edit_observation or restore_file"
+
+# 软提醒
+uv run --frozen pytest tests/unit/test_edit_recovery.py tests/integration/test_edit_recovery_runtime.py -k repeat_check
+
+# 默认关闭的契约快照比较；不覆盖实施前基线
+$env:PYTHONPATH = (Get-Location).Path
+uv run --frozen python artifacts/edit-recovery-20261026/check_compatibility.py
 ```
 
 各 Task 通过后停止重复测试。最后检查新增策略关闭的兼容性、恢复错配、最小预算、跨任务/脱敏保护及冻结提示词哈希；对修改文件运行 Ruff/格式检查和相关类型检查。不得以 `-k` 零收集作为通过，应保存实际 node ID 与结果。
@@ -346,3 +360,73 @@ uv run --frozen pytest tests/unit/test_tool_recovery.py tests/unit/test_context_
 - 首版恢复不是完整 IDE undo、Git 回退或 shell 事务回滚；当前文件已经不同于源目标版本时，模型仍需要读取真实文件并定点处理。
 - 结构提示不能判定删除是否正确；重复检查失败也不代表没有进展。这两类推断不能进入权限和完成门禁。
 - 真实模型收益尚未验证；服务器、模型和实验预算只有在后续明确要求运行时才成为对应实验的前置条件，不阻塞离线工程开发。
+
+## 7. 交付记录（2026-10-26）
+
+### 7.1 完成范围
+
+| 任务 | 已交付实现与证据 |
+| --- | --- |
+| TASK-01 | 三个独立、冻结、默认省略的开关贯通 CLI、工具工厂、checkpoint、配置和 runner；非法依赖和缺少持久化能力提前拒绝。旧 schema、工具集和默认任务保持兼容 |
+| TASK-02 | 新 schema 拒绝超过 8000 的请求，backend 不执行；最终呈现记录实际可见字符、采集状态、历史可读性和分页参数，再分配后重新计算；损坏历史不提供可读承诺 |
+| TASK-03 | 成功编辑收据记录行数、变化规模及 Python 消失定义；限额外跳过分析，恢复重建时有有效证据才补统计；不改变语法/测试结论 |
+| TASK-04 | `restore_file` 复用预览、精确审批、Effect、原子写入和 ownership，拒绝过期/不支持的来源、外部修改、脱敏或超限快照；成功恢复使验证需要重新检查 |
+| TASK-05 | 从已提交验证前缀推导第 3 次失败提醒，同段不重复、每任务最多两次；修改不清零、同一检查成功才重置；无新增硬门禁或额外模型请求 |
+| TASK-06 | 组合修复、分页、审批复核、收据/checkpoint 崩溃重放、最小预算、默认关闭兼容性通过；源码摘要、XML 和模型消息样例已保存 |
+| TASK-07 | 两个 runner 的参数与归档接通；E1/E2/E3 配置示例仅执行 `plan`。真实模型、Docker、服务器、benchmark workload 和 `full_evaluation` 均未运行 |
+
+实现复用现有模块，没有新增依赖或持久化表。新独立纯函数位于 `tools/edit_observation.py`；恢复适配器位于 `tools/write.py`，失败投影位于 `verification.py`，预算与分页呈现沿用 `context/tool_batch.py`。
+
+### 7.2 离线验证
+
+[验证汇总与逐用例结果](../artifacts/edit-recovery-20261026/verification-summary.json)按参数化用例身份去重并采用其最后一次结果：**152 项通过，0 项未解决失败，0 项跳过**。批次存在交集，不能直接相加：
+
+| 报告 | 结果 / 范围 |
+| --- | --- |
+| [existing-regression.xml](../artifacts/edit-recovery-20261026/existing-regression.xml) | 57 passed；既有配置、工具、审批和上下文边界 |
+| [runtime-tests.xml](../artifacts/edit-recovery-20261026/runtime-tests.xml) | 14 passed；组合恢复、错误来源、分页和提醒继续执行 |
+| [targeted-tests.xml](../artifacts/edit-recovery-20261026/targeted-tests.xml)、[fixture-fixes.xml](../artifacts/edit-recovery-20261026/fixture-fixes.xml) | 首批 61 passed / 2 failed；两项测试夹具错误修正后定向 3 passed，原失败报告保留 |
+| [boundary-regression.xml](../artifacts/edit-recovery-20261026/boundary-regression.xml) | 18 passed；原子写入、审批/恢复、取消/超时、链接拒绝与租约 |
+| [replay-and-conflicts.xml](../artifacts/edit-recovery-20261026/replay-and-conflicts.xml) | 11 passed；提醒收据/checkpoint 重放、不可恢复来源与损坏历史 |
+| [presentation-final.xml](../artifacts/edit-recovery-20261026/presentation-final.xml)、[final-boundaries.xml](../artifacts/edit-recovery-20261026/final-boundaries.xml) | 分别 9 passed；有界提示、再分配、组合恢复和既有 harness 恢复 |
+
+初始结构测试直接把 256 KiB 文本写入参数化 ID，触发 Windows 环境变量长度限制；改为显式短 ID 后，对应 7 项通过，见 [recovery-retry.xml](../artifacts/edit-recovery-20261026/recovery-retry.xml)。另两项夹具错误分别是给旧异常构造器传入不支持的关键字，以及 runner 示例缺少已有 layered 前置参数；未修改生产契约来迁就测试。
+
+- [默认关闭兼容性](../artifacts/edit-recovery-20261026/compatibility-final.txt)：工具 schema、审批身份、规范化轨迹和请求与实施前快照一致。只归一化已有夹具未冻结的 `task_remaining_seconds` 实测时间字段；原基线未覆盖，未重录旧 golden。
+- [归档输出回查](../artifacts/edit-recovery-20261026/archived-output-replay.json)：重投影 SymPy-13551 已保存文本，32261 字符经 31 页完整取回并核对摘要，命令执行次数为 0；不宣称原始进程所有输出都曾被完整采集。
+- [Ruff](../artifacts/edit-recovery-20261026/ruff-final.txt)及[格式检查](../artifacts/edit-recovery-20261026/format-final.txt)：28 个修改/新增 Python 文件通过。`git diff --check` 通过。
+- [定向 mypy](../artifacts/edit-recovery-20261026/mypy-final.txt)：21 个生产模块仍有 `context/tool_batch.py` 的 8 个既有诊断；与[实施前该文件的对照结果](../artifacts/edit-recovery-20261026/mypy-baseline.txt)按诊断内容比较，无新增错误。本次未修复这些无关旧问题。
+- `REPAIR_SCOPE_CHECK_V1` 所在 `context/prompts.py` 整文件哈希与实施前一致，摘要记在验证汇总中。
+
+源码依据：[实施前清单](../artifacts/edit-recovery-20261026/baseline-source-manifest.json)、[交付源码清单](../artifacts/edit-recovery-20261026/delivered-source-manifest.json)。最终工具消息样例来自离线 FakeProvider checkpoint：[编辑与恢复](../artifacts/edit-recovery-20261026/edit-model-messages.json)、[输出分页](../artifacts/edit-recovery-20261026/output-model-messages.json)、[重复失败提醒](../artifacts/edit-recovery-20261026/feedback-model-messages.json)。这些样例含实际测试配置和收据，不是真实模型效果证据。
+
+### 7.3 后续实验入口与限制
+
+[E1](../artifacts/edit-recovery-20261026/e1-plan.json)、[E2](../artifacts/edit-recovery-20261026/e2-plan.json)、[E3-A](../artifacts/edit-recovery-20261026/e3-a-plan.json)、[E3-B](../artifacts/edit-recovery-20261026/e3-b-plan.json)保存 runner 的 `plan` 参数和解析结果，均为 `model_calls=0`。只用于证明三个开关可独立归档：采用当前 smoke split 作离线示例，未冻结正式选题、Provider binding 或费用预算。E1/E2 分别单开输出/编辑恢复；E3 两组固定输出与编辑恢复，只改变失败提醒。
+
+`run_component_ablation.py` 的旧 `components_v1` 包含不满足 `bounded_evidence_v2` 的实验臂，开启本轮能力会明确拒绝。可在其既有 layered `repair_scope_v1` 实验中固定这些能力，或使用 `run_swebench.py plan` 分别准备 E1/E2/E3；不能把范围核对实验臂当作失败提醒的 A/B 对照。
+
+产品与实验默认保持关闭。真实运行仍按 TASK-07 的成对、固定配置要求，在用户明确要求后确定模型、选题、环境及预算；本次交付不声称提高 resolved 率。文本恢复仍受单文件、最近已提交编辑、UTF-8 规范化与可验证快照的既定边界限制。
+
+### 7.4 复审发现与修复（2026-10-26）
+
+初次交付后的独立边界检查得到 1 passed / 2 failed，暴露了下列两项接线缺口。第 7.2 节的 152 项结果及源码清单保留为初次交付证据，不覆盖本次修订，也不能代替新增边界验收。
+
+| 问题 | 根因与影响 | 修复任务及验收 |
+| --- | --- | --- |
+| FIX-01：重复失败提醒引用不可调用 | 直接发布 `ValidationRecord.output_ref` 中的 `tool-result:…`；`read_history` 参数校验不接受，按提示回查必然失败 | Context 提供已验证的主历史引用映射；反馈只附最近两次失败的可读引用。使用实际 Runtime、SQLite 收据及 `read_history` 读取提示引用，再继续编辑与验证；部分历史缺失时仍在第三次失败触发提醒 |
+| FIX-02：展示记录冒充完整输出可读 | 按 call ID 聚合可读性；主记录因配额不足未保存或已损坏时，较小的 `tool-display` 仍可读，导致错误的 `history_readable=true` 和 `next_read` | 仅以最终主引用对应的记录判断可读性、完整性和缺失字节。主记录不可用时标 unavailable、移除主引用及分页参数；保留已有可见正文，任务继续。用真实配额分支和仅损坏主记录的场景验证 |
+
+两项修复均已完成。实现继续使用既有历史索引和分页协议，无新引用格式、持久化状态或模型调用。新能力开启时，主记录的可读性、内容摘要和缺失字节来自同一条历史记录；默认关闭路径保持原行为。
+
+**本次验证**：[定向回归报告](../artifacts/edit-recovery-20261026/review-fixes.xml)为 **18 passed，0 failed，0 skipped**。覆盖：
+
+- 重复失败提醒的实际引用 → `read_history` → 后续编辑与成功验证；仅开启提醒、未开启输出回查策略时同样成立。
+- 最近失败的部分或全部引用不可读时，仅省略引用，不改变第三次失败触发、去重、成功重置和每任务上限。
+- 配额不足时，短展示记录仍可读、完整主记录已不可读；不发布主分页入口，保留缺失事实并继续任务。
+- 仅损坏主记录、保留展示记录的情况；正常完整分页仍可回查中间内容，命令不重复执行。
+- 已提交收据及 checkpoint 恢复、提醒预算裁剪、输出再次分配时的状态一致性。
+
+仅运行直接受影响的用例，未重跑编辑恢复、审批、CLI、benchmark 等未受影响的已通过测试。四个修改的 Python 文件通过 Ruff 与格式检查，`git diff --check` 通过；未重新运行 mypy、全量测试、服务器或真实模型实验。
+
+本次源码与结果单独记录在[修复验证摘要](../artifacts/edit-recovery-20261026/review-fixes-summary.json)中，保留初次交付报告和样例，未用新结果覆盖旧证据。

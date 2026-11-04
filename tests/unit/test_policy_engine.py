@@ -77,6 +77,28 @@ def test_path_normalization_and_escape(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    "value",
+    [
+        "src/password_reset.py",
+        "src/secret_manager.ts",
+        "docs/credentials_guide.md",
+        "node_modules/.pnpm/react-one-time-password-field@0.1.8/node_modules/react",
+    ],
+)
+def test_credential_words_in_ordinary_paths_are_not_secret_values(
+    tmp_path: Path, value: str
+) -> None:
+    assert normalize_path(value, ToolContext(tmp_path)).value == value
+    assert ResourceSelector(kind=ResourceKind.PATH, value=value).value == value
+
+
+@pytest.mark.parametrize("value", ["src/sk-" + "x" * 24, "src/password=fixture", "src/[REDACTED]"])
+def test_path_selectors_still_reject_secret_values_and_redaction_markers(value: str) -> None:
+    with pytest.raises(ValueError):
+        ResourceSelector(kind=ResourceKind.PATH, value=value)
+
+
+@pytest.mark.parametrize(
     "argv",
     [
         [],
@@ -267,7 +289,9 @@ def test_default_side_effect_asks_and_source_tie_is_deterministic() -> None:
     assert result.decision == PolicyDecision.REQUIRE_APPROVAL
 
 
-@pytest.mark.parametrize("value", [".env", ".env.local", ".git/config", ".ssh/id_ed25519"])
+@pytest.mark.parametrize(
+    "value", [".env", ".env.local", ".git/config", ".ssh/id_ed25519", "credentials.json"]
+)
 def test_raw_selector_cannot_name_sensitive_path(value: str) -> None:
     with pytest.raises(ValueError, match="control-plane path"):
         ResourceSelector(kind=ResourceKind.PATH, value=value)

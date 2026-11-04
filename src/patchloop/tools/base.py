@@ -79,6 +79,9 @@ class ToolContext:
         self.replan_count = 0
         self.recent_paths: list[str] = []
         self.sandbox = sandbox
+        # Host-only authorization for an attested unattended container. Never populated
+        # from model arguments or ordinary TaskExecutionConfig/CLI settings.
+        self.command_approval_sandbox: CommandSandbox | None = None
         self.session_id = ""
         self.config_version = "1"
         self.workspace = workspace
@@ -95,6 +98,9 @@ class ToolContext:
         self.tool_recovery_policy: Literal["legacy_limits_v1", "feedback_v1"] = "legacy_limits_v1"
         self.task_notes_policy = "legacy_v1"
         self.post_edit_diagnostics = "off"
+        self.output_recovery_policy = "legacy_v1"
+        self.edit_recovery_policy = "off"
+        self.repair_feedback_policy = "off"
         self.command_output_presentation = "legacy_tail_v1"
         self.environment_observation = "legacy_v1"
         self.command_workdir_policy = "repository_root_v1"
@@ -159,6 +165,7 @@ class Tool(ABC):
     input_model: type[BaseModel]
     permission: PermissionLevel = PermissionLevel.READ
     scheduling: Literal["exclusive", "read_parallel"] = "exclusive"
+    policy_state_optional = False
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -248,9 +255,20 @@ class Tool(ABC):
     ) -> ToolSpec:
         model = self.input_model_for_context(context) if context else self.input_model_for(version)
         schema: dict[str, Any] = model.model_json_schema()
+        description = self.description
+        if (
+            context is not None
+            and context.edit_recovery_policy == "last_edit_v1"
+            and self.name in {"write_file", "replace_text", "apply_patch"}
+        ):
+            description += (
+                " Prefer replace_text/apply_patch for localized changes to existing files. "
+                "write_file requires the complete target file, never a read excerpt, "
+                "truncated output or placeholder comment."
+            )
         return ToolSpec(
             name=self.name,
-            description=self.description,
+            description=description,
             parameters=schema,
             permission=self.permission,
         )

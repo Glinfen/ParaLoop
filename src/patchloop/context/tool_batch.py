@@ -90,6 +90,9 @@ def bound_tool_batch(
     tool_result_presentation: str = "legacy_v1",
     calls: Sequence[ToolCall] = (),
     recoverable_calls: set[str] | None = None,
+    output_recovery_policy: str = "legacy_v1",
+    repair_feedback: dict[str, dict[str, Any]] | None = None,
+    edit_restore_access: dict[str, dict[str, Any]] | None = None,
 ) -> list[ModelMessage]:
     framework = tool_output_policy == "bounded_evidence_v2"
     bodies: list[object] = []
@@ -109,6 +112,39 @@ def bound_tool_batch(
             body = _verified_evidence(body)
         previous: dict[str, Any] = {}
         critical: dict[str, object] = {}
+        if result.edit_observation is not None:
+            from patchloop.tools.edit_observation import edit_display
+
+            critical["edit_observation"] = redactor.redact(edit_display(result.edit_observation))
+            restore_hint = (edit_restore_access or {}).get(result.call_id)
+            if restore_hint is not None:
+                safe_hint = redactor.redact(restore_hint)
+                safe_hint = (
+                    safe_hint if safe_hint == restore_hint else {"unavailable": "redacted_identity"}
+                )
+                if (
+                    ContextEngine.estimate_message(
+                        ModelMessage(role="tool", content=json.dumps(safe_hint, ensure_ascii=False))
+                    )
+                    <= 128
+                ):
+                    critical["restore_access"] = safe_hint
+        if result.call_id in (repair_feedback or {}):
+            hint = redactor.redact((repair_feedback or {})[result.call_id])
+            hint = {key: value for key, value in hint.items() if key != "check_id"}
+            # Keep complete refs/identities; omit the entire optional hint when too large.
+            if (
+                ContextEngine.estimate_message(ModelMessage(role="tool", content=json.dumps(hint)))
+                <= 192
+            ):
+                critical["repair_feedback"] = hint
+        if (
+            output_recovery_policy == "history_hint_v1"
+            and result.tool_name in {"run_tests", "run_command"}
+            and isinstance(body, dict)
+            and isinstance(body.get("output_access"), dict)
+        ):
+            critical["output_access"] = dict(body["output_access"])
         if isinstance(body, dict):
             critical.update(
                 {
@@ -207,6 +243,15 @@ def bound_tool_batch(
         if recoverable_calls is not None and result.call_id not in recoverable_calls:
             envelopes[-1].pop("history_ref", None)
             envelopes[-1].update(source_recoverable=False, capture_incomplete=True)
+        access = envelopes[-1].get("output_access")
+        if isinstance(access, dict):
+            access["history_readable"] = (
+                recoverable_calls is not None and result.call_id in recoverable_calls
+            )
+            if not access["history_readable"]:
+                access["capture_status"] = "unavailable"
+            elif capture_missing is not None and result.call_id in capture_missing:
+                access["capture_status"] = "partial"
         bodies.append(body)
         original_omissions.append(
             bool(body.get("display_omitted")) if isinstance(body, dict) else False
@@ -265,7 +310,13 @@ def bound_tool_batch(
                     }
                 }
         if isinstance(body, dict) and result.tool_name in {"run_tests", "run_command"}:
-            envelopes[-1].update({key: value for key, value in body.items() if key != "output"})
+            envelopes[-1].update(
+                {
+                    key: value
+                    for key, value in body.items()
+                    if key not in {"output", "output_access"}
+                }
+            )
             bodies[-1] = body.get("output", "")
         if framework:
             chars, units_limit = TOOL_LIMITS.get(result.tool_name, (8000, 2000))
@@ -364,13 +415,53 @@ def allocate_tool_bodies(
     ]
 
     def render(values: Sequence[dict[str, object]]) -> list[ModelMessage]:
+        rendered = deepcopy(values)
+        for value in rendered:
+            value.pop("output_recovery_hint", None)
+            access = value.get("output_access")
+            if not isinstance(access, dict):
+                continue
+            output = value.get("output", "")
+            access["visible_body_chars"] = (
+                len(output)
+                if isinstance(output, str)
+                else sum(
+                    len(output.get(key, ""))
+                    for key in ("stdout", "stderr")
+                    if isinstance(output.get(key), str)
+                )
+                if isinstance(output, dict)
+                else 0
+            )
+            access["display_omitted"] = bool(
+                access.get("display_omitted")
+                or value.get("output_truncated")
+                or value.get("display_omitted")
+            )
+            if (
+                (access["display_omitted"] or access.get("capture_status") == "partial")
+                and access.get("history_readable")
+                and value.get("history_ref")
+            ):
+                access["next_read"] = {"ref": value["history_ref"], "offset": 0, "limit": 4000}
+            else:
+                access.pop("next_read", None)
+            if access["display_omitted"] or access.get("capture_status") == "partial":
+                value["output_recovery_hint"] = (
+                    "Use next_read, then next_offset, for saved output; increasing the command's "
+                    "display limit will not recover omitted text."
+                    if access.get("next_read")
+                    else "Saved output is unavailable; narrow the next query."
+                )
+            else:
+                value.pop("output_recovery_hint", None)
         return [
             ModelMessage(
                 role="tool",
                 tool_call_id=result.call_id,
                 content=json.dumps(value, ensure_ascii=False, separators=(",", ":")),
             )
-            for result, value in zip(results, values, strict=True)
+            for result, value in zip(results, rendered, strict=True)
         ]
 
     def within(values: Sequence[dict[str, object]]) -> bool:
@@ -398,6 +489,26 @@ def allocate_tool_bodies(
         if history_pages[index]:
             # Even a fully omitted body must retain the original ref and retry cursor.
             envelope["output"] = _history_page_prefix(cast(dict, bodies[index]), 0)
+
+    # Advisory additions can never turn an otherwise valid minimum into a rejection.
+    # Try bounded detail, then status only, then omit; durable receipts retain the facts.
+    def minimum_fits() -> bool:
+        return within(envelopes) and all(
+            len(message.content) <= per_tool_chars for message in render(envelopes)
+        )
+
+    for key in ("repair_feedback", "restore_access", "edit_observation", "output_access"):
+        if minimum_fits():
+            break
+        for envelope in reversed(envelopes):
+            if key == "edit_observation" and isinstance(envelope.get(key), dict):
+                observation = envelope[key]
+                envelope[key] = {"analysis_status": observation["analysis_status"]}
+                if minimum_fits():
+                    break
+            envelope.pop(key, None)
+            if minimum_fits():
+                break
     minimum = render(envelopes)
     if (
         sum(len(message.content) for message in minimum) > TOOL_BATCH_MAX_CHARS

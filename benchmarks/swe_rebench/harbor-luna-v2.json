@@ -1,0 +1,19 @@
+{
+  "schema_version": "patchloop.harbor.protocol.v2",
+  "model": "gpt-6-luna",
+  "reasoning_effort": "none",
+  "harbor_version": "0.25.0",
+  "codex_version": "0.165.0",
+  "codex_setup_timeout_seconds": 1800,
+  "codex_distribution": "official_npm_readonly_cache",
+  "web_search": "disabled",
+  "request_max_retries": 2,
+  "retry_delay_seconds": 60,
+  "behavior_provenance": "Adapted from the public SWE-rebench CodexAgent methodology; not a verbatim or fully reproduced leaderboard configuration.",
+  "sources": [
+    "https://swe-rebench.com/",
+    "https://hub.harborframework.com/datasets/ibragim-badertdinov/swe-rebench-07-2026/latest",
+    "https://github.com/harbor-framework/harbor/blob/v0.25.0/src/harbor/agents/installed/codex.py",
+    "https://registry.npmjs.org/@openai/codex/0.165.0"
+  ]
+}

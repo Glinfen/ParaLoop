@@ -146,7 +146,7 @@ from patchloop.session.models import Turn, TurnRole
 from patchloop.storage import TaskNotFoundError
 from patchloop.tools.gateway import ToolGateway
 
-_MUTATION_TOOL_NAMES = {"apply_patch", "create_file", "replace_text", "write_file"}
+_MUTATION_TOOL_NAMES = {"apply_patch", "create_file", "replace_text", "write_file", "restore_file"}
 
 
 class AgentRuntime:
@@ -403,8 +403,12 @@ class AgentRuntime:
     ) -> Task:
         if retry_provider_request_id is not None:
             current = self.state_store.get_task(task.id) if self.state_store else task
-            if current.runtime_condition is not TaskRuntimeCondition.PAUSED:
-                raise ValueError("explicit retry requires a paused checkpoint")
+            if current.runtime_condition not in {
+                TaskRuntimeCondition.PAUSED,
+                TaskRuntimeCondition.RUNNING,
+                TaskRuntimeCondition.IDLE,
+            }:
+                raise ValueError("explicit retry requires a paused checkpoint or interrupted owner")
         return self._with_execution_ownership(
             task,
             lambda owned_task: self._resume_owned(

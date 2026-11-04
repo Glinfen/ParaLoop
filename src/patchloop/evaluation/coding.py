@@ -30,6 +30,7 @@ from patchloop.tools import (
     ReadFileTool,
     ReadHistoryTool,
     ReplaceTextTool,
+    RestoreFileTool,
     RewriteTodoListTool,
     RunCommandTool,
     RunTestsTool,
@@ -228,6 +229,7 @@ class CodingBenchmarkRunner:
             _coding_tools(
                 layered=self.execution.append_only_optimization == "layered_v1",
                 recovery=self.execution.tool_contract_version == "recovery_v1",
+                edit_recovery=self.execution.edit_recovery_policy == "last_edit_v1",
                 jedi_navigation=self.execution.python_navigation == "jedi_v1",
             ),
             trace,
@@ -342,6 +344,7 @@ def _coding_tools(
     *,
     layered: bool = False,
     recovery: bool = False,
+    edit_recovery: bool = False,
     jedi_navigation: bool = False,
     command_execution_policy: str = "restricted_v1",
 ) -> list[Tool]:
@@ -361,6 +364,7 @@ def _coding_tools(
         ApplyPatchTool(),
         ReplaceTextTool(),
         WriteFileTool(),
+        *([RestoreFileTool()] if edit_recovery else []),
         RunTestsTool(),
         *([RunCommandTool()] if command_execution_policy == "sandboxed_argv_v1" else []),
         GetDiffTool(),

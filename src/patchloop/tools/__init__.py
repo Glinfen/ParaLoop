@@ -12,6 +12,7 @@ from patchloop.tools.write import (
     CreateFileTool,
     GetDiffTool,
     ReplaceTextTool,
+    RestoreFileTool,
     WriteFileTool,
 )
 
@@ -25,6 +26,7 @@ __all__ = [
     "ReadFileTool",
     "ReadHistoryTool",
     "ReplaceTextTool",
+    "RestoreFileTool",
     "RewriteTodoListTool",
     "RunCommandTool",
     "RunTestsTool",

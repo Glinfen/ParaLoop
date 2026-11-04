@@ -52,7 +52,7 @@ from patchloop.persistence import SQLiteStore
 from patchloop.providers import CredentialResolver, ProfileResolver, ProviderFactory
 from patchloop.providers.transport import HttpxTransport
 from patchloop.runtime import AgentRuntime
-from patchloop.sandbox import DockerSandboxConfig
+from patchloop.sandbox import DockerSandboxConfig, GeneralCommandSandbox
 from patchloop.tools import PermissionLevel, ToolContext, ToolGateway, ToolPolicy
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -364,6 +364,9 @@ def run_agent(
     repair_scope_policy: str = "off",
     execution_config: TaskExecutionConfig | None = None,
     tool_recovery_policy: str = "legacy_limits_v1",
+    output_recovery_policy: str = "legacy_v1",
+    edit_recovery_policy: str = "off",
+    repair_feedback_policy: str = "off",
     post_edit_diagnostics: str = "off",
     command_output_presentation: str = "legacy_tail_v1",
     environment_observation: str = "legacy_v1",
@@ -372,6 +375,9 @@ def run_agent(
     benchmark_approval: str = "manual",
     resume_task: Task | None = None,
     retry_provider_request_id: str | None = None,
+    task_goal: str | None = None,
+    sandbox_override: SWEBenchSandbox | None = None,
+    state_directory: Path | None = None,
 ) -> Task:
     execution = execution_config or TaskExecutionConfig.for_new_task(
         prompt_cache_layout=PromptCacheLayout.APPEND_ONLY,
@@ -379,6 +385,9 @@ def run_agent(
         context_features=context_features,
         tool_contract_version=tool_contract_version,
         tool_recovery_policy=tool_recovery_policy,
+        output_recovery_policy=output_recovery_policy,
+        edit_recovery_policy=edit_recovery_policy,
+        repair_feedback_policy=repair_feedback_policy,
         post_edit_diagnostics=post_edit_diagnostics,
         command_output_presentation=command_output_presentation,
         environment_observation=environment_observation,
@@ -401,18 +410,55 @@ def run_agent(
             "provider": binding,
         }
     )
-    state = workspace / ".patchloop"
+    state = state_directory or workspace / ".patchloop"
     trace = EventLogger(state / "trace.jsonl")
     store = SQLiteStore(state / "patchloop.db")
     credential = CredentialResolver().resolve(binding, env_file=env_file)
     transport = HttpxTransport(binding.base_url, credential=credential, config=binding.transport)
     provider = ProviderFactory().create(binding, transport)
-    sandbox = sandbox_for(image)
+    sandbox = sandbox_override if sandbox_override is not None else sandbox_for(image)
+    if sandbox.config.image != image:
+        raise ValueError("benchmark sandbox image differs from frozen run")
+    if sandbox_override is not None:
+        identity = {
+            "type": type(sandbox).__qualname__,
+            "config": sandbox.config.model_dump(mode="json"),
+            "command_root": sandbox.command_root,
+            "adapter": (
+                sandbox.benchmark_identity() if hasattr(sandbox, "benchmark_identity") else None
+            ),
+        }
+        identity_path = state / "benchmark_sandbox.json"
+        if resume_task is not None:
+            if not identity_path.exists() or json.loads(identity_path.read_text()) != identity:
+                raise ValueError("benchmark sandbox differs from frozen resume identity")
+        else:
+            write_json(identity_path, identity)
+    goal = (
+        task_goal
+        if task_goal is not None
+        else public_problem(instance, row, execution.command_execution_policy)
+    )
+    if not goal.strip():
+        raise ValueError("benchmark task goal must not be empty")
+    tool_context = ToolContext(workspace, sandbox)
+    if (
+        benchmark_approval == "sandboxed_benchmark_v1"
+        and sandbox_override is not None
+        and sandbox.name == "managed"
+        and isinstance(sandbox, GeneralCommandSandbox)
+    ):
+        # The installed Harbor worker already attested this container/repository.
+        # Cache writes may change its files between approval and claim. Authority
+        # remains exact argv/workdir/session/config/isolation, not a file snapshot.
+        sandbox.prepare_general_execution(workspace)
+        tool_context.command_approval_sandbox = sandbox
     gateway = ToolGateway(
-        ToolContext(workspace, sandbox),
+        tool_context,
         _coding_tools(
             layered=execution.append_only_optimization == "layered_v1",
             recovery=execution.tool_contract_version == "recovery_v1",
+            edit_recovery=execution.edit_recovery_policy == "last_edit_v1",
             jedi_navigation=execution.python_navigation == "jedi_v1",
             command_execution_policy=execution.command_execution_policy,
         ),
@@ -423,14 +469,14 @@ def run_agent(
     )
     task = resume_task or Task(
         id="swe-" + uuid4().hex,
-        goal=public_problem(instance, row, execution.command_execution_policy),
+        goal=goal,
         repository=str(workspace),
         budget=budget,
         execution=execution,
     )
     if resume_task is not None and (
         task.repository != str(workspace)
-        or task.goal != public_problem(instance, row, execution.command_execution_policy)
+        or task.goal != goal
         or task.execution != execution
         or task.budget != budget
     ):
@@ -444,6 +490,7 @@ def run_agent(
         benchmark_approval=benchmark_approval,
         resume=resume_task is not None,
         retry_provider_request_id=retry_provider_request_id,
+        authorized_sandbox=sandbox if sandbox.name == "managed" else None,
     )
 
 
@@ -457,6 +504,7 @@ def drive_benchmark_runtime(
     benchmark_approval: str = "manual",
     resume: bool = False,
     retry_provider_request_id: str | None = None,
+    authorized_sandbox=None,
 ) -> Task:
     """Honor explicit unattended sandbox authorization through exact, once-only approvals."""
     if benchmark_approval not in {"manual", "sandboxed_benchmark_v1"}:
@@ -487,7 +535,15 @@ def drive_benchmark_runtime(
         descriptor = effect.action_descriptor
         if (
             result.execution.command_execution_policy != "sandboxed_argv_v1"
-            or not isinstance(gateway.context.sandbox, SWEBenchSandbox)
+            or not (
+                isinstance(gateway.context.sandbox, SWEBenchSandbox)
+                or (
+                    authorized_sandbox is not None
+                    and gateway.context.sandbox is authorized_sandbox
+                    and authorized_sandbox.name == "managed"
+                    and isinstance(authorized_sandbox, GeneralCommandSandbox)
+                )
+            )
             or effect.task_id != result.id
             or effect.status.value != "waiting_for_approval"
             or effect.tool_name != "run_command"
@@ -538,6 +594,11 @@ def drive_benchmark_runtime(
                     "arguments_fingerprint": effect.arguments_fingerprint,
                     "mode": benchmark_approval,
                     "scope": "once",
+                    "state_binding": (
+                        "unattended_container"
+                        if gateway.context.command_approval_sandbox is gateway.context.sandbox
+                        else "workspace_snapshot"
+                    ),
                 },
             )
         )
@@ -1102,6 +1163,13 @@ def main(argv: list[str] | None = None) -> int:
         "--harness-python", type=Path, default=Path("/data/PatchLoop/harness-venv/bin/python")
     )
     parser.add_argument(
+        "--output-recovery-policy", choices=["legacy_v1", "history_hint_v1"], default="legacy_v1"
+    )
+    parser.add_argument("--edit-recovery-policy", choices=["off", "last_edit_v1"], default="off")
+    parser.add_argument(
+        "--repair-feedback-policy", choices=["off", "repeat_check_v1"], default="off"
+    )
+    parser.add_argument(
         "--post-edit-diagnostics", choices=["off", "python_compile_v1"], default="off"
     )
     parser.add_argument(
@@ -1141,6 +1209,9 @@ def main(argv: list[str] | None = None) -> int:
         context_features=selected_features,
         tool_contract_version=args.tool_contract_version,
         tool_recovery_policy=args.tool_recovery_policy,
+        output_recovery_policy=args.output_recovery_policy,
+        edit_recovery_policy=args.edit_recovery_policy,
+        repair_feedback_policy=args.repair_feedback_policy,
         post_edit_diagnostics=args.post_edit_diagnostics,
         command_output_presentation=args.command_output_presentation,
         environment_observation=args.environment_observation,
@@ -1603,6 +1674,9 @@ def main(argv: list[str] | None = None) -> int:
                 harness_summary_tiers_units=execution.harness_summary_tiers_units,
                 harness_compaction_max_output_tokens=execution.harness_compaction_max_output_tokens,
                 command_execution_policy=execution.command_execution_policy,
+                output_recovery_policy=execution.output_recovery_policy,
+                edit_recovery_policy=execution.edit_recovery_policy,
+                repair_feedback_policy=execution.repair_feedback_policy,
                 post_edit_diagnostics=execution.post_edit_diagnostics,
                 command_output_presentation=execution.command_output_presentation,
                 environment_observation=execution.environment_observation,

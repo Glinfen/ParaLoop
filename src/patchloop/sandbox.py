@@ -156,6 +156,19 @@ class CommandSandbox(Protocol):
 
 
 @runtime_checkable
+class GeneralCommandSandbox(Protocol):
+    """An injected backend that can attest its execution isolation boundary.
+
+    Ordinary LocalProcessSandbox deliberately does not implement this interface.
+    External evaluation runners may supply their own already-isolated environment.
+    """
+
+    def prepare_general_execution(self, repository: Path) -> dict[str, Any]: ...
+
+    def effective_cwd(self, repository: Path, workdir: str | None = None) -> str: ...
+
+
+@runtime_checkable
 class ManagedCommandSandbox(Protocol):
     def bind_execution(
         self,
@@ -573,7 +586,7 @@ def reconcile_managed_command(identity: ManagedCommandIdentity) -> ManagedComman
     """Confirm an orphaned command stopped, terminating only its verified identity."""
 
     reason = "recovery_already_stopped"
-    if identity.backend == "local":
+    if identity.backend in {"local", "managed"}:
         marker = _local_process_start_marker(identity.process_id)
         if marker == identity.process_start_marker:
             if os.name == "nt":
@@ -816,6 +829,9 @@ class LocalProcessSandbox(_ManagedSandboxBase):
         super().__init__()
         self._windows_jobs: dict[int, int] = {}
 
+    def _environment(self) -> dict[str, str]:
+        return _minimal_environment()
+
     def execute(
         self,
         command: list[str],
@@ -829,7 +845,7 @@ class LocalProcessSandbox(_ManagedSandboxBase):
         process = subprocess.Popen(
             command,
             cwd=repository if workdir is None else resolve_command_workdir(repository, workdir),
-            env=_minimal_environment(),
+            env=self._environment(),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             shell=False,
@@ -1010,10 +1026,11 @@ class DockerSandbox(_ManagedSandboxBase):
                     or path.is_junction()
                     or (stat.S_ISREG(info.st_mode) and info.st_nlink > 1)
                 ):
-                    raise SandboxError(
-                        "general_execution_preflight: linked workspace layout unsupported"
-                    )
-                if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+                    if not self._allow_workspace_link(path, repository):
+                        raise SandboxError(
+                            "general_execution_preflight: linked workspace layout unsupported"
+                        )
+                elif not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
                     raise SandboxError(
                         "general_execution_preflight: special workspace file unsupported"
                     )
@@ -1028,6 +1045,10 @@ class DockerSandbox(_ManagedSandboxBase):
                         raise SandboxError("general_execution_preflight: unsupported mask path")
                     protected.append((relative, stat.S_ISDIR(info.st_mode)))
         return sorted(protected)
+
+    def _allow_workspace_link(self, path: Path, repository: Path) -> bool:
+        """Default remains fail-closed; specialized environments may verify frozen links."""
+        return False
 
     def bind_execution(
         self,

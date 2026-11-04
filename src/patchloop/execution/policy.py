@@ -78,12 +78,16 @@ class PolicyNormalizationError(ValueError):
         self.reason_code = reason_code
 
 
-def _safe(value: str) -> str:
+def _safe(value: str, *, path_names: bool = False) -> str:
     if (
         not value
         or any(ord(char) < 32 for char in value)
         or SecretRedactor().redact_text(value) != value
-        or re.search(r"(?i)(credential|redacted|password|secret|token[=:])", value)
+        or SecretRedactor.replacement in value
+        or (
+            not path_names
+            and re.search(r"(?i)(credential|redacted|password|secret|token[=:])", value)
+        )
     ):
         raise PolicyNormalizationError("resource contains credentials or invalid characters")
     return value
@@ -98,7 +102,7 @@ class ResourceSelector(BaseModel):
 
     @model_validator(mode="after")
     def validate_digest(self) -> ResourceSelector:
-        _safe(self.value)
+        _safe(self.value, path_names=self.kind is ResourceKind.PATH)
         if self.kind is ResourceKind.PATH and (
             self.value.startswith(("/", "\\"))
             or "\\" in self.value
@@ -110,7 +114,8 @@ class ResourceSelector(BaseModel):
             parts = self.value.casefold().split("/")
             if (
                 any(part in {".git", ".patchloop", ".ssh"} for part in parts)
-                or parts[-1] in {".npmrc", ".pypirc", "id_rsa", "id_ed25519", ".env"}
+                or parts[-1]
+                in {".npmrc", ".pypirc", "id_rsa", "id_ed25519", "credentials.json", ".env"}
                 or parts[-1].startswith(".env.")
             ):
                 raise PolicyNormalizationError("credential or control-plane path is denied")
@@ -122,7 +127,7 @@ class ResourceSelector(BaseModel):
 
 
 def normalize_path(value: str, context: ToolContext) -> ResourceSelector:
-    _safe(value)
+    _safe(value, path_names=True)
     try:
         path = context.resolve_path(value.replace("\\", "/"), must_exist=False)
         canonical = path.relative_to(context.repository).as_posix()

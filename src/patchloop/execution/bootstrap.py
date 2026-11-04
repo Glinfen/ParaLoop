@@ -242,6 +242,7 @@ def validate_task_window(task: Task, binding: ProviderBinding) -> None:
 
 
 def reset_tool_context(task: Task, gateway: ToolGateway, previous_task_id: str | None) -> None:
+    validate_recovery_storage(task, gateway)
     switching_tasks = previous_task_id not in {None, task.id}
     gateway.context.task_id = task.id
     for name in CAPABILITY_DEFAULTS:
@@ -268,6 +269,7 @@ def reset_tool_context(task: Task, gateway: ToolGateway, previous_task_id: str |
 
 
 def restore_tool_context(task: Task, checkpoint: RuntimeCheckpoint, gateway: ToolGateway) -> None:
+    validate_recovery_storage(task, gateway)
     for name in CAPABILITY_DEFAULTS:
         setattr(gateway.context, name, getattr(task.execution, name))
     gateway.context.capabilities = task.execution.enabled_capabilities
@@ -288,3 +290,17 @@ def restore_tool_context(task: Task, checkpoint: RuntimeCheckpoint, gateway: Too
     gateway.context.changes.restore(checkpoint.change_snapshot)
     gateway.history = list(checkpoint.tool_history)
     gateway.context.restored_validation_call_ids = {result.call_id for result in gateway.history}
+
+
+def validate_recovery_storage(task: Task, gateway: ToolGateway) -> None:
+    if (
+        any(
+            (
+                task.execution.output_recovery_policy != "legacy_v1",
+                task.execution.edit_recovery_policy != "off",
+                task.execution.repair_feedback_policy != "off",
+            )
+        )
+        and gateway.context.state_store is None
+    ):
+        raise ValueError("recovery observations require a persistent SQLiteStore")

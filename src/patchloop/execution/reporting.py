@@ -302,7 +302,9 @@ def build_report(inputs: ReportInputs) -> TaskReport:
         output_tokens=inputs.accounting.output_tokens,
         cost_usd=inputs.accounting.cost_usd,
         unknown_model_usage_calls=len(inputs.accounting.unknown_model_usage_steps),
-        model_usage_exact=not inputs.accounting.unknown_model_usage_steps,
+        model_usage_exact=not (
+            inputs.accounting.unknown_model_usage_steps or inputs.accounting.unknown_usage_attempts
+        ),
         provider_requests=inputs.accounting.provider_requests,
         provider_attempts=inputs.accounting.provider_attempts,
         unknown_usage_attempts=inputs.accounting.unknown_usage_attempts,

@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 from patchloop.domain import ToolResult, ValidationRecord
@@ -44,7 +44,9 @@ def environment_scope(environment: dict[str, Any] | None) -> dict[str, Any] | No
 
 LIMITATION = "未校验测试自身写入、外部并发修改及完整依赖状态"
 REVIEW_NOTE = "如修改了测试或共享数据，请核对相关回归；命令结果只描述执行时使用的测试"  # noqa: RUF001
-WRITE_TOOLS = frozenset({"apply_patch", "create_file", "replace_text", "write_file"})
+WRITE_TOOLS = frozenset(
+    {"apply_patch", "create_file", "replace_text", "write_file", "restore_file"}
+)
 METADATA_KEY = "_validation_execution"
 
 
@@ -145,6 +147,75 @@ def brief(record: ValidationRecord) -> dict[str, Any]:
         "assertion_status": "not_assessed",
         "output_scope": "bounded_output",
     }
+
+
+def repeat_check_feedback(
+    task_id: str,
+    committed: Sequence[ToolResult],
+    *,
+    readable_refs: Mapping[str, str],
+) -> dict[str, dict[str, Any]]:
+    """Derive triggers from receipts, using only history refs verified by Context."""
+    seen: set[str] = set()
+    failures: dict[str, list[str]] = {}
+    hints: dict[str, dict[str, Any]] = {}
+    for result in committed:
+        if result.call_id in seen:
+            continue
+        seen.add(result.call_id)
+        record = result.validation
+        if (
+            record is None
+            or record.schema_version != 1
+            or record.command_kind != "test"
+            or record.termination != "exited"
+        ):
+            continue
+        scope = environment_scope(record.environment_ref)
+        cwd = record.effective_cwd or (
+            "run_tests:repository_default" if result.tool_name == "run_tests" else None
+        )
+        if (
+            not record.effective_command
+            or not record.workspace_ref
+            or not cwd
+            or not scope
+            or scope.get("backend") in {None, "unknown"}
+        ):
+            continue
+        if scope.get("backend") != "local" and not (
+            scope.get("image_id") or scope.get("image_reference")
+        ):
+            continue
+        identity = hashlib.sha256(
+            json.dumps(
+                [record.effective_command, cwd, record.workspace_ref, scope], sort_keys=True
+            ).encode()
+        ).hexdigest()
+        if record.command_outcome == "succeeded" and record.reason_code == "command_succeeded":
+            failures[identity] = []
+        elif record.command_outcome == "failed" and record.reason_code == "nonzero_exit":
+            segment = failures.setdefault(identity, [])
+            segment.append(result.call_id)
+            if len(segment) == 3 and len(hints) < 2:
+                hints[result.call_id] = {
+                    "id": hashlib.sha256(
+                        f"{task_id}\0{result.call_id}\0repeat_check_v1".encode()
+                    ).hexdigest(),
+                    "check_id": identity,
+                    "failure_count": 3,
+                    "evidence_refs": [
+                        readable_refs[call_id]
+                        for call_id in segment[-2:]
+                        if call_id in readable_refs
+                    ],
+                    "suggestion": (
+                        "Same check failed 3 times; edits may have occurred. Review evidence, "
+                        "the repair hypothesis and new test expectations. Consider a smaller "
+                        "reproduction or restoring an incorrect edit."
+                    ),
+                }
+    return hints
 
 
 def verification_summary(

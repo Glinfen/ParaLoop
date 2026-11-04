@@ -13,7 +13,7 @@ from patchloop.domain import ErrorKind
 from patchloop.execution.policy import ActionDescriptor
 from patchloop.providers.base import ToolSpec
 from patchloop.sandbox import (
-    DockerSandbox,
+    GeneralCommandSandbox,
     SandboxError,
     SandboxInterruptedError,
     SandboxResult,
@@ -36,6 +36,22 @@ class RunTestsInput(ToolInputModel):
     max_output_chars: int = Field(default=30_000, ge=1_000, le=200_000)
 
 
+class HistoryHintInput(ToolInputModel):
+    max_output_chars: int = Field(
+        default=8000,
+        ge=1000,
+        le=8000,
+        description=(
+            "First display body limit; per-tool and shared context budgets may reduce it. "
+            "Use read_history for omitted saved output instead of increasing this parameter."
+        ),
+    )
+
+
+class HistoryHintTestsInput(HistoryHintInput, RunTestsInput):
+    pass
+
+
 class RunTestsTool(Tool):
     name = "run_tests"
     description = (
@@ -49,6 +65,13 @@ class RunTestsTool(Tool):
     input_model = RunTestsInput
     permission = PermissionLevel.EXECUTE
 
+    def input_model_for_context(self, context: ToolContext) -> type[RunTestsInput]:
+        return (
+            HistoryHintTestsInput
+            if context.output_recovery_policy == "history_hint_v1"
+            else RunTestsInput
+        )
+
     def specification(
         self, version: str = "legacy_v1", *, context: ToolContext | None = None
     ) -> ToolSpec:
@@ -61,9 +84,10 @@ class RunTestsTool(Tool):
         return spec
 
     def run(self, arguments: BaseModel, context: ToolContext) -> str:
-        request = RunTestsInput.model_validate(arguments)
+        request = self.input_model_for_context(context).model_validate(arguments)
         command = self._normalize_command(request.command, context)
         _begin_validation(context, request.command, command)
+        _begin_output_access(context, request.max_output_chars)
         sandbox = context.sandbox
         if sandbox is None:
             raise ValueError("sandbox_not_configured")
@@ -145,7 +169,9 @@ class RunTestsTool(Tool):
         # A container cannot execute the host venv path. Choose its interpreter here,
         # even after run_command enables Docker's verbatim argv execution mode.
         python = (
-            "python" if context and isinstance(context.sandbox, DockerSandbox) else sys.executable
+            "python"
+            if context and isinstance(context.sandbox, GeneralCommandSandbox)
+            else sys.executable
         )
         if executable in {"python", "python.exe", "python3", "python3.exe", "py", "py.exe"}:
             if arguments[:2] not in (["-m", "pytest"], ["-m", "unittest"]):
@@ -192,6 +218,18 @@ class WorkdirCommandInput(SandboxedCommandInput):
         return PurePosixPath(value.replace("\\", "/")).as_posix()
 
 
+class HistoryHintCommandInput(HistoryHintInput, RunCommandInput):
+    pass
+
+
+class HistoryHintSandboxedInput(HistoryHintInput, SandboxedCommandInput):
+    pass
+
+
+class HistoryHintWorkdirInput(HistoryHintInput, WorkdirCommandInput):
+    pass
+
+
 def command_workdir(context: ToolContext, value: str) -> str:
     from patchloop.sandbox import resolve_command_workdir
 
@@ -209,6 +247,14 @@ class RunCommandTool(Tool):
     permission = PermissionLevel.EXECUTE
 
     def input_model_for_context(self, context: ToolContext) -> type[RunCommandInput]:
+        if context.output_recovery_policy == "history_hint_v1":
+            if context.command_workdir_policy == "repository_relative_v1":
+                return HistoryHintWorkdirInput
+            return (
+                HistoryHintSandboxedInput
+                if context.command_execution_policy == "sandboxed_argv_v1"
+                else HistoryHintCommandInput
+            )
         if context.command_workdir_policy == "repository_relative_v1":
             return WorkdirCommandInput
         return (
@@ -250,8 +296,12 @@ class RunCommandTool(Tool):
         )
         from patchloop.security import RiskLevel
 
-        if not isinstance(context.sandbox, DockerSandbox):
+        if not isinstance(context.sandbox, GeneralCommandSandbox):
             raise ValueError("sandboxed_argv_v1 requires Docker isolation")
+        container_scoped = (
+            context.command_approval_sandbox is context.sandbox
+            and context.sandbox.name == "managed"
+        )
         cwd = (
             command_workdir(context, WorkdirCommandInput.model_validate(arguments).workdir)
             if context.command_workdir_policy == "repository_relative_v1"
@@ -286,7 +336,11 @@ class RunCommandTool(Tool):
             arguments_fingerprint=digest(arguments.model_dump(mode="json")),
             resource_state_fingerprint=digest(
                 {
-                    "workspace": workspace_observation(context),
+                    "workspace": (
+                        {"authorization_scope": "unattended_container"}
+                        if container_scoped
+                        else workspace_observation(context)
+                    ),
                     "execution": identity,
                     "config": context.config_version,
                 }
@@ -311,13 +365,14 @@ class RunCommandTool(Tool):
         request = self.input_model_for_context(context).model_validate(arguments)
         general = context.command_execution_policy == "sandboxed_argv_v1"
         if general:
-            if not isinstance(context.sandbox, DockerSandbox):
+            if not isinstance(context.sandbox, GeneralCommandSandbox):
                 raise ValueError("sandboxed_argv_v1 requires Docker isolation")
             context.sandbox.prepare_general_execution(context.repository)
             command = list(request.command)
         else:
             command = self._normalize_command(request.command, context.repository)
         _begin_validation(context, request.command, command)
+        _begin_output_access(context, request.max_output_chars)
         workdir = (
             command_workdir(context, request.workdir)
             if isinstance(request, WorkdirCommandInput)
@@ -326,7 +381,7 @@ class RunCommandTool(Tool):
         if workdir is not None:
             metadata = context.diagnostics[METADATA_KEY]
             assert isinstance(metadata, dict)
-            assert isinstance(context.sandbox, DockerSandbox)
+            assert isinstance(context.sandbox, GeneralCommandSandbox)
             metadata["effective_cwd"] = context.sandbox.effective_cwd(context.repository, workdir)
             metadata["environment_ref"]["cwd"] = metadata["effective_cwd"]
         sandbox = context.sandbox
@@ -510,6 +565,10 @@ def _record_timeout_capture(
     command: list[str],
     limit: int = 8000,
 ) -> None:
+    if context.output_recovery_policy == "history_hint_v1":
+        access = context.diagnostics["output_access"]
+        assert isinstance(access, dict)
+        access["capture_status"] = "partial" if error.captured is not None else "unavailable"
     if context.command_output_presentation == "head_tail_v1":
         from patchloop.sandbox_output import head_tail_streams
 
@@ -629,8 +688,28 @@ def _present_completed(context: ToolContext, completed: SandboxResult, limit: in
 
 
 def _capture_metadata(context: ToolContext, completed: SandboxResult) -> dict[str, object]:
+    if context.output_recovery_policy == "history_hint_v1":
+        access = context.diagnostics["output_access"]
+        assert isinstance(access, dict)
+        access["capture_status"] = (
+            "partial"
+            if completed.history_capture_incomplete or completed.history_missing_bytes
+            else "complete"
+            if completed.captured is not None
+            or completed.history_stdout
+            or completed.history_stderr
+            else "unknown"
+        )
+        access["display_omitted"] = completed.output_truncated
     if context.command_output_presentation != "head_tail_v1":
-        return {}
+        return (
+            {
+                "history_capture_incomplete": completed.history_capture_incomplete,
+                "history_missing_bytes": completed.history_missing_bytes,
+            }
+            if context.output_recovery_policy == "history_hint_v1"
+            else {}
+        )
     return {
         **(
             {
@@ -644,3 +723,12 @@ def _capture_metadata(context: ToolContext, completed: SandboxResult) -> dict[st
         "history_capture_incomplete": completed.history_capture_incomplete,
         "history_missing_bytes": completed.history_missing_bytes,
     }
+
+
+def _begin_output_access(context: ToolContext, requested: int) -> None:
+    if context.output_recovery_policy == "history_hint_v1":
+        context.diagnostics["output_access"] = {
+            "requested_chars": requested,
+            "effective_display_cap_chars": min(requested, 8000),
+            "capture_status": "unavailable",
+        }

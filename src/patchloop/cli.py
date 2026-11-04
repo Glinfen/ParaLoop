@@ -117,6 +117,7 @@ from patchloop.tools import (
     ReadFileTool,
     ReadHistoryTool,
     ReplaceTextTool,
+    RestoreFileTool,
     RewriteTodoListTool,
     RunCommandTool,
     RunTestsTool,
@@ -482,6 +483,7 @@ def _session_runtime_service(
         _all_tools(
             layered=task.execution.append_only_optimization == "layered_v1",
             recovery=task.execution.tool_contract_version == "recovery_v1",
+            edit_recovery=task.execution.edit_recovery_policy == "last_edit_v1",
             retrieval_profile=task.execution.retrieval_profile,
             jedi_navigation=task.execution.python_navigation == "jedi_v1",
         ),
@@ -1192,6 +1194,9 @@ def start_session_task(
         str | None,
         typer.Option("--context-features", help="JSON object of layered display switches."),
     ] = None,
+    output_recovery_policy: Annotated[str, typer.Option("--output-recovery-policy")] = "legacy_v1",
+    edit_recovery_policy: Annotated[str, typer.Option("--edit-recovery-policy")] = "off",
+    repair_feedback_policy: Annotated[str, typer.Option("--repair-feedback-policy")] = "off",
     post_edit_diagnostics: Annotated[str, typer.Option("--post-edit-diagnostics")] = "off",
     command_output_presentation: Annotated[
         str, typer.Option("--command-output-presentation")
@@ -1283,6 +1288,9 @@ def start_session_task(
                 context_features=_parse_context_features(context_features),
                 tool_contract_version=_parse_tool_contract_version(tool_contract_version),
                 tool_recovery_policy=_parse_tool_recovery_policy(tool_recovery_policy),
+                output_recovery_policy=output_recovery_policy,
+                edit_recovery_policy=edit_recovery_policy,
+                repair_feedback_policy=repair_feedback_policy,
                 post_edit_diagnostics=post_edit_diagnostics,
                 command_output_presentation=command_output_presentation,
                 environment_observation=environment_observation,
@@ -1920,6 +1928,7 @@ def _all_tools(
     *,
     layered: bool = False,
     recovery: bool = False,
+    edit_recovery: bool = False,
     retrieval_profile: str = "legacy_v1",
     jedi_navigation: bool = False,
 ) -> list[Tool]:
@@ -1939,6 +1948,7 @@ def _all_tools(
         ApplyPatchTool(),
         ReplaceTextTool(),
         WriteFileTool(),
+        *([RestoreFileTool()] if edit_recovery else []),
         RunCommandTool(),
         RunTestsTool(),
         GetDiffTool(),
@@ -2004,6 +2014,9 @@ def list_tools(
     jedi_navigation: Annotated[
         bool, typer.Option("--jedi-navigation", help="Include optional Python navigation.")
     ] = False,
+    output_recovery_policy: Annotated[str, typer.Option("--output-recovery-policy")] = "legacy_v1",
+    edit_recovery_policy: Annotated[str, typer.Option("--edit-recovery-policy")] = "off",
+    repair_feedback_policy: Annotated[str, typer.Option("--repair-feedback-policy")] = "off",
     post_edit_diagnostics: Annotated[str, typer.Option("--post-edit-diagnostics")] = "off",
     command_output_presentation: Annotated[
         str, typer.Option("--command-output-presentation")
@@ -2037,6 +2050,9 @@ def list_tools(
         _parse_tool_recovery_policy(tool_recovery_policy) or "feedback_v1"
     )
     execution = _new_task_execution(
+        output_recovery_policy=output_recovery_policy,
+        edit_recovery_policy=edit_recovery_policy,
+        repair_feedback_policy=repair_feedback_policy,
         post_edit_diagnostics=post_edit_diagnostics,
         command_output_presentation=command_output_presentation,
         environment_observation=environment_observation,
@@ -2045,6 +2061,9 @@ def list_tools(
         command_execution_policy=command_execution_policy,
     )
     for name in (
+        "output_recovery_policy",
+        "edit_recovery_policy",
+        "repair_feedback_policy",
         "post_edit_diagnostics",
         "command_output_presentation",
         "environment_observation",
@@ -2056,7 +2075,11 @@ def list_tools(
     tool_context.capabilities = execution.enabled_capabilities
     gateway = ToolGateway(
         tool_context,
-        _all_tools(recovery=version == "recovery_v1", jedi_navigation=jedi_navigation),
+        _all_tools(
+            recovery=version == "recovery_v1",
+            edit_recovery=edit_recovery_policy == "last_edit_v1",
+            jedi_navigation=jedi_navigation,
+        ),
     )
     typer.echo(json.dumps([item.model_dump() for item in gateway.specifications()], indent=2))
 
@@ -2981,6 +3004,9 @@ def run_task(
         str | None,
         typer.Option("--context-features", help="JSON object of layered display switches."),
     ] = None,
+    output_recovery_policy: Annotated[str, typer.Option("--output-recovery-policy")] = "legacy_v1",
+    edit_recovery_policy: Annotated[str, typer.Option("--edit-recovery-policy")] = "off",
+    repair_feedback_policy: Annotated[str, typer.Option("--repair-feedback-policy")] = "off",
     post_edit_diagnostics: Annotated[str, typer.Option("--post-edit-diagnostics")] = "off",
     command_output_presentation: Annotated[
         str, typer.Option("--command-output-presentation")
@@ -3076,6 +3102,9 @@ def run_task(
         context_features=_parse_context_features(context_features),
         tool_contract_version=_parse_tool_contract_version(tool_contract_version),
         tool_recovery_policy=_parse_tool_recovery_policy(tool_recovery_policy),
+        output_recovery_policy=output_recovery_policy,
+        edit_recovery_policy=edit_recovery_policy,
+        repair_feedback_policy=repair_feedback_policy,
         post_edit_diagnostics=post_edit_diagnostics,
         command_output_presentation=command_output_presentation,
         environment_observation=environment_observation,
