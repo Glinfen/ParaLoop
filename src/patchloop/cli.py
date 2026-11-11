@@ -111,18 +111,13 @@ from patchloop.tools import (
     ApplyPatchTool,
     CreateFileTool,
     GetDiffTool,
-    ListFilesTool,
-    NavigatePythonTool,
     PermissionLevel,
-    ReadFileTool,
     ReadHistoryTool,
     ReplaceTextTool,
     RestoreFileTool,
     RewriteTodoListTool,
     RunCommandTool,
     RunTestsTool,
-    SearchCodeTool,
-    SearchTextTool,
     ToolContext,
     ToolGateway,
     ToolPolicy,
@@ -132,6 +127,7 @@ from patchloop.tools import (
     WriteTaskNoteTool,
 )
 from patchloop.tools.base import Tool
+from patchloop.tools.catalog import repository_tools
 from patchloop.workspace.cli import prepare_session_workspace, workspace_app
 from patchloop.workspace.models import WorkspaceMode
 from patchloop.workspace.service import WorkspaceService
@@ -486,6 +482,7 @@ def _session_runtime_service(
             edit_recovery=task.execution.edit_recovery_policy == "last_edit_v1",
             retrieval_profile=task.execution.retrieval_profile,
             jedi_navigation=task.execution.python_navigation == "jedi_v1",
+            python_index=task.execution.python_code_intelligence,
         ),
         trace,
         policy,
@@ -1181,6 +1178,9 @@ def start_session_task(
     jedi_navigation: Annotated[
         bool, typer.Option("--jedi-navigation", help="Enable optional static Python navigation.")
     ] = False,
+    python_index: Annotated[
+        bool, typer.Option("--python-index", help="Enable optional Python AST retrieval.")
+    ] = False,
     harness_summary_mid_units: Annotated[
         int | None,
         typer.Option(
@@ -1285,6 +1285,7 @@ def start_session_task(
                 compression_policy=compression_policy,
                 harness_summary_mid_units=harness_summary_mid_units,
                 python_navigation="jedi_v1" if jedi_navigation else "disabled",
+                python_code_intelligence=python_index,
                 context_features=_parse_context_features(context_features),
                 tool_contract_version=_parse_tool_contract_version(tool_contract_version),
                 tool_recovery_policy=_parse_tool_recovery_policy(tool_recovery_policy),
@@ -1931,6 +1932,7 @@ def _all_tools(
     edit_recovery: bool = False,
     retrieval_profile: str = "legacy_v1",
     jedi_navigation: bool = False,
+    python_index: bool = False,
 ) -> list[Tool]:
     plan_tools: list[Tool] = (
         [RewriteTodoListTool(), UpdateTodoStatusTool(), WriteTaskNoteTool(), ReadHistoryTool()]
@@ -1938,11 +1940,11 @@ def _all_tools(
         else [UpdatePlanTool(), *([ReadHistoryTool()] if recovery else [])]
     )
     return [
-        ListFilesTool(),
-        ReadFileTool(),
-        SearchTextTool(),
-        SearchCodeTool(retrieval_profile),
-        *([NavigatePythonTool()] if jedi_navigation else []),
+        *repository_tools(
+            python_index=python_index,
+            jedi_navigation=jedi_navigation,
+            retrieval_profile=retrieval_profile,
+        ),
         *plan_tools,
         CreateFileTool(),
         ApplyPatchTool(),
@@ -2014,6 +2016,9 @@ def list_tools(
     jedi_navigation: Annotated[
         bool, typer.Option("--jedi-navigation", help="Include optional Python navigation.")
     ] = False,
+    python_index: Annotated[
+        bool, typer.Option("--python-index", help="Include optional Python AST retrieval.")
+    ] = False,
     output_recovery_policy: Annotated[str, typer.Option("--output-recovery-policy")] = "legacy_v1",
     edit_recovery_policy: Annotated[str, typer.Option("--edit-recovery-policy")] = "off",
     repair_feedback_policy: Annotated[str, typer.Option("--repair-feedback-policy")] = "off",
@@ -2045,6 +2050,8 @@ def list_tools(
 ) -> None:
     version = _parse_tool_contract_version(tool_contract_version)
     tool_context = ToolContext(repo)
+    tool_context.code_understanding_profile = "portable_v1"
+    tool_context.python_code_intelligence = python_index
     tool_context.tool_contract_version = version
     tool_context.tool_recovery_policy = (
         _parse_tool_recovery_policy(tool_recovery_policy) or "feedback_v1"
@@ -2079,6 +2086,7 @@ def list_tools(
             recovery=version == "recovery_v1",
             edit_recovery=edit_recovery_policy == "last_edit_v1",
             jedi_navigation=jedi_navigation,
+            python_index=python_index,
         ),
     )
     typer.echo(json.dumps([item.model_dump() for item in gateway.specifications()], indent=2))
@@ -2991,6 +2999,9 @@ def run_task(
     jedi_navigation: Annotated[
         bool, typer.Option("--jedi-navigation", help="Enable optional static Python navigation.")
     ] = False,
+    python_index: Annotated[
+        bool, typer.Option("--python-index", help="Enable optional Python AST retrieval.")
+    ] = False,
     harness_summary_mid_units: Annotated[
         int | None,
         typer.Option(
@@ -3099,6 +3110,7 @@ def run_task(
         command_execution_policy=command_execution_policy,
         harness_summary_mid_units=harness_summary_mid_units,
         python_navigation="jedi_v1" if jedi_navigation else "disabled",
+        python_code_intelligence=python_index,
         context_features=_parse_context_features(context_features),
         tool_contract_version=_parse_tool_contract_version(tool_contract_version),
         tool_recovery_policy=_parse_tool_recovery_policy(tool_recovery_policy),

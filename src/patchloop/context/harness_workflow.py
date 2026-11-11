@@ -696,7 +696,9 @@ class HarnessWorkflow(ContextWorkflowHost):
             model=self._provider_model(),
             thinking=self._provider_thinking(),
             provider_binding=self.provider_binding,
-            system_instructions=system_prompt(task.execution.tool_recovery_policy),
+            system_instructions=system_prompt(
+                task.execution.tool_recovery_policy, task.execution.code_understanding_profile
+            ),
         )
         request = prepared.request
         provider_request_id = self._provider_request_id(

@@ -88,6 +88,28 @@ def _observation_page(
 
 
 def _files_under(root: Path, context: ToolContext) -> list[Path]:
+    if context.code_understanding_profile == "portable_v1" and root.is_dir():
+        from patchloop.intelligence.discovery import list_paths, ripgrep_path
+
+        executable = ripgrep_path()
+        context.diagnostics["discovery_backend"] = "ripgrep" if executable else "python_literal"
+        if executable:
+            paths, _ = list_paths(
+                executable,
+                root,
+                ignored=IGNORED_DIRECTORIES,
+                check_cancelled=context.check_cancelled,
+            )
+            return [
+                path
+                for path in paths
+                if not any(
+                    part in IGNORED_DIRECTORIES
+                    for part in path.relative_to(context.repository).parts
+                )
+                and context.resolve_path(str(path.relative_to(context.repository)))
+                == path.resolve()
+            ]
     files: list[Path] = []
     for path in [root] if root.is_file() else root.rglob("*"):
         context.check_cancelled()
@@ -254,7 +276,8 @@ class ReadFileTool(Tool):
             )
             rows = []
             used = 0
-            display_limit = min(request.max_chars, 4000)
+            portable = context.code_understanding_profile == "portable_v1"
+            display_limit = request.max_chars if portable else min(request.max_chars, 4000)
             for index, line in enumerate(safe_lines):
                 context.check_cancelled()
                 number = request.start_line + index
@@ -291,7 +314,7 @@ class ReadFileTool(Tool):
                 rows and rows[-1].get("partial_line", False)
             )
             source["line_grouping"] = "contiguous_v1"
-            if path.suffix == ".py" and rows:
+            if path.suffix == ".py" and rows and context.python_code_intelligence:
                 from patchloop.intelligence.index import python_scopes
 
                 source["code_scopes"] = python_scopes(
@@ -307,6 +330,7 @@ class ReadFileTool(Tool):
                 truncated=not complete,
                 requested_line_count=len(safe_lines),
                 effective_body_chars=display_limit,
+                **({"read_presentation": "numbered_v1"} if portable else {}),
             )
         numbered = [
             f"{number}: {line}" for number, line in enumerate(selected, start=request.start_line)
@@ -344,6 +368,10 @@ class RecoverySearchTextInput(SearchTextInput):
         return value
 
 
+class PortableSearchTextInput(RecoverySearchTextInput):
+    regex: bool = Field(default=False, description="Use ripgrep regular expression syntax.")
+
+
 class SearchTextTool(Tool):
     scheduling = "read_parallel"
     name = "search_text"
@@ -353,9 +381,18 @@ class SearchTextTool(Tool):
     def input_model_for(self, version: str) -> type[BaseModel]:
         return RecoverySearchTextInput if version == "recovery_v1" else self.input_model
 
+    def input_model_for_context(self, context: ToolContext) -> type[BaseModel]:
+        if context.code_understanding_profile == "portable_v1":
+            return PortableSearchTextInput
+        return super().input_model_for_context(context)
+
     def run(self, arguments: BaseModel, context: ToolContext) -> str:
-        request = SearchTextInput.model_validate(arguments)
+        request = self.input_model_for_context(context).model_validate(arguments)
         root = context.resolve_path(request.path)
+        if context.code_understanding_profile == "portable_v1":
+            result = _portable_search(context, request, root)
+            if result is not None:
+                return result
         query = request.query if request.case_sensitive else request.query.casefold()
         matches: list[str] = []
         framework = context.tool_output_policy == "bounded_evidence_v2"
@@ -396,6 +433,55 @@ class SearchTextTool(Tool):
         return "\n".join(matches)
 
 
+def _portable_search(
+    context: ToolContext, request: PortableSearchTextInput, root: Path
+) -> str | None:
+    from patchloop.intelligence.discovery import DiscoveryError, ripgrep_path, search_paths
+
+    executable = ripgrep_path()
+    context.diagnostics["discovery_backend"] = "ripgrep" if executable else "python_literal"
+    if not executable:
+        if request.regex:
+            raise DiscoveryError("regex_backend_unavailable: install ripgrep or use literal search")
+        return None
+    paths = [
+        path
+        for path in _files_under(root, context)
+        if _matches_pattern(path, root, context.repository, request.pattern)
+    ]
+    matches, incomplete = search_paths(
+        executable,
+        context.repository,
+        paths,
+        request.query,
+        regex=request.regex,
+        case_sensitive=request.case_sensitive,
+        max_results=request.max_results,
+        check_cancelled=context.check_cancelled,
+    )
+    allowed = {path.relative_to(context.repository).as_posix(): path for path in paths}
+    versions: dict[str, str] = {}
+    for match in matches:
+        relative = str(match["path"]).replace("\\", "/")
+        if relative not in allowed:
+            raise DiscoveryError("search_backend_outside_requested_scope")
+        path = context.resolve_path(relative)
+        if path.is_symlink():
+            raise DiscoveryError("search_source_changed")
+        if relative not in versions:
+            versions[relative] = hashlib.sha256(_read_bytes(path, context)).hexdigest()
+        match.update(
+            path=relative,
+            version=versions[relative],
+            text=_safe_observation(str(match["text"]), context),
+        )
+        context.remember_access(path)
+    if context.tool_output_policy == "bounded_evidence_v2":
+        return _search_page(context, request, matches, incomplete=incomplete)
+    output = "\n".join(f"{m['path']}:{m['line']}:{str(m['text']).strip()}" for m in matches)
+    return output + ("\n... search incomplete; narrow query" if incomplete else "")
+
+
 def _search_page(
     context: ToolContext,
     request: SearchTextInput,
@@ -409,6 +495,11 @@ def _search_page(
         "query": request.query,
         "pattern": request.pattern,
     }
+    if context.code_understanding_profile == "portable_v1":
+        source.update(
+            regex=getattr(request, "regex", False),
+            backend=context.diagnostics.get("discovery_backend"),
+        )
     _capture_observation(context, json.dumps(collected, ensure_ascii=False), source)
     rows = []
     used = 0

@@ -566,6 +566,7 @@ class ContextService(HarnessWorkflow, LayeredWorkflow, TieredWorkflow):
             or task.execution.todo_policy != "legacy_v1"
             or task.execution.task_notes_policy != "legacy_v1"
             or task.execution.repair_scope_policy != "off"
+            or task.execution.code_understanding_profile != "legacy_v1"
         ):
             payload["layered_prompt_hash"] = hashlib.sha256(
                 layered_system_prompt(
@@ -573,12 +574,17 @@ class ContextService(HarnessWorkflow, LayeredWorkflow, TieredWorkflow):
                     task.execution.task_notes_policy,
                     task.execution.repair_scope_policy,
                     task.execution.tool_recovery_policy,
+                    task.execution.code_understanding_profile,
                 ).encode()
             ).hexdigest()
         if task.execution.context_retention_policy != "managed_v1":
             payload["context_retention_policy"] = task.execution.context_retention_policy
         if task.execution.python_navigation != "disabled":
             payload["python_navigation"] = task.execution.python_navigation
+        if task.execution.code_understanding_profile != "legacy_v1":
+            payload["code_understanding_profile"] = task.execution.code_understanding_profile
+        if not task.execution.python_code_intelligence:
+            payload["python_code_intelligence"] = False
         if task.execution.retrieval_profile != "legacy_v1":
             payload["retrieval_profile"] = task.execution.retrieval_profile
         if task.execution.exploration_policy != "legacy_v1":
@@ -1022,9 +1028,12 @@ class ContextService(HarnessWorkflow, LayeredWorkflow, TieredWorkflow):
                     task.execution.task_notes_policy,
                     task.execution.repair_scope_policy,
                     task.execution.tool_recovery_policy,
+                    task.execution.code_understanding_profile,
                 )
                 if task.execution.append_only_optimization == "layered_v1"
-                else system_prompt(task.execution.tool_recovery_policy)
+                else system_prompt(
+                    task.execution.tool_recovery_policy, task.execution.code_understanding_profile
+                )
             ),
             task_project_snapshot={
                 "goal": task.goal,

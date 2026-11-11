@@ -16,6 +16,10 @@ from tests.support.layered_harness_fixtures import bound_fake as FakeProvider
 @pytest.mark.parametrize("entry", ["run", "session"])
 def test_cli_task_entries_share_layout_selection(tmp_path, monkeypatch, layout, entry):
     provider = FakeProvider([ModelResponse(content="done")])
+    # This test selects layouts; its fixture must admit the 128k product default.
+    binding = provider.binding.model_dump(exclude={"fingerprint"})
+    binding["capabilities"]["context_window_tokens"] = 200000
+    provider.binding = type(provider.binding).model_validate(binding)
     monkeypatch.setattr("patchloop.cli._provider_from_env", lambda: provider)
     runner = CliRunner()
     if entry == "run":
@@ -158,7 +162,11 @@ def test_layered_harness_evaluation_configuration_selects_layered_tools(tmp_path
 
     # Inspect construction only: this acceptance does not execute a benchmark.
     runner = CodingBenchmarkRunner(tmp_path, tmp_path / "runs", lambda: None, lambda: None)
-    assert runner.execution == TaskExecutionConfig.for_new_task()
+    assert runner.execution == TaskExecutionConfig.for_new_task(
+        tool_recovery_policy="legacy_limits_v1"
+    )
+    assert runner.execution.code_understanding_profile == "portable_v1"
+    assert not runner.execution.python_code_intelligence
     names = {
         tool.name
         for tool in _coding_tools(layered=runner.execution.append_only_optimization == "layered_v1")

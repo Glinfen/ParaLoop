@@ -1095,6 +1095,8 @@ class ToolGateway:
             contract=self.context.tool_contract_version,
             output_policy=self.context.tool_output_policy,
             exploration=self.context.exploration_policy,
+            code_understanding_profile=self.context.code_understanding_profile,
+            python_code_intelligence=self.context.python_code_intelligence,
             redactor=deepcopy(
                 self.context.state_store.redactor if self.context.state_store else SecretRedactor()
             ),

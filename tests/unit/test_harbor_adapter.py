@@ -170,6 +170,19 @@ def test_worker_uses_none_on_wire_and_shared_instructions(harbor, monkeypatch):
     execution = harbor.worker_execution(protocol)
     assert execution.project_instructions == protocol["developer_instructions"]
     assert execution.sandbox_backend == "managed"
+    assert execution.code_understanding_profile == "legacy_v1"
+    assert execution.python_code_intelligence
+    portable = harbor.worker_execution(
+        {
+            **protocol,
+            "patchloop_execution_overrides": {
+                "code_understanding_profile": "portable_v1",
+                "python_code_intelligence": False,
+            },
+        }
+    )
+    assert portable.code_understanding_profile == "portable_v1"
+    assert not portable.python_code_intelligence
 
 
 def test_repair_variant_enables_scope_without_readonly_exploration(harbor):

@@ -527,6 +527,12 @@ class TaskExecutionConfig(BaseModel):
         frozen=True,
         exclude_if=lambda value: value == "disabled",
     )
+    code_understanding_profile: Literal["legacy_v1", "portable_v1"] = Field(
+        default="legacy_v1", frozen=True, exclude_if=lambda value: value == "legacy_v1"
+    )
+    python_code_intelligence: bool = Field(
+        default=True, strict=True, frozen=True, exclude_if=lambda value: value is True
+    )
     harness_summary_mid_units: int | None = Field(
         default=None,
         ge=128,
@@ -592,6 +598,8 @@ class TaskExecutionConfig(BaseModel):
             or key not in {"append_only_optimization", "compression_policy", "tool_recovery_policy"}
         }
         values.setdefault("tool_recovery_policy", "feedback_v1")
+        values.setdefault("code_understanding_profile", "portable_v1")
+        values.setdefault("python_code_intelligence", False)
         layout = PromptCacheLayout(values.get("prompt_cache_layout", DEFAULT_PROMPT_CACHE_LAYOUT))
         if layout is PromptCacheLayout.APPEND_ONLY and "append_only_optimization" not in values:
             values["append_only_optimization"] = "layered_v1"

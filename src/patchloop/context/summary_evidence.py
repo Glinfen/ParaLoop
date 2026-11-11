@@ -273,10 +273,16 @@ def freeze_sources(
                 if explicit_ref == entry.ref or (
                     entry.content is not None and visible == _output(entry.content)
                 ):
+                    compact_read = displayed.get("read_presentation") == "numbered_v1"
+                    if compact_read:
+                        from patchloop.context.read_presentation import verified_read_rows
+
+                        verified_read_rows(displayed, _object(raw.get("output")))
                     if (
                         visible
                         and entry.content is not None
                         and visible not in _output(entry.content)
+                        and not compact_read
                     ):
                         diagnostic = displayed.get("diagnostic", {})
                         if not (
@@ -298,6 +304,16 @@ def freeze_sources(
             if len(requests) == 1 and requests[0].name == "read_file":
                 origin["path"] = requests[0].arguments.get("path")
                 origin["visible_lines"] = _complete_lines(visible, visible) or None
+                if displayed.get("read_presentation") == "numbered_v1":
+                    coverage = displayed.get("visible_range") or {}
+                    partial = set()
+                    if coverage.get("start_offset"):
+                        partial.add(coverage.get("start_line"))
+                    if coverage.get("partial_end"):
+                        partial.add(coverage.get("end_line"))
+                    origin["visible_lines"] = [
+                        line for line in (origin["visible_lines"] or []) if line not in partial
+                    ] or None
             origin["tool_success"] = displayed.get(
                 "success", False if "diagnostic" in displayed else None
             )

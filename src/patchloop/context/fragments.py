@@ -531,7 +531,10 @@ def freeze_fragment_sources(
         if (
             message.role == "tool"
             and isinstance(visible, dict)
-            and visible.get("schema_version") == "patchloop.bounded-observation.v2"
+            and (
+                visible.get("schema_version") == "patchloop.bounded-observation.v2"
+                or visible.get("read_presentation") == "numbered_v1"
+            )
         ):
             entry = history.get(visible.get("history_ref"))
             if (
@@ -547,6 +550,10 @@ def freeze_fragment_sources(
             saved = saved.get("result", saved)
             body = json.loads(saved["output"])
             rows = visible.get("output", [])
+            if visible.get("read_presentation") == "numbered_v1":
+                from patchloop.context.read_presentation import verified_read_rows
+
+                rows = verified_read_rows(visible, body)
             if not isinstance(rows, list):
                 raise ValueError("invalid visible observation rows")
             grouped: list[tuple[list[dict[str, Any]], str | None]] = []

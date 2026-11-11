@@ -32,6 +32,10 @@ from patchloop.providers.contracts import ProviderBinding
 
 def execution_config() -> TaskExecutionConfig:
     return TaskExecutionConfig.for_new_task(
+        # This benchmark baseline predates portable discovery; preserve frozen runs.
+        # A new Harbor protocol can explicitly override these two fields.
+        code_understanding_profile="legacy_v1",
+        python_code_intelligence=True,
         tool_contract_version="recovery_v1",
         tool_recovery_policy="feedback_v1",
         python_navigation="jedi_v1",

@@ -24,18 +24,13 @@ from patchloop.tools import (
     ApplyPatchTool,
     CreateFileTool,
     GetDiffTool,
-    ListFilesTool,
-    NavigatePythonTool,
     PermissionLevel,
-    ReadFileTool,
     ReadHistoryTool,
     ReplaceTextTool,
     RestoreFileTool,
     RewriteTodoListTool,
     RunCommandTool,
     RunTestsTool,
-    SearchCodeTool,
-    SearchTextTool,
     ToolContext,
     ToolGateway,
     ToolPolicy,
@@ -45,6 +40,7 @@ from patchloop.tools import (
     WriteTaskNoteTool,
 )
 from patchloop.tools.base import Tool
+from patchloop.tools.catalog import repository_tools
 
 
 class HiddenTestDefinition(BaseModel):
@@ -231,6 +227,8 @@ class CodingBenchmarkRunner:
                 recovery=self.execution.tool_contract_version == "recovery_v1",
                 edit_recovery=self.execution.edit_recovery_policy == "last_edit_v1",
                 jedi_navigation=self.execution.python_navigation == "jedi_v1",
+                python_index=self.execution.python_code_intelligence,
+                command_execution_policy=self.execution.command_execution_policy,
             ),
             trace,
             ToolPolicy(
@@ -346,6 +344,7 @@ def _coding_tools(
     recovery: bool = False,
     edit_recovery: bool = False,
     jedi_navigation: bool = False,
+    python_index: bool = False,
     command_execution_policy: str = "restricted_v1",
 ) -> list[Tool]:
     plan_tools: list[Tool] = (
@@ -354,11 +353,7 @@ def _coding_tools(
         else [UpdatePlanTool(), *([ReadHistoryTool()] if recovery else [])]
     )
     return [
-        ListFilesTool(),
-        ReadFileTool(),
-        SearchTextTool(),
-        SearchCodeTool(),
-        *([NavigatePythonTool()] if jedi_navigation else []),
+        *repository_tools(python_index=python_index, jedi_navigation=jedi_navigation),
         *plan_tools,
         CreateFileTool(),
         ApplyPatchTool(),

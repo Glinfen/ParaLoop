@@ -25,6 +25,8 @@ class ReadSnapshot:
     exploration: str
     redactor: SecretRedactor
     cancellation: Event
+    code_understanding_profile: str = "legacy_v1"
+    python_code_intelligence: bool = True
 
     def run(self) -> ReadOutcome:
         # Only local mutable fields exist here. No store, ledger, gateway or logger
@@ -34,6 +36,8 @@ class ReadSnapshot:
         context.tool_contract_version = self.contract
         context.tool_output_policy = self.output_policy
         context.exploration_policy = self.exploration
+        context.code_understanding_profile = self.code_understanding_profile
+        context.python_code_intelligence = self.python_code_intelligence
         context.read_redactor = self.redactor
         context.cancellation = self.cancellation
         error: BaseException | None = None

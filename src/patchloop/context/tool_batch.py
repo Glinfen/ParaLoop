@@ -320,6 +320,12 @@ def bound_tool_batch(
             bodies[-1] = body.get("output", "")
         if framework:
             chars, units_limit = TOOL_LIMITS.get(result.tool_name, (8000, 2000))
+            if (
+                result.tool_name == "read_file"
+                and isinstance(body, dict)
+                and body.get("read_presentation") == "numbered_v1"
+            ):
+                units_limit = 3000
             envelopes[-1]["presentation_limits"] = {
                 "body_chars": min(chars, per_tool_chars),
                 "message_units": units_limit,
@@ -351,7 +357,11 @@ def rebound_tool_batch(
     """Reallocate only the currently visible body; never reload omitted raw evidence."""
     envelopes = [json.loads(message.content) for message in messages]
     bodies = [envelope.pop("output", None) for envelope in envelopes]
-    for envelope in envelopes:
+    for index, envelope in enumerate(envelopes):
+        if envelope.get("read_presentation") == "numbered_v1":
+            from patchloop.context.read_presentation import visible_rows
+
+            bodies[index] = visible_rows(envelope, cast(str, bodies[index]))
         # Cursors describe the visible page, not the durable capture. Reset them
         # before allocating a smaller contiguous prefix.
         if "visible_range" in envelope:
@@ -414,9 +424,20 @@ def allocate_tool_bodies(
         for result, envelope, body in zip(results, envelopes, bodies, strict=True)
     ]
 
+    def message_units_limit(result: ToolResult, envelope: dict[str, Any]) -> int:
+        # Keep the batch's 4000-unit cap. Compact reads can use their 8000-character
+        # allowance despite JSON escaping; historical row-based reads retain 2000.
+        if result.tool_name == "read_file" and envelope.get("read_presentation") == "numbered_v1":
+            return 3000
+        return TOOL_LIMITS.get(result.tool_name, (8000, 2000))[1]
+
     def render(values: Sequence[dict[str, object]]) -> list[ModelMessage]:
         rendered = deepcopy(values)
         for value in rendered:
+            if value.get("read_presentation") == "numbered_v1":
+                from patchloop.context.read_presentation import format_read_page
+
+                format_read_page(value)
             value.pop("output_recovery_hint", None)
             access = value.get("output_access")
             if not isinstance(access, dict):
@@ -473,8 +494,13 @@ def allocate_tool_bodies(
                 not framework
                 or all(
                     ContextEngine.estimate_message(message)
-                    <= TOOL_LIMITS.get(result.tool_name, (8000, 2000))[1]
-                    and len(json.dumps(value.get("output", ""), ensure_ascii=False)) - 2
+                    <= message_units_limit(result, value)
+                    and len(
+                        json.dumps(
+                            json.loads(message.content).get("output", ""), ensure_ascii=False
+                        )
+                    )
+                    - 2
                     <= min(per_tool_chars, TOOL_LIMITS.get(result.tool_name, (8000, 2000))[0])
                     for result, message, value in zip(results, messages, values, strict=True)
                 )
@@ -517,9 +543,8 @@ def allocate_tool_bodies(
         or (
             framework
             and any(
-                ContextEngine.estimate_message(message)
-                > TOOL_LIMITS.get(result.tool_name, (8000, 2000))[1]
-                for result, message in zip(results, minimum, strict=True)
+                ContextEngine.estimate_message(message) > message_units_limit(result, envelope)
+                for result, message, envelope in zip(results, minimum, envelopes, strict=True)
             )
         )
     ):

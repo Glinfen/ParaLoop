@@ -460,6 +460,7 @@ def run_agent(
             recovery=execution.tool_contract_version == "recovery_v1",
             edit_recovery=execution.edit_recovery_policy == "last_edit_v1",
             jedi_navigation=execution.python_navigation == "jedi_v1",
+            python_index=execution.python_code_intelligence,
             command_execution_policy=execution.command_execution_policy,
         ),
         trace,

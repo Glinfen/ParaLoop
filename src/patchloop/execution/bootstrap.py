@@ -23,6 +23,7 @@ from patchloop.persistence_contracts import (
     ProviderRequestStatus,
 )
 from patchloop.providers.base import (
+    ModelMessage,
     ModelProvider,
 )
 from patchloop.providers.base import (
@@ -43,6 +44,42 @@ from patchloop.providers.contracts import (
 )
 from patchloop.providers.gateway import LegacyProviderAdapter
 from patchloop.tools.gateway import ToolGateway
+
+
+def repository_instruction_message(
+    task: Task, gateway: ToolGateway, messages: list[ModelMessage]
+) -> ModelMessage | None:
+    """Authorize without executing a tool or consuming any one-time approval."""
+    if task.execution.code_understanding_profile != "portable_v1":
+        return None
+    from patchloop.context.engine import ContextEngine
+    from patchloop.domain import ToolCall
+    from patchloop.intelligence.instructions import load_repository_instructions
+    from patchloop.security import SecretRedactor
+    from patchloop.tools.readonly import ReadFileTool
+
+    def authorize(path: str) -> str:
+        return gateway.policy.evaluate(
+            task.id,
+            ToolCall(name="read_file", arguments={"path": path}),
+            ReadFileTool(),
+            gateway.context,
+            include_state=False,
+        ).decision.value
+
+    context = gateway.context
+    available = (
+        task.budget.max_context_tokens
+        - ContextEngine.estimate_messages(messages)
+        - ContextEngine.estimate_tools(gateway.specifications())
+        - 1024
+    )
+    return load_repository_instructions(
+        context.repository,
+        authorize=authorize,
+        redactor=context.state_store.redactor if context.state_store else SecretRedactor(),
+        max_units=max(0, min(8192, task.budget.max_context_tokens // 4, available)),
+    )
 
 
 class ProviderBindingStore(Protocol):
@@ -253,6 +290,8 @@ def reset_tool_context(task: Task, gateway: ToolGateway, previous_task_id: str |
     gateway.policy.tool_recovery_policy = task.execution.tool_recovery_policy
     gateway.context.exploration_policy = task.execution.exploration_policy
     gateway.context.tool_output_policy = task.execution.tool_output_policy
+    gateway.context.code_understanding_profile = task.execution.code_understanding_profile
+    gateway.context.python_code_intelligence = task.execution.python_code_intelligence
     gateway.context.command_execution_policy = task.execution.command_execution_policy
     gateway.context.layered_context = task.execution.append_only_optimization == "layered_v1"
     gateway.context.plan = task.plan
@@ -278,6 +317,8 @@ def restore_tool_context(task: Task, checkpoint: RuntimeCheckpoint, gateway: Too
     gateway.policy.tool_recovery_policy = task.execution.tool_recovery_policy
     gateway.context.exploration_policy = task.execution.exploration_policy
     gateway.context.tool_output_policy = task.execution.tool_output_policy
+    gateway.context.code_understanding_profile = task.execution.code_understanding_profile
+    gateway.context.python_code_intelligence = task.execution.python_code_intelligence
     gateway.context.command_execution_policy = task.execution.command_execution_policy
     gateway.context.layered_context = task.execution.append_only_optimization == "layered_v1"
     gateway.context.plan = checkpoint.plan

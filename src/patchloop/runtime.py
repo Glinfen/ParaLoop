@@ -48,6 +48,7 @@ from patchloop.execution.bootstrap import (
     binding_for_provider,
     display_name_for_provider,
     reconcile_pending_model_request,
+    repository_instruction_message,
     reset_tool_context,
     restore_tool_context,
     validate_task_window,
@@ -346,14 +347,20 @@ class AgentRuntime:
                 task.execution.task_notes_policy,
                 task.execution.repair_scope_policy,
                 task.execution.tool_recovery_policy,
+                task.execution.code_understanding_profile,
             )
             if task.execution.append_only_optimization == "layered_v1"
-            else system_prompt(task.execution.tool_recovery_policy),
+            else system_prompt(
+                task.execution.tool_recovery_policy, task.execution.code_understanding_profile
+            ),
             self._inputs.present_user_content(task, task.goal, task.created_at),
             layout=task.execution.prompt_cache_layout,
             project_instructions=task.execution.project_instructions,
             layered=task.execution.append_only_optimization == "layered_v1",
         )
+        project_message = repository_instruction_message(task, self.gateway, messages)
+        if project_message is not None:
+            messages.insert(len(messages) - 1, project_message)
         prefix_message_count = len(messages)
         session_history, consumed_input_sequence = self._inputs.history(task)
         messages.extend(session_history)
