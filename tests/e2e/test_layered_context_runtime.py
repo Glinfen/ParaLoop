@@ -22,7 +22,7 @@ from patchloop.tools import (
     WriteTaskNoteTool,
 )
 from patchloop.tools.readonly import ReadFileTool
-from tests.support.runtime_hooks import WriterHookRuntime
+from tests.support.runtime_hooks import RuntimeHookRuntime, WriterHookRuntime
 
 
 def test_evidence_two_compactions_keep_user_revision_and_refs(tmp_path):
@@ -298,7 +298,7 @@ def test_changed_note_dependency_is_invalidated_before_next_request(
     class ChangeAfterNoteRuntime(AgentRuntime):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
-            execute = self._tools.execute_or_replay
+            execute = self._assembly.tools.execute_or_replay
 
             def observe(task, call, **kwargs):
                 receipt = execute(task, call, **kwargs)
@@ -306,7 +306,7 @@ def test_changed_note_dependency_is_invalidated_before_next_request(
                     (Path(task.repository) / "dependent.txt").write_text("after", encoding="utf-8")
                 return receipt
 
-            self._tools.execute_or_replay = observe
+            self._assembly.tools.execute_or_replay = observe
 
     repository = tmp_path / "repository"
     repository.mkdir()
@@ -360,13 +360,13 @@ def test_on_demand_notes_check_dependencies_at_changes_and_read_boundaries(tmp_p
 
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
-            matches = self._bridge.dependency_matches
+            matches = self._assembly.bridge.dependency_matches
 
             def dependency_matches(path, digest):
                 self.checks += 1
                 return matches(path, digest)
 
-            self._bridge.dependency_matches = dependency_matches
+            self._assembly.bridge.dependency_matches = dependency_matches
 
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -499,9 +499,8 @@ def test_real_overflow_repairs_once_or_pauses(tmp_path, arm, exhausted, hard):
         ),
     )
 
-    class ForceHardRuntime(AgentRuntime):
-        def _new_context_service(self):
-            service = super()._new_context_service()
+    class ForceHardRuntime(RuntimeHookRuntime):
+        def configure_context_service(self, service):
             original = service._compact_layered_window
 
             def _compact_layered_window(*args, **kwargs):

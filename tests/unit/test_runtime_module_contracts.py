@@ -3,6 +3,7 @@
 from datetime import UTC, datetime
 from unittest.mock import Mock
 
+from patchloop.execution.bootstrap import adapt_provider, binding_for_provider
 from patchloop.execution.model_accounting import ModelAccountingState
 from patchloop.execution.model_call_contracts import ModelCallPort
 from patchloop.execution.model_calls import ModelCallService
@@ -15,15 +16,14 @@ from patchloop.persistence_contracts import (
 )
 from patchloop.providers import FakeProvider
 from patchloop.providers.base import ModelResponse, ModelUsage
-from patchloop.runtime import AgentRuntime
 
 
 def model_calls(store: ModelCallStore | None = None) -> ModelCallService:
     provider = FakeProvider([])
-    gateway = AgentRuntime._adapt_provider(provider)
+    gateway = adapt_provider(provider)
     return ModelCallService(
         gateway,
-        AgentRuntime._binding_for_provider(provider, gateway),
+        binding_for_provider(provider, gateway),
         store=store,
         provider_name="fake",
         lease_guard=lambda: None,

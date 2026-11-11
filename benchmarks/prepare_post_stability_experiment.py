@@ -52,7 +52,7 @@ class RecordingProvider:
 
 
 def capture_repair(runtime, task, intent, original, response, builder, kwargs):
-    runtime._context_service._pending_context_compaction = intent.model_copy(
+    runtime._assembly.context_service._pending_context_compaction = intent.model_copy(
         update={
             "repair_state": "unused",
             "repair_request": None,
@@ -69,10 +69,10 @@ def capture_repair(runtime, task, intent, original, response, builder, kwargs):
         captured.append(request)
         raise Captured()
 
-    runtime._context_service._request_model = record
+    runtime._assembly.context_service._request_model = record
     with suppress(Captured):
-        runtime._context_service._validate_or_repair_summary(
-            runtime._bridge.turn_input(task),
+        runtime._assembly.context_service._validate_or_repair_summary(
+            runtime._assembly.bridge.turn_input(task),
             response,
             original,
             "publication_capacity",
@@ -118,20 +118,19 @@ def rebuild(root):
         gateway.context.requires_replan = checkpoint.requires_replan
         gateway.history = list(checkpoint.tool_history)
         runtime = AgentRuntime(RecordingProvider(binding), gateway, state_store=store)
-        runtime._context_service.restore(
-            runtime._bridge.turn_input(task),
+        runtime._assembly.context_service.restore(
+            runtime._assembly.bridge.turn_input(task),
             ContextRuntimeSnapshot.from_checkpoint_fields(checkpoint.model_dump()),
             gateway.specifications(),
         )
-        runtime._writer.save_checkpoint = lambda *a, **kw: None
-        runtime._model_calls.commit_response = lambda _id, value: value
-        runtime._emit = lambda *a, **kw: None
-        runtime._bind_context_preparation(task, checkpoint)
+        runtime._assembly.writer.save_checkpoint = lambda *a, **kw: None
+        runtime._assembly.model_calls.commit_response = lambda _id, value: value
+        runtime._assembly.bind_context_preparation(task, checkpoint)
         intent = checkpoint.pending_context_compaction
         if intent is None or intent.request_id != HISTORICAL_ID or intent.mode != "full_source_v1":
             raise ValueError("historical source identity mismatch")
         # Clear the old pending identity in the temporary coordinator, never in old state.
-        runtime._context_service._require_cache().fail_layered_compression("0" * 64)
+        runtime._assembly.context_service._require_cache().fail_layered_compression("0" * 64)
         requests = []
         captured = {}
 
@@ -143,14 +142,15 @@ def rebuild(root):
             captured.update(
                 builder=builder,
                 kwargs=kwargs,
-                intent=runtime._context_service._pending_context_compaction,
+                intent=runtime._assembly.context_service._pending_context_compaction,
             )
             raise Captured()
 
-        runtime._context_service._request_model = record_full
-        runtime._context_service._validate_or_repair_summary = record_publication
+        runtime._assembly.context_service._request_model = record_full
+        runtime._assembly.context_service._validate_or_repair_summary = record_publication
         with suppress(Captured):
-            runtime._prepare_append_only_window(
+            runtime._assembly.bind_context_preparation(task, checkpoint)
+            runtime._assembly.bridge.prepare_window(
                 task,
                 checkpoint,
                 list(checkpoint.messages),
@@ -161,6 +161,7 @@ def rebuild(root):
                     recent_steps=3,
                 ),
                 replay=False,
+                inputs=runtime._assembly.inputs,
             )
         if len(requests) != 1 or requests[0].compression_part or not captured:
             raise ValueError("current Runtime did not reconstruct a single full request")
@@ -175,8 +176,8 @@ def rebuild(root):
         )
         builder, kwargs = captured["builder"], captured["kwargs"]
         new_intent = captured["intent"].model_copy(update={"request_id": full.request_id})
-        runtime._context_service._validate_or_repair_summary = (
-            LayeredWorkflow._validate_or_repair_summary.__get__(runtime._context_service)
+        runtime._assembly.context_service._validate_or_repair_summary = (
+            LayeredWorkflow._validate_or_repair_summary.__get__(runtime._assembly.context_service)
         )
         repair = capture_repair(runtime, task, new_intent, full, response, builder, kwargs)
         repair = repair.model_copy(

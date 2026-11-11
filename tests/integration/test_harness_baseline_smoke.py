@@ -7,9 +7,11 @@ import pytest
 
 from benchmarks.harness_baseline_smoke import run, scenario_files
 from patchloop.domain import ToolCall
+from patchloop.execution.bootstrap import binding_for_provider
 from patchloop.providers import FakeProvider, ModelResponse, ModelUsage
 from patchloop.providers.contracts import ProviderBinding
 from patchloop.runtime import AgentRuntime
+from tests.support.runtime_hooks import intercept_model_calls
 
 
 @pytest.mark.parametrize(
@@ -78,7 +80,7 @@ def test_live_runner_requires_compaction_and_reuses_durable_summary(
     monkeypatch.setattr(
         "benchmarks.harness_baseline_smoke.ProviderFactory.create", lambda *args: provider
     )
-    config = AgentRuntime._binding_for_provider(None, None).model_dump(mode="json")
+    config = binding_for_provider(None, None).model_dump(mode="json")
     config["generation"]["max_output_tokens"] = 8192
     config["capabilities"]["max_output_tokens"] = 8192
     config["capabilities"]["context_window_tokens"] = 128000
@@ -153,32 +155,31 @@ def test_eight_reads_rebudget_and_resume_without_reexecution(
 
         monkeypatch.setattr(module, "bound_tool_batch", stop)
     if interrupt == "reduced":
-        persist = runtime._writer.save_checkpoint
+        persist = runtime._assembly.writer.save_checkpoint
 
         def stop_after_reduction(checkpoint):
             persist(checkpoint)
             if trace.read()[-1].type == "context.tool_batch":
                 raise KeyboardInterrupt("reduced, before request preparation")
 
-        monkeypatch.setattr(runtime._writer, "save_checkpoint", stop_after_reduction)
+        monkeypatch.setattr(runtime._assembly.writer, "save_checkpoint", stop_after_reduction)
     if interrupt == "published":
-        request = runtime._request_model
 
-        def stop(task, candidate):
+        def stop(execute, policy, candidate, *args, **kwargs):
             if candidate.step_index == 1:
                 raise KeyboardInterrupt("reduction checkpoint persisted")
-            return request(task, candidate)
+            return execute(policy, candidate, *args, **kwargs)
 
-        monkeypatch.setattr(runtime, "_request_model", stop)
+        restore_requests = intercept_model_calls(runtime, stop)
     if interrupt:
         with pytest.raises(KeyboardInterrupt):
             runtime.run(task)
         if interrupt == "committed":
             monkeypatch.setattr(module, "bound_tool_batch", bound)
         if interrupt == "published":
-            monkeypatch.setattr(runtime, "_request_model", request)
+            restore_requests()
         if interrupt == "reduced":
-            monkeypatch.setattr(runtime._writer, "save_checkpoint", persist)
+            monkeypatch.setattr(runtime._assembly.writer, "save_checkpoint", persist)
         checkpoint = store.get_checkpoint(task.id)
         saved = checkpoint.model_dump_json()
         result = runtime.resume(store.get_task(task.id), checkpoint)
@@ -202,7 +203,7 @@ def test_eight_reads_rebudget_and_resume_without_reexecution(
         task.budget,
         runtime.provider_binding,
         specs,
-        policy=runtime._context_service.optimization_policy,
+        policy=runtime._assembly.context_service.optimization_policy,
         harness_summary_mid_units=soft_mid,
     )
     for request_messages, request_tools in provider.requests:

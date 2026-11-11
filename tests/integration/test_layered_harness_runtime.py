@@ -338,7 +338,11 @@ def test_layered_harness_publication_tampering_is_atomic(tmp_path, field):
     saved = store.get_checkpoint(task.id)
     assert saved.last_harness_compaction is None
     assert saved.pending_context_compaction.accepted_response_ref is not None
-    assert saved.cache_epoch_state.generation == runtime._context_service.epoch_generation == 0
+    assert (
+        saved.cache_epoch_state.generation
+        == runtime._assembly.context_service.epoch_generation
+        == 0
+    )
     assert len(provider.requests) == 3
     assert saved.output_tokens == 60
 
@@ -438,7 +442,11 @@ def test_layered_harness_lease_loss_cannot_publish(tmp_path):
         runtime.run(task)
     saved = store.get_checkpoint(task.id)
     assert saved.last_harness_compaction is None
-    assert saved.cache_epoch_state.generation == runtime._context_service.epoch_generation == 0
+    assert (
+        saved.cache_epoch_state.generation
+        == runtime._assembly.context_service.epoch_generation
+        == 0
+    )
     assert saved.pending_context_compaction.accepted_response_ref is not None
     assert len(provider.requests) == 3
 
@@ -836,7 +844,7 @@ def test_scope_checkpoint_rejects_policy_or_template_change(tmp_path, monkeypatc
         )
         checkpoint = checkpoint.model_copy(
             update={
-                "context_config_hash": runtime._context_identity(
+                "context_config_hash": runtime._assembly.lifecycle.context_identity(
                     saved_task, checkpoint.tool_specifications
                 )
             }

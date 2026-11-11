@@ -42,7 +42,6 @@ from patchloop.tools import ToolContext, ToolGateway
 def make_repair(fixture, response, binding):
     builder, kwargs = publication(fixture, binding)
     runtime = AgentRuntime(RecordingProvider(binding), ToolGateway(ToolContext(Path.cwd()), []))
-    runtime._emit = lambda *a, **kw: None
     original = ProviderRequest.model_validate(fixture["full_request"])
     task = Task.model_validate(fixture["task"])
     intent = ContextCompactionIntent.model_validate(fixture["intent"])

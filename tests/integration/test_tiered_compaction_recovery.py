@@ -2,7 +2,7 @@ import pytest
 
 from patchloop.domain import TaskRuntimeCondition, TaskStatus
 from patchloop.runtime import AgentRuntime
-from tests.support.runtime_hooks import WriterHookRuntime
+from tests.support.runtime_hooks import RuntimeHookRuntime, WriterHookRuntime, install_scope_clock
 from tests.support.tiered_fixtures import response, selected, setup_runtime, summary
 
 
@@ -79,8 +79,7 @@ def test_crash_recovery_keeps_identities_accounting_and_single_epoch(tmp_path, p
     class CrashRuntime(WriterHookRuntime):
         fired = False
 
-        def _new_model_calls(self):
-            calls = super()._new_model_calls()
+        def configure_model_calls(self, calls):
             original_commit_response = calls.commit_response
 
             def commit_response(request_id, response):
@@ -138,13 +137,12 @@ def test_publication_crash_preserves_time_spent_in_compaction(tmp_path, monkeypa
     from time import monotonic
 
     elapsed = [0.0]
-    monkeypatch.setattr("patchloop.runtime.monotonic", lambda: monotonic() + elapsed[0])
+    install_scope_clock(monkeypatch, lambda: monotonic() + elapsed[0])
 
     class TimedCrashRuntime(WriterHookRuntime):
         accepted_elapsed = None
 
-        def _new_model_calls(self):
-            calls = super()._new_model_calls()
+        def configure_model_calls(self, calls):
             original_commit_response = calls.commit_response
 
             def commit_response(request_id, response):
@@ -182,9 +180,8 @@ def test_publication_crash_preserves_time_spent_in_compaction(tmp_path, monkeypa
 
 
 def test_uncommitted_sent_response_is_not_resent(tmp_path):
-    class UncertainRuntime(AgentRuntime):
-        def _new_model_calls(self):
-            calls = super()._new_model_calls()
+    class UncertainRuntime(RuntimeHookRuntime):
+        def configure_model_calls(self, calls):
             original_commit_response = calls.commit_response
 
             def commit_response(request_id, response):
@@ -225,14 +222,13 @@ def test_pending_input_is_not_consumed_or_published(tmp_path, injection):
                 )
             )
 
-        def _new_model_calls(self):
-            calls = super()._new_model_calls()
+        def configure_model_calls(self, calls):
             original_commit_response = calls.commit_response
 
             def commit_response(request_id, response):
                 value = original_commit_response(request_id, response)
                 if injection == "response" and request_id.endswith("summary-1"):
-                    self.inject(self._task_scope_id)
+                    self.inject(self.gateway.context.task_id)
                 return value
 
             calls.commit_response = commit_response

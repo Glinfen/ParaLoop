@@ -10,6 +10,15 @@ from patchloop.runtime import AgentRuntime
 
 
 class AttributionRuntime(AgentRuntime):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        new_calls = self._assembly.new_model_calls
+        new_context = self._assembly.new_context_service
+        self._assembly.new_model_calls = lambda *a, **kw: self.configure_model_calls(
+            new_calls(*a, **kw)
+        )
+        self._assembly.new_context_service = lambda: self.configure_context_service(new_context())
+
     def _capture_directory(self):
         if self.state_store is None:
             raise ValueError("attribution capture requires durable state")
@@ -27,8 +36,7 @@ class AttributionRuntime(AgentRuntime):
         else:
             write_json(path, value)
 
-    def _new_model_calls(self):
-        calls = super()._new_model_calls()
+    def configure_model_calls(self, calls):
         original_execute = calls.execute
 
         def execute(policy, request, admission_policy, *, emit):
@@ -51,8 +59,7 @@ class AttributionRuntime(AgentRuntime):
         calls.execute = execute
         return calls
 
-    def _new_context_service(self):
-        service = super()._new_context_service()
+    def configure_context_service(self, service):
         original = service._compact_layered_window
 
         def _compact_layered_window(

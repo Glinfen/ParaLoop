@@ -28,6 +28,7 @@ from patchloop.tools import (
     ToolPolicy,
     WriteFileTool,
 )
+from tests.support.runtime_hooks import intercept_model_calls
 
 
 class CountingSandbox:
@@ -121,17 +122,16 @@ def test_committed_command_is_replayed_without_execution_and_becomes_unknown(tmp
         ],
         sandbox=sandbox,
     )
-    original_request = runtime._request_model
     requests = 0
 
-    def interrupt_before_next_request(task, request):
+    def interrupt_before_next_request(execute, policy, request, *args, **kwargs):
         nonlocal requests
         requests += 1
         if requests == 2:
             raise KeyboardInterrupt("after committed result")
-        return original_request(task, request)
+        return execute(policy, request, *args, **kwargs)
 
-    runtime._request_model = interrupt_before_next_request
+    intercept_model_calls(runtime, interrupt_before_next_request)
     with pytest.raises(KeyboardInterrupt):
         runtime.run(task)
     saved = store.get_tool_result(task.id, "check-once")

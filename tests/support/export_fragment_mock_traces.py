@@ -11,22 +11,22 @@ from benchmarks.tiered_compaction_experiment import export_framework_review
 from patchloop.domain import TaskStatus
 from patchloop.runtime import AgentRuntime
 from tests.support.fragment_fixtures import setup_fragment_runtime
+from tests.support.runtime_hooks import RuntimeHookRuntime
 
 
 class SimulatedCrash(BaseException):
     pass
 
 
-class CrashSecondReceipt(AgentRuntime):
-    def _new_model_calls(self):
-        calls = super()._new_model_calls()
+class CrashSecondReceipt(RuntimeHookRuntime):
+    def configure_model_calls(self, calls):
         original_commit_response = calls.commit_response
 
         def commit_response(request_id, value):
             result = original_commit_response(request_id, value)
             if (
                 request_id.endswith("summary-1")
-                and self._context_service.counters["context_compactions"] == 1
+                and self._assembly.context_service.counters["context_compactions"] == 1
             ):
                 raise SimulatedCrash()
             return result

@@ -189,9 +189,9 @@ def _compression_decision(
 
 
 def test_harness_budget_has_independent_publication_cap_and_simple_prompt():
-    from patchloop.runtime import AgentRuntime
+    from patchloop.execution.bootstrap import binding_for_provider
 
-    binding = AgentRuntime._binding_for_provider(None, None)
+    binding = binding_for_provider(None, None)
     budget = compute_prefix_budget(
         TaskBudget(max_context_tokens=32_000), binding, _tools(),
         policy=AppendOnlyOptimizationPolicy.for_version("harness_v1"), max_output_tokens=256,

@@ -140,7 +140,7 @@ def test_r1_committed_plan_survives_read_and_legal_update(tmp_path: Path) -> Non
 
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
-            execute = self._tools.execute_or_replay
+            execute = self._assembly.tools.execute_or_replay
 
             def observe(task, call, **kwargs):
                 receipt = execute(task, call, **kwargs)
@@ -152,7 +152,7 @@ def test_r1_committed_plan_survives_read_and_legal_update(tmp_path: Path) -> Non
                     )
                 return receipt
 
-            self._tools.execute_or_replay = observe
+            self._assembly.tools.execute_or_replay = observe
 
     update_call = ToolCall(
         id="update",

@@ -2,14 +2,14 @@ import pytest
 from pydantic import ValidationError
 
 from patchloop.domain import Task, TaskBudget, TaskExecutionConfig
+from patchloop.execution.bootstrap import binding_for_provider
 from patchloop.providers.base import ModelMessage, ProviderRequest
 from patchloop.providers.context_budget import admit_context
 from patchloop.providers.contracts import ProviderBinding, validate_context_window
-from patchloop.runtime import AgentRuntime
 
 
 def binding(capacity=128000):
-    data = AgentRuntime._binding_for_provider(None, None).model_dump(mode="json")
+    data = binding_for_provider(None, None).model_dump(mode="json")
     data["capabilities"]["context_window_tokens"] = capacity
     data["capabilities"]["max_output_tokens"] = 8192
     data["generation"]["max_output_tokens"] = 8192

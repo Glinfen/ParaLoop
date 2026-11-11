@@ -22,6 +22,7 @@ from patchloop.tools import (
     ToolPolicy,
     UpdatePlanTool,
 )
+from tests.support.runtime_hooks import RuntimeHookRuntime
 
 
 class EpisodeAwareProvider:
@@ -279,12 +280,18 @@ def test_resume_uses_last_verified_episode_without_repeating_write(tmp_path: Pat
         repository=str(repository),
     )
 
-    class InterruptBeforeRequestRuntime(AgentRuntime):
-        def _request_model(self, task, request):
-            # Stop at a proven-unsent boundary, preserving the verified checkpoint.
-            if provider.remaining == 0:
-                raise KeyboardInterrupt("interrupt after verified checkpoint")
-            return super()._request_model(task, request)
+    class InterruptBeforeRequestRuntime(RuntimeHookRuntime):
+        def configure_model_calls(self, calls):
+            execute = calls.execute
+
+            def interrupt(policy, request, *args, **kwargs):
+                # Stop at a proven-unsent boundary, preserving the verified checkpoint.
+                if provider.remaining == 0:
+                    raise KeyboardInterrupt("interrupt after verified checkpoint")
+                return execute(policy, request, *args, **kwargs)
+
+            calls.execute = interrupt
+            return calls
 
     first_runtime = InterruptBeforeRequestRuntime(
         provider, _gateway(repository, trace), trace, store

@@ -15,16 +15,9 @@ from patchloop.persistence.sqlite_store import SQLiteStore
 from patchloop.providers.continuation import ContinuationCodec
 from patchloop.security import SecretRedactor
 from patchloop.workspace.store import SQLiteWorkspaceMixin
+from tests.support.module_boundaries import imports as _imports
 
 ROOT = Path(__file__).resolve().parents[2] / "src" / "patchloop"
-
-
-def _imports(path):
-    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-        if isinstance(node, ast.Import):
-            yield from (alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            yield node.module or ""
 
 
 def test_compatibility_exports_refer_to_unique_definitions():
@@ -98,13 +91,15 @@ def test_production_and_contract_dependency_boundaries():
     for owner in base | {"migrations"}:
         for name in _imports(ROOT / "persistence" / f"{owner}.py"):
             if name.startswith("patchloop.persistence."):
-                assert name.rsplit(".", 1)[-1] in base, (owner, name)
+                assert name.split(".")[2] in base, (owner, name)
     for path in (ROOT / "persistence").glob("*.py"):
         if path.name in {"__init__.py", "sqlite_store.py"}:
             continue
         assert not any(
             name in {"patchloop.persistence", "patchloop.persistence.sqlite_store"}
-            or name.startswith(("patchloop.runtime", "patchloop.context.service"))
+            or name.startswith(
+                ("patchloop.runtime", "patchloop.agent_loop", "patchloop.context.service")
+            )
             for name in _imports(path)
         ), path
 

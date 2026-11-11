@@ -36,6 +36,7 @@ from patchloop.runtime import AgentRuntime
 from patchloop.session import SessionService
 from patchloop.tools import ToolContext, ToolGateway
 from patchloop.tools.base import Tool, ToolInputModel
+from tests.support.runtime_hooks import RuntimeHookRuntime
 
 
 class _Input(ToolInputModel):
@@ -94,7 +95,7 @@ class _CrashStore(SQLiteStore):
 class _CrashToolRuntime(AgentRuntime):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        execute = self._tools.execute_or_replay
+        execute = self._assembly.tools.execute_or_replay
 
         def observe(task, call, **kwargs):
             receipt = execute(task, call, **kwargs)
@@ -102,7 +103,7 @@ class _CrashToolRuntime(AgentRuntime):
                 raise KeyboardInterrupt("after first tool committed")
             return receipt
 
-        self._tools.execute_or_replay = observe
+        self._assembly.tools.execute_or_replay = observe
 
 
 def test_restore_rejects_task_and_checkpoint_optimization_version_conflict(
@@ -143,12 +144,12 @@ def test_restore_rejects_task_and_checkpoint_optimization_version_conflict(
     from patchloop.context.runtime_contracts import ContextRuntimeSnapshot
 
     def restore(task, checkpoint):
-        runtime._context_service.restore(
-            runtime._bridge.turn_input(task),
+        runtime._assembly.context_service.restore(
+            runtime._assembly.bridge.turn_input(task),
             ContextRuntimeSnapshot.from_checkpoint_fields(checkpoint.model_dump()),
             [],
         )
-        return runtime._context_service
+        return runtime._assembly.context_service
 
     restored = restore(task, checkpoint)
     assert restored.append_only_state.optimization_version == "balanced_v1"
@@ -273,11 +274,10 @@ def test_recovery_preserves_request_publication_tools_and_usage(
     ]
     resumed_provider = FakeProvider(responses)
 
-    class ReplayRuntime(AgentRuntime):
+    class ReplayRuntime(RuntimeHookRuntime):
         retrievals = 0
 
-        def _new_context_memory(self, task):
-            memory = super()._new_context_memory(task)
+        def configure_context_memory(self, task, memory):
             original = memory.retrieve
 
             def retrieve(*args, **kwargs):
@@ -422,11 +422,10 @@ class _CompressingProvider(FakeProvider):
         return response
 
 
-class _CompressionCrashRuntime(AgentRuntime):
+class _CompressionCrashRuntime(RuntimeHookRuntime):
     fault = "crash"
 
-    def _new_model_calls(self):
-        calls = super()._new_model_calls()
+    def configure_model_calls(self, calls):
         original_commit_response = calls.commit_response
 
         def commit_response(request_id, response):
@@ -777,7 +776,7 @@ def test_compression_response_recovery_and_inputs_during_compression(
             if previous is not None:
                 assert messages[: len(previous)] == previous
             previous = messages
-            policy = resumed_runtime._context_service.optimization_policy
+            policy = resumed_runtime._assembly.context_service.optimization_policy
             assert policy is not None
             budget = compute_prefix_budget(
                 task.budget,

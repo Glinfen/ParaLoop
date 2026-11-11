@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from patchloop.agent_loop.loop import AgentLoop
 from patchloop.domain import (
     PromptCacheLayout,
     Task,
@@ -43,6 +44,7 @@ from patchloop.tools import (
     ToolPolicy,
     UpdatePlanTool,
 )
+from tests.support.runtime_hooks import install_scope_clock
 
 
 def _execution(task: Task) -> Execution:
@@ -111,7 +113,7 @@ def test_driver_returns_immediately_at_waiting_boundary() -> None:
     assert result.runtime_condition is TaskRuntimeCondition.WAITING_FOR_APPROVAL
 
 
-def test_legacy_run_drives_one_model_step_at_a_time(tmp_path: Path) -> None:
+def test_legacy_run_drives_one_model_step_at_a_time(tmp_path: Path, monkeypatch) -> None:
     repository = tmp_path / "repository"
     repository.mkdir()
     provider = FakeProvider(
@@ -121,7 +123,16 @@ def test_legacy_run_drives_one_model_step_at_a_time(tmp_path: Path) -> None:
             ModelResponse(content="finished"),
         ]
     )
-    runtime = _CountingRuntime(
+    advances = []
+    advance = AgentLoop.advance
+
+    def observe(loop, task, checkpoint):
+        outcome = advance(loop, task, checkpoint)
+        advances.append(outcome)
+        return outcome
+
+    monkeypatch.setattr(AgentLoop, "advance", observe)
+    runtime = AgentRuntime(
         provider,
         ToolGateway(ToolContext(repository), [ListFilesTool()]),
     )
@@ -129,18 +140,14 @@ def test_legacy_run_drives_one_model_step_at_a_time(tmp_path: Path) -> None:
     result = runtime.run(Task(goal="inspect twice", repository=str(repository)))
 
     assert result.status is TaskStatus.COMPLETED
-    assert runtime.advance_calls == 3
+    assert len(advances) == 3
+    assert [advance.status for advance in advances] == [
+        AdvanceStatus.PROGRESSED,
+        AdvanceStatus.PROGRESSED,
+        AdvanceStatus.COMPLETED,
+    ]
+    assert [advance.checkpoint.next_step_index for advance in advances] == [1, 2, 2]
     assert len(provider.requests) == 3
-
-
-class _CountingRuntime(AgentRuntime):
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        self.advance_calls = 0
-
-    def _advance_once(self, task, state):
-        self.advance_calls += 1
-        return super()._advance_once(task, state)
 
 
 def test_session_service_persists_unbound_and_active_task_messages(tmp_path: Path) -> None:
@@ -539,7 +546,7 @@ def test_pause_settles_before_release_and_resume_continues_persisted_step(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clock = _ManualClock()
-    monkeypatch.setattr("patchloop.runtime.monotonic", clock)
+    install_scope_clock(monkeypatch, clock)
     repository = tmp_path / "repository"
     repository.mkdir()
     store = SQLiteStore(tmp_path / "state.db")
@@ -884,7 +891,7 @@ class _CrashBeforeResponsePersistenceRuntime(AgentRuntime):
         def crash(task, step, response):
             raise KeyboardInterrupt("before response persistence")
 
-        self._tools.prepare_response = crash
+        self._assembly.tools.prepare_response = crash
 
 
 def test_second_task_inherits_session_dialogue_but_resets_task_state(

@@ -18,6 +18,7 @@ from patchloop.tools import (
     ToolPolicy,
     UpdatePlanTool,
 )
+from tests.support.runtime_hooks import RuntimeHookRuntime
 
 
 class InterruptingProvider:
@@ -107,13 +108,19 @@ def test_resume_after_interruption_does_not_repeat_confirmed_write(tmp_path: Pat
     )
     task = Task(goal="Resume calculator repair", repository=str(repository))
 
-    class InterruptBeforeRequestRuntime(AgentRuntime):
-        def _request_model(self, task, request):
-            # This fixture stops before dispatch; an in-flight request is unknown
-            # and must not be automatically replayed after recovery.
-            if first_provider.remaining == 0:
-                raise KeyboardInterrupt("simulated process termination")
-            return super()._request_model(task, request)
+    class InterruptBeforeRequestRuntime(RuntimeHookRuntime):
+        def configure_model_calls(self, calls):
+            execute = calls.execute
+
+            def interrupt(policy, request, *args, **kwargs):
+                # This fixture stops before dispatch; an in-flight request is unknown
+                # and must not be automatically replayed after recovery.
+                if first_provider.remaining == 0:
+                    raise KeyboardInterrupt("simulated process termination")
+                return execute(policy, request, *args, **kwargs)
+
+            calls.execute = interrupt
+            return calls
 
     with pytest.raises(KeyboardInterrupt, match="simulated process termination"):
         InterruptBeforeRequestRuntime(first_provider, first_gateway, trace, store).run(task)

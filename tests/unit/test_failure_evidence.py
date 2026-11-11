@@ -140,8 +140,10 @@ def test_cumulative_budget_records_accounted_usage_without_model_calls(tmp_path)
     )
     accounting = runtime.model_accounting
     accounting.input_tokens = 509829
-    runtime._model_calls.restore(accounting)
-    assert runtime._model_budget_error(task) == "input token budget exceeded (500000)"
+    runtime._assembly.model_calls.restore(accounting)
+    # Exercise the real phase's budget boundary without dispatching a request.
+    phase = runtime._assembly.create_loop(engine=None)._model
+    assert phase._model_budget_error(task) == "input token budget exceeded (500000)"
     event = trace.read()[0]
     assert event.type == "budget.exceeded"
     assert event.data["consumed"] == 509829

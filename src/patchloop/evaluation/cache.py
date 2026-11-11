@@ -521,8 +521,7 @@ class CacheBenchmarkRunner:
                     projection_mode: Literal["legacy", "structured_v1"] = "legacy",
                 ) -> ManagedMemoryRetrieval:
                     retrieved = (
-                        super()
-                        ._new_context_memory(task)
+                        self._assembly.new_context_memory(task)
                         .retrieve(
                             total_context_tokens,
                             retrieval_token_cap,
@@ -608,7 +607,7 @@ class CacheBenchmarkRunner:
                 ),
             )
             runtime = FixtureRuntime(provider, gateway, trace, state_store=store)
-            save = runtime._writer.save_checkpoint
+            save = runtime._assembly.writer.save_checkpoint
 
             def save_checkpoint(checkpoint: RuntimeCheckpoint) -> None:
                 save(checkpoint)
@@ -619,7 +618,7 @@ class CacheBenchmarkRunner:
             try:
                 from unittest.mock import patch
 
-                with patch.object(runtime._writer, "save_checkpoint", save_checkpoint):
+                with patch.object(runtime._assembly.writer, "save_checkpoint", save_checkpoint):
                     result = runtime.run(task)
             except KeyboardInterrupt:
                 if store is None or not restored[0]:

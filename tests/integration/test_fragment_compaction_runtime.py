@@ -3,7 +3,7 @@ import pytest
 from patchloop.context import tiered
 from patchloop.domain import TaskStatus
 from tests.support.fragment_fixtures import setup_fragment_runtime
-from tests.support.runtime_hooks import WriterHookRuntime
+from tests.support.runtime_hooks import RuntimeHookRuntime, WriterHookRuntime
 
 
 class Crash(BaseException):
@@ -105,11 +105,9 @@ def test_practical_digest_completes_three_cycles_and_keeps_history_readable(
 )
 def test_active_exploration_control_survives_epoch_compaction(tmp_path, instruction, key):
     from patchloop.providers.base import ModelMessage
-    from patchloop.runtime import AgentRuntime
 
-    class AtControlBoundary(AgentRuntime):
-        def _new_context_service(self):
-            service = super()._new_context_service()
+    class AtControlBoundary(RuntimeHookRuntime):
+        def configure_context_service(self, service):
             original = service._compact_tiered_window
 
             def _compact_tiered_window(task, state, messages, *args, **kwargs):
@@ -228,16 +226,15 @@ def test_reduction_resume_does_not_recommit(tmp_path, point):
 def test_three_fragment_compactions_with_middle_receipt_crash(tmp_path):
     from patchloop.runtime import AgentRuntime
 
-    class CrashSecond(AgentRuntime):
-        def _new_model_calls(self):
-            calls = super()._new_model_calls()
+    class CrashSecond(RuntimeHookRuntime):
+        def configure_model_calls(self, calls):
             original_commit_response = calls.commit_response
 
             def commit_response(request_id, value):
                 result = original_commit_response(request_id, value)
                 if (
                     request_id.endswith("summary-1")
-                    and self._context_service.counters["context_compactions"] == 1
+                    and self._assembly.context_service.counters["context_compactions"] == 1
                 ):
                     raise Crash()
                 return result
@@ -275,11 +272,9 @@ def test_three_fragment_compactions_with_middle_receipt_crash(tmp_path):
 @pytest.mark.parametrize("gate", ["below_trigger", "always_summarize"])
 def test_same_epoch_without_ordinary_progress_pauses_before_second_publication(tmp_path, gate):
     from patchloop.domain import TaskRuntimeCondition
-    from patchloop.runtime import AgentRuntime
 
-    class RepeatPublication(AgentRuntime):
-        def _new_context_service(self):
-            service = super()._new_context_service()
+    class RepeatPublication(RuntimeHookRuntime):
+        def configure_context_service(self, service):
             original = service._compact_tiered_window
 
             def _compact_tiered_window(task, state, messages, *args, **kwargs):
@@ -386,14 +381,13 @@ def test_new_input_race_never_publishes_stale_framework_view(tmp_path, point):
                 )
             )
 
-        def _new_model_calls(self):
-            calls = super()._new_model_calls()
+        def configure_model_calls(self, calls):
             original_commit_response = calls.commit_response
 
             def commit_response(request_id, response):
                 result = original_commit_response(request_id, response)
                 if point == "response" and request_id.endswith("summary-1"):
-                    self.inject(self._task_scope_id)
+                    self.inject(self.gateway.context.task_id)
                 return result
 
             calls.commit_response = commit_response
@@ -508,8 +502,7 @@ def test_fragment_resume_reuses_frozen_catalog_and_paid_response(
     monkeypatch.setattr(fragments, "SUMMARY_RENDER_VERSION", render_version)
 
     class CrashRuntime(WriterHookRuntime):
-        def _new_model_calls(self):
-            calls = super()._new_model_calls()
+        def configure_model_calls(self, calls):
             original_commit_response = calls.commit_response
 
             def commit_response(request_id, value):

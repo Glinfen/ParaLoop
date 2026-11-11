@@ -61,7 +61,7 @@ def test_uncompressed_crosses_trigger_with_identical_prefix_and_resumes(tmp_path
     saved = store.get_task(task.id)
     saved.execution = saved.execution.model_copy(update={"context_retention_policy": "managed_v1"})
     assert (
-        runtime._context_identity(saved, checkpoint.tool_specifications)
+        runtime._assembly.lifecycle.context_identity(saved, checkpoint.tool_specifications)
         != checkpoint.context_config_hash
     )
 

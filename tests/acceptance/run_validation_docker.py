@@ -19,6 +19,7 @@ from patchloop.providers import ModelResponse
 from patchloop.sandbox import DockerSandbox, DockerSandboxConfig
 from patchloop.tools import PermissionLevel, RunTestsTool, ToolContext, ToolGateway, ToolPolicy
 from tests.integration.test_verification_runtime import response, setup_runtime
+from tests.support.runtime_hooks import intercept_model_calls
 
 
 def run(argv, cwd=None):
@@ -248,14 +249,13 @@ def main():
             sandbox=actual,
         )
         (runtime.gateway.context.repository / "test_ok.py").write_text(files["test_ok.py"])
-        original = runtime._request_model
 
-        def interrupt(task, request):
+        def interrupt(execute, policy, request, *args, **kwargs):
             if actual.invocations:
                 raise KeyboardInterrupt("acceptance interruption after commit")
-            return original(task, request)
+            return execute(policy, request, *args, **kwargs)
 
-        runtime._request_model = interrupt
+        intercept_model_calls(runtime, interrupt)
         with suppress(KeyboardInterrupt):
             runtime.run(task)
         saved = store.get_tool_result(task.id, "once")

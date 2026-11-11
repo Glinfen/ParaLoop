@@ -14,7 +14,7 @@ from tests.support.compaction_fidelity_fixtures import (
     evidence_response,
     setup_evidence_runtime,
 )
-from tests.support.runtime_hooks import WriterHookRuntime
+from tests.support.runtime_hooks import RuntimeHookRuntime, WriterHookRuntime
 from tests.support.tiered_fixtures import response, selected
 
 
@@ -86,8 +86,7 @@ def test_evidence_stop_and_resume_never_reset_attempts(tmp_path, kind):
 @pytest.mark.parametrize("point", ["receipt", "accepted", "after_publish"])
 def test_evidence_crash_recovery_reuses_candidate_and_receipt(tmp_path, point):
     class CrashRuntime(WriterHookRuntime):
-        def _new_model_calls(self):
-            calls = super()._new_model_calls()
+        def configure_model_calls(self, calls):
             original_commit_response = calls.commit_response
 
             def commit_response(request_id, response):
@@ -210,8 +209,7 @@ def test_authority_and_note_conflicts_do_not_advance_epoch(tmp_path, change):
     from patchloop.persistence import connect_write
 
     class ConflictRuntime(WriterHookRuntime):
-        def _new_model_calls(self):
-            calls = super()._new_model_calls()
+        def configure_model_calls(self, calls):
             original_commit_response = calls.commit_response
 
             def commit_response(request_id, response):
@@ -467,8 +465,7 @@ def test_window_v2_reasoning_exceeds_W_before_repair_trace(tmp_path):
 @pytest.mark.parametrize("point", ["selection", "receipt", "accepted", "published"])
 def test_window_v2_recovery_freezes_budget_and_publishes_once(tmp_path, point, monkeypatch):
     class CrashWindow(WriterHookRuntime):
-        def _new_model_calls(self):
-            calls = super()._new_model_calls()
+        def configure_model_calls(self, calls):
             original_commit_response = calls.commit_response
 
             def commit_response(request_id, value):
@@ -516,11 +513,10 @@ def test_window_v2_recovery_freezes_budget_and_publishes_once(tmp_path, point, m
 def test_window_v2_new_user_message_after_initial_check_cannot_bypass_trigger(tmp_path):
     from patchloop.providers.base import ModelMessage
 
-    class IncomingUser(AgentRuntime):
+    class IncomingUser(RuntimeHookRuntime):
         injected = False
 
-        def _new_context_service(self):
-            service = super()._new_context_service()
+        def configure_context_service(self, service):
             original = service._prepare_layered_window
 
             def _prepare_layered_window(task, state, messages, specifications, engine, *, replay):
@@ -530,7 +526,7 @@ def test_window_v2_new_user_message_after_initial_check_cannot_bypass_trigger(tm
                 if not self.injected:
                     self.injected = True
                     incoming = list(window.messages)
-                    self._bridge.append_messages(
+                    self._assembly.bridge.append_messages(
                         task,
                         incoming,
                         [ModelMessage(role="user", content="new constraint " * 4000)],

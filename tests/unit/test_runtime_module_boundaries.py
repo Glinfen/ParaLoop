@@ -5,7 +5,17 @@ from pathlib import Path
 
 import pytest
 
+from tests.support.module_boundaries import (
+    assert_checkpoint_writer,
+    assert_no_imports,
+    assert_owner_privacy,
+    imports,
+)
+
 ROOT = Path(__file__).resolve().parents[2] / "src" / "patchloop"
+AGENT_LOOP_FILES = sorted(
+    str(path.relative_to(ROOT)).replace("\\", "/") for path in (ROOT / "agent_loop").rglob("*.py")
+)
 EXECUTION_ADAPTERS = [
     f"execution/{name}.py"
     for name in (
@@ -41,32 +51,9 @@ SERVICE_FILES = [
 ]
 
 
-def imports(path):
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    dynamic_names = {"__import__", "import_module"}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
-            dynamic_names.update(
-                alias.asname or alias.name
-                for alias in node.names
-                if alias.name in {"__import__", "import_module"}
-            )
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            yield from (alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
-            yield node.module or ""
-            yield from (f"{node.module}.{alias.name}" for alias in node.names)
-        elif isinstance(node, ast.Call) and node.args:
-            dynamic = (isinstance(node.func, ast.Name) and node.func.id in dynamic_names) or (
-                isinstance(node.func, ast.Attribute) and node.func.attr == "import_module"
-            )
-            if dynamic and isinstance(node.args[0], ast.Constant):
-                yield str(node.args[0].value)
-
-
-def test_runtime_does_not_write_context_private_state():
-    tree = ast.parse((ROOT / "runtime.py").read_text(encoding="utf-8"))
+@pytest.mark.parametrize("relative", [*AGENT_LOOP_FILES, "runtime.py"])
+def test_runtime_does_not_write_context_private_state(relative):
+    tree = ast.parse((ROOT / relative).read_text(encoding="utf-8"))
     for node in ast.walk(tree):
         if not isinstance(node, ast.Attribute):
             continue
@@ -94,6 +81,7 @@ def test_runtime_does_not_write_context_private_state():
 def test_services_do_not_import_execution_owner_or_application_entries(relative):
     forbidden = (
         "patchloop.runtime",
+        "patchloop.agent_loop",
         "patchloop.cli",
         "patchloop.evaluation",
         "benchmarks",
@@ -117,9 +105,13 @@ def test_services_do_not_import_execution_owner_or_application_entries(relative)
             }, (relative, module)
 
 
-@pytest.mark.parametrize("relative", EXECUTION_ADAPTERS + PURE_EXECUTION + ["runtime.py"])
+@pytest.mark.parametrize(
+    "relative", EXECUTION_ADAPTERS + PURE_EXECUTION + AGENT_LOOP_FILES + ["runtime.py"]
+)
 def test_execution_dependencies_and_owner_privacy(relative):
     forbidden = ("patchloop.runtime", "patchloop.cli", "patchloop.evaluation", "benchmarks")
+    if relative in EXECUTION_ADAPTERS + PURE_EXECUTION:
+        forbidden += ("patchloop.agent_loop",)
     for module in imports(ROOT / relative):
         assert not any(module == name or module.startswith(name + ".") for name in forbidden)
         if relative in PURE_EXECUTION:
@@ -137,22 +129,12 @@ def test_execution_dependencies_and_owner_privacy(relative):
                 )
             )
     tree = ast.parse((ROOT / relative).read_text(encoding="utf-8"))
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Attribute)
-            and node.attr.startswith("_")
-            and not node.attr.startswith("__")
-        ):
-            # A component may access its own fields, never another owner's private layout.
-            assert isinstance(node.value, ast.Name) and node.value.id in {"self", "cls"}, (
-                relative,
-                node.lineno,
-                ast.unparse(node),
-            )
+    assert_owner_privacy(tree)
 
 
-def test_runtime_has_one_owner_per_state_and_no_persistence_bypass():
-    tree = ast.parse((ROOT / "runtime.py").read_text(encoding="utf-8"))
+@pytest.mark.parametrize("relative", [*AGENT_LOOP_FILES, "runtime.py"])
+def test_runtime_has_one_owner_per_state_and_no_persistence_bypass(relative):
+    tree = ast.parse((ROOT / relative).read_text(encoding="utf-8"))
     forbidden = {
         "_memory_manager",
         "_working_memory",
@@ -168,8 +150,137 @@ def test_runtime_has_one_owner_per_state_and_no_persistence_bypass():
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute):
             assert node.attr not in forbidden
-            if node.attr == "save_checkpoint":
-                assert isinstance(node.value, ast.Attribute) and node.value.attr == "_writer"
+    assert_checkpoint_writer(tree)
+
+
+def test_lower_packages_never_import_or_dynamically_load_the_loop():
+    for directory in ("execution", "context", "providers", "tools", "persistence", "prompt_cache"):
+        for path in (ROOT / directory).rglob("*.py"):
+            for module in imports(path):
+                assert not module.startswith(("patchloop.agent_loop", "patchloop.runtime")), path
+
+
+def test_agent_loop_dependencies_follow_the_directed_graph():
+    allowed = {
+        "__init__": {"runtime"},
+        "runtime": {"assembly", "contracts"},
+        "assembly": {"lifecycle", "loop", "model_phase", "tool_phase", "contracts"},
+        "loop": {"model_phase", "tool_phase", "lifecycle", "contracts"},
+        "model_phase": {"lifecycle", "contracts"},
+        "tool_phase": {"lifecycle", "contracts"},
+        "lifecycle": {"contracts"},
+        "contracts": set(),
+    }
+    for relative in AGENT_LOOP_FILES:
+        path = ROOT / relative
+        assert path.stem in allowed, relative
+        for module in imports(path):
+            if module == "patchloop.agent_loop":
+                pytest.fail(f"internal import through package facade: {relative}")
+            if module.startswith("patchloop.agent_loop."):
+                dependency = module.split(".")[2]
+                assert dependency in allowed[path.stem], (relative, module)
+
+
+def test_compatibility_entry_contains_only_explicit_exports():
+    tree = ast.parse((ROOT / "runtime.py").read_text(encoding="utf-8"))
+    assert all(isinstance(node, (ast.Expr, ast.ImportFrom, ast.Assign)) for node in tree.body)
+    assert {name for name in imports(ROOT / "runtime.py")} == {
+        "patchloop.agent_loop",
+        "patchloop.agent_loop.AgentRuntime",
+        "patchloop.context.prompts",
+        "patchloop.context.prompts.SYSTEM_PROMPT",
+    }
+    definitions = [
+        node
+        for path in ROOT.rglob("*.py")
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        if isinstance(node, ast.ClassDef) and node.name == "AgentRuntime"
+    ]
+    assert len(definitions) == 1
+
+
+def test_agent_loop_contracts_only_depend_on_value_types():
+    allowed = {
+        "dataclasses",
+        "dataclasses.dataclass",
+        "patchloop.context",
+        "patchloop.context.ContextWindow",
+        "patchloop.domain",
+        "patchloop.domain.Task",
+        "patchloop.execution.runtime_contracts",
+        "patchloop.execution.runtime_contracts.PreparedStep",
+        "patchloop.execution.runtime_contracts.StepProgress",
+        "patchloop.persistence.checkpoint_models",
+        "patchloop.persistence.checkpoint_models.RuntimeCheckpoint",
+    }
+    for module in imports(ROOT / "agent_loop/contracts.py"):
+        assert module in allowed, module
+    tree = ast.parse((ROOT / "agent_loop/contracts.py").read_text(encoding="utf-8"))
+    assert all(
+        isinstance(node, (ast.ClassDef, ast.ImportFrom))
+        or (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant))
+        for node in tree.body
+    )
+    classes = [node for node in tree.body if isinstance(node, ast.ClassDef)]
+    assert {node.name for node in classes} == {"RunReady", "AdvanceFrame", "ModelPhaseResult"}
+    assert all(
+        isinstance(field, ast.AnnAssign) and field.value is None
+        for node in classes for field in node.body
+    )
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import patchloop.agent_loop.loop",
+        "from patchloop import agent_loop",
+        "from ..agent_loop import AgentRuntime",
+        "__import__('patchloop.agent_loop.model_phase')",
+        "from importlib import import_module as load\nload('patchloop.agent_loop.loop')",
+        "import importlib as il\nil.import_module('.agent_loop', 'patchloop')",
+    ],
+)
+def test_dependency_gate_rejects_reverse_imports(source):
+    with pytest.raises(AssertionError):
+        assert_no_imports(source, ("patchloop.agent_loop",), package="patchloop.execution")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "self._context_service._context_windows = 1",
+        "self._tools._recovery_state.clear()",
+        "bridge._pending_context_compaction = None",
+    ],
+)
+def test_privacy_gate_rejects_other_owners_private_state(source):
+    with pytest.raises(AssertionError):
+        assert_owner_privacy(ast.parse(source))
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "store.save_checkpoint(state)",
+        "class Loop:\n def run(self): self.store.save_checkpoint(state)",
+        "class Loop:\n def __init__(self, store): self._writer = store\n"
+        " def run(self): self._writer.save_checkpoint(state)",
+    ],
+)
+def test_writer_gate_rejects_bypasses_even_when_named_writer(source):
+    with pytest.raises(AssertionError):
+        assert_checkpoint_writer(ast.parse(source))
+
+
+def test_writer_gate_accepts_typed_writer_injection():
+    assert_checkpoint_writer(
+        ast.parse(
+            "class Loop:\n def __init__(self, writer: ExecutionStateWriter):\n"
+            "  self._writer = writer\n"
+            " def run(self): self._writer.save_checkpoint(state)"
+        )
+    )
 
 
 @pytest.mark.parametrize(

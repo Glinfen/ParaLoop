@@ -71,7 +71,7 @@ class _CrashAfterToolCommit(AgentRuntime):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        execute = self._tools.execute_or_replay
+        execute = self._assembly.tools.execute_or_replay
 
         def observe(task, call, **kwargs):
             receipt = execute(task, call, **kwargs)
@@ -80,7 +80,7 @@ class _CrashAfterToolCommit(AgentRuntime):
                 raise KeyboardInterrupt("after layered tool commit")
             return receipt
 
-        self._tools.execute_or_replay = observe
+        self._assembly.tools.execute_or_replay = observe
 
 
 class _CrashAfterCompressionRegistration(SQLiteStore):
@@ -169,8 +169,8 @@ def test_layered_harness_recovery_boundaries(tmp_path, point, wide, scope):
     saved = store.get_checkpoint(task.id)
     if point == "epoch_before":
         assert saved.cache_epoch_state.generation == 0
-        assert runtime._context_service.epoch_generation == 0
-        assert runtime._bridge.commit.checkpoint.cache_epoch_state.generation == 0
+        assert runtime._assembly.context_service.epoch_generation == 0
+        assert runtime._assembly.bridge.commit.checkpoint.cache_epoch_state.generation == 0
     second = CheckpointProvider()
     second.steps = 2
     resumed = AgentRuntime(

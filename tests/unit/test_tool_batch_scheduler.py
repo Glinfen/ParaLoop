@@ -126,14 +126,14 @@ def test_revalidation_rejection_waits_for_earlier_read(
     ]
     runtime, task, gateway = setup_runtime(tmp_path, calls, store=store)
     task.execution.tool_contract_version = contract
-    original_assert_owned = runtime._scope.assert_owned
+    original_assert_owned = runtime._assembly.scope.assert_owned
 
     def assert_owned():
         if lease_lost.is_set():
             raise LeaseLost(task.id)
         original_assert_owned()
 
-    monkeypatch.setattr(runtime._scope, "assert_owned", assert_owned)
+    monkeypatch.setattr(runtime._assembly.scope, "assert_owned", assert_owned)
     try:
         if lose_lease:
             with pytest.raises(LeaseLost):
@@ -426,14 +426,14 @@ def test_lease_loss_waits_for_reads_and_forbids_result_commits(tmp_path, monkeyp
         ],
         store=store,
     )
-    assert_owned = runtime._scope.assert_owned
+    assert_owned = runtime._assembly.scope.assert_owned
 
     def check():
         if both.is_set():
             raise LeaseLost(task.id)
         assert_owned()
 
-    monkeypatch.setattr(runtime._scope, "assert_owned", check)
+    monkeypatch.setattr(runtime._assembly.scope, "assert_owned", check)
     with pytest.raises(LeaseLost):
         runtime.run(task)
     assert stopped == {"0", "1"}

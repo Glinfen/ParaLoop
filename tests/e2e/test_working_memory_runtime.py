@@ -24,6 +24,7 @@ from patchloop.prompt_cache import MemoryDeltaPublisher
 from patchloop.providers import FakeProvider, ModelMessage, ModelResponse, ToolSpec
 from patchloop.runtime import AgentRuntime
 from patchloop.tools import ReadFileTool, ToolContext, ToolGateway, UpdatePlanTool
+from tests.support.runtime_hooks import RuntimeHookRuntime
 
 
 def test_balanced_append_only_runtime_publishes_structured_working_memory(
@@ -48,7 +49,7 @@ def test_balanced_append_only_runtime_publishes_structured_working_memory(
     result = runtime.run(task)
 
     assert result.status is TaskStatus.COMPLETED, result.error
-    snapshot = runtime._context_service.publication_snapshot
+    snapshot = runtime._assembly.context_service.publication_snapshot
     assert snapshot is not None
     working = MemoryDeltaPublisher.replay(snapshot)["working_state"]
     assert working
@@ -58,9 +59,8 @@ def test_balanced_append_only_runtime_publishes_structured_working_memory(
 
 
 def test_balanced_projection_budget_error_pauses_before_provider_request(tmp_path: Path) -> None:
-    class ProjectionOverflowRuntime(AgentRuntime):
-        def _new_context_memory(self, task):
-            memory = super()._new_context_memory(task)
+    class ProjectionOverflowRuntime(RuntimeHookRuntime):
+        def configure_context_memory(self, task, memory):
 
             def retrieve(*args, **kwargs):
                 raise MemoryProjectionBudgetError(

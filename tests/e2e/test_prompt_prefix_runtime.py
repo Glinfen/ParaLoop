@@ -29,6 +29,7 @@ from patchloop.runtime import AgentRuntime
 from patchloop.session.service import SessionService
 from patchloop.tools.base import Tool, ToolContext, ToolInputModel
 from patchloop.tools.gateway import ToolGateway
+from tests.support.runtime_hooks import RuntimeHookRuntime
 
 
 class _ObservationInput(ToolInputModel):
@@ -139,13 +140,12 @@ def test_real_runtime_reproduces_legacy_system_rewrite_and_stable_memory_inserti
     assert len(long_output["output"]) <= TaskBudget().max_tool_output_chars
 
 
-class _ProjectionSequenceRuntime(AgentRuntime):
+class _ProjectionSequenceRuntime(RuntimeHookRuntime):
     def __init__(self, *args, projections: list[str], **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._projections = iter(projections)
 
-    def _new_context_memory(self, task):
-        memory = super()._new_context_memory(task)
+    def configure_context_memory(self, task, memory):
         original = memory.retrieve
 
         def retrieve(total_context_tokens, retrieval_token_cap=None, *, projection_mode="legacy"):
@@ -185,7 +185,7 @@ def test_same_memory_retrieval_is_deduplicated_in_the_runtime_request_stream(
     )
 
     assert len(provider.requests) == 7
-    snapshot = runtime._context_service.publication_snapshot
+    snapshot = runtime._assembly.context_service.publication_snapshot
     assert snapshot is not None
     assert snapshot.delta_count == 0
     assert MemoryDeltaPublisher.replay(snapshot)["working_state"][0]["text"] == "same"
@@ -203,7 +203,7 @@ def test_real_runtime_exposes_v1_publisher_a_to_b_to_a_to_b_repeat_bug(
     )
 
     assert len(provider.requests) == 5
-    snapshot = runtime._context_service.publication_snapshot
+    snapshot = runtime._assembly.context_service.publication_snapshot
     assert snapshot is not None
     # The repeated A→B delta is globally deduplicated by V1, leaving the replayed state at A.
     assert MemoryDeltaPublisher.replay(snapshot)["working_state"][0]["text"] == "A"
@@ -277,7 +277,7 @@ def test_balanced_runtime_delays_soft_compression_without_exceeding_hard_budget(
         )
         result = runtime.run(task)
         assert result.status is TaskStatus.COMPLETED, result.error
-        policy = runtime._context_service.optimization_policy
+        policy = runtime._assembly.context_service.optimization_policy
         assert policy is not None
         for messages, tools in provider.requests:
             request_budget = compute_prefix_budget(
@@ -314,7 +314,7 @@ def test_balanced_runtime_delays_soft_compression_without_exceeding_hard_budget(
     assert all(
         "PATCHLOOP_EPOCH_COMPRESSION_BALANCED_V1" in messages[-1].content for messages in balanced
     )
-    policy = balanced_runtime._context_service.optimization_policy
+    policy = balanced_runtime._assembly.context_service.optimization_policy
     assert policy is not None
     decision_events = [
         event
@@ -437,7 +437,7 @@ def test_append_only_runtime_preserves_six_rounds_and_cyclic_memory(tmp_path: Pa
     ):
         assert _messages_are_prefix(previous, current)
         assert tools == current_tools
-    snapshot = runtime._context_service.publication_snapshot
+    snapshot = runtime._assembly.context_service.publication_snapshot
     assert snapshot.schema_version == "2.0"
     assert snapshot.delta_count == 4
     assert MemoryDeltaPublisher.replay(snapshot)["working_state"][0]["text"] == "C"
@@ -484,7 +484,7 @@ def test_failed_candidate_is_captured_without_committing_it_or_calling_model(
     assert ContextEngine.estimate_messages(rebuilt.messages) == observation["snapshot_tokens"]
     # The evidence describes a candidate, not a mutation of the committed publication.
     assert (
-        runtime._context_service.publication_snapshot.current_payload
+        runtime._assembly.context_service.publication_snapshot.current_payload
         != candidate["current_payload"]
     )
 
@@ -524,4 +524,4 @@ def test_initial_publication_overflow_records_input_before_any_fallback(
     assert result.status is TaskStatus.FAILED
     assert result.error and "memory snapshot" in result.error
     assert not provider.requests
-    assert runtime._context_service.publication_snapshot is None
+    assert runtime._assembly.context_service.publication_snapshot is None

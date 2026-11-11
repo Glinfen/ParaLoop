@@ -11,8 +11,8 @@ from patchloop.context.engine import ContextEngine
 from patchloop.context.models import ExecutionStateV1, TieredCompactionState
 from patchloop.context.presentation import semantic_hash
 from patchloop.domain import TaskExecutionConfig
+from patchloop.execution.bootstrap import binding_for_provider
 from patchloop.providers.base import ModelMessage, ProviderRequest
-from patchloop.runtime import AgentRuntime
 from tests.support.tiered_fixtures import config, selected, summary
 
 
@@ -218,7 +218,7 @@ def test_strict_selection(text):
 
 
 def make_state(*, ordinary=12000, binding=None):
-    binding = binding or AgentRuntime._binding_for_provider(None, None)
+    binding = binding or binding_for_provider(None, None)
     builder = ContextBuilder(
         ordinary_limit=ordinary, provider_binding=binding, max_output_tokens=512, summary_cap=4096
     )
@@ -267,7 +267,7 @@ def test_capacity_uses_complete_tiers(ordinary, allowed):
 
 @pytest.mark.parametrize("text", ["中" * 600, '"\\\n' * 700, "x" * 3000])
 def test_guard_increment_covers_actual_serialization(text):
-    binding = AgentRuntime._binding_for_provider(None, None)
+    binding = binding_for_provider(None, None)
     base = ProviderRequest(
         request_id="b", task_id="t", step_index=0, purpose="agent_step", messages=()
     )
@@ -314,7 +314,7 @@ def test_precise_feedback():
 def test_guard_can_exclude_a_tier_that_estimated_units_allow():
     from patchloop.providers.contracts import ProviderBinding
 
-    original = AgentRuntime._binding_for_provider(None, None)
+    original = binding_for_provider(None, None)
     data = original.model_dump(mode="json")
     data["capabilities"].update(context_window_tokens=2500, max_output_tokens=2048)
     data["generation"]["max_output_tokens"] = 2048
@@ -371,7 +371,7 @@ def test_new_request_parts_round_trip_without_changing_old_digests(part):
 def test_bound_provider_limits_cannot_be_clamped(change):
     from patchloop.providers.contracts import ProviderBinding
 
-    data = AgentRuntime._binding_for_provider(None, None).model_dump(mode="json")
+    data = binding_for_provider(None, None).model_dump(mode="json")
     data["fingerprint"] = ""
     if change == "retries":
         data["transport"]["max_retries"] = 1

@@ -114,19 +114,22 @@ class DiagnosticRuntime(AgentRuntime):
         self.source = source
         self.capture = capture
         super().__init__(*args, **kwargs)
+        new_calls = self._assembly.new_model_calls
+        self._assembly.new_model_calls = lambda *a, **kw: self._capture_calls(new_calls(*a, **kw))
+        self._assembly.new_context_service = self._diagnostic_context
 
-    def _new_context_service(self):
-        return DiagnosticContextService(
+    def _diagnostic_context(self):
+        self._assembly.context_service = DiagnosticContextService(
             binding=self.provider_binding,
-            provider_name=self._provider_name,
+            provider_name=self._assembly.provider_name,
             history=self.state_store,
             notes=self.state_store,
             clock=monotonic,
             source=self.source,
         )
+        return self._assembly.context_service
 
-    def _new_model_calls(self):
-        calls = super()._new_model_calls()
+    def _capture_calls(self, calls):
         original = calls.execute
 
         def execute(policy, request, admission_policy, *, emit):
@@ -137,10 +140,10 @@ class DiagnosticRuntime(AgentRuntime):
         calls.execute = execute
         return calls
 
-    def _execute(self, task, state):
-        self._task_deadline_monotonic = monotonic() + max(
-            0, task.budget.max_seconds - state.elapsed_seconds
-        )
+    def _drive(self, ready):
+        if isinstance(ready, Task):
+            return ready
+        task, state = ready.task, ready.checkpoint
         if state.last_tiered_compaction is not None or state.last_context_reduction is not None:
             return task
         if task.execution.tiered_compaction.prompt_version in {
@@ -169,22 +172,22 @@ class DiagnosticRuntime(AgentRuntime):
                 "messages": messages,
                 "tool_specifications": tools,
                 **cache.checkpoint_fields(),
-                "context_config_hash": self._context_identity(task, tools),
+                "context_config_hash": self._assembly.lifecycle.context_identity(task, tools),
                 "context_publication_state": publication,
             }
         )
-        self._context_service.restore(
-            self._bridge.turn_input(task),
+        self._assembly.context_service.restore(
+            self._assembly.bridge.turn_input(task),
             ContextRuntimeSnapshot.from_checkpoint_fields(state.model_dump()),
             tools,
         )
-        self._writer.save_checkpoint(state)
-        self._bind_context_preparation(task, state)
+        self._assembly.writer.save_checkpoint(state)
+        self._assembly.bind_context_preparation(task, state)
         budget = compute_prefix_budget(
             task.budget,
             self.provider_binding,
             tools,
-            max_output_tokens=self._ordinary_output_limit(task),
+            max_output_tokens=self._assembly.model_calls.ordinary_output_limit(self._assembly.model_call_policy(task)),
             tiered_compaction=task.execution.tiered_compaction,
         )
         builder = ContextBuilder(
@@ -192,11 +195,11 @@ class DiagnosticRuntime(AgentRuntime):
             ordinary_limit=budget.ordinary_limit,
             summary_cap=budget.summary_limit,
             provider_binding=self.provider_binding,
-            max_output_tokens=self._ordinary_output_limit(task),
+            max_output_tokens=self._assembly.model_calls.ordinary_output_limit(self._assembly.model_call_policy(task)),
         )
         try:
-            self._context_service._compact_tiered_window(
-                self._bridge.turn_input(task),
+            self._assembly.context_service._compact_tiered_window(
+                self._assembly.bridge.turn_input(task),
                 ContextPreparationState.from_checkpoint_fields(state.model_dump()),
                 messages,
                 tools,
@@ -213,10 +216,10 @@ class DiagnosticRuntime(AgentRuntime):
                 hard=True,
             )
         except ContextBudgetError as exc:
-            task.report = self._build_report(str(exc))
+            task.report = self._assembly.lifecycle.build_report(str(exc))
             task.transition_runtime(TaskRuntimeCondition.PAUSING)
             task.transition_runtime(TaskRuntimeCondition.PAUSED)
-            self._writer.persist_task(task)
+            self._assembly.writer.persist_task(task)
         return task
 
 
@@ -327,7 +330,9 @@ def _capture_source(source, binding, config, identity, repository):
             else config.selection_max_output_tokens + sum(config.summary_output_token_limits)
         )
         reserve = (
-            runtime._final_output_reserve(task)
+            runtime._assembly.model_calls.final_output_reserve(
+                runtime._assembly.model_call_policy(task)
+            )
             if task.execution.exploration_policy == "bounded_v1"
             and config.generation_policy != "inherit_client_v1"
             else 0

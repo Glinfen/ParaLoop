@@ -21,8 +21,8 @@ def test_capture_preserves_real_before_and_after_for_summary_and_reduction(tmp_p
     class InterruptOnce(AttributionRuntime):
         armed = crash
 
-        def _new_model_calls(self):
-            calls = super()._new_model_calls()
+        def configure_model_calls(self, calls):
+            calls = super().configure_model_calls(calls)
             original_commit_response = calls.commit_response
 
             def commit_response(request_id, value):

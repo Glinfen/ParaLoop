@@ -92,8 +92,12 @@ class CaptureRuntime(AgentRuntime):
     capture_directory: Path
     interrupt_after_summary = False
 
-    def _new_model_calls(self):
-        calls = super()._new_model_calls()
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        new_calls = self._assembly.new_model_calls
+        self._assembly.new_model_calls = lambda *a, **kw: self._capture_calls(new_calls(*a, **kw))
+
+    def _capture_calls(self, calls):
         original_commit_response = calls.commit_response
 
         def commit_response(request_id, response):

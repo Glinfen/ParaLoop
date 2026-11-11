@@ -1,21 +1,15 @@
 from __future__ import annotations
 
-import ast
 from pathlib import Path
+
+from tests.support.module_boundaries import imports
 
 PROJECT_ROOT = Path(__file__).parents[2]
 SOURCE_ROOT = PROJECT_ROOT / "src" / "patchloop"
 
 
 def _absolute_imports(path: Path) -> set[str]:
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    imports: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imports.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            imports.add(node.module)
-    return imports
+    return set(imports(path))
 
 
 def _files_under(relative_directory: str) -> list[Path]:
@@ -35,7 +29,12 @@ def test_memory_and_providers_do_not_depend_on_prompt_cache() -> None:
 
 def test_prompt_cache_does_not_depend_on_runtime_persistence_or_observability() -> None:
     imported = {name for path in _files_under("prompt_cache") for name in _absolute_imports(path)}
-    forbidden = ("patchloop.runtime", "patchloop.persistence", "patchloop.observability")
+    forbidden = (
+        "patchloop.runtime",
+        "patchloop.agent_loop",
+        "patchloop.persistence",
+        "patchloop.observability",
+    )
     assert not any(
         name == target or name.startswith(target + ".") for name in imported for target in forbidden
     )
