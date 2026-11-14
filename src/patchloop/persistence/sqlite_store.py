@@ -56,6 +56,8 @@ from patchloop.execution.policy import (
 from patchloop.memory.notes import TaskNoteContentV1
 from patchloop.memory.store import SQLiteMemoryStore
 from patchloop.persistence.checkpoint_models import RuntimeCheckpoint
+from patchloop.persistence.project_delivery import DeliveryStore
+from patchloop.persistence.projects import ProjectStore
 from patchloop.persistence.resources import StoreResources
 from patchloop.persistence_contracts import (
     LeaseGuard,
@@ -88,6 +90,14 @@ class SQLiteStore(SQLiteWorkspaceMixin):
         backup = migrations.initialize(path)
         memory = SQLiteMemoryStore(path, redactor)
         self._resources = StoreResources(path, redactor, continuation_codec, memory, backup)
+
+    @property
+    def projects(self) -> ProjectStore:
+        return ProjectStore(self.path)
+
+    @property
+    def deliveries(self) -> DeliveryStore:
+        return DeliveryStore(self._resources)
 
     @property
     def path(self) -> Path:
@@ -601,8 +611,10 @@ class SQLiteStore(SQLiteWorkspaceMixin):
     def put_policy_rule(self, rule: PolicyRule) -> PolicyRule:
         return approvals.put_policy_rule(self._resources, rule)
 
-    def list_policy_rules(self, workspace_ref: str) -> list[PolicyRule]:
-        return approvals.list_policy_rules(self._resources, workspace_ref)
+    def list_policy_rules(
+        self, workspace_ref: str, session_id: str | None = None
+    ) -> list[PolicyRule]:
+        return approvals.list_policy_rules(self._resources, workspace_ref, session_id)
 
     def get_grant(self, grant_id: str) -> ApprovalGrant:
         return approvals.get_grant(self._resources, grant_id)

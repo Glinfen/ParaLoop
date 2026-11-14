@@ -1,0 +1,1383 @@
+"""Parallel development and the delivery boundary via public project commands."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Event
+from typing import Any
+
+import pytest
+from typer.testing import CliRunner
+
+from patchloop import cli
+from patchloop.cli import app
+from patchloop.domain import Task, ToolCall
+from patchloop.execution.approvals import ApprovalService
+from patchloop.persistence import SQLiteStore
+from patchloop.persistence.project_delivery import DeliveryStore
+from patchloop.persistence.projects import ProjectStore
+from patchloop.project import integration
+from patchloop.project.delivery import ProjectIntegrator
+from patchloop.project.models import (
+    ArtifactManifest,
+    Dispatcher,
+    JobStatus,
+    Project,
+    ProjectConflict,
+    ProjectStatus,
+    ProjectTask,
+    TaskSpec,
+    now,
+)
+from patchloop.project.runner import ProjectRunner
+from patchloop.project.service import ProjectService
+from patchloop.providers.base import ModelMessage, ModelResponse, ModelUsage, ToolSpec
+from patchloop.providers.fake import FakeProvider
+from patchloop.sandbox import LocalProcessSandbox, SandboxResult
+from patchloop.session.service import SessionService
+from patchloop.sqlite_support import connect
+from patchloop.workspace.git import GitAdapter, GitError
+from patchloop.workspace.ownership import WorkspaceConflict
+from patchloop.workspace.service import WorkspaceService
+
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", *args], cwd=repo, capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    root = tmp_path / "repo"
+    root.mkdir()
+    git(root, "init", "-q")
+    git(root, "config", "core.autocrlf", "false")
+    git(root, "config", "user.name", "Test")
+    git(root, "config", "user.email", "test@example.test")
+    (root / "tracked.txt").write_bytes(b"initial\n")
+    (root / "check.py").write_text(
+        "from pathlib import Path\nassert Path('tracked.txt').read_bytes() == b'initial\\n'\n",
+        encoding="utf-8",
+    )
+    (root / "verify-answer.py").write_text(
+        "from pathlib import Path\nimport sys\n"
+        "path = sys.argv[2] if len(sys.argv) > 2 else 'answer.txt'\n"
+        "assert Path(path).read_text() == sys.argv[1]\n",
+        encoding="utf-8",
+    )
+    (root / ".gitignore").write_text(".patchloop/\n", encoding="utf-8")
+    git(root, "add", ".")
+    git(root, "commit", "-qm", "baseline")
+    (root / "tracked.txt").write_bytes(b"staged\n")
+    git(root, "add", "tracked.txt")
+    (root / "tracked.txt").write_bytes(b"unstaged\n")
+    (root / "local-plan.md").write_bytes(b"untracked plan")
+    return root
+
+
+def command(repo: Path, *args: str, expected: tuple[int, ...] = (0,)) -> dict[str, Any]:
+    result = CliRunner().invoke(app, ["project", "--repo", str(repo), *args])
+    assert result.exit_code in expected, (result.stdout, result.exception)
+    return json.loads(result.stdout)
+
+
+def initialization(repo: Path, argv: list[str] | None = None) -> tuple[dict[str, Any], list[str]]:
+    checks = repo.parent / "checks.json"
+    checks.write_text(
+        json.dumps({"checks": [argv or [sys.executable, "check.py"]]}), encoding="utf-8"
+    )
+    args = [
+        "init",
+        "--base",
+        "HEAD",
+        "--checks",
+        str(checks),
+        "--sandbox",
+        "local",
+    ]
+    result = command(repo, *args, expected=(10,))
+    store = SQLiteStore(repo / ".patchloop" / "patchloop.db")
+    approvals = []
+    for _ in range(4):
+        if result["status"] != "waiting_for_approval":
+            break
+        assert not GitAdapter().project_head(repo, result["project_id"])
+        approval = store.get_approval(result["approval_id"])
+        approvals.append(store.get_effect(approval.effect_id).tool_name)
+        assert result["next_command"][-2:] == [approval.id, "--approve"]
+        ApprovalService(store).decide_current(approval.id, approved=True, source="test")
+        result = command(repo, *args, expected=(0, 1, 10))
+    return result, approvals
+
+
+def test_project_verified_base_dirty_checkout_and_idempotent_queue(repo: Path) -> None:
+    index = (repo / ".git" / "index").read_bytes()
+    original = git(repo, "rev-parse", "HEAD")
+    project, approvals = initialization(repo)
+    assert approvals == [
+        "workspace.open_worktree",
+        "workspace.verify",
+        "workspace.initialize_project_ref",
+    ]
+    assert project["status"] == "active", project
+    p = project["project_id"]
+    assert git(repo, "rev-parse", project["ref"]) == original == project["accepted_sha"]
+    assert len(project["verification_ids"]) == 1
+    store = SQLiteStore(repo / ".patchloop" / "patchloop.db")
+    source = store.get_workspace(project["source_workspace_id"]).effective_root
+    # Reopen the exact crash boundary after the Git effect and terminal verification
+    # were persisted but before the project transaction made the base visible.
+    saved = store.projects.get(p)
+    interrupted = store.projects.update_project(
+        saved,
+        status=ProjectStatus.INITIALIZING,
+        phase="verify",
+        accepted_sha=None,
+        verification_ids=(),
+    )
+    attempts = store.list_executions(saved.verification_task_id)
+    recovered = ProjectService(store).advance_initialization(interrupted)
+    assert (
+        recovered.status == ProjectStatus.ACTIVE
+        and recovered.verification_ids == saved.verification_ids
+    )
+    assert store.list_executions(saved.verification_task_id) == attempts
+    assert store.get_task(saved.verification_task_id).runtime_condition == "ended"
+    close = CliRunner().invoke(
+        app, ["workspace", "close", project["source_workspace_id"], "--repo", str(repo)]
+    )
+    assert close.exit_code != 0 and "fixed project source" in close.output
+    assert source.is_dir()
+    assert store.get_session(saved.session_id).active_task_id is None
+    assert (source / "tracked.txt").read_bytes() == b"initial\n"
+    assert not (source / "local-plan.md").exists()
+    assert (repo / ".git" / "index").read_bytes() == index
+    assert (repo / "tracked.txt").read_bytes() == b"unstaged\n"
+    checks = str(repo.parent / "checks.json")
+    assert command(repo, "init", "--checks", checks, "--sandbox", "local")["project_id"] == p
+    spec = repo.parent / "spec.json"
+    frozen = {
+        "goal": "change tracked.txt",
+        "plan_text": "preserve the API",
+        "checks": [["python", "--version"]],
+    }
+    spec.write_text(json.dumps(frozen), encoding="utf-8")
+    args = ["submit", p, "--request-id", "A", "--spec", str(spec)]
+    first = command(repo, *args)
+    assert first["start_sha"] is None and first["sequence"] == 1
+    assert command(source, *args)["project_task_id"] == first["project_task_id"]
+    spec.write_text(json.dumps({**frozen, "goal": "different"}), encoding="utf-8")
+    assert command(repo, *args, expected=(12,))["status"] == "conflict"
+    assert store.projects.task(p, first["project_task_id"]).spec.plan_text == frozen["plan_text"]
+    assert command(repo, "cancel", p, first["project_task_id"])["status"] == "cancelled"
+    assert command(repo, "status", p)["tasks"][0]["runtime_status"] is None
+    assert (
+        command(repo, "init", "--checks", checks, "--sandbox", "docker", expected=(12,))["status"]
+        == "conflict"
+    )
+
+
+def test_failed_base_check_never_creates_ref(repo: Path) -> None:
+    project, approvals = initialization(repo, [sys.executable, "missing-check.py"])
+    assert approvals == ["workspace.open_worktree", "workspace.verify"]
+    assert project["status"] == "initial_check_failed" and "exited" in project["reason"]
+    assert len(project["verification_ids"]) == 1
+    assert project["accepted_sha"] is None
+    assert GitAdapter().project_head(repo, project["project_id"]) is None
+
+
+def test_second_cli_submits_while_first_worker_holds_writer(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    projection, _ = initialization(repo)
+    assert projection["status"] == "active", projection
+    p = projection["project_id"]
+    store = SQLiteStore(repo / ".patchloop" / "patchloop.db")
+    anchor = store.get_workspace(projection["source_workspace_id"])
+    untrusted = anchor.effective_root / ".patchloop"
+    untrusted.mkdir(exist_ok=True)
+    (untrusted / "policy.json").write_text("invalid worker-controlled policy")
+    entered = {name: Event() for name in ("A", "B")}
+    release = {name: Event() for name in ("A", "B")}
+    stop = Event()
+    runtime = cli._session_runtime_service
+
+    def scripted(services: cli.WorkspaceServices, task: Task) -> SessionService:
+        label = task.goal.splitlines()[0]
+        assert "Requested checks (argv)" in task.goal
+        local_settings = Path(task.repository) / ".patchloop"
+        local_settings.mkdir(exist_ok=True)
+        (local_settings / "policy.json").write_text("invalid worker-controlled policy")
+
+        class Model:
+            name = "test-script"
+            binding = task.execution.provider
+
+            def complete(
+                self, messages: list[ModelMessage], tools: list[ToolSpec]
+            ) -> ModelResponse:
+                result = Path(task.repository) / f"answer-{label}.txt"
+                usage = ModelUsage(
+                    input_tokens=40,
+                    output_tokens=10,
+                    cost_status="estimated",
+                    input_tokens_reported=True,
+                    output_tokens_reported=True,
+                )
+                if not result.exists():
+                    return ModelResponse(
+                        usage=usage,
+                        tool_calls=[
+                            ToolCall(
+                                name="create_file",
+                                arguments={"path": result.name, "content": label},
+                            )
+                        ],
+                    )
+                assert result.read_text() == label
+                (result.parent / ".coverage").write_bytes(b"test output")
+                entered[label].set()
+                if not release[label].wait(480):
+                    raise RuntimeError("test worker barrier timed out")
+                return ModelResponse(content="Development finished", usage=usage)
+
+        return runtime(services, task, provider=Model())
+
+    monkeypatch.setattr(cli, "_session_runtime_service", scripted)
+    run = ProjectRunner.run
+
+    def foreground(runner: ProjectRunner, project_id: str) -> None:
+        runner.interval = 0.05
+        run(runner, project_id, stop)
+
+    monkeypatch.setattr(ProjectRunner, "run", foreground)
+
+    def external_submit(label: str) -> dict[str, Any]:
+        spec = repo.parent / f"{label}.json"
+        spec.write_text(
+            json.dumps(
+                {
+                    "goal": label,
+                    "plan_text": f"Implement {label}",
+                    "checks": [[sys.executable, "verify-answer.py", label, f"answer-{label}.txt"]],
+                }
+            ),
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "patchloop",
+                "project",
+                "--repo",
+                str(repo),
+                "submit",
+                p,
+                "--request-id",
+                label,
+                "--spec",
+                str(spec),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+        return json.loads(result.stdout)
+
+    def wait_until(predicate: Callable[[], bool]) -> None:
+        started = time.monotonic()
+        progress_at = started
+        observed = None
+        while not predicate():
+            tasks = store.projects.tasks(p)
+            progress = tuple(
+                (j.id, j.phase, j.status, j.approval_id, j.artifact_sha) for j in tasks
+            )
+            if progress != observed:
+                observed = progress
+                progress_at = time.monotonic()
+            for job in tasks:
+                assert job.status not in {
+                    JobStatus.ATTENTION,
+                    JobStatus.FAILED,
+                    JobStatus.ENVIRONMENT_ERROR,
+                }, (job.request_id, job.reason)
+                if (
+                    job.request_id != "Q"
+                    and job.approval_id
+                    and store.get_approval(job.approval_id).status == "pending"
+                ):
+                    ApprovalService(store).decide_current(
+                        job.approval_id, approved=True, source="test"
+                    )
+            if dispatch.done():
+                dispatch.result()
+                assert predicate(), "dispatcher stopped before the requested boundary"
+                return
+            # Several separately approved Git operations can take over 90s on Windows.
+            # Preserve the stall deadline and also bound total time if states oscillate.
+            elapsed = time.monotonic()
+            assert elapsed - progress_at < 90 and elapsed - started < 300, [
+                (j.status, j.phase, j.reason) for j in tasks
+            ]
+            time.sleep(0.05)
+
+    a = external_submit("A")
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        dispatch = executor.submit(
+            app, args=["project", "--repo", str(repo), "run", p], standalone_mode=False
+        )
+        try:
+            wait_until(entered["A"].is_set)
+            rival = subprocess.run(
+                [sys.executable, "-m", "patchloop", "project", "--repo", str(repo), "run", p],
+                capture_output=True,
+                text=True,
+                timeout=25,
+            )
+            assert rival.returncode == 12 and json.loads(rival.stdout)["status"] == "conflict"
+            # A user's new commit advances HEAD while A still owns the old detached checkout.
+            git(repo, "commit", "-qm", "user commit")
+            user_head = git(repo, "rev-parse", "HEAD")
+            user_index = (repo / ".git" / "index").read_bytes()
+            resumed = command(
+                repo, "init", "--checks", str(repo.parent / "checks.json"), "--sandbox", "local"
+            )
+            assert resumed["accepted_sha"] == projection["accepted_sha"]
+            q = external_submit("Q")
+            wait_until(
+                lambda: store.projects.task(p, q["project_task_id"]).status == JobStatus.WAITING
+            )
+            b = external_submit("B")
+            wait_until(entered["B"].is_set)
+            c = external_submit("C")
+            assert command(repo, "status", p)["tasks"][-1]["status"] == "queued"
+            with connect(store.path) as db:
+                writers = db.execute(
+                    "SELECT task_id,repository_path FROM workspace_leases "
+                    "WHERE task_id IN (?,?) AND lease_expires_at>?",
+                    (a["runtime_task_id"], b["runtime_task_id"], now().isoformat()),
+                ).fetchall()
+            assert {r[0] for r in writers} == {a["runtime_task_id"], b["runtime_task_id"]}
+            assert len({r[1] for r in writers}) == 2
+            assert command(repo, "cancel", p, c["project_task_id"])["status"] == "cancelled"
+            command(repo, "cancel", p, q["project_task_id"])
+            wait_until(
+                lambda: store.projects.task(p, q["project_task_id"]).status == JobStatus.CANCELLED
+            )
+            release["B"].set()
+            wait_until(
+                lambda: store.projects.task(p, b["project_task_id"]).status == JobStatus.DELIVERED
+            )
+            jobs = [j for j in command(repo, "status", p)["tasks"] if j["request_id"] in {"A", "B"}]
+            assert jobs[0]["status"] == "developing" and jobs[1]["runtime_status"] == "completed"
+            assert jobs[1]["delivery_sequence"] == jobs[1]["ready_sequence"] == 1
+            artifact = jobs[1]["artifact_sha"]
+            assert artifact == git(repo, "rev-parse", jobs[1]["input_ref"])
+            assert jobs[1]["delivery_sha"] == artifact == git(repo, "rev-parse", projection["ref"])
+            assert git(repo, "show", artifact + ":answer-B.txt") == "B"
+            assert jobs[1]["artifact_kind"] == "changes"
+            assert list(jobs[1]["artifact_manifest"]["paths"]) == ["answer-B.txt"]
+            assert jobs[1]["artifact_manifest"]["excluded_paths"] == [".coverage"]
+            assert (
+                ".coverage" not in git(repo, "ls-tree", "-r", "--name-only", artifact).splitlines()
+            )
+            assert len(jobs[1]["artifact_manifest"]["verification_ids"]) == 1
+            for row in jobs[:2]:
+                worktree = Path(row["effective_root"])
+                assert (worktree / f"answer-{row['request_id']}.txt").read_text() == row[
+                    "request_id"
+                ]
+                assert (worktree / "tracked.txt").read_bytes() == b"initial\n"
+                assert not (worktree / "local-plan.md").exists()
+                assert row["start_sha"] == projection["accepted_sha"]
+                assert git(worktree, "rev-parse", "HEAD") == (
+                    row["artifact_sha"] or row["start_sha"]
+                )
+                assert (store.path.parent / "traces" / (row["runtime_task_id"] + ".jsonl")).exists()
+            assert not (repo / "answer-B.txt").exists()
+            interrupted = Event()
+            transition = ProjectStore.transition
+
+            def stop_at_result(
+                db: ProjectStore, lease: Dispatcher, job: ProjectTask, **changes: Any
+            ) -> ProjectTask:
+                if (
+                    job.request_id == "A"
+                    and changes.get("status") == JobStatus.FREEZING
+                    and (not interrupted.is_set() or stop.is_set())
+                ):
+                    stop.set()
+                    interrupted.set()
+                    raise ProjectConflict("simulated exit before recording the runtime outcome")
+                return transition(db, lease, job, **changes)
+
+            monkeypatch.setattr(ProjectStore, "transition", stop_at_result)
+            release["A"].set()
+            assert interrupted.wait(30)
+            dispatch.result(timeout=30)
+            assert store.get_task(a["runtime_task_id"]).status == "completed"
+            assert store.projects.task(p, a["project_task_id"]).status == JobStatus.DEVELOPING
+            attempts = store.list_executions(a["runtime_task_id"])
+            pinned = Event()
+
+            def stop_after_pin(
+                db: ProjectStore, lease: Dispatcher, job: ProjectTask, **changes: Any
+            ) -> ProjectTask:
+                if job.request_id == "A" and changes.get("status") == JobStatus.READY:
+                    stop.set()
+                    pinned.set()
+                    raise ProjectConflict("simulated exit after Git pin before recording artifact")
+                return transition(db, lease, job, **changes)
+
+            monkeypatch.setattr(ProjectStore, "transition", stop_after_pin)
+            stop.clear()
+            dispatch = executor.submit(
+                app, args=["project", "--repo", str(repo), "run", p], standalone_mode=False
+            )
+            wait_until(pinned.is_set)
+            dispatch.result(timeout=30)
+            recorded = store.projects.task(p, a["project_task_id"])
+            assert recorded.status == JobStatus.FREEZING and recorded.artifact_sha is None
+            assert store.get_task(recorded.freeze_id).status == "completed"
+            assert recorded.manifest and recorded.manifest.plan_id
+            sha = git(repo, "rev-parse", recorded.input_ref)
+            assert store.get_commit_plan(recorded.manifest.plan_id).commit_revision == sha
+            before = store.list_effects(recorded.freeze_id)
+            assert sorted(e.tool_name for e in before if e.status == "succeeded") == [
+                "workspace.commit",
+                "workspace.pin_project_input",
+                "workspace.verify",
+            ]
+            monkeypatch.setattr(ProjectStore, "transition", transition)
+            published = Event()
+            finish = DeliveryStore.finish
+
+            def crash_after_git(
+                db: DeliveryStore, lease: Dispatcher, attempt: Any, actual: str | None
+            ) -> ProjectTask:
+                stop.set()
+                published.set()
+                raise ProjectConflict("simulated exit after settling the Git publication")
+
+            monkeypatch.setattr(DeliveryStore, "finish", crash_after_git)
+            stop.clear()
+            dispatch = executor.submit(
+                app, args=["project", "--repo", str(repo), "run", p], standalone_mode=False
+            )
+            wait_until(published.is_set)
+            dispatch.result(timeout=30)
+            pending = command(repo, "status", p)
+            assert pending["accepted_sha"] == artifact and pending["delivery_sequence"] == 1
+            settled_head = git(repo, "rev-parse", projection["ref"])
+            assert settled_head != artifact and pending["publishing_attempt"]
+            candidate_task = "workspace-maintenance-verify-" + pending["publishing_attempt"]
+            settled_effects = store.list_effects(candidate_task)
+            monkeypatch.setattr(DeliveryStore, "finish", finish)
+            stop.clear()
+            dispatch = executor.submit(
+                app, args=["project", "--repo", str(repo), "run", p], standalone_mode=False
+            )
+            wait_until(
+                lambda: store.projects.task(p, a["project_task_id"]).status == JobStatus.DELIVERED
+            )
+            assert store.list_effects(candidate_task) == settled_effects
+            assert store.projects.task(p, recorded.id).artifact_sha == sha
+            assert store.list_effects(recorded.freeze_id) == before
+            assert store.list_executions(a["runtime_task_id"]) == attempts
+            status = command(repo, "status", p)
+            assert status["delivery_sequence"] == 2
+            assert status["accepted_sha"] == git(repo, "rev-parse", projection["ref"])
+            assert git(repo, "show", "-s", "--format=%P", status["accepted_sha"]).split() == [
+                artifact,
+                sha,
+            ]
+            combined = next(j for j in status["tasks"] if j["request_id"] == "A")[
+                "integration_attempts"
+            ][-1]
+            assert [s["owner"] for s in combined["sources"]] == [
+                p,
+                b["project_task_id"],
+                a["project_task_id"],
+            ]
+            assert len(combined["results"]) == 3
+            assert all(
+                r["head"] == status["accepted_sha"]
+                and r["returncode"] == 0
+                and r["sandbox_backend"] == "local"
+                for r in combined["results"]
+            )
+            checkout = repo.parent / "independent-review"
+            git(
+                repo,
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                str(checkout),
+                status["accepted_sha"],
+            )
+            assert (checkout / "tracked.txt").read_bytes() == b"initial\n"
+            for name in ("A", "B"):
+                assert (checkout / f"answer-{name}.txt").read_text() == name
+            assert git(repo, "rev-parse", "HEAD") == user_head
+            assert (repo / ".git" / "index").read_bytes() == user_index
+            # Losing the anchor's marker blocks fresh work before any runtime task starts.
+            assert anchor.worktree_git_dir is not None
+            (anchor.worktree_git_dir / "patchloop-owner").write_text("different owner")
+            d = external_submit("D")
+            deadline = time.monotonic() + 30
+            while store.projects.task(p, d["project_task_id"]).status != JobStatus.ATTENTION:
+                assert time.monotonic() < deadline
+                time.sleep(0.05)
+            failed = command(repo, "status", p)["tasks"][-1]
+            assert "ownership" in failed["reason"] and failed["runtime_status"] is None
+        finally:
+            release["A"].set()
+            release["B"].set()
+            stop.set()
+            dispatch.result(timeout=45)
+
+
+def finish_worker(
+    service: ProjectService,
+    lease: Dispatcher,
+    project: Project,
+    label: str,
+    checks: tuple[tuple[str, ...], ...],
+    *,
+    write: bool = False,
+    change: tuple[str, str] | None = None,
+    repair: ProjectTask | None = None,
+    edit: ToolCall | None = None,
+) -> tuple[ProjectRunner, ProjectTask]:
+    """Stop at the actual development/freeze boundary without a polling thread."""
+    services = cli.WorkspaceServices(project.repository)
+    usage = ModelUsage(
+        input_tokens=20,
+        output_tokens=8,
+        cost_status="estimated",
+        input_tokens_reported=True,
+        output_tokens_reported=True,
+    )
+    responses = []
+    if edit:
+        responses.append(ModelResponse(usage=usage, tool_calls=[edit]))
+    elif write or change:
+        path, content = change or ("answer.txt", label)
+        responses.append(
+            ModelResponse(
+                usage=usage,
+                tool_calls=[
+                    ToolCall(name="create_file", arguments={"path": path, "content": content})
+                ],
+            )
+        )
+    responses.append(ModelResponse(content="Done", usage=usage))
+
+    class Model(FakeProvider):
+        binding = project.execution.provider
+
+    model = Model(responses)
+    runner = ProjectRunner(
+        service, lambda task: cli._session_runtime_service(services, task, provider=model)
+    )
+    job = repair or service.projects.submit(
+        project.id, label.replace(" ", "-"), TaskSpec(goal=label, checks=checks)
+    )
+    for _ in range(8):
+        service.projects.renew(lease, 600)
+        claim = service.projects.claim(lease, set())
+        assert claim and claim.id == job.id
+        runner._drive(lease, project, claim)
+        job = service.projects.task(project.id, job.id)
+        if job.status == JobStatus.FREEZING:
+            return runner, job
+        assert job.status == JobStatus.WAITING and job.approval_id, job.reason
+        ApprovalService(service.store).decide_current(job.approval_id, approved=True, source="test")
+    pytest.fail("worker did not finish")
+
+
+def advance_freeze(
+    runner: ProjectRunner,
+    lease: Dispatcher,
+    project: Project,
+    job: ProjectTask,
+    before_approve: Callable[[str, ProjectTask], Dispatcher | None] | None = None,
+) -> ProjectTask:
+    for _ in range(12):
+        runner.projects.renew(lease, 600)
+        claim = runner.projects.claim_freeze(lease)
+        assert claim and claim.id == job.id
+        runner._freeze(lease, project, claim)
+        job = runner.projects.task(project.id, job.id)
+        if job.status != JobStatus.WAITING:
+            return job
+        assert job.approval_id
+        approval = runner.store.get_approval(job.approval_id)
+        if before_approve:
+            lease = (
+                before_approve(runner.store.get_effect(approval.effect_id).tool_name, job) or lease
+            )
+        ApprovalService(runner.store).decide_current(approval.id, approved=True, source="test")
+    pytest.fail("artifact did not settle")
+
+
+def advance_delivery(
+    service: ProjectService, lease: Dispatcher, job: ProjectTask, *, before_publish: bool = False
+) -> ProjectTask:
+    for _ in range(18):
+        service.projects.renew(lease, 600)
+        claimed = service.deliveries.claim(lease)
+        assert claimed and claimed[0].id == job.id
+        ProjectIntegrator(service, lease, *claimed).run()
+        job = service.projects.task(job.project_id, job.id)
+        if job.status == JobStatus.INTEGRATING:
+            continue
+        if job.status != JobStatus.WAITING:
+            return job
+        assert job.approval_id
+        approval = service.store.get_approval(job.approval_id)
+        if (
+            before_publish
+            and service.store.get_effect(approval.effect_id).tool_name
+            == "workspace.publish_project"
+        ):
+            return job
+        ApprovalService(service.store).decide_current(approval.id, approved=True, source="test")
+    pytest.fail("candidate did not settle")
+
+
+def test_reproducible_combined_failure_repairs_from_candidate_and_preserves_export(
+    repo: Path,
+) -> None:
+    files = {
+        "catalog.py": (
+            "from pathlib import Path\ndef rows():\n"
+            "    return [{'name': 'one'}] if Path('new-format').exists() else ['one']\n"
+        ),
+        "check-export.py": "from exporter import export\nassert export() == 'ONE'\n",
+        "check-api.py": "from catalog import rows\nassert rows() == [{'name': 'one'}]\n",
+    }
+    for path, content in files.items():
+        (repo / path).write_text(content, encoding="utf-8")
+    git(repo, "add", "--", *files)
+    git(repo, "commit", "--only", "-qm", "visible feature acceptance", "--", *files)
+    initial, _ = initialization(repo)
+    service = ProjectService(SQLiteStore(repo / ".patchloop" / "patchloop.db"))
+    project = service.projects.get(initial["project_id"])
+    lease = service.projects.acquire(project.id, "test", 600)
+    runner, b = finish_worker(
+        service,
+        lease,
+        project,
+        "export",
+        ((sys.executable, "check-export.py"),),
+        change=(
+            "exporter.py",
+            "from catalog import rows\ndef export():\n"
+            "    return ','.join(v.upper() for v in rows())\n",
+        ),
+    )
+    b = advance_freeze(runner, lease, project, b)
+    runner, a = finish_worker(
+        service,
+        lease,
+        project,
+        "api",
+        ((sys.executable, "check-api.py"),),
+        change=("new-format", "enabled"),
+    )
+    a = advance_freeze(runner, lease, project, a)
+    assert (
+        a.status == b.status == JobStatus.READY
+        and a.start_sha == b.start_sha == project.initial_sha
+    )
+    b = advance_delivery(service, lease, b)
+    assert b.status == JobStatus.DELIVERED, b.reason
+    a = advance_delivery(service, lease, a)
+    assert a.status == JobStatus.REWORK and a.repair_job_id, a.reason
+    attempt, repeat = service.task_status(a)["integration_attempts"]
+    assert repeat["reproduction_of"] == attempt["id"]
+    assert repeat["workspace_id"] != attempt["workspace_id"]
+    assert len(repeat["results"]) == 1 and repeat["results"][0]["head"] == attempt["candidate_sha"]
+    assert attempt["failure_kind"] == "check_failed" and attempt["conflicts"] == []
+    assert git(repo, "show", "-s", "--format=%P", attempt["candidate_sha"]).split() == [
+        b.artifact_sha,
+        a.artifact_sha,
+    ]
+    failed = attempt["results"][-1]
+    assert failed["command"][-1] == "check-export.py" and failed["returncode"] != 0
+    assert (
+        "AttributeError" in failed["result_summary"] and failed["head"] == attempt["candidate_sha"]
+    )
+    assert attempt["publication_id"] is None and a.delivery_sha is None
+    latest = service.projects.get(project.id)
+    assert latest.delivery_sequence == 1 and latest.accepted_sha == b.delivery_sha == git(
+        repo, "rev-parse", project.ref
+    )
+    repair = service.projects.task(project.id, a.repair_job_id)
+    assert (
+        repair.start_sha == attempt["candidate_sha"]
+        and repair.runtime_id == repeat["repair_task_id"]
+    )
+    for value in ("export", "api", "check-export.py", "AttributeError"):
+        assert value in repair.spec.prompt()
+    runner, repair = finish_worker(
+        service,
+        lease,
+        project,
+        "",
+        (),
+        repair=repair,
+        edit=ToolCall(
+            name="replace_text",
+            arguments={
+                "path": "exporter.py",
+                "old_text": "v.upper()",
+                "new_text": "(v['name'] if isinstance(v, dict) else v).upper()",
+            },
+        ),
+    )
+    repair = advance_freeze(runner, lease, project, repair)
+    assert repair.status == JobStatus.READY, repair.reason
+    a = advance_delivery(service, lease, a)
+    assert a.status == JobStatus.DELIVERED and a.delivery_sequence == 2, a.reason
+    status = command(repo, "status", project.id)
+    assert len(status["tasks"]) == 2 and status["accepted_sha"] == a.delivery_sha
+    record = next(j for j in status["tasks"] if j["project_task_id"] == a.id)
+    assert record["repair"]["artifact_sha"] == repair.artifact_sha
+    final = record["integration_attempts"][-1]
+    assert final["repair_of"] == repeat["id"] and final["repair_sha"] == repair.artifact_sha
+    assert [r["command"][-1] for r in final["results"]] == [
+        "check.py",
+        "check-export.py",
+        "check-api.py",
+    ]
+    assert git(repo, "rev-parse", a.input_ref) == a.artifact_sha
+    checkout = repo.parent / "independent-repaired"
+    git(repo, "worktree", "add", "-q", "--detach", str(checkout), str(a.delivery_sha))
+    for script in ("check-export.py", "check-api.py"):
+        subprocess.run([sys.executable, script], cwd=checkout, check=True)
+    old_handle = service.store.get_workspace(attempt["workspace_id"])
+    workspace = WorkspaceService(service.store)
+    workspace.check_project_action(old_handle, "close")
+    receipt_ref = final["publication_intent"]["receipt"]
+    git(repo, "update-ref", receipt_ref, project.initial_sha, str(a.delivery_sha))
+    with pytest.raises(WorkspaceConflict, match="publication receipt"):
+        workspace.check_project_action(old_handle, "close")
+    assert old_handle.effective_root.is_dir()
+
+
+@pytest.mark.parametrize("repair_content", ["B+A", "only A", "keep accepted"])
+def test_text_repair_from_accepted_head_checks_later_deliveries_and_stops_once(
+    repo: Path,
+    repair_content: str,
+) -> None:
+    (repo / "contains.py").write_text(
+        "from pathlib import Path\nimport sys\n"
+        "value = Path('answer.txt').read_text()\n"
+        "assert value if sys.argv[1] == 'nonempty' else sys.argv[1] in value\n",
+        encoding="utf-8",
+    )
+    git(repo, "add", "--", "contains.py")
+    git(repo, "commit", "--only", "-qm", "membership checks", "--", "contains.py")
+    initial, _ = initialization(repo)
+    service = ProjectService(SQLiteStore(repo / ".patchloop" / "patchloop.db"))
+    project = service.projects.get(initial["project_id"])
+    lease = service.projects.acquire(project.id, "test", 600)
+    workers = []
+    for label in ("B", "A", "independent"):
+        required = "nonempty" if label == "A" and repair_content == "keep accepted" else label
+        check = (
+            ((sys.executable, "contains.py", required),)
+            if label in ("B", "A")
+            else ((sys.executable, "verify-answer.py", label, "extra.txt"),)
+        )
+        runner, dev = finish_worker(
+            service,
+            lease,
+            project,
+            label,
+            check,
+            change=("extra.txt" if label == "independent" else "answer.txt", label),
+        )
+        workers.append(advance_freeze(runner, lease, project, dev))
+    b, a, other = workers
+    b = advance_delivery(service, lease, b)
+    a = advance_delivery(service, lease, a)
+    assert a.status == JobStatus.REWORK and a.repair_job_id, a.reason
+    (conflict,) = service.deliveries.history(a.id)
+    repair = service.projects.task(project.id, a.repair_job_id)
+    assert conflict.conflicts == ("answer.txt",) and conflict.candidate_sha is None
+    assert repair.start_sha == b.delivery_sha and repair.runtime_id == conflict.repair_task_id
+    assert "diff --git" in repair.spec.prompt() and "+A" in repair.spec.prompt()
+    # Widen the accepted head and its contract while the repair is still queued.
+    other = advance_delivery(service, lease, other)
+    assert other.status == JobStatus.DELIVERED
+    runner, repair = finish_worker(
+        service,
+        lease,
+        project,
+        "",
+        (),
+        repair=repair,
+        edit=ToolCall(
+            name="replace_text",
+            arguments={"path": "answer.txt", "old_text": "B", "new_text": repair_content},
+        )
+        if repair_content != "keep accepted"
+        else None,
+    )
+    repair = advance_freeze(runner, lease, project, repair)
+    assert repair.status == JobStatus.READY, repair.reason
+    a = advance_delivery(service, lease, a)
+    latest = service.projects.get(project.id)
+    first, last = service.deliveries.history(a.id)
+    assert last.repair_of == first.id and last.repair_sha == repair.artifact_sha
+    assert last.expected_sha == other.delivery_sha and [s.owner for s in last.sources] == [
+        project.id,
+        b.id,
+        other.id,
+        a.id,
+    ]
+    assert len(service.projects.tasks(project.id)) == 3
+    assert service.projects.claim(lease, set()) is None and service.deliveries.claim(lease) is None
+    if repair_content == "only A":
+        assert a.status == JobStatus.ATTENTION and a.repair_job_id == repair.id
+        assert last.failure_kind == "check_failed" and last.failed_command == b.spec.checks[0]
+        assert latest.delivery_sequence == 2 and latest.accepted_sha == other.delivery_sha
+    else:
+        assert a.status == JobStatus.DELIVERED and latest.delivery_sequence == 3, a.reason
+        assert latest.accepted_sha == a.delivery_sha
+        assert git(repo, "show", project.ref + ":answer.txt") == (
+            "B" if repair_content == "keep accepted" else "B+A"
+        )
+        if repair_content == "keep accepted":
+            assert repair.artifact_sha == repair.start_sha == b.delivery_sha
+        assert git(repo, "show", project.ref + ":extra.txt") == "independent"
+        for sha in (b.delivery_sha, a.artifact_sha, repair.artifact_sha, other.delivery_sha):
+            git(repo, "merge-base", "--is-ancestor", str(sha), project.ref)
+    assert git(repo, "rev-parse", project.ref) == latest.accepted_sha
+
+
+def test_no_change_publication_invalidates_pending_candidate_even_at_same_sha(repo: Path) -> None:
+    initial, _ = initialization(repo)
+    service = ProjectService(SQLiteStore(repo / ".patchloop" / "patchloop.db"))
+    project = service.projects.get(initial["project_id"])
+    lease = service.projects.acquire(project.id, "test", 600)
+    check = (sys.executable, "check.py")
+    runner, a = finish_worker(service, lease, project, "first", (check,))
+    a = advance_freeze(runner, lease, project, a)
+    a = advance_delivery(service, lease, a, before_publish=True)
+    assert a.status == JobStatus.WAITING and a.approval_id, a.reason
+    old = service.deliveries.history(a.id)[0]
+    assert old.publication_id and old.expected_sequence == 0
+    extra = (*check, "extra-acceptance")
+    runner, b = finish_worker(service, lease, project, "second", (check, extra))
+    b = advance_freeze(runner, lease, project, b)
+    b = advance_delivery(service, lease, b)
+    assert b.delivery_sha == project.initial_sha and b.delivery_sequence == 1, b.reason
+    a = advance_delivery(service, lease, a)
+    assert a.delivery_sha == project.initial_sha and a.delivery_sequence == 2, a.reason
+    obsolete, final = service.deliveries.history(a.id)
+    assert obsolete.phase == "superseded" and final.expected_sequence == 1
+    assert final.publication_id != old.publication_id and final.candidate_sha == old.candidate_sha
+    assert final.commands == (check, extra) and len(final.verification_ids) == 2
+    assert not set(old.verification_ids).intersection(final.verification_ids)
+    assert service.deliveries.claim(lease) is None
+
+
+def test_passing_clean_reproduction_requires_review_without_spending_repair(repo: Path) -> None:
+    flag = repo.parent / "first-candidate-failed"
+    (repo / "flaky.py").write_text(
+        "from pathlib import Path\n"
+        f"flag = Path({str(flag)!r})\n"
+        "if 'project-candidate-' in Path.cwd().name and not flag.exists():\n"
+        "    flag.touch()\n    assert False, 'transient failure'\n"
+        "assert Path('tracked.txt').read_bytes() == b'initial\\n'\n",
+        encoding="utf-8",
+    )
+    git(repo, "add", "--", "flaky.py")
+    git(repo, "commit", "--only", "-qm", "controlled transient check", "--", "flaky.py")
+    initial, _ = initialization(repo)
+    service = ProjectService(SQLiteStore(repo / ".patchloop" / "patchloop.db"))
+    project = service.projects.get(initial["project_id"])
+    lease = service.projects.acquire(project.id, "test", 600)
+    runner, job = finish_worker(service, lease, project, "flaky", ((sys.executable, "flaky.py"),))
+    job = advance_freeze(runner, lease, project, job)
+    job = advance_delivery(service, lease, job)
+    assert job.status == JobStatus.ATTENTION and job.repair_job_id is None, job.reason
+    original, repeat = service.deliveries.history(job.id)
+    assert original.failure_kind == "check_failed" and repeat.reproduction_of == original.id
+    assert repeat.failure_kind == "check_not_reproduced" and len(repeat.verification_ids) == 1
+    assert git(repo, "rev-parse", project.ref) == project.initial_sha
+    assert service.projects.claim(lease, set()) is None
+
+
+@pytest.mark.parametrize(
+    ("stop_at", "intervention", "same_sha", "expected"),
+    [
+        ("before_reservation", "cancel", False, JobStatus.CANCELLED),
+        ("before", "none", False, JobStatus.DELIVERED),
+        ("before", "cancel", True, JobStatus.CANCELLED),
+        ("after", "cancel", True, JobStatus.DELIVERED),
+        ("ack_lost", "none", False, JobStatus.DELIVERED),
+        ("before", "external_ref", False, JobStatus.ATTENTION),
+        ("after", "unknown_check", False, JobStatus.ATTENTION),
+    ],
+)
+def test_process_exit_during_approved_publication(
+    repo: Path, stop_at: str, intervention: str, same_sha: bool, expected: JobStatus
+) -> None:
+    initial, _ = initialization(repo)
+    store = SQLiteStore(repo / ".patchloop" / "patchloop.db")
+    service = ProjectService(store)
+    project = store.projects.get(initial["project_id"])
+    lease = store.projects.acquire(project.id, "original", 600)
+    # Seed the already-frozen input boundary. Verification, approval, Git, crash
+    # and recovery below all use the production path.
+    job = store.projects.submit(
+        project.id, "publication", TaskSpec(goal="publish", checks=project.checks.checks)
+    )
+    claimed = store.projects.claim(lease, set())
+    assert claimed and claimed.id == job.id
+    base = project.initial_sha
+    revision = (
+        base
+        if same_sha
+        else service.git.build_commit(repo, base, "input", {"feature": (b"ok", 0o100644)})
+    )
+    frozen = store.projects.transition(lease, claimed, status=JobStatus.FREEZING)
+    service.git.create_project_input(repo, project.id, job.id, revision)
+    frozen = store.projects.transition(
+        lease,
+        frozen,
+        manifest=ArtifactManifest(
+            checked_base=base,
+            paths={} if same_sha else {"feature": "fixture"},
+            verification_ids=("worker-check",),
+        ),
+    )
+    job = store.projects.transition(lease, frozen, artifact_sha=revision, status=JobStatus.READY)
+    waiting = advance_delivery(service, lease, job, before_publish=True)
+    assert waiting.approval_id and waiting.integration_id
+    ApprovalService(store).decide_current(waiting.approval_id, approved=True, source="test")
+    if stop_at == "before_reservation":
+        service.cancel(project.id, job.id)
+        ProjectRunner(service, lambda _: pytest.fail("cancel invoked a worker"))._settle_cancels(
+            lease, set()
+        )
+        assert store.projects.task(project.id, job.id).status == JobStatus.CANCELLED
+        assert (
+            service.deliveries.claim(lease) is None
+            and store.projects.get(project.id).publishing_attempt is None
+        )
+        assert not store.get_effect(
+            store.get_approval(waiting.approval_id).effect_id
+        ).approval_consumed
+        assert git(repo, "rev-parse", project.ref) == base
+        return
+    script = """
+import os, sys
+from datetime import timedelta
+from functools import partial
+from pathlib import Path
+from patchloop.execution.ownership import ExecutionOwnershipManager, LeasePolicy
+from patchloop.persistence import SQLiteStore
+from patchloop.project import workspaces
+from patchloop.project.delivery import ProjectIntegrator
+from patchloop.project.models import Dispatcher
+from patchloop.project.service import ProjectService
+from patchloop.workspace.git import GitAdapter
+service = ProjectService(SQLiteStore(Path(sys.argv[1])))
+lease = Dispatcher.model_validate_json(sys.argv[2])
+workspaces.ExecutionOwnershipManager = partial(ExecutionOwnershipManager, policy=LeasePolicy(
+    ttl=timedelta(seconds=3), heartbeat_interval=timedelta(seconds=1)))
+publish = GitAdapter.publish_project_ref
+def interrupt(self, *args, **kwargs):
+    if sys.argv[3] in ("after", "ack_lost"):
+        publish(self, *args, **kwargs)
+    if sys.argv[3] == "ack_lost":
+        raise OSError("lost acknowledgement after Git committed")
+    os._exit(67)
+GitAdapter.publish_project_ref = interrupt
+ProjectIntegrator(service, lease, *service.deliveries.claim(lease)).run()
+if sys.argv[3] == "ack_lost":
+    sys.exit(67)
+"""
+    child = subprocess.run(
+        [sys.executable, "-c", script, str(store.path), lease.model_dump_json(), stop_at],
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    assert child.returncode == 67, child.stderr
+    attempt = service.deliveries.attempt(waiting.integration_id)
+    assert (
+        attempt.publication_id and store.projects.get(project.id).publishing_attempt == attempt.id
+    )
+    effect = store.get_effect(store.get_approval(waiting.approval_id).effect_id)
+    assert effect.status == ("unknown" if stop_at == "ack_lost" else "executing")
+    if intervention == "cancel":
+        service.cancel(project.id, job.id)
+    if intervention == "external_ref":
+        external = service.git.build_commit(
+            repo, base, "external", {"outside": (b"outside", 0o100644)}
+        )
+        git(repo, "update-ref", project.ref, external, base)
+    if intervention == "unknown_check":
+        from patchloop.sqlite_support import connect_write
+
+        with connect_write(store.path) as db:
+            db.execute(
+                "UPDATE effects SET status='unknown',"
+                "payload_json=json_set(payload_json,'$.status','unknown') "
+                "WHERE task_id=? AND json_extract(payload_json,'$.tool_name')='workspace.verify'",
+                (attempt.task_id,),
+            )
+    store.projects.release(lease)
+    replacement = store.projects.acquire(project.id, "replacement", 600)
+    with pytest.raises(ProjectConflict):
+        service.deliveries.finish(lease, attempt, revision)
+    deadline = time.monotonic() + 30
+    while not (next_claim := service.deliveries.claim(replacement)):
+        assert time.monotonic() < deadline, "crashed process still owns candidate"
+        time.sleep(0.1)
+    ProjectIntegrator(service, replacement, *next_claim).run()
+    runner = ProjectRunner(service, lambda _: pytest.fail("recovery invoked a worker"))
+    runner._settle_cancels(replacement, set())
+    settled = store.projects.task(project.id, job.id)
+    latest = store.projects.get(project.id)
+    assert settled.status == expected, settled.reason
+    assert service.deliveries.claim(replacement) is None
+    released, veto = service.git.publication_receipts(repo, project.id, attempt.publication_id)
+    effect = store.get_effect(store.get_approval(waiting.approval_id).effect_id)
+    if expected == JobStatus.DELIVERED:
+        assert (released, veto, effect.status) == (revision, None, "succeeded")
+        assert settled.delivery_sha == revision == git(repo, "rev-parse", project.ref)
+        assert latest.delivery_sequence == 1 and latest.publishing_attempt is None
+        assert service.cancel(project.id, job.id) == settled
+    elif expected == JobStatus.CANCELLED:
+        assert (released, veto, effect.status) == (None, base, "failed")
+        assert latest.publishing_attempt is None and settled.delivery_sha is None
+        with pytest.raises(GitError):
+            service.git.publish_project_ref(
+                repo, project.id, base, revision, publication_id=attempt.publication_id
+            )
+        assert latest.delivery_sequence == 0 and git(repo, "rev-parse", project.ref) == base
+    else:
+        assert settled.delivery_sha is None and latest.accepted_sha == base
+        assert latest.publishing_attempt == attempt.id and effect.status == "executing"
+        assert service.deliveries.attempt(attempt.id).failure_kind == "publication_unconfirmed"
+        assert store.list_workspaces(attempt.session_id)[0].effective_root.is_dir()
+
+
+def test_candidate_check_mutating_source_and_unregistered_ref_drift(repo: Path) -> None:
+    script = "check-stable.py"
+    (repo / script).write_text(
+        "from pathlib import Path\n"
+        "source = Path('tracked.txt')\n"
+        "assert source.read_text().strip() == 'initial'\n"
+        "if Path.cwd().name.startswith('project-candidate-'):\n"
+        "    source.write_text('accidental test output')\n",
+        encoding="utf-8",
+    )
+    git(repo, "add", "--", script)
+    git(repo, "commit", "--only", "-qm", "check fixture", "--", script)
+    initial, _ = initialization(repo)
+    service = ProjectService(SQLiteStore(repo / ".patchloop" / "patchloop.db"))
+    project = service.projects.get(initial["project_id"])
+    lease = service.projects.acquire(project.id, "test", 600)
+    argv = (sys.executable, script)
+    runner, first = finish_worker(service, lease, project, "mutation", (argv,))
+    first = advance_freeze(runner, lease, project, first)
+    first = advance_delivery(service, lease, first)
+    (mutated,) = service.deliveries.history(first.id)
+    assert first.status == JobStatus.ATTENTION and mutated.failure_kind == "source_modified"
+    assert mutated.failed_command == argv and mutated.publication_id is None
+    assert git(repo, "rev-parse", project.ref) == project.initial_sha
+
+    runner, next_job = finish_worker(
+        service, lease, project, "drift", ((sys.executable, "check.py"),)
+    )
+    next_job = advance_freeze(runner, lease, project, next_job)
+    waiting = advance_delivery(service, lease, next_job, before_publish=True)
+    assert waiting.approval_id
+    external = service.git.build_commit(
+        repo, project.initial_sha, "unregistered move", {"external.txt": (b"external", 0o100644)}
+    )
+    git(repo, "update-ref", project.ref, external, project.initial_sha)
+    ApprovalService(service.store).decide_current(waiting.approval_id, approved=True, source="test")
+    held = advance_delivery(service, lease, waiting)
+    (attempt,) = service.deliveries.history(held.id)
+    assert held.status == JobStatus.ATTENTION and attempt.failure_kind == "project_ref_changed"
+    assert service.projects.get(project.id).accepted_sha == project.initial_sha
+    assert service.projects.get(project.id).delivery_sequence == 0
+    assert git(repo, "rev-parse", project.ref) == external
+
+
+def test_candidate_timeout_records_the_interrupted_check(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = "check-latency.py"
+    (repo / script).write_text(
+        "from pathlib import Path\nimport time\n"
+        "assert Path('tracked.txt').read_text().strip() == 'initial'\n"
+        "if Path.cwd().name.startswith('project-candidate-'):\n    time.sleep(10)\n",
+        encoding="utf-8",
+    )
+    git(repo, "add", "--", script)
+    git(repo, "commit", "--only", "-qm", "latency check fixture", "--", script)
+    initial, _ = initialization(repo)
+    service = ProjectService(SQLiteStore(repo / ".patchloop" / "patchloop.db"))
+    project = service.projects.get(initial["project_id"])
+    lease = service.projects.acquire(project.id, "test", 600)
+    argv = (sys.executable, script)
+    runner, job = finish_worker(service, lease, project, "slow-check", (argv,))
+    job = advance_freeze(runner, lease, project, job)
+    execute = LocalProcessSandbox.execute
+
+    def short_deadline(
+        sandbox: LocalProcessSandbox, command: list[str], repository: Path, **limits: Any
+    ) -> SandboxResult:
+        if tuple(command) == argv:
+            limits["timeout_seconds"] = 0.25
+        return execute(sandbox, command, repository, **limits)
+
+    monkeypatch.setattr(LocalProcessSandbox, "execute", short_deadline)
+    job = advance_delivery(service, lease, job)
+    (attempt,) = service.deliveries.history(job.id)
+    assert job.status == JobStatus.ENVIRONMENT_ERROR and attempt.failure_kind == "check_timeout"
+    assert attempt.failed_command == argv and len(attempt.verification_ids) == 1
+    assert attempt.publication_id is None and job.delivery_sha is None
+    assert git(repo, "rev-parse", project.ref) == project.initial_sha
+
+
+def test_no_change_checks_current_project_commit_in_clean_worktree(repo: Path) -> None:
+    initial, _ = initialization(repo)
+    store = SQLiteStore(repo / ".patchloop" / "patchloop.db")
+    service = ProjectService(store)
+    project = store.projects.get(initial["project_id"])
+    lease = store.projects.acquire(project.id, "test", 600)
+    passing = ((sys.executable, "new-check.py"),)
+    failing = (("python", "--version"), (sys.executable, "check.py"))
+    runner, good = finish_worker(service, lease, project, "already fixed", passing)
+    runner, bad = finish_worker(service, lease, project, "old behavior", failing)
+    # Stand in for a different task already integrated after both workers started.
+    (repo / "new-check.py").write_text(
+        "from pathlib import Path\nassert Path('tracked.txt').read_text().strip() == 'staged'\n"
+        "Path('.coverage').write_text('test result')\n",
+        encoding="utf-8",
+    )
+    git(repo, "add", "new-check.py")
+    new = git(
+        repo,
+        "commit-tree",
+        git(repo, "write-tree"),
+        "-p",
+        project.initial_sha,
+        "-m",
+        "new accepted version",
+    )
+    git(repo, "update-ref", project.ref, new, project.initial_sha)
+    project = store.projects.update_project(project, accepted_sha=new)
+
+    def restore_settled_marker(action: str, waiting: ProjectTask) -> None:
+        if action == "workspace.pin_project_input":
+            (handle,) = store.list_workspaces(waiting.check_session_id)
+            (verification,) = store.list_verifications(handle.id)
+            assert (
+                verification.effect_id
+                and store.get_effect(verification.effect_id).status == "succeeded"
+            )
+            handle.active_effect_id = verification.effect_id
+            store.update_workspace(handle)
+
+    good = advance_freeze(runner, lease, project, good, restore_settled_marker)
+    assert good.status == JobStatus.READY, good.reason
+    assert (
+        good.start_sha == initial["accepted_sha"]
+        and good.artifact_sha == new
+        and good.delivery_sha is None
+    )
+    assert service.task_status(good)["artifact_kind"] == "already_satisfied"
+    assert git(repo, "rev-parse", good.input_ref) == new
+    (checked,) = store.list_workspaces(good.check_session_id)
+    (worker,) = store.list_workspaces(good.session_id)
+    assert (
+        checked.effective_root != worker.effective_root
+        and not (worker.effective_root / "new-check.py").exists()
+    )
+    (record,) = store.list_verifications(checked.id)
+    assert (
+        record.head == new
+        and record.returncode == 0
+        and (checked.effective_root / ".coverage").is_file()
+    )
+    assert (
+        good.manifest
+        and good.manifest.verification_ids == (record.id,)
+        and good.manifest.plan_id is None
+    )
+    assert store.get_session(good.check_session_id).active_task_id is None
+    bad = advance_freeze(runner, lease, project, bad)
+    assert bad.status == JobStatus.ATTENTION and "exited" in (bad.reason or "")
+    assert bad.manifest and len(bad.manifest.verification_ids) == 2
+    assert (
+        bad.artifact_sha is None
+        and service.git.project_input_head(repo, project.id, bad.id) is None
+    )
+    assert git(repo, "rev-parse", project.ref) == new
+
+    runner, foreign = finish_worker(service, lease, project, "foreign ref", passing)
+    service.git.create_project_input(repo, project.id, foreign.id, new)
+    foreign = advance_freeze(runner, lease, project, foreign)
+    assert foreign.status == JobStatus.ATTENTION and "settled pin" in (foreign.reason or "")
+    assert foreign.artifact_sha is None and foreign.delivery_sha is None
+    assert git(repo, "rev-parse", foreign.input_ref) == new
+
+
+def test_unattributed_changes_and_unsettled_pin_preserve_workspace(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    initial, _ = initialization(repo)
+    store = SQLiteStore(repo / ".patchloop" / "patchloop.db")
+    service = ProjectService(store)
+    project = service.projects.get(initial["project_id"])
+    lease = store.projects.acquire(project.id, "test", 600)
+    checks = ((sys.executable, "check.py"),)
+    for label, path in (("unknown", "other.py"), ("mixed", "answer.txt")):
+        runner, job = finish_worker(service, lease, project, label, checks, write=label == "mixed")
+        (handle,) = store.list_workspaces(job.session_id)
+        (handle.effective_root / path).write_text("unrecorded change", encoding="utf-8")
+        job = advance_freeze(runner, lease, project, job)
+        assert job.status == JobStatus.ATTENTION and path in (job.reason or "")
+        assert (
+            job.artifact_sha is None
+            and service.git.project_input_head(repo, project.id, job.id) is None
+        )
+        assert (handle.effective_root / path).is_file()
+    runner, job = finish_worker(service, lease, project, "uncertain pin", checks, write=True)
+    (handle,) = store.list_workspaces(job.session_id)
+    pin = GitAdapter.create_project_input
+
+    def lose_acknowledgement(
+        adapter: GitAdapter, root: Path, project_id: str, job_id: str, revision: str
+    ) -> None:
+        pin(adapter, root, project_id, job_id, revision)
+        raise OSError("lost Git acknowledgement")
+
+    monkeypatch.setattr(GitAdapter, "create_project_input", lose_acknowledgement)
+
+    def check_pending(action: str, waiting: ProjectTask) -> Dispatcher | None:
+        nonlocal lease
+        if action == "workspace.commit":
+            assert (
+                waiting.manifest and waiting.manifest.plan_id and waiting.manifest.verification_ids
+            )
+            assert store.get_commit_plan(waiting.manifest.plan_id).commit_revision is None
+            blocked = CliRunner().invoke(
+                app, ["workspace", "close", handle.id, "--repo", str(repo)]
+            )
+            assert blocked.exit_code and "retain worktree" in blocked.output
+            assert store.get_session(job.session_id).active_task_id == job.freeze_id
+            store.projects.release(lease)
+            lease = store.projects.acquire(project.id, "replacement dispatcher", 600)
+            return lease
+        return None
+
+    job = advance_freeze(runner, lease, project, job, check_pending)
+    assert job.status == JobStatus.ATTENTION and job.artifact_sha is None, job.reason
+    assert job.manifest and job.manifest.plan_id
+    assert store.get_commit_plan(job.manifest.plan_id).commit_revision == git(
+        repo, "rev-parse", job.input_ref
+    )
+    assert any(
+        e.tool_name == "workspace.pin_project_input" and e.status == "unknown"
+        for e in store.list_effects(job.freeze_id)
+    )
+    assert store.projects.claim_freeze(lease) is None
+    blocked = CliRunner().invoke(app, ["workspace", "close", handle.id, "--repo", str(repo)])
+    assert blocked.exit_code and handle.effective_root.is_dir()
+    assert git(repo, "rev-parse", project.ref) == project.initial_sha
+
+
+def test_frozen_input_survives_approved_worktree_cleanup(repo: Path) -> None:
+    initial, _ = initialization(repo)
+    store = SQLiteStore(repo / ".patchloop" / "patchloop.db")
+    service = ProjectService(store)
+    project = store.projects.get(initial["project_id"])
+    lease = store.projects.acquire(project.id, "test", 600)
+    runner, job = finish_worker(
+        service,
+        lease,
+        project,
+        "deliverable",
+        ((sys.executable, "verify-answer.py", "deliverable"),),
+        write=True,
+    )
+    job = advance_freeze(runner, lease, project, job)
+    assert job.status == JobStatus.READY and job.artifact_sha, job.reason
+    (handle,) = store.list_workspaces(job.session_id)
+    args = ["workspace", "close", handle.id, "--repo", str(repo)]
+    git(repo, "update-ref", job.input_ref, project.initial_sha, job.artifact_sha)
+    blocked = CliRunner().invoke(app, args)
+    assert blocked.exit_code == 1 and "retain worktree" in blocked.output
+    git(repo, "update-ref", job.input_ref, job.artifact_sha, project.initial_sha)
+    pending = CliRunner().invoke(app, args)
+    assert pending.exit_code == 3 and handle.effective_root.is_dir()
+    ApprovalService(store).decide_current(
+        json.loads(pending.output)["approval_id"], approved=True, source="test"
+    )
+    closed = CliRunner().invoke(app, args)
+    assert closed.exit_code == 0, closed.output
+    assert not handle.effective_root.exists()
+    assert git(repo, "show", job.input_ref + ":answer.txt") == "deliverable"
+    assert git(repo, "rev-parse", project.ref) == job.start_sha == project.initial_sha
+
+
+@pytest.mark.parametrize("moved", ["accepted", "input"])
+def test_no_change_version_moves_between_pin_and_ready(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, moved: str
+) -> None:
+    initial, _ = initialization(repo)
+    store = SQLiteStore(repo / ".patchloop" / "patchloop.db")
+    service = ProjectService(store)
+    project = store.projects.get(initial["project_id"])
+    lease = store.projects.acquire(project.id, "test", 600)
+    runner, job = finish_worker(
+        service, lease, project, "satisfied", ((sys.executable, "check.py"),)
+    )
+    new = git(
+        repo, "commit-tree", git(repo, "write-tree"), "-p", project.initial_sha, "-m", "other task"
+    )
+    complete = integration.complete_maintenance
+
+    def advance_common_version(workspace: WorkspaceService, task: Task) -> None:
+        complete(workspace, task)
+        if task.id == job.freeze_id:
+            assert git(repo, "rev-parse", job.input_ref) == project.initial_sha
+            if moved == "accepted":
+                git(repo, "update-ref", project.ref, new, project.initial_sha)
+                store.projects.update_project(project, accepted_sha=new)
+            else:
+                git(repo, "update-ref", job.input_ref, new, project.initial_sha)
+
+    monkeypatch.setattr(integration, "complete_maintenance", advance_common_version)
+    job = advance_freeze(runner, lease, project, job)
+    assert job.status == JobStatus.ATTENTION and "changed" in (job.reason or "")
+    assert job.artifact_sha is None and job.delivery_sha is None
+    assert job.manifest and job.manifest.checked_base == job.start_sha == project.initial_sha
+    assert git(repo, "rev-parse", project.ref) == (
+        new if moved == "accepted" else project.initial_sha
+    )

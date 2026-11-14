@@ -133,11 +133,15 @@ class VerificationInput(WorkspaceModel):
 class VerificationRecord(WorkspaceModel):
     id: str = Field(default_factory=lambda: uuid4().hex)
     workspace_id: str
+    effect_id: str | None = None
     effective_root: Path
     head: str
     digest: str
     command: list[str]
     returncode: int
+    sandbox_backend: str | None = None
+    image_id: str | None = None
+    managed_command_id: str | None = None
     result_summary: str
     policy_version: str
     config_version: str

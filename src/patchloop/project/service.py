@@ -1,0 +1,485 @@
+"""Project admission, initial verification and public status projections."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from patchloop.domain import (
+    TaskExecutionConfig,
+    TaskStatus,
+)
+from patchloop.execution.approvals import ApprovalPending
+from patchloop.execution.models import ApprovalStatus
+from patchloop.execution.policy import digest
+from patchloop.execution.policy_config import load_policy_configuration
+from patchloop.persistence import SQLiteStore
+from patchloop.persistence_contracts import LeaseConflict, StaleVersion
+from patchloop.project.models import (
+    Checks,
+    JobStatus,
+    Project,
+    ProjectConflict,
+    ProjectStatus,
+    ProjectTask,
+    check_snapshot,
+)
+from patchloop.project.workspaces import complete_maintenance, maintenance_workspace
+from patchloop.session.models import Session
+from patchloop.session.service import SessionService
+from patchloop.storage import TaskNotFoundError
+from patchloop.workspace.cli import prepare_session_workspace
+from patchloop.workspace.git import GitAdapter
+from patchloop.workspace.models import VerificationInput, VerificationRecord, WorkspaceMode
+from patchloop.workspace.ownership import WorkspaceConflict
+from patchloop.workspace.service import WorkspaceService
+
+
+def ensure_session(
+    store: SQLiteStore, session_id: str, source: Path, sha: str, config: str
+) -> Session:
+    try:
+        session = store.get_session(session_id)
+    except KeyError:
+        try:
+            session = SessionService(store).create(
+                str(source),
+                session_id=session_id,
+                workspace_mode="worktree",
+                base_revision=sha,
+                config_version=config,
+            )
+        except ValueError:
+            # The other initializer may have inserted the same scoped ID first.
+            session = store.get_session(session_id)
+    if (
+        Path(session.workspace_ref) != source
+        or session.workspace_mode != "worktree"
+        or session.workspace_base_revision != sha
+        or session.config_version != config
+        or session.status != "open"
+    ):
+        raise WorkspaceConflict("persisted project session has a different binding")
+    return session
+
+
+class FailedCheck(RuntimeError):
+    def __init__(self, record: VerificationRecord):
+        self.verification_id = record.id
+        super().__init__(
+            f"initial check {record.id} exited {record.returncode}: {record.result_summary}"
+        )
+
+
+class ProjectService:
+    def __init__(self, store: SQLiteStore):
+        self.store = store
+        self.projects = store.projects
+        self.deliveries = store.deliveries
+        self.git = GitAdapter()
+
+    def initialize(
+        self,
+        root: Path,
+        base: str,
+        checks: Checks,
+        execution: TaskExecutionConfig,
+        env_file: Path | None = None,
+    ) -> Project:
+        check_snapshot(checks)
+        info = self.git.discover(root)
+        self.git.require_merge_tree(info.repository_root)
+        existing = self.projects.for_repository(info.identity)
+        sha = (
+            existing.initial_sha
+            if existing and existing.base_selector == base
+            else self.git.resolve_revision(info.repository_root, base)
+        )
+        policy = load_policy_configuration(info.repository_root)
+        config = digest(
+            {
+                "root": str(info.repository_root),
+                "sha": sha,
+                "checks": checks.model_dump(mode="json"),
+                "execution": execution.model_dump(mode="json"),
+                "policy": policy.fingerprint,
+                "env_file": str(env_file) if env_file else None,
+            }
+        )
+        project = self.projects.register(
+            Project(
+                identity=info.identity,
+                repository=info.repository_root,
+                common_dir=info.common_dir,
+                base_selector=base,
+                initial_sha=sha,
+                checks=checks,
+                execution=execution,
+                env_file=env_file,
+                policy_fingerprint=policy.fingerprint,
+                config_digest=config,
+            )
+        )
+        return self.advance_initialization(project)
+
+    def advance_initialization(self, project: Project) -> Project:
+        if project.status not in {ProjectStatus.INITIALIZING, ProjectStatus.WAITING}:
+            return project
+        if project.approval_id:
+            status = self.store.get_approval(project.approval_id).status
+            if status == ApprovalStatus.PENDING:
+                return project
+            if status in {ApprovalStatus.DENIED, ApprovalStatus.EXPIRED}:
+                return self.projects.update_project(
+                    project,
+                    status=ProjectStatus.ATTENTION,
+                    reason=f"initialization approval {status.value}",
+                )
+        try:
+            if project.source_id is None:
+                ensure_session(
+                    self.store,
+                    project.session_id,
+                    project.repository,
+                    project.initial_sha,
+                    project.config_digest,
+                )
+                prepare_session_workspace(
+                    self.store,
+                    project.session_id,
+                    WorkspaceMode.WORKTREE,
+                    project.initial_sha,
+                    maintenance_id=project.maintenance_id,
+                )
+                (handle,) = self.store.list_workspaces(project.session_id)
+                project = self.projects.update_project(
+                    project,
+                    source_id=handle.id,
+                    phase="verify",
+                    status=ProjectStatus.INITIALIZING,
+                    reason=None,
+                    approval_id=None,
+                )
+            return self._verify_and_activate(project)
+        except ApprovalPending as exc:
+            action = self.store.get_effect(exc.approval.effect_id).tool_name
+            return self.projects.update_project(
+                project,
+                status=ProjectStatus.WAITING,
+                phase=action,
+                reason="approval required",
+                approval_id=exc.approval.id,
+            )
+        except (LeaseConflict, StaleVersion, ProjectConflict):
+            # Another invocation can own this exact phase and its durable maintenance task.
+            return self.projects.get(project.id)
+        except FailedCheck as exc:
+            return self.projects.update_project(
+                project,
+                status=ProjectStatus.CHECK_FAILED,
+                reason=self.store.redactor.redact_text(str(exc)),
+                verification_ids=(exc.verification_id,),
+                approval_id=None,
+            )
+        except OSError as exc:
+            return self.projects.update_project(
+                project,
+                status=ProjectStatus.ENVIRONMENT_ERROR,
+                reason=self.store.redactor.redact_text(str(exc)),
+            )
+        except (RuntimeError, KeyError, ValueError) as exc:
+            return self.projects.update_project(
+                project,
+                status=ProjectStatus.ATTENTION,
+                reason=self.store.redactor.redact_text(str(exc)),
+            )
+
+    def _verify_and_activate(self, project: Project) -> Project:
+        handle = WorkspaceService(self.store).project_source(project)
+        session = self.store.get_session(project.session_id)
+        try:
+            task = self.store.get_task(project.verification_task_id)
+        except TaskNotFoundError:
+            task = SessionService(self.store).start_task(
+                session.id,
+                "verify fixed project base",
+                task_id=project.verification_task_id,
+                execution=project.execution,
+            )
+        if Path(task.repository) != handle.effective_root:
+            raise WorkspaceConflict("initial verification task has a different execution root")
+        if task.status == TaskStatus.COMPLETED:
+            # Crash after settling the maintenance task but before recording the project.
+            # Without a writer this can only confirm an existing, journalled private ref.
+            ids = WorkspaceService(self.store).initialize_project_ref(project)
+            return self._activate(project, ids)
+        if task.status in {TaskStatus.CANCELLED, TaskStatus.FAILED}:
+            raise WorkspaceConflict(f"initial verification task is {task.status.value}")
+        with maintenance_workspace(self.store, project, task) as workspace:
+            state = workspace.state_digest(handle)
+            previous = {
+                tuple(v.command): v
+                for v in self.store.list_verifications(handle.id)
+                if v.digest == state
+                and v.config_version == project.config_digest
+                and v.head == project.initial_sha
+            }
+            for argv in dict.fromkeys(project.checks.checks):
+                record = previous.get(argv) or workspace.verify(
+                    handle.id, VerificationInput(command=list(argv))
+                )
+                if record.returncode:
+                    raise FailedCheck(record)
+            ids = workspace.initialize_project_ref(project)
+            # Settle both facts in recoverable order. If the process stops here the settled
+            # effect and exact verification records identify the already-created ref.
+            complete_maintenance(workspace, task)
+            return self._activate(project, ids)
+
+    def _activate(self, project: Project, ids: tuple[str, ...]) -> Project:
+        return self.projects.update_project(
+            project,
+            status=ProjectStatus.ACTIVE,
+            phase="active",
+            verification_ids=ids,
+            accepted_sha=project.initial_sha,
+            approval_id=None,
+            reason=None,
+        )
+
+    def accepted_head(self, project_id: str, workspace: WorkspaceService) -> str:
+        project = self.projects.get(project_id)
+        source = workspace.project_source(project)
+        head = workspace.git.project_head(source.effective_root, project.id)
+        if project.accepted_sha and head == project.accepted_sha:
+            return project.accepted_sha
+        latest = self.projects.get(project_id)
+        if project.version != latest.version:
+            raise ProjectConflict("project publication advanced during observation")
+        if project.publishing_attempt and project.accepted_sha:
+            pending = self.deliveries.attempt(project.publishing_attempt)
+            if head == pending.candidate_sha and pending.expected_sha == project.accepted_sha:
+                return project.accepted_sha
+        raise WorkspaceConflict("private project ref differs from the accepted commit")
+
+    def cancel(self, project_id: str, task_id: str) -> ProjectTask:
+        job = self.projects.task(project_id, task_id)
+        job = self.projects.cancel(
+            self.projects.task(project_id, job.repair_for) if job.repair_for else job
+        )
+        if job.cancel_requested and job.status != JobStatus.CANCELLED:
+            self.signal_cancel(job)
+        return job
+
+    def signal_cancel(self, job: ProjectTask) -> None:
+        if (
+            job.integration_id
+            and self.projects.get(job.project_id).publishing_attempt == job.integration_id
+        ):
+            return
+        for session_id, task_ids in self.projects.execution_scope(job).items():
+            try:
+                session = self.store.get_session(session_id)
+            except KeyError:
+                continue
+            if session.active_task_id in task_ids:
+                SessionService(self.store).cancel_task(session.active_task_id)
+
+    def project_status(
+        self, project: Project, jobs: list[ProjectTask] | None = None
+    ) -> dict[str, Any]:
+        if jobs is None:
+            jobs = self.projects.tasks(project.id)
+        delivered = sorted(
+            (
+                j
+                for j in jobs
+                if j.delivery_sequence and j.delivery_sequence <= project.delivery_sequence
+            ),
+            key=lambda j: j.delivery_sequence or 0,
+        )
+        return {
+            "project_id": project.id,
+            "status": project.status,
+            "phase": project.phase,
+            "reason": project.reason,
+            "ref": project.ref,
+            "initial_sha": project.initial_sha,
+            "accepted_sha": project.accepted_sha,
+            "delivery_sequence": project.delivery_sequence,
+            "delivered_task_ids": [j.id for j in delivered],
+            "publishing_attempt": project.publishing_attempt,
+            "source_workspace_id": project.source_id,
+            "session_id": project.session_id,
+            "maintenance_task_id": project.maintenance_id,
+            "verification_task_id": project.verification_task_id,
+            "verification_ids": project.verification_ids,
+            "approval_id": project.approval_id,
+            "next_command": self._approval_command(project.approval_id),
+        }
+
+    def _approval_command(self, approval_id: str | None) -> list[str] | None:
+        if (
+            approval_id is None
+            or self.store.get_approval(approval_id).status != ApprovalStatus.PENDING
+        ):
+            return None
+        return [
+            "patchloop",
+            "approval",
+            "--repo",
+            str(self.store.path.parent.parent),
+            "decide",
+            approval_id,
+            "--approve",
+        ]
+
+    def task_status(self, job: ProjectTask) -> dict[str, Any]:
+        project = self.projects.get(job.project_id)
+        legacy_ready = job.status == JobStatus.READY and job.artifact_sha is None
+        try:
+            runtime = self.store.get_task(job.runtime_id)
+        except TaskNotFoundError:
+            runtime = None
+        handles = self.store.list_workspaces(job.session_id)
+        command = self._approval_command(job.approval_id)
+        if job.status in (JobStatus.ATTENTION, JobStatus.ENVIRONMENT_ERROR) and command is None:
+            command = [
+                "patchloop",
+                "session",
+                "--repo",
+                str(self.store.path.parent.parent),
+                "show",
+                job.session_id,
+            ]
+            if runtime is None:
+                handle_id = handles[0].id if handles else project.source_id
+                if handle_id:
+                    command = [
+                        "patchloop",
+                        "workspace",
+                        "show",
+                        handle_id,
+                        "--repo",
+                        str(self.store.path.parent.parent),
+                    ]
+        if (
+            job.status == JobStatus.CANCELLED
+            and handles
+            and handles[0].managed_worktree
+            and (job.artifact_sha or job.manifest is None)
+        ):
+            command = [
+                "patchloop",
+                "workspace",
+                "close",
+                handles[0].id,
+                "--repo",
+                str(self.store.path.parent.parent),
+            ]
+        history = self.deliveries.history(job.id) if job.integration_id else []
+        attempts = []
+        for attempt in history:
+            worktrees = self.store.list_workspaces(attempt.session_id)
+            checks = (
+                {r.id: r for r in self.store.list_verifications(worktrees[0].id)}
+                if worktrees
+                else {}
+            )
+            attempts.append(
+                {
+                    **attempt.model_dump(mode="json", exclude={"dispatcher"}),
+                    "session_id": attempt.session_id,
+                    "open_task_id": attempt.open_id,
+                    "verification_task_id": attempt.task_id,
+                    "workspace_id": worktrees[0].id if worktrees else None,
+                    "publication_intent": attempt.publication(project)
+                    if attempt.publication_id
+                    else None,
+                    "results": [
+                        checks[key].model_dump(mode="json")
+                        for key in attempt.verification_ids
+                        if key in checks
+                    ],
+                }
+            )
+        if job.phase == "integration" and job.status in (
+            JobStatus.ATTENTION,
+            JobStatus.ENVIRONMENT_ERROR,
+        ):
+            if attempts and attempts[-1]["workspace_id"]:
+                command = [
+                    "patchloop",
+                    "workspace",
+                    "show",
+                    attempts[-1]["workspace_id"],
+                    "--repo",
+                    str(self.store.path.parent.parent),
+                ]
+            else:
+                command = [
+                    "patchloop",
+                    "project",
+                    "--repo",
+                    str(self.store.path.parent.parent),
+                    "status",
+                    job.project_id,
+                ]
+        repair = (
+            self.task_status(self.projects.task(job.project_id, job.repair_job_id))
+            if job.repair_job_id
+            else None
+        )
+        if repair and job.phase == "rework":
+            command = repair["next_command"]
+        return {
+            "project_id": job.project_id,
+            "project_task_id": job.id,
+            "request_id": job.request_id,
+            "sequence": job.sequence,
+            "status": JobStatus.FREEZING if legacy_ready else job.status,
+            "phase": "freeze" if legacy_ready else job.phase,
+            "reason": job.reason,
+            "session_id": job.session_id,
+            "maintenance_task_id": job.maintenance_id,
+            "runtime_task_id": job.runtime_id,
+            "runtime_status": runtime.status if runtime else None,
+            "runtime_condition": runtime.runtime_condition if runtime else None,
+            "workspace_id": handles[0].id if handles else None,
+            "effective_root": runtime.repository
+            if runtime
+            else (
+                str(handles[0].effective_root) if handles and handles[0].managed_worktree else None
+            ),
+            "cleanup_status": handles[0].cleanup_status if handles else None,
+            "input_digest": job.input_digest,
+            "start_sha": job.start_sha,
+            "freeze_task_id": job.freeze_id,
+            "check_session_id": job.check_session_id
+            if job.manifest and not job.manifest.paths
+            else None,
+            "check_open_task_id": job.check_open_id
+            if job.manifest and not job.manifest.paths
+            else None,
+            "check_task_id": job.check_task_id if job.manifest and not job.manifest.paths else None,
+            "artifact_kind": ("changes" if job.manifest.paths else "already_satisfied")
+            if job.artifact_sha and job.manifest
+            else None,
+            "artifact_manifest": job.manifest.model_dump(mode="json") if job.manifest else None,
+            "input_ref": job.input_ref if job.artifact_sha else None,
+            "artifact_sha": job.artifact_sha,
+            "delivery_sha": job.delivery_sha,
+            "ready_sequence": job.ready_sequence,
+            "delivery_sequence": job.delivery_sequence,
+            "integration_attempts": attempts,
+            "repair": repair,
+            "repair_for": job.repair_for,
+            "repair_origin": job.repair_origin,
+            "approval_id": job.approval_id,
+            "cancel_requested": job.cancel_requested,
+            "created_at": job.created_at.isoformat(),
+            "started_at": job.started_at.isoformat() if job.started_at else None,
+            "updated_at": job.updated_at.isoformat(),
+            "finished_at": job.finished_at.isoformat() if job.finished_at else None,
+            "next_command": command,
+        }

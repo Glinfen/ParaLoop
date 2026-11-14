@@ -825,12 +825,17 @@ class LocalProcessSandbox(_ManagedSandboxBase):
 
     name = "local"
 
-    def __init__(self) -> None:
+    def __init__(self, *, temp_directory: Path | None = None) -> None:
         super().__init__()
         self._windows_jobs: dict[int, int] = {}
+        self._temp_directory = temp_directory
 
     def _environment(self) -> dict[str, str]:
-        return _minimal_environment()
+        env = _minimal_environment()
+        if self._temp_directory is not None:
+            self._temp_directory.mkdir(parents=True, exist_ok=True)
+            env.update(dict.fromkeys(("TMP", "TEMP", "TMPDIR"), str(self._temp_directory)))
+        return env
 
     def execute(
         self,
@@ -1724,11 +1729,13 @@ class DockerSandbox(_ManagedSandboxBase):
 
 def create_command_sandbox(
     execution: TaskExecutionConfig,
+    *,
+    temp_directory: Path | None = None,
 ) -> DockerSandbox | LocalProcessSandbox:
     if execution.sandbox_backend == "local":
         if execution.sandbox_workspace_limit_mb is not None:
             raise ValueError("workspace limits require the Docker sandbox")
-        return LocalProcessSandbox()
+        return LocalProcessSandbox(temp_directory=temp_directory)
     if execution.sandbox_backend == "docker":
         return DockerSandbox(
             DockerSandboxConfig(

@@ -32,6 +32,7 @@ from patchloop.execution.policy import (
     ApprovalScopeKind,
     PolicyRule,
 )
+from patchloop.persistence.projects import project_for_session
 from patchloop.persistence.resources import StoreResources
 from patchloop.persistence_contracts import (
     ApprovalConflict,
@@ -413,13 +414,26 @@ def put_policy_rule(resources: StoreResources, rule: PolicyRule) -> PolicyRule:
     return rule
 
 
-def list_policy_rules(resources: StoreResources, workspace_ref: str) -> list[PolicyRule]:
+def effective_rules(
+    connection: sqlite3.Connection, workspace_ref: str, session_id: str | None
+) -> list[PolicyRule]:
+    project = project_for_session(connection, session_id)
+    origin = str(project.repository) if project else workspace_ref
+    rows = connection.execute(
+        "SELECT payload_json FROM policy_rules WHERE workspace_ref IN (?,?) ORDER BY id",
+        (origin, workspace_ref),
+    )
+    return [
+        PolicyRule.model_validate_json(row[0]).model_copy(update={"workspace_ref": workspace_ref})
+        for row in rows
+    ]
+
+
+def list_policy_rules(
+    resources: StoreResources, workspace_ref: str, session_id: str | None = None
+) -> list[PolicyRule]:
     with connect(resources.path) as connection:
-        rows = connection.execute(
-            "SELECT payload_json FROM policy_rules WHERE workspace_ref = ? ORDER BY id",
-            (workspace_ref,),
-        ).fetchall()
-    return [PolicyRule.model_validate_json(row[0]) for row in rows]
+        return effective_rules(connection, workspace_ref, session_id)
 
 
 def get_grant(resources: StoreResources, grant_id: str) -> ApprovalGrant:
@@ -451,13 +465,7 @@ def consume_grant(
     with connect_write(resources.path) as connection:
         grant = db_rows.require_grant(resources, connection, grant_id)
         guards.check_version(grant.id, grant.version, expected_version)
-        rules = tuple(
-            PolicyRule.model_validate_json(row[0])
-            for row in connection.execute(
-                "SELECT payload_json FROM policy_rules WHERE workspace_ref = ?",
-                (descriptor.workspace_ref,),
-            ).fetchall()
-        )
+        rules = effective_rules(connection, descriptor.workspace_ref, descriptor.session_id)
         validate_grant_consumption(
             grant,
             descriptor,

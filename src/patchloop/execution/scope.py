@@ -201,9 +201,16 @@ class RuntimeExecutionScope:
             return
         root = Path(task.repository)
         if not (root / ".git").exists():
+            if self.state_store.projects.for_session(task.session_id):
+                raise ValueError("project worktree Git identity is missing; recovery required")
             return  # Existing non-Git tool contexts retain their compatibility path.
         session = self.state_store.get_session(task.session_id or "")
-        service = WorkspaceService(self.state_store, manager=manager, ownership=ownership)
+        service = WorkspaceService(
+            self.state_store,
+            manager=manager,
+            ownership=ownership,
+            config_version=session.config_version,
+        )
         handles = [
             item for item in self.state_store.list_workspaces(session.id) if item.status != "closed"
         ]
@@ -215,6 +222,17 @@ class RuntimeExecutionScope:
             handle = service.open(session.id, root, mode=WorkspaceMode.DIRECT, legacy_direct=True)
         self.gateway.context.workspace = handle
         self.gateway.context.ledger = service.ledger(handle.id)
+        project = self.state_store.projects.for_session(session.id)
+        if project:
+
+            def assert_project_tool(permission: PermissionLevel) -> None:
+                self.assert_tool_ownership(permission)
+                if permission in {PermissionLevel.WRITE, PermissionLevel.EXECUTE}:
+                    service.check_managed_identity(handle)
+                    service.project_source(project)
+                    service.policy_configuration(handle)
+
+            self.gateway.ownership_assertion = assert_project_tool
         self.gateway.context.changes.import_workspace_changes(
             self.state_store.list_changes(handle.id)
         )

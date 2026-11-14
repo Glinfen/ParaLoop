@@ -35,6 +35,12 @@ class GitParseError(GitError):
     code = "git_parse_error"
 
 
+class MergeConflict(GitError):
+    def __init__(self, paths: tuple[str, ...]) -> None:
+        self.paths = paths
+        super().__init__("Git merge conflict" + (": " + ", ".join(paths) if paths else ""))
+
+
 class GitCommandError(GitError):
     code = "git_command_failed"
 
@@ -225,11 +231,24 @@ class GitAdapter:
         input_data: bytes | None = None,
         index_file: Path | None = None,
     ) -> bytes:
+        result = self._result(repository, args, input_data=input_data, index_file=index_file)
+        if result.returncode:
+            raise GitCommandError(result.returncode, result.stderr.decode("utf-8", "replace"))
+        return result.stdout
+
+    def _result(
+        self,
+        repository: Path,
+        args: list[str],
+        *,
+        input_data: bytes | None = None,
+        index_file: Path | None = None,
+    ) -> subprocess.CompletedProcess[bytes]:
         env = self._environment()
         if index_file is not None:
             env["GIT_INDEX_FILE"] = str(index_file.resolve())
         try:
-            result = subprocess.run(
+            return subprocess.run(
                 [
                     self.executable,
                     "-c",
@@ -251,9 +270,204 @@ class GitAdapter:
             raise GitUnavailable("Git executable or repository directory is unavailable") from exc
         except subprocess.TimeoutExpired as exc:
             raise GitTimeout("Git command timed out") from exc
-        if result.returncode:
-            raise GitCommandError(result.returncode, result.stderr.decode("utf-8", "replace"))
-        return result.stdout
+
+    def require_merge_tree(self, repository: Path) -> None:
+        help_text = self._result(repository, ["merge-tree", "-h"])
+        if b"--write-tree" not in help_text.stdout + help_text.stderr:
+            raise GitUnavailable("project integration requires git merge-tree --write-tree")
+
+    def tree_entries(self, repository: Path, revision: str) -> dict[str, str]:
+        data = self._run(repository, ["ls-tree", "-rz", "--full-tree", revision])
+        entries = {}
+        for record in data.split(b"\0"):
+            if record:
+                entry, path = record.split(b"\t", 1)
+                entries[os.fsdecode(path)] = entry.decode("ascii")
+        return entries
+
+    def is_ancestor(self, repository: Path, older: str, newer: str) -> bool:
+        ancestor = self._result(repository, ["merge-base", "--is-ancestor", older, newer])
+        if ancestor.returncode not in (0, 1):
+            raise GitCommandError(ancestor.returncode, ancestor.stderr.decode("utf-8", "replace"))
+        return ancestor.returncode == 0
+
+    def merge_candidate(self, repository: Path, base: str, artifact: str, attempt_id: str) -> str:
+        if base == artifact:
+            return base
+        for older, newer in ((base, artifact), (artifact, base)):
+            if self.is_ancestor(repository, older, newer):
+                return newer
+        drivers = self._result(
+            repository, ["config", "--null", "--name-only", "--get-regexp", r"^merge\..*\.driver$"]
+        )
+        if drivers.returncode not in (0, 1):
+            raise GitCommandError(drivers.returncode, drivers.stderr.decode("utf-8", "replace"))
+        # Neutralize configured external commands. Only a file that actually needs one
+        # stops the merge; an unused LFS or other driver leaves ordinary merges alone.
+        overrides = []
+        for driver in dict.fromkeys(drivers.stdout.split(b"\0")):
+            if driver:
+                if b"=" in driver:
+                    raise GitError("ambiguous external merge driver configuration")
+                overrides.extend(["-c", os.fsdecode(driver) + "=exit 129"])
+        merge = self._result(
+            repository,
+            [
+                *overrides,
+                "-c",
+                "merge.renormalize=false",
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                "--no-messages",
+                "-z",
+                base,
+                artifact,
+            ],
+        )
+        # A helper that cannot start can also leave Git with exit 1 and conflict
+        # entries. Preserve the operational diagnostic for review in that case.
+        if merge.returncode not in (0, 1) or (
+            merge.returncode == 1
+            and re.search(rb"(?im)^error:|^fatal:|\*\*\* fatal error", merge.stderr)
+        ):
+            raise GitCommandError(merge.returncode, merge.stderr.decode("utf-8", "replace"))
+        tree, _, files = merge.stdout.partition(b"\0")
+        if not re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", tree):
+            raise GitParseError("invalid merge-tree result")
+        if merge.returncode == 1:
+            raise MergeConflict(tuple(os.fsdecode(p) for p in files.split(b"\0") if p))
+        return (
+            self._run(
+                repository,
+                [
+                    "-c",
+                    "commit.gpgSign=false",
+                    "commit-tree",
+                    tree.decode(),
+                    "-p",
+                    base,
+                    "-p",
+                    artifact,
+                ],
+                input_data=f"Integrate PatchLoop attempt {attempt_id}\n".encode(),
+            )
+            .decode()
+            .strip()
+        )
+
+    def changes_between(self, repository: Path, base: str, revision: str) -> tuple[str, ...]:
+        data = self._run(
+            repository,
+            ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", base, revision, "--"],
+        )
+        return tuple(os.fsdecode(path) for path in data.split(b"\0") if path)
+
+    def repair_diff(self, repository: Path, base: str, revision: str, paths: list[str]) -> str:
+        if not paths:
+            return ""
+        data = self._run(
+            repository,
+            [
+                "--literal-pathspecs",
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                base,
+                revision,
+                "--",
+                *paths,
+            ],
+        )
+        return SecretRedactor().redact_text(data[:18000].decode("utf-8", "replace"))
+
+    def repaired_input(
+        self,
+        repository: Path,
+        accepted: str,
+        original: str,
+        start: str,
+        repair: str,
+        origin_id: str,
+    ) -> str:
+        if (
+            repair != start
+            and self._run(repository, ["show", "-s", "--format=%P", repair]).decode().strip()
+            != start
+        ):
+            raise GitError("frozen repair is not a direct change to its recorded start")
+        if start != accepted:
+            # The clean candidate already contains both parents, including fast-forwards.
+            return repair
+        tree = self._run(repository, ["rev-parse", repair + "^{tree}"]).decode().strip()
+        parents = list(dict.fromkeys((accepted, original, repair)))
+        return (
+            self._run(
+                repository,
+                [
+                    "-c",
+                    "commit.gpgSign=false",
+                    "commit-tree",
+                    tree,
+                    *(part for parent in parents for part in ("-p", parent)),
+                ],
+                input_data=f"Integrate repair of {origin_id}\n".encode(),
+            )
+            .decode()
+            .strip()
+        )
+
+    def publish_project_ref(
+        self,
+        repository: Path,
+        project_id: str,
+        expected: str,
+        revision: str,
+        *,
+        publication_id: str | None = None,
+        cancel: bool = False,
+    ) -> None:
+        if self.project_head(repository, project_id) != expected:
+            raise GitError("private project ref differs from the expected publication base")
+        if publication_id:
+            receipt, veto = self._publication_refs(project_id, publication_id)
+            if not all(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", v) for v in (expected, revision)):
+                raise GitError("invalid publication revision")
+            target = self._project_ref(project_id)
+            zero = "0" * len(expected)
+            # The two transactions compete for the same refs, even when old == new.
+            # A late publisher cannot win after the cancellation receipt was written.
+            commands = (
+                f"verify {target} {expected}\nverify {receipt} {zero}\ncreate {veto} {expected}\n"
+                if cancel
+                else f"update {target} {revision} {expected}\n"
+                f"verify {veto} {zero}\ncreate {receipt} {revision}\n"
+            )
+            self._run(
+                repository,
+                ["update-ref", "--no-deref", "--stdin"],
+                input_data=commands.encode("ascii"),
+            )
+            return
+        if cancel:
+            raise GitError("cancellation requires a publication receipt")
+        self._run(
+            repository,
+            ["update-ref", "--no-deref", self._project_ref(project_id), revision, expected],
+        )
+
+    def _publication_refs(self, project_id: str, publication_id: str) -> tuple[str, str]:
+        if not re.fullmatch("[0-9a-f]{32}", publication_id):
+            raise GitError("invalid publication ID")
+        prefix = self._project_ref(project_id).rsplit("/", 1)[0]
+        return f"{prefix}/publications/{publication_id}", f"{prefix}/cancelled/{publication_id}"
+
+    def publication_receipts(
+        self, repository: Path, project_id: str, publication_id: str
+    ) -> tuple[str | None, str | None]:
+        released, cancelled = self._publication_refs(project_id, publication_id)
+        return self._private_head(repository, released), self._private_head(repository, cancelled)
 
     def revision(self, repository: Path) -> RevisionRef:
         branch_data = self._run(repository, ["rev-parse", "--symbolic-full-name", "HEAD"])
@@ -445,6 +659,55 @@ class GitAdapter:
 
     def advance_head(self, repository: Path, revision: str, expected_head: str) -> None:
         self._run(repository, ["update-ref", "HEAD", revision, expected_head])
+
+    def project_head(self, repository: Path, project_id: str) -> str | None:
+        return self._private_head(repository, self._project_ref(project_id))
+
+    def project_input_head(self, repository: Path, project_id: str, job_id: str) -> str | None:
+        return self._private_head(repository, self._project_ref(project_id, job_id))
+
+    def _private_head(self, repository: Path, ref: str) -> str | None:
+        try:
+            self._run(repository, ["symbolic-ref", "--quiet", ref])
+        except GitCommandError as exc:
+            if exc.returncode != 1:
+                raise
+        else:
+            raise GitError("project ref was replaced by a symbolic ref")
+        try:
+            self._run(repository, ["show-ref", "--verify", "--quiet", ref])
+        except GitCommandError as exc:
+            if exc.returncode == 1:
+                return None
+            raise
+        sha = self._run(repository, ["show-ref", "--verify", "--hash", ref]).decode().strip()
+        if self.resolve_revision(repository, ref) != sha:
+            raise GitError("private ref does not point directly to a commit")
+        return sha
+
+    @staticmethod
+    def _project_ref(project_id: str, job_id: str | None = None) -> str:
+        if not re.fullmatch("[0-9a-f]{32}", project_id):
+            raise GitError("invalid project ref identity")
+        if job_id is not None and not re.fullmatch("[0-9a-f]{32}", job_id):
+            raise GitError("invalid project input ref identity")
+        suffix = "integrated" if job_id is None else f"inputs/{job_id}"
+        return f"refs/patchloop/projects/{project_id}/{suffix}"
+
+    def create_project_ref(self, repository: Path, project_id: str, revision: str) -> None:
+        self._create_private_ref(repository, self._project_ref(project_id), revision)
+
+    def create_project_input(
+        self, repository: Path, project_id: str, job_id: str, revision: str
+    ) -> None:
+        self._create_private_ref(repository, self._project_ref(project_id, job_id), revision)
+
+    def _create_private_ref(self, repository: Path, ref: str, revision: str) -> None:
+        sha = self.resolve_revision(repository, revision)
+        self._run(
+            repository,
+            ["update-ref", "--no-deref", ref, sha, "0" * len(sha)],
+        )
 
     def synchronize_owned_index(self, repository: Path, revision: str, paths: list[str]) -> None:
         """Update only approved paths in an isolated worktree's own index."""

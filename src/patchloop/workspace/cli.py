@@ -11,8 +11,10 @@ import typer
 
 from patchloop.domain import Task, TaskOutcome, TaskRuntimeCondition, TaskStatus
 from patchloop.execution.approvals import ApprovalPending
+from patchloop.execution.models import ControlKind, ControlStatus, EffectStatus
 from patchloop.execution.ownership import ExecutionOwnershipManager, LeaseHeartbeat
 from patchloop.persistence import SQLiteStore
+from patchloop.persistence_contracts import LeaseGuard
 from patchloop.security import SecretRedactor
 from patchloop.workspace.models import VerificationInput, WorkspaceMode
 from patchloop.workspace.service import WorkspaceService
@@ -20,11 +22,39 @@ from patchloop.workspace.service import WorkspaceService
 workspace_app = typer.Typer(help="Review, verify and manage persistent Git workspaces.")
 
 
+def _settle_maintenance_cancel(store: SQLiteStore, task_id: str, guard: LeaseGuard) -> bool:
+    control = store.get_pending_control(task_id)
+    if control is None or control.kind != ControlKind.CANCEL:
+        return False
+    if any(
+        e.status in {EffectStatus.UNKNOWN, EffectStatus.EXECUTING}
+        for e in store.list_effects(task_id)
+    ):
+        return True
+    if control.status == ControlStatus.REQUESTED:
+        control = store.settle_control(
+            control.id, status=ControlStatus.ACKNOWLEDGED, expected_version=control.version
+        )
+    current = store.get_task(task_id)
+    if current.outcome == TaskOutcome.ACTIVE:
+        current.transition(TaskStatus.CANCELLED)
+        store.update_task(current, expected_version=current.version, lease_guard=guard)
+    store.settle_control(
+        control.id,
+        status=ControlStatus.SETTLED,
+        expected_version=control.version,
+        cleanup_info="workspace maintenance reached a settled Git boundary",
+    )
+    return True
+
+
 def prepare_session_workspace(
     store: SQLiteStore,
     session_id: str,
     mode: WorkspaceMode,
     base_revision: str | None,
+    *,
+    maintenance_id: str | None = None,
 ) -> None:
     """Materialize a Session's selected mode before creating its runtime task."""
     session = store.get_session(session_id)
@@ -32,13 +62,15 @@ def prepare_session_workspace(
     if handles:
         if handles[0].mode != mode or handles[0].status != "open":
             raise ValueError("workspace mode differs or workspace requires recovery")
-        if handles[0].cleanup_status != "creating":
+        if handles[0].cleanup_status != "creating" and (
+            maintenance_id is None or session.active_task_id != maintenance_id
+        ):
             return
     if session.active_task_id is None:
         task = store.start_task(
             session.id,
             Task(
-                id="workspace-maintenance-" + uuid4().hex,
+                id=maintenance_id or "workspace-maintenance-" + uuid4().hex,
                 goal="workspace maintenance",
                 repository=session.workspace_ref,
             ),
@@ -46,7 +78,9 @@ def prepare_session_workspace(
         )
     else:
         task = store.get_task(session.active_task_id)
-        if not task.id.startswith("workspace-maintenance-"):
+        if not task.id.startswith("workspace-maintenance-") or (
+            maintenance_id is not None and task.id != maintenance_id
+        ):
             raise ValueError("session already has an active task")
     manager = ExecutionOwnershipManager(store)
     ownership = manager.acquire(
@@ -58,13 +92,25 @@ def prepare_session_workspace(
     heartbeat = LeaseHeartbeat(manager, ownership)
     heartbeat.start()
     try:
+        if maintenance_id and _settle_maintenance_cancel(store, task.id, ownership.lease_guard):
+            return
         service = WorkspaceService(
             store, manager=manager, ownership=ownership, config_version=session.config_version
         )
-        service.open(
-            session.id, Path(session.workspace_ref), mode=mode, base_revision=base_revision
-        )
+        if handles and handles[0].cleanup_status != "creating":
+            # A previous process settled the open effect before completing this task.
+            handle = handles[0]
+            if handle.active_effect_id or not handle.managed_worktree:
+                raise ValueError("interrupted workspace operation requires reconciliation")
+            store.get_baseline(handle.id)
+            service.check_managed_identity(handle)
+        else:
+            service.open(
+                session.id, Path(session.workspace_ref), mode=mode, base_revision=base_revision
+            )
         current = store.get_task(task.id)
+        if maintenance_id and _settle_maintenance_cancel(store, task.id, ownership.lease_guard):
+            return
         store.update_task(
             current.model_copy(
                 update={
@@ -77,8 +123,12 @@ def prepare_session_workspace(
             lease_guard=ownership.lease_guard,
         )
     finally:
-        heartbeat.stop()
-        manager.release(ownership)
+        try:
+            if maintenance_id:
+                _settle_maintenance_cancel(store, task.id, ownership.lease_guard)
+        finally:
+            heartbeat.stop()
+            manager.release(ownership)
 
 
 def workspace_command(
@@ -128,6 +178,7 @@ def workspace_command(
                     root = existing[0].effective_root
             else:
                 handle = store.get_workspace(identifier)
+                WorkspaceService(store).check_project_action(handle, action)
                 session = store.get_session(handle.session_id)
                 root = handle.effective_root
             if session.active_task_id is None:
@@ -144,6 +195,19 @@ def workspace_command(
                 task = store.get_task(session.active_task_id)
                 if Path(task.repository).resolve() != root.resolve():
                     raise ValueError("active task is bound to another execution root")
+                project_job = store.projects.task_for_session(session.id)
+                if project_job and (
+                    session.id.startswith("project-candidate-")
+                    or task.id
+                    in (
+                        project_job.freeze_id,
+                        project_job.check_open_id,
+                        project_job.check_task_id,
+                    )
+                ):
+                    raise ValueError(
+                        "artifact maintenance belongs to project run. Inspect with workspace show"
+                    )
             manager = ExecutionOwnershipManager(store)
             ownership = manager.acquire(
                 session_id=session.id,

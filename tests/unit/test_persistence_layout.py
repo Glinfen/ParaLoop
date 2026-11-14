@@ -25,7 +25,7 @@ def test_compatibility_exports_refer_to_unique_definitions():
     assert persistence.RuntimeCheckpoint is RuntimeCheckpoint
     assert persistence.CheckpointSchemaError is contracts.CheckpointSchemaError
     assert persistence.StateConsistencyError is contracts.StateConsistencyError
-    assert persistence.RUNTIME_SCHEMA_VERSION == 11
+    assert persistence.RUNTIME_SCHEMA_VERSION == 12
     assert issubclass(SQLiteStore, SQLiteWorkspaceMixin)
     assert all(hasattr(persistence, name) for name in persistence.__all__)
     public_contracts = {

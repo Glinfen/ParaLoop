@@ -65,6 +65,35 @@ patchloop --help
 docker build -f docker/sandbox.Dockerfile -t patchloop-sandbox:py313 .
 ```
 
+## 代码结构与 AgentLoop
+
+Agent 执行入口位于 `patchloop.agent_loop`，新代码使用：
+
+```python
+from patchloop.agent_loop import AgentRuntime
+```
+
+旧的 `from patchloop.runtime import AgentRuntime` 仍导出同一个类，`SYSTEM_PROMPT` 的旧导入也保留。
+`AgentRuntime` 提供同步的 `run`、`resume` 和独立账本快照 `model_accounting`；返回的 Task 可能已完成，
+也可能暂停、等待审批或需要恢复处理，调用方应检查任务状态。
+
+| 源码位置 | 职责 |
+| --- | --- |
+| [agent_loop/runtime.py](src/patchloop/agent_loop/runtime.py) | 公共入口、覆盖初始化/恢复和整个循环的执行资源作用域 |
+| [agent_loop/assembly.py](src/patchloop/agent_loop/assembly.py) | 构建、重建并连接现有服务 |
+| [agent_loop/lifecycle.py](src/patchloop/agent_loop/lifecycle.py) | 初始化、恢复、输入替换及完成/失败/暂停/取消 |
+| [agent_loop/loop.py](src/patchloop/agent_loop/loop.py) | 推进一个执行边界，协调阶段、步尾提交和错误处理 |
+| [agent_loop/model_phase.py](src/patchloop/agent_loop/model_phase.py) | 准备上下文、请求或恢复模型响应、提交响应与工具 Effect |
+| [agent_loop/tool_phase.py](src/patchloop/agent_loop/tool_phase.py) | 调用既有工具调度与执行服务，汇入工具结果 |
+| [agent_loop/contracts.py](src/patchloop/agent_loop/contracts.py) | 阶段间传递的临时值；不新增持久化格式 |
+
+`execution/`、`context/`、`providers/`、`tools/`、`persistence/` 继续负责执行服务、上下文算法、
+模型协议、工具和存储。它们不反向依赖编排包；`AgentLoop.advance` 是包内接口。
+这次重构保持现有 CLI、构造参数、任务配置和 checkpoint 格式。
+详细契约见 [AgentLoop 架构说明](docs/AGENT_LOOP_ARCHITECTURE.md)，决策背景见
+[ADR-021](docs/adr/ADR-021-agent-loop-package-boundary.md)，各专项状态见
+[实施记录](docs/PHASE_3_IMPLEMENTATION_STATUS.md)。
+
 ## 开发验证
 
 日常开发显式指定受影响的测试文件或用例：
@@ -72,6 +101,19 @@ docker build -f docker/sandbox.Dockerfile -t patchloop-sandbox:py313 .
 ```bash
 uv run --frozen pytest -q tests/unit/test_context_builder.py
 ```
+
+修改 AgentLoop 入口或编排边界时，按影响范围选择以下回归：
+
+```bash
+uv run --frozen pytest -q tests/unit/test_agent_loop_public_api.py tests/integration/test_agent_loop_lifecycle.py
+uv run --frozen pytest -q tests/unit/test_runtime_module_boundaries.py tests/unit/test_runtime_module_contracts.py tests/unit/test_persistence_layout.py tests/unit/test_prompt_cache_dependencies.py
+```
+
+架构门禁递归检查整个 `agent_loop` 包。测试注入点及模型、工具恢复场景见
+[开发与验证说明](docs/AGENT_LOOP_ARCHITECTURE.md#11-开发入口与测试维护)。
+2026-11-11 的重构交付中，上述核心检查共 97 项通过；固定时钟下的 7 组新旧完整行为 trace 相等。
+相关回归仍有 17 项已复现的基线失败，包含 7 项旧 golden 差异；详细命令、失败与未验证范围见
+[交付记录](docs/PHASE_3_AGENT_LOOP_REFACTOR_PLAN.md#6-交付记录)，这些结果不代表全仓测试通过。
 
 默认回归（包括 CI）排除标记为 `full_evaluation` 的完整评测。需要运行专项评测时：
 

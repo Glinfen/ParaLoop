@@ -21,13 +21,15 @@ from patchloop.execution.policy import (
     digest,
     normalize_command,
 )
-from patchloop.execution.policy_config import load_policy_configuration
+from patchloop.execution.policy_config import PolicyConfigurationSnapshot, load_policy_configuration
+from patchloop.project.models import IntegrationAttempt, JobStatus, Project, ProjectTask
 from patchloop.sandbox import CommandSandbox, LocalProcessSandbox
 from patchloop.security import PolicyDecision, RiskLevel, SecretRedactor
 from patchloop.workspace.git import GitAdapter, canonical_path
 from patchloop.workspace.models import (
     CommitPlan,
     OwnershipKind,
+    RepositoryInfo,
     VerificationInput,
     VerificationRecord,
     WorkspaceHandle,
@@ -36,6 +38,7 @@ from patchloop.workspace.models import (
 )
 from patchloop.workspace.ownership import (
     ChangeOwnershipLedger,
+    VerificationChangedWorkspace,
     WorkspaceConflict,
     capture_baseline,
     file_state,
@@ -57,6 +60,7 @@ class WorkspaceService:
         policy_version: str = "1",
         config_version: str = "1",
         sandbox: CommandSandbox | None = None,
+        artifact_checks: bool = False,
     ) -> None:
         self.store = store
         self.git = git or GitAdapter()
@@ -65,6 +69,7 @@ class WorkspaceService:
         self.policy_version = policy_version
         self.config_version = config_version
         self.sandbox = sandbox or LocalProcessSandbox()
+        self.artifact_checks = artifact_checks
 
     def _assert(self, root: Path, session_id: str) -> ExecutionOwnership:
         ownership = self.ownership
@@ -99,15 +104,13 @@ class WorkspaceService:
             ):
                 raise WorkspaceConflict("workspace branch changed")
             if handle.managed_worktree:
-                marker = info.git_dir / "patchloop-owner"
-                if (
-                    info.git_dir != handle.worktree_git_dir
-                    or not marker.is_file()
-                    or marker.read_text(encoding="ascii") != handle.owner_nonce
-                ):
-                    raise WorkspaceConflict("managed worktree ownership marker mismatch")
+                self.check_managed_identity(handle, info)
+            project = self.store.projects.for_session(handle.session_id)
+            if project and handle.session_id != project.session_id:
+                self.project_source(project)
             if (
                 handle.mode == WorkspaceMode.WORKTREE
+                and not (project and handle.session_id == project.session_id)
                 and self.git.revision(handle.repository.repository_root)
                 != handle.repository.revision
             ):
@@ -116,6 +119,82 @@ class WorkspaceService:
             self._recovery(handle, str(exc))
             raise
         return handle
+
+    def _managed_target(self, handle: WorkspaceHandle) -> Path:
+        project = self.store.projects.for_session(handle.session_id)
+        if project:
+            state = self.store.path.parent
+            name = (
+                "source"
+                if handle.session_id == project.session_id
+                else handle.session_id.removeprefix("project-worker-")
+            )
+            root = state / "projects" / project.id / name
+        else:
+            state = handle.repository.repository_root / ".patchloop"
+            root = state / "worktrees" / handle.id
+        if not root.resolve().is_relative_to(state.parent.resolve()) or not root.is_relative_to(
+            state
+        ):
+            raise WorkspaceConflict("managed worktree destination escapes source repository")
+        path = root
+        while path != state.parent:
+            if path.is_symlink() or path.is_junction():
+                raise WorkspaceConflict("managed worktree path was replaced with an alias")
+            path = path.parent
+        return root
+
+    def check_managed_identity(
+        self, handle: WorkspaceHandle, info: RepositoryInfo | None = None
+    ) -> None:
+        root = self._managed_target(handle)
+        if not root.is_dir() or not (root / ".git").is_file():
+            raise WorkspaceConflict("managed worktree or linked gitdir is missing")
+        info = info or self.git.discover(root)
+        marker = info.git_dir / "patchloop-owner"
+        if (
+            root != handle.effective_root
+            or info.repository_root != root
+            or info.identity != handle.repository.identity
+            or info.git_dir != handle.worktree_git_dir
+            or not info.revision.detached
+            or info.revision.head != handle.base_revision
+            or marker.is_symlink()
+            or not marker.is_file()
+            or marker.read_text(encoding="ascii") != handle.owner_nonce
+        ):
+            raise WorkspaceConflict("managed worktree ownership marker or revision mismatch")
+
+    def project_source(self, project: Project) -> WorkspaceHandle:
+        if not project.source_id:
+            raise WorkspaceConflict("fixed project source is missing")
+        handle = self.store.get_workspace(project.source_id)
+        if (
+            handle.session_id != project.session_id
+            or handle.repository.identity != project.identity
+            or handle.repository.common_dir != project.common_dir
+            or handle.repository.repository_root != project.repository
+            or handle.base_revision != project.initial_sha
+            or not handle.managed_worktree
+            or handle.status != WorkspaceStatus.OPEN
+            or handle.active_effect_id
+        ):
+            raise WorkspaceConflict("fixed project source identity requires recovery")
+        self.check_managed_identity(handle)
+        if any(
+            item.path.split("/")[0] != ".patchloop"
+            for item in self.git.status(handle.effective_root).paths
+        ):
+            raise WorkspaceConflict("fixed project source has changed")
+        return handle
+
+    def policy_configuration(self, handle: WorkspaceHandle) -> PolicyConfigurationSnapshot:
+        project = self.store.projects.for_session(handle.session_id)
+        root = project.repository if project else handle.repository.repository_root
+        config = load_policy_configuration(root, session_id=handle.session_id)
+        if project and config.fingerprint != project.policy_fingerprint:
+            raise WorkspaceConflict("trusted project policy changed; review configuration")
+        return config
 
     def _recovery(
         self,
@@ -156,22 +235,35 @@ class WorkspaceService:
             self.store,
             self.git,
             assert_owned,
+            ignore_run_outputs=self.artifact_checks,
         )
 
     def state_digest(self, handle: WorkspaceHandle) -> str:
-        baseline = capture_baseline(handle, self.git)
-        config = load_policy_configuration(
-            handle.repository.repository_root, session_id=handle.session_id
-        )
+        config = self.policy_configuration(handle)
         workspace_ref = str(handle.effective_root)
         if self.ownership is not None:
             workspace_ref = self.store.get_task(self.ownership.execution.task_id).repository
+        project = self.store.projects.for_session(handle.session_id)
+        if project and handle.cleanup_status == "creating":
+            # A detached checkout consumes an object ID, never the user's live index/files.
+            return digest(
+                {
+                    "identity": self.git.discover(handle.effective_root).identity,
+                    "revision": handle.base_revision,
+                    "configuration": config.fingerprint,
+                    "rules": [
+                        r.model_dump(mode="json")
+                        for r in self.store.list_policy_rules(workspace_ref, handle.session_id)
+                    ],
+                }
+            )
+        baseline = capture_baseline(handle, self.git, ignore_run_outputs=self.artifact_checks)
         return digest(
             {
                 "policy_configuration": config.fingerprint,
                 "policy_rules": [
                     rule.model_dump(mode="json")
-                    for rule in self.store.list_policy_rules(workspace_ref)
+                    for rule in self.store.list_policy_rules(workspace_ref, handle.session_id)
                 ],
                 "head": baseline.revision.model_dump(mode="json"),
                 "files": baseline.digest,
@@ -218,6 +310,62 @@ class WorkspaceService:
             risk=RiskLevel.HIGH,
         )
 
+    def check_project_action(self, handle: WorkspaceHandle, action: str) -> None:
+        if action in {"commit", "close"}:
+            project = self.store.projects.for_session(handle.session_id)
+            if project and project.session_id == handle.session_id:
+                raise WorkspaceConflict("fixed project source must remain at its initial commit")
+            if project and handle.session_id.startswith("project-candidate-"):
+                job = self.store.projects.task_for_session(handle.session_id)
+                if action == "commit" or not job or job.status != JobStatus.DELIVERED:
+                    raise WorkspaceConflict(
+                        "retain the candidate for project verification and publication"
+                    )
+            if project and action == "close":
+                job = self.store.projects.task_for_session(handle.session_id)
+                if job and self.store.projects.cleanup_unresolved(job):
+                    raise WorkspaceConflict(
+                        "retain worktree until project effects and cleanup are settled"
+                    )
+                if (
+                    job
+                    and job.integration_id
+                    and handle.session_id.startswith("project-candidate-")
+                ):
+                    delivered = self.store.deliveries.attempt(job.integration_id)
+                    if delivered.receipted_publication and delivered.publication_id:
+                        pinned, veto = self.git.publication_receipts(
+                            project.repository, project.id, delivered.publication_id
+                        )
+                        if veto or pinned != job.delivery_sha:
+                            raise WorkspaceConflict(
+                                "retain candidate until its publication receipt is confirmed"
+                            )
+                    else:
+                        pinned = self.git.project_head(project.repository, project.id)
+                        if pinned != project.accepted_sha:
+                            raise WorkspaceConflict(
+                                "retain candidate until the project head is confirmed"
+                            )
+                    if (
+                        not pinned
+                        or not handle.base_revision
+                        or not self.git.is_ancestor(
+                            project.repository, handle.base_revision, pinned
+                        )
+                    ):
+                        raise WorkspaceConflict(
+                            "retain candidate until its revision is reachable from a published ref"
+                        )
+                if not job or (job.status == JobStatus.CANCELLED and job.manifest is None):
+                    return
+                if (
+                    not job.artifact_sha
+                    or self.git.project_input_head(project.repository, project.id, job.id)
+                    != job.artifact_sha
+                ):
+                    raise WorkspaceConflict("retain worktree until its project input ref is frozen")
+
     def _authorized[T](
         self,
         handle: WorkspaceHandle,
@@ -226,6 +374,7 @@ class WorkspaceService:
         operation: Callable[[], T],
     ) -> T:
         ownership = self._assert(handle.effective_root, handle.session_id)
+        self.check_project_action(handle, action)
         state = self.state_digest(handle)
         task = self.store.get_task(ownership.execution.task_id)
         descriptor = self._descriptor(handle, action, arguments, state).model_copy(
@@ -233,16 +382,17 @@ class WorkspaceService:
         )
         if Path(task.repository).resolve() != handle.effective_root.resolve():
             raise WorkspaceConflict("task repository does not match workspace action")
-        configuration = load_policy_configuration(
-            handle.repository.repository_root, session_id=handle.session_id
-        )
+        configuration = self.policy_configuration(handle)
         configured_rules = tuple(
             rule.model_copy(update={"workspace_ref": task.repository})
             for rule in configuration.rules_for(self.policy_version)
         )
         evaluation = PolicyEngine().evaluate(
             descriptor,
-            rules=(*configured_rules, *self.store.list_policy_rules(task.repository)),
+            rules=(
+                *configured_rules,
+                *self.store.list_policy_rules(task.repository, handle.session_id),
+            ),
             grants=tuple(self.store.list_grants(handle.session_id)),
             policy_version=self.policy_version,
             config_version=self.config_version,
@@ -264,6 +414,7 @@ class WorkspaceService:
             effect = Effect(
                 id=effect_id,
                 task_id=task.id,
+                tool_contract_version=task.execution.tool_contract_version,
                 step_id="workspace:" + effect_id,
                 batch_position=0,
                 provider_call_id=effect_id,
@@ -281,7 +432,14 @@ class WorkspaceService:
             raise WorkspaceConflict("interrupted workspace operation requires recovery")
         if effect.status == EffectStatus.SUCCEEDED:
             raise WorkspaceConflict("operation already completed; inspect workspace status")
-        explicit = action in {"commit", "close", "open_worktree"}
+        explicit = action in {
+            "commit",
+            "close",
+            "open_worktree",
+            "initialize_project_ref",
+            "pin_project_input",
+            "publish_project",
+        }
         approved = (
             effect.approval_id is not None
             and self.store.get_approval(effect.approval_id).status.value == "approved"
@@ -366,6 +524,20 @@ class WorkspaceService:
     ) -> WorkspaceHandle:
         info = self.git.discover(repository)
         session = self.store.get_session(session_id)
+        project = self.store.projects.for_session(session_id)
+        fixed_source = project is not None and project.session_id == session_id
+        if project:
+            expected = (
+                project.repository if fixed_source else self.project_source(project).effective_root
+            )
+            if (
+                mode != WorkspaceMode.WORKTREE
+                or info.repository_root != expected
+                or info.identity != project.identity
+                or info.common_dir != project.common_dir
+                or base_revision != session.workspace_base_revision
+            ):
+                raise WorkspaceConflict("project workspace binding mismatch")
         if canonical_path(Path(session.workspace_ref)) != info.repository_root:
             raise WorkspaceConflict("session repository mismatch")
         existing = [
@@ -383,7 +555,7 @@ class WorkspaceService:
                     existing[0], "worktree creation was interrupted; inspect managed path"
                 )
                 raise WorkspaceConflict("worktree creation requires reconciliation")
-            if info.revision != existing[0].repository.revision:
+            if not fixed_source and info.revision != existing[0].repository.revision:
                 self._recovery(existing[0], "source revision changed during worktree creation")
                 raise WorkspaceConflict("source revision changed")
             if base_revision is None:
@@ -417,19 +589,12 @@ class WorkspaceService:
             ownership.workspace_lease.generation if ownership.workspace_lease else None
         )
         if mode == WorkspaceMode.WORKTREE:
-            dirty = [
-                item
+            if not fixed_source and any(
+                item.path.split("/")[0] != ".patchloop"
                 for item in self.git.status(info.repository_root).paths
-                if item.path.split("/")[0] != ".patchloop"
-            ]
-            if dirty:
+            ):
                 raise WorkspaceConflict("worktree mode requires a clean source repository")
-            target = info.repository_root / ".patchloop" / "worktrees" / handle.id
-            for parent in (target.parent, target.parent.parent):
-                if parent.is_symlink() or parent.is_junction():
-                    raise WorkspaceConflict("managed worktree parent is an alias")
-            if not target.resolve().is_relative_to(info.repository_root.resolve()):
-                raise WorkspaceConflict("managed worktree destination escapes source repository")
+            target = self._managed_target(handle)
             if target.exists() or target.is_symlink():
                 raise WorkspaceConflict("managed worktree destination already exists")
             handle.cleanup_status = "creating"
@@ -506,14 +671,20 @@ class WorkspaceService:
             )
             self._assert(handle.effective_root, handle.session_id)
             if state != self.state_digest(handle):
-                raise WorkspaceConflict("verification changed workspace; rerun on a stable version")
+                raise VerificationChangedWorkspace(
+                    "verification changed workspace; rerun on a stable version"
+                )
             record = VerificationRecord(
                 workspace_id=handle.id,
+                effect_id=self.store.get_workspace(handle.id).active_effect_id,
                 effective_root=handle.effective_root,
                 head=handle.base_revision or "",
                 digest=state,
                 command=result.command,
                 returncode=output.exit_code,
+                sandbox_backend=output.backend,
+                image_id=output.image_id,
+                managed_command_id=output.managed_command_id,
                 result_summary=SecretRedactor().redact_text(output.output),
                 policy_version=self.policy_version,
                 config_version=self.config_version,
@@ -523,7 +694,209 @@ class WorkspaceService:
 
         return self._authorized(handle, "verify", {"command": result.command}, execute)
 
-    def prepare_commit(self, workspace_id: str, message: str) -> CommitPlan:
+    def initialize_project_ref(self, project: Project) -> tuple[str, ...]:
+        handle = self.project_source(project)
+        state = self.state_digest(handle)
+        records = {
+            tuple(record.command): record
+            for record in self.store.list_verifications(handle.id)
+            if record.digest == state
+            and record.head == project.initial_sha
+            and record.config_version == project.config_digest
+            and record.returncode == 0
+        }
+        if not all(argv in records for argv in project.checks.checks):
+            raise WorkspaceConflict("verified initial checks are missing for this state")
+        ids = tuple(records[argv].id for argv in project.checks.checks)
+        arguments: dict[str, object] = {
+            "ref": project.ref,
+            "revision": project.initial_sha,
+            "checks": list(ids),
+        }
+        current = self.git.project_head(handle.effective_root, project.id)
+        if current is not None:
+            settled = any(
+                effect.tool_name == "workspace.initialize_project_ref"
+                and effect.status == EffectStatus.SUCCEEDED
+                and effect.arguments_fingerprint == digest(arguments)
+                for effect in self.store.list_effects(project.verification_task_id)
+            )
+            if current != project.initial_sha or not settled:
+                raise WorkspaceConflict(
+                    "existing project ref has no matching settled initialization"
+                )
+            return ids
+        self._load(handle.id)
+        ownership = self._assert(handle.effective_root, project.session_id)
+        if ownership.execution.task_id != project.verification_task_id:
+            raise WorkspaceConflict("unexpected project initialization task")
+        self._authorized(
+            handle,
+            "initialize_project_ref",
+            arguments,
+            lambda: self.git.create_project_ref(
+                handle.effective_root, project.id, project.initial_sha
+            ),
+        )
+        return ids
+
+    def artifact_verifications(
+        self, handle: WorkspaceHandle, task_id: str, checked_base: str
+    ) -> list[VerificationRecord]:
+        settled = {
+            e.id: e.arguments_fingerprint
+            for e in self.store.list_effects(task_id)
+            if e.tool_name == "workspace.verify"
+            and e.status == EffectStatus.SUCCEEDED
+            and e.result_ref == handle.id
+        }
+        config = self.store.get_session(handle.session_id).config_version
+        return [
+            record
+            for record in self.store.list_verifications(handle.id)
+            if record.effect_id
+            and settled.get(record.effect_id) == digest({"command": record.command})
+            and record.effective_root == handle.effective_root
+            and record.head == checked_base
+            and record.config_version == config
+            and record.policy_version == self.policy_version
+        ]
+
+    def publish_project(
+        self, handle: WorkspaceHandle, project: Project, attempt: IntegrationAttempt
+    ) -> None:
+        """Release exactly the candidate and verification records in the persisted intent."""
+        handle = self._load(handle.id)
+        self.validate_publication(handle, project, attempt)
+        assert attempt.candidate_sha
+        self._authorized(
+            handle,
+            "publish_project",
+            attempt.publication(project),
+            lambda: self.git.publish_project_ref(
+                handle.effective_root,
+                project.id,
+                attempt.expected_sha,
+                str(attempt.candidate_sha),
+                publication_id=attempt.publication_id if attempt.receipted_publication else None,
+            ),
+        )
+
+    def validate_publication(
+        self, handle: WorkspaceHandle, project: Project, attempt: IntegrationAttempt
+    ) -> None:
+        ownership = self._assert(handle.effective_root, attempt.session_id)
+        self.check_managed_identity(handle)
+        revision = attempt.candidate_sha
+        if (
+            ownership.execution.task_id != attempt.task_id
+            or handle.session_id != attempt.session_id
+            or not revision
+            or handle.base_revision != revision
+            or attempt.phase != "publishing"
+            or not attempt.publication_id
+            or attempt.state_digest != self.state_digest(handle)
+            or self.git.project_input_head(handle.effective_root, project.id, attempt.job_id)
+            != attempt.artifact_sha
+        ):
+            raise WorkspaceConflict("candidate or pinned input differs from the publication intent")
+        if attempt.repair_of:
+            job = self.store.projects.task(project.id, attempt.job_id)
+            if (
+                not job.repair_job_id
+                or self.git.project_input_head(handle.effective_root, project.id, job.repair_job_id)
+                != attempt.repair_sha
+            ):
+                raise WorkspaceConflict("repair input differs from the verified candidate")
+        records = {r.id: r for r in self.artifact_verifications(handle, attempt.task_id, revision)}
+        verified = [records[k] for k in attempt.verification_ids if k in records]
+        if (
+            tuple(tuple(r.command) for r in verified) != attempt.commands
+            or any(r.returncode or r.digest != attempt.state_digest for r in verified)
+            or attempt.checks_digest != attempt.evidence_digest(verified)
+        ):
+            raise WorkspaceConflict("candidate has no matching settled combination checks")
+
+    def pin_project_input(self, handle: WorkspaceHandle, job: ProjectTask, revision: str) -> None:
+        manifest = job.manifest
+        if not manifest or not manifest.verification_ids:
+            raise WorkspaceConflict("missing verified artifact manifest")
+        if (
+            job.cancel_requested
+            or job.status != JobStatus.FREEZING
+            or self.store.projects.task_for_session(handle.session_id) != job
+        ):
+            raise WorkspaceConflict("artifact is no longer eligible for pinning")
+        task_id = job.freeze_id if manifest.paths else job.check_task_id
+        session_id = job.session_id if manifest.paths else job.check_session_id
+        if handle.session_id != session_id or handle.base_revision != revision:
+            raise WorkspaceConflict("artifact workspace or revision mismatch")
+        records = {
+            r.id: r for r in self.artifact_verifications(handle, task_id, manifest.checked_base)
+        }
+        checks = [records[key] for key in manifest.verification_ids if key in records]
+        if (
+            tuple(tuple(r.command) for r in checks) != tuple(dict.fromkeys(job.spec.checks))
+            or any(r.returncode for r in checks)
+            or len({r.digest for r in checks}) != 1
+        ):
+            raise WorkspaceConflict("task checks have no matching settled evidence")
+        if (
+            manifest.plan_id
+            and self.store.get_commit_plan(manifest.plan_id).digest != checks[0].digest
+        ):
+            raise WorkspaceConflict("task checks belong to a different commit plan state")
+        self.check_managed_identity(handle)
+        arguments: dict[str, object] = {
+            "ref": job.input_ref,
+            "revision": revision,
+            "manifest": digest(manifest.model_dump(mode="json")),
+            "paths": sorted(manifest.paths),
+            "plan_id": manifest.plan_id,
+            "checks": list(manifest.verification_ids),
+        }
+        current = self.git.project_input_head(handle.effective_root, job.project_id, job.id)
+        settled = any(
+            effect.tool_name == "workspace.pin_project_input"
+            and effect.status == EffectStatus.SUCCEEDED
+            and effect.arguments_fingerprint == digest(arguments)
+            and effect.result_ref == handle.id
+            for effect in self.store.list_effects(task_id)
+        )
+        if current is not None or settled:
+            if current != revision or not settled:
+                raise WorkspaceConflict("project input ref disagrees with its settled pin effect")
+            return
+        self._load(handle.id)
+        if self._assert(handle.effective_root, session_id).execution.task_id != task_id:
+            raise WorkspaceConflict("unexpected artifact maintenance task")
+        self._authorized(
+            handle,
+            "pin_project_input",
+            arguments,
+            lambda: self.git.create_project_input(
+                handle.effective_root, job.project_id, job.id, revision
+            ),
+        )
+
+    def prepare_commit(
+        self, workspace_id: str, message: str, *, plan_id: str | None = None
+    ) -> CommitPlan:
+        plan = self._validated_plan(workspace_id, message)
+        if plan_id is not None:
+            plan.id = plan_id
+            try:
+                previous = self.store.get_commit_plan(plan_id)
+            except KeyError:
+                pass
+            else:
+                if previous != plan:
+                    raise WorkspaceConflict("saved commit plan has different inputs")
+                return previous
+        self.store.save_commit_plan(plan)
+        return plan
+
+    def _validated_plan(self, workspace_id: str, message: str) -> CommitPlan:
         handle = self._load(workspace_id)
         if not message.strip() or SecretRedactor().redact_text(message) != message:
             raise ValueError("commit message is empty or contains credentials")
@@ -552,7 +925,7 @@ class WorkspaceService:
             or verification.config_version != self.config_version
         ):
             raise WorkspaceConflict("successful verification of current version required")
-        plan = CommitPlan(
+        return CommitPlan(
             workspace_id=workspace_id,
             message=message,
             head=handle.base_revision or "",
@@ -562,8 +935,6 @@ class WorkspaceService:
             policy_version=self.policy_version,
             config_version=self.config_version,
         )
-        self.store.save_commit_plan(plan)
-        return plan
 
     def commit(self, workspace_id: str, plan_id: str) -> dict[str, object]:
         plan = self.store.get_commit_plan(plan_id)
@@ -576,7 +947,7 @@ class WorkspaceService:
                 "plan_id": plan_id,
             }
         handle = self._load(workspace_id)
-        fresh = self.prepare_commit(workspace_id, plan.message)
+        fresh = self._validated_plan(workspace_id, plan.message)
         if (
             fresh.digest,
             fresh.paths,
@@ -639,9 +1010,7 @@ class WorkspaceService:
 
         def execute() -> None:
             if handle.managed_worktree:
-                expected = (
-                    handle.repository.repository_root / ".patchloop" / "worktrees" / handle.id
-                )
+                expected = self._managed_target(handle)
                 if any(
                     path.is_symlink() or path.is_junction()
                     for path in (expected, expected.parent, expected.parent.parent)

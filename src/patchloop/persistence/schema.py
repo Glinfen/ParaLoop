@@ -2,10 +2,34 @@
 
 from __future__ import annotations
 
-RUNTIME_SCHEMA_VERSION = 11
+RUNTIME_SCHEMA_VERSION = 12
+
+_RUNTIME_MIGRATION_V12 = (
+    """CREATE TABLE IF NOT EXISTS projects (
+        id TEXT PRIMARY KEY, identity TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL UNIQUE,
+        version INTEGER NOT NULL, payload_json TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS project_tasks (
+        id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id),
+        request_id TEXT NOT NULL, sequence INTEGER NOT NULL, session_id TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL, version INTEGER NOT NULL, payload_json TEXT NOT NULL,
+        cancel_requested INTEGER NOT NULL DEFAULT 0, approval_id TEXT REFERENCES approvals(id),
+        UNIQUE(project_id, request_id), UNIQUE(project_id, sequence))""",
+    "CREATE INDEX IF NOT EXISTS project_tasks_queue ON project_tasks(project_id,status,sequence)",
+    """CREATE TABLE IF NOT EXISTS project_dispatchers (
+        project_id TEXT PRIMARY KEY REFERENCES projects(id), owner TEXT NOT NULL,
+        generation INTEGER NOT NULL, expires_at REAL NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS project_integration_attempts (
+        id TEXT PRIMARY KEY, project_task_id TEXT NOT NULL REFERENCES project_tasks(id),
+        expected_sha TEXT NOT NULL, candidate_sha TEXT, checks_json TEXT,
+        repair_task_id TEXT, publication_id TEXT UNIQUE)""",
+)
 
 
 _RUNTIME_TABLES = {
+    "projects",
+    "project_tasks",
+    "project_dispatchers",
+    "project_integration_attempts",
     "tasks",
     "agent_steps",
     "tool_calls",

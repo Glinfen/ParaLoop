@@ -82,6 +82,8 @@ from patchloop.persistence_contracts import (
     StaleVersion,
     SubmissionConflict,
 )
+from patchloop.project.cli import project_app
+from patchloop.project.models import Project
 from patchloop.providers import (
     CredentialResolver,
     DeepSeekProvider,
@@ -142,6 +144,7 @@ provider_app = typer.Typer(help="Inspect and validate provider profiles.", no_ar
 app.add_typer(task_app, name="task")
 app.add_typer(session_app, name="session")
 app.add_typer(workspace_app, name="workspace")
+app.add_typer(project_app, name="project")
 app.add_typer(approval_app, name="approval")
 approval_app.add_typer(grant_app, name="grant")
 app.add_typer(policy_app, name="policy")
@@ -464,15 +467,36 @@ def _session_runtime_service(
     provider: RuntimeProvider | None = None,
     provider_event_observer: ProviderEventObserver | None = None,
 ) -> SessionService:
-    policy = _tool_policy(task)
+    project = services.store.projects.for_session(task.session_id)
+    if project and (
+        not (task.session_id or "").startswith("project-worker-")
+        or task.id != "project-dev-" + (task.session_id or "").removeprefix("project-worker-")
+    ):
+        raise CliUsageError("project maintenance must continue through project init or project run")
+    policy = _tool_policy(task, project=project)
     if provider is None:
         binding = task.execution.provider
-        provider = (
-            ProviderFactory().create(binding)
-            if binding is not None and binding.profile_id != "legacy"
-            else _provider_from_env()
+        if project:
+            if binding is None or binding != project.execution.provider:
+                raise CliUsageError("runtime provider differs from the frozen project binding")
+            credential = CredentialResolver().resolve(binding, env_file=project.env_file)
+            provider = ProviderFactory().create(
+                binding,
+                HttpxTransport(binding.base_url, credential=credential, config=binding.transport),
+            )
+        else:
+            provider = (
+                ProviderFactory().create(binding)
+                if binding is not None and binding.profile_id != "legacy"
+                else _provider_from_env()
+            )
+    sandbox = (
+        create_command_sandbox(
+            task.execution, temp_directory=services.store.path.parent / "tmp" / task.id
         )
-    sandbox = create_command_sandbox(task.execution)
+        if project
+        else create_command_sandbox(task.execution)
+    )
     trace = EventLogger(_state_dir(services.repository) / "traces" / f"{task.id}.jsonl")
     gateway = ToolGateway(
         ToolContext(Path(task.repository), sandbox),
@@ -494,6 +518,10 @@ def _session_runtime_service(
         services.store,
         provider_event_observer=provider_event_observer,
     )
+    if project:
+        gateway.policy.rule_loader = lambda root: services.store.list_policy_rules(
+            root, task.session_id
+        )
     return SessionService(services.store, runtime)
 
 
@@ -578,9 +606,12 @@ def _echo_human_task(task: Task) -> None:
         typer.echo(task.report.summary)
 
 
-def _tool_policy(task: Task) -> ToolPolicy:
+def _tool_policy(task: Task, *, project: Project | None = None) -> ToolPolicy:
     permissions = frozenset(PermissionLevel(value) for value in task.execution.allowed_permissions)
-    configuration = load_policy_configuration(Path(task.repository), session_id=task.session_id)
+    trusted_root = project.repository if project else Path(task.repository)
+    configuration = load_policy_configuration(trusted_root, session_id=task.session_id)
+    if project and configuration.fingerprint != project.policy_fingerprint:
+        raise CliUsageError("trusted project policy changed; review configuration")
     policy = ToolPolicy(
         permissions,
         approval_threshold=RiskLevel.MEDIUM,
@@ -588,7 +619,12 @@ def _tool_policy(task: Task) -> ToolPolicy:
         policy_extension=configuration.enabled,
         configuration_fingerprint=configuration.fingerprint,
     )
-    policy.rules = configuration.rules_for(policy.version)
+    rules = configuration.rules_for(policy.version)
+    policy.rules = (
+        tuple(rule.model_copy(update={"workspace_ref": task.repository}) for rule in rules)
+        if project
+        else rules
+    )
     return policy
 
 
@@ -1253,6 +1289,8 @@ def start_session_task(
     try:
         _validate_sandbox_options(sandbox, sandbox_workspace_limit_mb)
         selected_session = services.session.get(session_id)
+        if services.store.projects.for_session(session_id):
+            raise CliUsageError("use project submit to add work to this project")
         selected_mode = workspace_mode or WorkspaceMode(selected_session.workspace_mode)
         if workspace_mode is not None or selected_mode == WorkspaceMode.WORKTREE:
             prepare_session_workspace(
@@ -1608,7 +1646,9 @@ def show_session_recovery(
                 duplicate_risk_acknowledged=acknowledge_duplicate_risk,
                 evidence=evidence_value,
                 decision_source=source,
-                policy_version=_tool_policy(task).version,
+                policy_version=_tool_policy(
+                    task, project=services.store.projects.for_session(task.session_id)
+                ).version,
                 config_version=services.session.get(session_id).config_version,
             )
         else:

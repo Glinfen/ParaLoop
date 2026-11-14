@@ -21,6 +21,7 @@ from patchloop.events import (
     SessionEvent,
     journal_event_id,
 )
+from patchloop.persistence.projects import guard_task_start
 from patchloop.persistence.resources import StoreResources
 from patchloop.persistence_contracts import (
     LeaseConflict,
@@ -320,6 +321,7 @@ def start_task(
     safe = codec.redacted_task(resources, task)
     with connect_write(resources.path) as connection:
         session = db_rows.require_session(resources, connection, session_id)
+        guard_task_start(connection, session_id, safe.id)
         if session.version != expected_version:
             raise StaleVersion(session_id, expected_version, session.version)
         if session.status is SessionStatus.CLOSED:

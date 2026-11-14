@@ -196,6 +196,14 @@ def initialize_runtime_schema(connection: sqlite3.Connection) -> None:
                 "WHERE component = 'runtime'",
                 (11, datetime.now(UTC).isoformat()),
             )
+        if version < 12:
+            for statement in schema._RUNTIME_MIGRATION_V12:
+                connection.execute(statement)
+            connection.execute(
+                "UPDATE patchloop_schema_migrations SET version = 12, updated_at = ? "
+                "WHERE component = 'runtime'",
+                (datetime.now(UTC).isoformat(),),
+            )
         tables = {
             str(table[0])
             for table in connection.execute(

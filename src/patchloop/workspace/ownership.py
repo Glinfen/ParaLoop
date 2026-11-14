@@ -17,6 +17,7 @@ from patchloop.workspace.models import (
     ChangeRecord,
     FileState,
     OwnershipKind,
+    RepositoryState,
     WorkspaceBaseline,
     WorkspaceHandle,
     WorkspaceMode,
@@ -26,6 +27,20 @@ from patchloop.workspace.store import WorkspaceStore
 
 class WorkspaceConflict(RuntimeError):
     code = "workspace_conflict"
+
+
+class VerificationChangedWorkspace(WorkspaceConflict):
+    code = "verification_changed_workspace"
+
+
+def is_run_output(path: str) -> bool:
+    """Conventional disposable output. Callers must also establish that it is untracked."""
+    parts = PurePosixPath(path).parts
+    return (
+        bool({".pytest_cache", ".mypy_cache", ".ruff_cache"} & set(parts[:-1]))
+        or ("__pycache__" in parts[:-1] and path.endswith((".pyc", ".pyo")))
+        or parts[-1:] == (".coverage",)
+    )
 
 
 def safe_path(root: Path, relative: str) -> Path:
@@ -84,10 +99,23 @@ def file_state(path: Path) -> FileState:
     )
 
 
-def capture_baseline(handle: WorkspaceHandle, git: GitAdapter) -> WorkspaceBaseline:
+def capture_baseline(
+    handle: WorkspaceHandle, git: GitAdapter, *, ignore_run_outputs: bool = False
+) -> WorkspaceBaseline:
     root = handle.effective_root
+
+    def status() -> RepositoryState:
+        state = git.status(root)
+        if ignore_run_outputs:
+            state.paths = [
+                entry
+                for entry in state.paths
+                if not (entry.untracked and is_run_output(entry.path))
+            ]
+        return state
+
     revision = git.revision(root)
-    before = git.status(root)
+    before = status()
     paths = set(git.tracked_paths(root)) | {item.path for item in before.paths}
     files: dict[str, FileState] = {}
     for relative in sorted(paths):
@@ -109,7 +137,7 @@ def capture_baseline(handle: WorkspaceHandle, git: GitAdapter) -> WorkspaceBasel
             files[relative] = FileState(kind="unknown", digest=protected.digest)
         except WorkspaceConflict:
             files[relative] = FileState(kind="unsafe", digest="unsafe")
-    after = git.status(root)
+    after = status()
     if before != after:
         raise WorkspaceConflict("repository changed while capturing baseline")
     if revision != git.revision(root):
@@ -138,11 +166,14 @@ class ChangeOwnershipLedger:
         store: WorkspaceStore,
         git: GitAdapter,
         assert_owned: Callable[[], None],
+        *,
+        ignore_run_outputs: bool = False,
     ) -> None:
         self.handle = handle
         self.store = store
         self.git = git
         self.assert_owned = assert_owned
+        self.ignore_run_outputs = ignore_run_outputs
         self.baseline = store.get_baseline(handle.id)
 
     def record_effect(
@@ -182,6 +213,16 @@ class ChangeOwnershipLedger:
         records = {item.path: item for item in self.store.list_changes(self.handle.id)}
         status = self.git.status(self.handle.effective_root)
         paths = set(records) | {item.path for item in status.paths}
+        if self.ignore_run_outputs:
+            dirty = {item.path for item in status.paths}
+            paths -= {
+                item.path for item in status.paths if item.untracked and is_run_output(item.path)
+            }
+            paths -= {
+                path
+                for path in records
+                if path not in dirty and path not in self.baseline.files and is_run_output(path)
+            }
         user_paths = {item.path for item in self.baseline.status.paths}
         result: list[ChangeRecord] = []
         for relative in sorted(paths):

@@ -39,6 +39,8 @@ from patchloop.execution.policy import (
     PolicyEvaluation,
     PolicyRule,
 )
+from patchloop.persistence.project_delivery import reserve_publication
+from patchloop.persistence.projects import guard_task_start
 from patchloop.persistence.resources import StoreResources
 from patchloop.persistence_contracts import (
     ApprovalConflict,
@@ -361,6 +363,11 @@ def claim_effect(
         if current.status is not EffectStatus.PREPARED:
             raise LeaseConflict(effect_id)
         task = db_rows.require_task(resources, connection, current.task_id)
+        if task.session_id and task.session_id.startswith(
+            ("project-worker-", "project-check-", "project-candidate-")
+        ):
+            # Cancellation can be committed before the separate Session control request arrives.
+            guard_task_start(connection, task.session_id, task.id, existing_effect=True)
         pending_control_row = connection.execute(
             """
             SELECT id FROM control_requests
@@ -411,13 +418,7 @@ def claim_effect(
             raise ValueError(f"Effect is not executable: {effect_id}")
         if policy_decision is not None and policy_decision != persisted_decision:
             raise ValueError(f"Effect policy changed before execution: {effect_id}")
-        rules = tuple(
-            PolicyRule.model_validate_json(row[0])
-            for row in connection.execute(
-                "SELECT payload_json FROM policy_rules WHERE workspace_ref = ?",
-                (actual_workspace,),
-            ).fetchall()
-        )
+        rules = approvals.effective_rules(connection, actual_workspace, task.session_id)
         grants = tuple(
             ApprovalGrant.model_validate_json(row[0])
             for row in connection.execute(
@@ -497,6 +498,10 @@ def claim_effect(
                 "updated_at": datetime.now(UTC),
             }
         )
+        if current.tool_name == "workspace.publish_project":
+            if consumed_approval is None:
+                raise ApprovalConflict(effect_id, "missing", "consumed")
+            reserve_publication(connection, current)
         db_rows.write_effect_row(resources, connection, claimed)
         if consumed_grant is not None:
             db_rows.write_grant(connection, consumed_grant)
