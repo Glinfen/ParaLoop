@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 
 import patchloop.persistence.codec as codec
 import patchloop.persistence.rows as db_rows
+from patchloop.domain import Task
 from patchloop.events import (
     SessionEvent,
     journal_event_id,
@@ -22,6 +23,7 @@ from patchloop.execution.policy import (
 from patchloop.persistence.resources import StoreResources
 from patchloop.persistence_contracts import (
     ProviderAttemptRecord,
+    StateConsistencyError,
 )
 from patchloop.session.models import Session
 
@@ -145,6 +147,46 @@ def journal(
     )
     db_rows.write_session_row(resources, connection, updated)
     return event, updated
+
+
+def append_once_tx(
+    resources: StoreResources,
+    connection: sqlite3.Connection,
+    task: Task,
+    event_type: str,
+    source: str,
+    data: dict[str, object],
+) -> SessionEvent | None:
+    if task.session_id is None:
+        return None
+    session = db_rows.require_session(resources, connection, task.session_id)
+    event_id = journal_event_id(event_type, task.id, source)
+    row = connection.execute(
+        "SELECT payload_json FROM session_events WHERE id=?", (event_id,)
+    ).fetchone()
+    if row is not None:
+        event = SessionEvent.model_validate_json(row[0])
+        safe_data = resources.continuation_codec.to_storage(data)
+        if (
+            event.session_id != session.id
+            or event.task_id != task.id
+            or event.type != event_type
+            or event.data != safe_data
+        ):
+            raise StateConsistencyError(
+                "session event identity conflict", task_id=task.id, event_id=event_id
+            )
+        return event
+    event, _ = journal(
+        resources,
+        connection,
+        session,
+        event_id=event_id,
+        event_type=event_type,
+        task_id=task.id,
+        data=data,
+    )
+    return event
 
 
 def journal_approval(

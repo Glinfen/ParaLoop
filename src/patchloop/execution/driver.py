@@ -47,6 +47,15 @@ def advance_status_for_task(task: Task) -> AdvanceStatus:
     }[task.outcome]
 
 
+def drive_until_yield(
+    first: RuntimeAdvance, advance: Callable[[RuntimeAdvance], RuntimeAdvance]
+) -> RuntimeAdvance:
+    outcome = first
+    while outcome.status is AdvanceStatus.PROGRESSED:
+        outcome = advance(outcome)
+    return outcome
+
+
 class RuntimeDriver:
     """Drive one boundary at a time or loop for legacy synchronous callers."""
 
@@ -68,13 +77,13 @@ class RuntimeDriver:
         )
 
     def run(self) -> Task:
-        """Compatibility loop used by AgentRuntime.run/resume."""
+        """Drive a legacy zero-argument boundary to its first handoff."""
 
-        while True:
-            outcome = self._boundary()
-            self._last = outcome
-            if outcome.status is not AdvanceStatus.PROGRESSED:
-                return outcome.task
+        def advance(_: RuntimeAdvance | None = None) -> RuntimeAdvance:
+            self._last = self._boundary()
+            return self._last
+
+        return drive_until_yield(advance(), advance).task
 
 
 def _execution_status(status: AdvanceStatus) -> ExecutionStatus:

@@ -39,6 +39,8 @@ from patchloop.tools import (
     CreateFileTool,
     ListFilesTool,
     PermissionLevel,
+    ReadFileTool,
+    ReplaceTextTool,
     ToolContext,
     ToolGateway,
     ToolPolicy,
@@ -124,6 +126,14 @@ def test_legacy_run_drives_one_model_step_at_a_time(tmp_path: Path, monkeypatch)
         ]
     )
     advances = []
+    handoffs = []
+    run = AgentLoop.run_until_yield
+
+    def observe_handoff(loop, ready):
+        handoffs.append(ready.task.id)
+        return run(loop, ready)
+
+    monkeypatch.setattr(AgentLoop, "run_until_yield", observe_handoff)
     advance = AgentLoop.advance
 
     def observe(loop, task, checkpoint):
@@ -140,6 +150,7 @@ def test_legacy_run_drives_one_model_step_at_a_time(tmp_path: Path, monkeypatch)
     result = runtime.run(Task(goal="inspect twice", repository=str(repository)))
 
     assert result.status is TaskStatus.COMPLETED
+    assert handoffs == [result.id]
     assert len(advances) == 3
     assert [advance.status for advance in advances] == [
         AdvanceStatus.PROGRESSED,
@@ -297,7 +308,7 @@ def test_new_input_during_provider_call_cancels_stale_write(tmp_path: Path) -> N
 
 
 class _InputBlockingProvider:
-    name = "input-blocking"
+    name = "fake"
 
     def __init__(self) -> None:
         self.started = threading.Event()
@@ -628,9 +639,27 @@ def test_ordinary_session_resume_stops_at_existing_recovery_requirement(
     with pytest.raises(KeyboardInterrupt, match="after Effect claim"):
         AgentRuntime(
             FakeProvider(
-                [ModelResponse(tool_calls=[ToolCall(id="unknown-read", name="list_files")])]
+                [
+                    ModelResponse(
+                        tool_calls=[
+                            ToolCall(
+                                id="unknown-write",
+                                name="create_file",
+                                arguments={"path": "x", "content": "x"},
+                            )
+                        ]
+                    )
+                ]
             ),
-            _CrashAfterClaimGateway(ToolContext(repository), [ListFilesTool()]),
+            _CrashAfterClaimGateway(
+                ToolContext(repository),
+                [CreateFileTool()],
+                policy=ToolPolicy(
+                    frozenset({PermissionLevel.WRITE}),
+                    approval_threshold=None,
+                    require_plan_for_mutations=False,
+                ),
+            ),
             state_store=store,
         ).run(task)
 
@@ -712,8 +741,20 @@ def test_checkpoint_replays_committed_observation_and_keeps_pending_batch(
     assert len(store.list_tool_results(task.id)) == 2
     final_checkpoint = store.get_checkpoint(task.id)
     assert final_checkpoint.pending_effect_ids == []
-    assert final_checkpoint.memory_manager is not None
-    assert final_checkpoint.memory_manager.cursor.processed_event_ids.count("tool:first-read") == 1
+    receipts = {r.call_id: r for r in store.list_tool_results(task.id)}
+    assert receipts["first-read"].success
+    assert not receipts["second-read"].success
+    assert "not executed" in receipts["second-read"].output
+    assert (
+        len(
+            [
+                event
+                for event in store.list_events(session.id)
+                if event.type == "tool/result" and event.data["call_id"] == "first-read"
+            ]
+        )
+        == 1
+    )
 
 
 class _CrashAfterFirstEffectCommitStore(SQLiteStore):
@@ -967,7 +1008,7 @@ def test_second_task_inherits_session_dialogue_but_resets_task_state(
         "Inspect the existing workspace without changing it.",
         client_submission_id="between-tasks",
     )
-    second_budget = TaskBudget(max_steps=2, max_input_tokens=100)
+    second_budget = TaskBudget(max_steps=2, max_input_tokens=20_000)
     second = service.start_task(
         session.id,
         "Inspect after the first task",
@@ -980,11 +1021,22 @@ def test_second_task_inherits_session_dialogue_but_resets_task_state(
     assert second_result.status is TaskStatus.COMPLETED
     assert (repository / "first.txt").read_text(encoding="utf-8") == "first\n"
     second_request = provider.requests[2][0]
-    inherited = {message.content for message in second_request}
-    assert global_constraint.content in inherited
-    assert task_constraint.content in inherited
-    assert between_tasks.content in inherited
-    assert "First task finished." in inherited
+    for turn in (global_constraint, task_constraint, between_tasks):
+        assert (
+            sum(
+                message.role == "user" and message.content.splitlines()[-1] == turn.content
+                for message in second_request
+                if message.content
+            )
+            == 1
+        )
+    assert (
+        sum(
+            message.role == "assistant" and message.content == "First task finished."
+            for message in second_request
+        )
+        == 1
+    )
     assert second_result.report is not None
     assert second_result.report.changed_files == []
     assert second_result.report.tool_calls == 1
@@ -1082,6 +1134,7 @@ def test_second_task_requires_a_new_one_time_approval(tmp_path: Path) -> None:
 
 def test_new_input_pairs_completed_calls_before_cancelling_pending_approval(
     tmp_path: Path,
+    monkeypatch,
 ) -> None:
     repository = tmp_path / "repository"
     repository.mkdir()
@@ -1091,19 +1144,35 @@ def test_new_input_pairs_completed_calls_before_cancelling_pending_approval(
         approval_threshold=RiskLevel.MEDIUM,
         require_plan_for_mutations=False,
     )
+    target = repository / "a.py"
+    original = b"VALUE = 1\n"
+    target.write_bytes(original)
+    calls = []
+    for tool in (ReadFileTool, ReplaceTextTool):
+        run = tool.run
+
+        def counted(self, args, context, run=run):
+            calls.append(self.name)
+            return run(self, args, context)
+
+        monkeypatch.setattr(tool, "run", counted)
+
     provider = FakeProvider(
         [
             ModelResponse(
                 tool_calls=[
-                    ToolCall(id="completed-read", name="list_files"),
+                    ToolCall(id="completed-read", name="read_file", arguments={"path": "a.py"}),
                     ToolCall(
                         id="pending-write",
-                        name="create_file",
-                        arguments={"path": "stale.txt", "content": "stale\n"},
+                        name="replace_text",
+                        arguments={
+                            "path": "a.py",
+                            "old_text": "VALUE = 1",
+                            "new_text": "VALUE = 2",
+                        },
                     ),
                 ]
             ),
-            ModelResponse(content="Accepted the newer constraint."),
         ]
     )
     service = SessionService(
@@ -1112,7 +1181,7 @@ def test_new_input_pairs_completed_calls_before_cancelling_pending_approval(
             provider,
             ToolGateway(
                 ToolContext(repository),
-                [ListFilesTool(), CreateFileTool()],
+                [ReadFileTool(), ReplaceTextTool()],
                 policy=policy,
             ),
             state_store=store,
@@ -1125,7 +1194,7 @@ def test_new_input_pairs_completed_calls_before_cancelling_pending_approval(
     approval = store.list_approvals(task.id)[0]
     turn = service.append_message(
         session.id,
-        "Do not write the file.",
+        "Only analyze a.py. Do not modify it.",
         client_submission_id="constraint-1",
     )
     ApprovalService(store).decide(
@@ -1137,12 +1206,27 @@ def test_new_input_pairs_completed_calls_before_cancelling_pending_approval(
         policy_version=policy.version,
         config_version="1",
     )
+    assert calls == ["read_file"]
+    store = SQLiteStore(store.path)
+    resumed_provider = FakeProvider([ModelResponse(content="Accepted the newer constraint.")])
+    service = SessionService(
+        store,
+        AgentRuntime(
+            resumed_provider,
+            ToolGateway(
+                ToolContext(repository), [ReadFileTool(), ReplaceTextTool()], policy=policy
+            ),
+            state_store=store,
+        ),
+    )
     completed = service.resume(session.id)
 
     assert waiting.runtime_condition is TaskRuntimeCondition.WAITING_FOR_APPROVAL
     assert completed.status is TaskStatus.COMPLETED
-    assert not (repository / "stale.txt").exists()
-    request = provider.requests[1][0]
+    assert target.read_bytes() == original
+    assert calls == ["read_file"]
+    assert len(provider.requests) == len(resumed_provider.requests) == 1
+    request = resumed_provider.requests[0][0]
     assistant_index = next(index for index, message in enumerate(request) if message.tool_calls)
     assert [
         message.tool_call_id for message in request[assistant_index + 1 : assistant_index + 3]
@@ -1151,6 +1235,22 @@ def test_new_input_pairs_completed_calls_before_cancelling_pending_approval(
         "pending-write",
     ]
     assert request[assistant_index + 3].content == turn.content
+
+    assert "VALUE = 1" in request[assistant_index + 1].content
+    assert not store.get_tool_result(task.id, "pending-write").success
+    assert [
+        e.data["call_id"] for e in store.list_events(session.id) if e.type == "tool/result"
+    ] == ["completed-read", "pending-write"]
+    assert store.get_approval(approval.id).status is ApprovalStatus.EXPIRED
+    assert [t.content for t in store.list_turns(session.id) if t.role is TurnRole.ASSISTANT] == [
+        completed.result
+    ]
+    assert store.get_session(session.id).active_task_id is None
+    later = service.start_task(session.id, "Another goal")
+    assert service.resume_task(task.id).id == completed.id
+    assert service.active_task(session.id).id == later.id
+    assert len(resumed_provider.requests) == 1
+    assert calls == ["read_file"]
 
 
 def test_append_only_resume_without_state_fails_as_checkpoint_schema_error(

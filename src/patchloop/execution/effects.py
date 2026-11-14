@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from patchloop.domain import (
     AgentStep,
+    ErrorKind,
     FileFailureDetails,
     Task,
     ToolCall,
@@ -170,6 +171,7 @@ def persist_model_response_batch(
                 batch_position=position,
                 provider_call_id=call.id,
                 tool_name=call.name,
+                builtin_file_read=gateway.is_builtin_file_read(call.name),
                 action_kind=preparation.action_kind,
                 arguments_summary=preparation.normalized_arguments,
                 arguments_fingerprint=arguments_fingerprint(preparation.normalized_arguments),
@@ -297,7 +299,7 @@ def reconcile_effect(
 ) -> EffectReconciliation:
     """Inspect an Effect after restart without invoking its backend."""
 
-    if effect.status is not EffectStatus.EXECUTING:
+    if effect.status not in {EffectStatus.EXECUTING, EffectStatus.UNKNOWN}:
         return EffectReconciliation(
             outcome=ReconcileOutcome.UNCHANGED,
             evidence={"persisted_status": effect.status.value},
@@ -307,6 +309,25 @@ def reconcile_effect(
             outcome=ReconcileOutcome.CONFIRMED_RESULT,
             evidence={"source": "persisted_tool_result"},
             result=persisted_result,
+        )
+    if (
+        effect.builtin_file_read
+        and effect.action_kind == "read"
+        and gateway.is_builtin_file_read(effect.tool_name)
+    ):
+        return EffectReconciliation(
+            outcome=ReconcileOutcome.CONFIRMED_RESULT,
+            evidence={"source": "read_output_unavailable"},
+            result=ToolResult(
+                call_id=effect.provider_call_id,
+                tool_name=effect.tool_name,
+                success=False,
+                error_kind=ErrorKind.EXECUTION_ERROR,
+                output=(
+                    "The original read output is unavailable after interruption. "
+                    "Request a new read if needed."
+                ),
+            ),
         )
     if effect.file_preconditions:
         observations: list[dict[str, object]] = []

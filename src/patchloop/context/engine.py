@@ -77,7 +77,9 @@ class ContextEngine:
         self.content_guard = UntrustedContentGuard(self.redactor)
 
     def compact_tool_result(self, result: ToolResult) -> tuple[str, bool]:
-        payload = self.redactor.redact(result.model_dump(mode="json"))
+        payload = self.redactor.redact(
+            result.model_dump(mode="json", exclude={"additional_contexts"})
+        )
         payload.pop("resource_version", None)
         redacted_output = str(payload["output"])
         output, truncated = _truncate_text(redacted_output, self.max_tool_output_chars)

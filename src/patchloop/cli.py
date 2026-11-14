@@ -81,6 +81,7 @@ from patchloop.persistence_contracts import (
     RecoveryRequired,
     StaleVersion,
     SubmissionConflict,
+    can_retry_provider_request,
 )
 from patchloop.project.cli import project_app
 from patchloop.project.models import Project
@@ -598,12 +599,23 @@ class _HumanProviderWriter:
             self._text.clear()
 
 
-def _echo_human_task(task: Task) -> None:
+def _echo_human_task(task: Task, services: WorkspaceServices) -> None:
     typer.echo(f"status: {_effective_task_status(task)}")
     if task.result:
         typer.echo(task.result)
     elif task.report is not None:
         typer.echo(task.report.summary)
+    if task.session_id and task.runtime_condition.value in {"paused", "waiting_for_approval"}:
+        approvals = services.approval.list(task.id)
+        for approval in approvals:
+            if approval.status.value == "pending":
+                details = _approval_projection(services, approval)
+                typer.echo(
+                    f"{details['action']} {details['resources']} — {details['purpose']} "
+                    f"({details['policy_reason']})"
+                )
+        for command in _next_commands(services, task.session_id, task, approvals, []):
+            typer.echo(f"  {command}")
 
 
 def _tool_policy(task: Task, *, project: Project | None = None) -> ToolPolicy:
@@ -762,6 +774,33 @@ def _execution_projection(services: WorkspaceServices, task: Task) -> dict[str, 
     }
 
 
+def _retry_command(services: WorkspaceServices, task: Task) -> str | None:
+    if task.runtime_condition.value not in {"paused", "idle", "running"} or any(
+        limit is not None
+        for limit in (
+            task.budget.max_cost_usd,
+            task.budget.max_input_tokens,
+            task.budget.max_output_tokens,
+        )
+    ):
+        return None
+    try:
+        checkpoint = services.session.checkpoint(task.id)
+        request_id = checkpoint.pending_provider_request_id
+        if not request_id or checkpoint.pending_effect_ids:
+            return None
+        request = services.store.get_provider_request(request_id)
+        attempts = services.store.list_provider_attempts(request_id)
+    except (KeyError, TaskNotFoundError):
+        return None
+    execution = _execution_projection(services, task)
+    if execution and execution["active"]:
+        return None
+    if not can_retry_provider_request(request, attempts, task_id=task.id, active_execution_id=None):
+        return None
+    return f"--retry-provider-request-id {request_id}"
+
+
 def _next_commands(
     services: WorkspaceServices,
     session_id: str,
@@ -790,6 +829,10 @@ def _next_commands(
     ]
     if task.runtime_condition.value in {"paused", "idle", "waiting_for_approval"}:
         commands.insert(0, f"{prefix} resume {session_id}")
+    retry = _retry_command(services, task)
+    if retry:
+        commands.insert(0, f"{prefix} resume {session_id} {retry}")
+        commands.append(f"patchloop resume {task.id} --repo {repository} {retry}")
     for approval in approvals:
         if approval.status.value != "pending":
             continue
@@ -819,7 +862,10 @@ def _task_presentation(
         if item["type"] in {"tool.completed", "tool.replayed"}
         and isinstance(item["data"], dict)
         and isinstance(item["data"].get("call"), dict)
-        and item["data"]["call"].get("name") == "update_plan"
+        and item["data"]["call"].get("name")
+        in {"update_plan", "rewrite_todo_list", "update_todo_status"}
+        and isinstance(item["data"].get("result"), dict)
+        and item["data"]["result"].get("success") is True
     ]
     test_results: list[object] = (
         []
@@ -896,6 +942,10 @@ def _approval_projection(services: WorkspaceServices, approval: Approval) -> dic
     return {
         **approval.model_dump(mode="json"),
         "action": approval.action_summary,
+        "purpose": services.store.get_task(effect.task_id).goal,
+        "policy_reason": evaluation.reason
+        if evaluation
+        else effect.policy_result.get("reason", ""),
         "resources": approval.resource_summary,
         "matched_rule_ids": [] if evaluation is None else list(evaluation.matched_rule_ids),
         "matched_grant_id": effect.consumed_grant_id
@@ -1384,7 +1434,7 @@ def start_session_task(
         _command_error(exc)
     if event_writer is not None:
         event_writer.flush()
-        _echo_human_task(result)
+        _echo_human_task(result, services)
         if (exit_code := _task_exit_code(result)) is not CliExitCode.SUCCESS:
             raise typer.Exit(code=int(exit_code))
     else:
@@ -1471,6 +1521,9 @@ def resume_session(
     legacy_provider: Annotated[str | None, typer.Option("--legacy-provider")] = None,
     provider_config: Annotated[Path | None, typer.Option("--provider-config")] = None,
     env_file: Annotated[Path | None, typer.Option("--env-file")] = None,
+    retry_provider_request_id: Annotated[
+        str | None, typer.Option("--retry-provider-request-id")
+    ] = None,
 ) -> None:
     """Resume the active Task without changing its persisted authorization."""
 
@@ -1506,7 +1559,11 @@ def resume_session(
                 provider_event_observer=event_writer,
             )
         )
-        result = runtime_service.resume(session_id)
+        result = (
+            runtime_service.resume(session_id, retry_provider_request_id=retry_provider_request_id)
+            if retry_provider_request_id is not None
+            else runtime_service.resume(session_id)
+        )
     except KeyboardInterrupt:
         _pause_interrupted_session(services, session_id)
     except (
@@ -1521,7 +1578,7 @@ def resume_session(
         _command_error(exc)
     if event_writer is not None:
         event_writer.flush()
-        _echo_human_task(result)
+        _echo_human_task(result, services)
         if (exit_code := _task_exit_code(result)) is not CliExitCode.SUCCESS:
             raise typer.Exit(code=int(exit_code))
     else:
@@ -1781,7 +1838,8 @@ def list_approvals(
             typer.echo(
                 f"{item['id']} {item['status']} scope={item['scope_kind']} "
                 f"expires={item['expires_at']} policy={item['policy_version']}\n"
-                f"  {item['resources']}\n  rules={item['matched_rule_ids']}"
+                f"  {item['action']} {item['resources']}\n  purpose={item['purpose']}"
+                f"\n  {item['policy_reason']} rules={item['matched_rule_ids']}"
             )
             for command in cast(list[str], item["next_commands"]):
                 typer.echo(f"  {command}")
@@ -3247,7 +3305,7 @@ def run_task(
     elif human:
         assert isinstance(event_writer, _HumanProviderWriter)
         event_writer.flush()
-        _echo_human_task(result)
+        _echo_human_task(result, services)
         if (exit_code := _task_exit_code(result)) is not CliExitCode.SUCCESS:
             raise typer.Exit(code=int(exit_code))
     else:
@@ -3264,6 +3322,9 @@ def resume_task(
     legacy_provider: Annotated[str | None, typer.Option("--legacy-provider")] = None,
     provider_config: Annotated[Path | None, typer.Option("--provider-config")] = None,
     env_file: Annotated[Path | None, typer.Option("--env-file")] = None,
+    retry_provider_request_id: Annotated[
+        str | None, typer.Option("--retry-provider-request-id")
+    ] = None,
 ) -> None:
     repository = repo.resolve()
     services = _workspace_services(repository)
@@ -3287,7 +3348,14 @@ def resume_task(
     if task.status is not TaskStatus.RUNNING:
         _command_error(ValueError(f"task cannot resume from status: {task.status}"))
     try:
-        result = _session_runtime_service(services, task, provider=provider).resume_task(task.id)
+        runtime_service = _session_runtime_service(services, task, provider=provider)
+        result = (
+            runtime_service.resume_task(
+                task.id, retry_provider_request_id=retry_provider_request_id
+            )
+            if retry_provider_request_id is not None
+            else runtime_service.resume_task(task.id)
+        )
     except (
         ContractError,
         KeyError,

@@ -216,8 +216,6 @@ class RuntimeLifecycle:
             prefix_message_count=prefix_message_count,
         )
         frozen_tools = self._context_service.frozen_tools
-        self._writer.persist_task(task)
-        self._emit("task.started", task, {"provider": self._provider_name})
         try:
             self._memory.ingest_initial(task)
         except MemoryStoreError as exc:
@@ -239,8 +237,9 @@ class RuntimeLifecycle:
             and self.state_store is not None
             else None,
         )
-        self._writer.save_checkpoint(state)
-        return RunReady(task, state)
+        self._writer.start_task_checkpoint(task, state)
+        self._emit("task.started", task, {"provider": self._provider_name})
+        return RunReady(task, state, restored_batch=False)
 
     def restore(
         self,
@@ -249,6 +248,7 @@ class RuntimeLifecycle:
         *,
         retry_provider_request_id: str | None = None,
     ) -> RunReady | Task:
+        self._acknowledged_unknown_attempt_ids = frozenset()
         self._context_service = self._create_context_service()
         self._bridge.reset(self._context_service)
         validate_task_window(task, self.provider_binding)
@@ -309,6 +309,21 @@ class RuntimeLifecycle:
                 retry_provider_request_id,
                 task_id=task.id,
             )
+        pending_id = checkpoint.pending_provider_request_id
+        if pending_id and self._model_calls.request_exists(pending_id):
+            attempts = self._model_calls.list_attempts(pending_id)
+            if attempts and attempts[-1].user_interrupted and self.state_store is not None:
+                guard = self._scope.lease_guard()
+                assert guard is not None
+                self.state_store.invalidate_provider_request(pending_id, lease_guard=guard)
+                checkpoint = checkpoint.model_copy(
+                    update={
+                        "next_step_index": checkpoint.next_step_index + 1,
+                        "pending_provider_request_id": None,
+                        "pending_model_request_step": None,
+                    }
+                )
+                self._writer.save_checkpoint(checkpoint)
         reconciled = reconcile_pending_model_request(
             task,
             checkpoint,
@@ -385,7 +400,14 @@ class RuntimeLifecycle:
                 "last_verified_episode_id": (self._memory.last_verified_episode_id()),
             },
         )
-        return RunReady(task, checkpoint)
+        old_step = self._tools.persisted_response_step(task.id, checkpoint.next_step_index)
+        old_request = checkpoint.pending_provider_request_id
+        stored_response = (
+            old_request is not None
+            and self._model_calls.request_exists(old_request)
+            and self._model_calls.get_request(old_request).response is not None
+        )
+        return RunReady(task, checkpoint, restored_batch=old_step is not None or stored_response)
 
     def complete(
         self,
@@ -396,14 +418,20 @@ class RuntimeLifecycle:
         *,
         completion_reason: str,
     ) -> Task:
-        task.plan = self.gateway.context.plan
-        task.report = self.build_report(summary)
-        task.transition(TaskStatus.COMPLETED, message=summary)
+        # Build a private proposal. Only expose its terminal state once the write commits.
+        if self.state_store is not None:
+            step = step.model_copy(deep=True)
+        proposal = task.model_copy()
+        proposal.plan = self.gateway.context.plan
+        proposal.report = self.build_report(summary)
+        proposal.transition(TaskStatus.COMPLETED, message=summary)
         step.status = StepStatus.COMPLETED
         step.finished_at = utc_now()
-        self._writer.record_step(step)
-        self._inputs.append_completion_turn(task, summary)
-        self._writer.persist_task(task)
+        committed = self._writer.complete_task(proposal, step, summary)
+        task.plan, task.report = committed.plan, committed.report
+        task.transition(TaskStatus.COMPLETED, message=committed.result)
+        task.version, task.updated_at = committed.version, committed.updated_at
+        assert task.report is not None
         self._emit(
             "step.completed",
             task,
@@ -432,17 +460,25 @@ class RuntimeLifecycle:
         effects: list[Effect],
         turns: list[Turn],
         progress: StepProgress,
+        *,
+        interrupted: bool = False,
     ) -> RuntimeAdvance:
-        if not turns:
+        if not turns and not interrupted:
             raise RuntimeError("input revision changed but no committed Turn was found")
+        through_sequence = turns[-1].sequence if turns else step.consumed_input_sequence
+        reason = (
+            "Interrupted before claim. The original tool call was not executed."
+            if interrupted
+            else "Effect cancelled because newer Session input was committed before claim"
+        )
         paired_call_ids = {
             message.tool_call_id
             for message in progress.messages
             if message.role == "tool" and message.tool_call_id is not None
         }
-        for receipt in self._tools.settle_for_inputs(task, calls, effects, paired_call_ids):
+        for receipt in self._tools.settle_for_inputs(task, calls, effects, paired_call_ids, reason):
             result = receipt.result
-            if not receipt.replayed or all(r.call_id != result.call_id for r in step.tool_results):
+            if all(r.call_id != result.call_id for r in step.tool_results):
                 step.tool_results.append(result)
             self._bridge.append_messages(
                 task,
@@ -455,7 +491,8 @@ class RuntimeLifecycle:
                     )
                 ],
             )
-        self.gateway.context.requires_replan = task.execution.legacy_limits_enforced
+        if turns:
+            self.gateway.context.requires_replan = task.execution.legacy_limits_enforced
         self._bridge.append_messages(
             task,
             progress.messages,
@@ -474,7 +511,7 @@ class RuntimeLifecycle:
                 progress,
                 next_step_index=step.index + 1,
                 elapsed_seconds=progress.elapsed_seconds,
-                consumed_input_sequence=turns[-1].sequence,
+                consumed_input_sequence=through_sequence,
                 pending_effect_ids=[],
                 pending_model_request_step=None,
                 pending_provider_request_id=None,
@@ -483,11 +520,11 @@ class RuntimeLifecycle:
         self._writer.save_checkpoint(checkpoint)
         self._writer.persist_task(task)
         self._emit(
-            "input.superseded_response",
+            "step.interrupted" if interrupted else "input.superseded_response",
             task,
             {
                 "step": step.index,
-                "through_sequence": turns[-1].sequence,
+                "through_sequence": through_sequence,
                 "cancelled_effect_ids": [
                     effect.id
                     for effect in effects
@@ -500,7 +537,7 @@ class RuntimeLifecycle:
             status=AdvanceStatus.PROGRESSED,
             task=task,
             checkpoint=checkpoint,
-            detail="model response superseded by newer Session input",
+            detail=reason,
         )
 
     def fail(self, task: Task, kind: ErrorKind, message: str) -> Task:
@@ -567,6 +604,21 @@ class RuntimeLifecycle:
         self._emit("task.paused", task, {"report": task.report.model_dump(mode="json")})
         return task
 
+    def pause_for_tool_batch(self, task: Task, error: Exception) -> Task:
+        task.plan = self.gateway.context.plan
+        task.report = self.build_report(str(error))
+        task.report.termination_kind = ErrorKind.EXECUTION_ERROR
+        self._persist_paused(task)
+        self._emit("tool.batch_interrupted", task, {"message": str(error)})
+        return task
+
+    def _persist_paused(self, task: Task) -> None:
+        if task.runtime_condition is TaskRuntimeCondition.RUNNING:
+            task.transition_runtime(TaskRuntimeCondition.PAUSING)
+        if task.runtime_condition is TaskRuntimeCondition.PAUSING:
+            task.transition_runtime(TaskRuntimeCondition.PAUSED)
+        self._writer.persist_task(task)
+
     def pause_for_provider_error(self, task: Task, error: ProviderError) -> Task:
         checkpoint = None
         if self.state_store is not None:
@@ -597,17 +649,16 @@ class RuntimeLifecycle:
                 )
             )
         task.plan = self.gateway.context.plan
-        task.report = self.build_report(error.safe_message)
+        message = error.safe_message
+        if error.kind in {ProviderErrorKind.AUTHENTICATION, ProviderErrorKind.CONFIGURATION}:
+            message += " Correct the provider configuration before continuing."
+        task.report = self.build_report(message)
         task.report.termination_kind = (
             ErrorKind.BUDGET_EXCEEDED
             if error.kind is ProviderErrorKind.BUDGET_EXCEEDED
             else ErrorKind.PROVIDER_ERROR
         )
-        if task.runtime_condition is TaskRuntimeCondition.RUNNING:
-            task.transition_runtime(TaskRuntimeCondition.PAUSING)
-        if task.runtime_condition is TaskRuntimeCondition.PAUSING:
-            task.transition_runtime(TaskRuntimeCondition.PAUSED)
-        self._writer.persist_task(task)
+        self._persist_paused(task)
         self._emit(
             "provider.paused",
             task,

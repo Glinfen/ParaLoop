@@ -10,6 +10,7 @@ from patchloop.domain import (
     Task,
     TaskBudget,
     TaskExecutionConfig,
+    TaskOutcome,
     TaskRuntimeCondition,
     TaskStatus,
 )
@@ -28,7 +29,9 @@ class SessionRuntime(Protocol):
 
     def run(self, task: Task) -> Task: ...
 
-    def resume(self, task: Task, checkpoint: Any) -> Task: ...
+    def resume(
+        self, task: Task, checkpoint: Any, *, retry_provider_request_id: str | None = None
+    ) -> Task: ...
 
 
 class SessionService:
@@ -229,6 +232,20 @@ class SessionService:
         execution_id: str | None = None,
         request_id: str | None = None,
     ) -> ControlRequest:
+        if request_id is not None:
+            try:
+                existing = self.store.get_control_request(request_id)
+            except KeyError:
+                pass
+            else:
+                if (
+                    existing.kind is not ControlKind.CANCEL
+                    or self.store.get_task(existing.task_id).session_id != session_id
+                    or (execution_id is not None and existing.execution_id != execution_id)
+                ):
+                    raise ValueError("cancel request identity conflict")
+                if existing.status not in {ControlStatus.REQUESTED, ControlStatus.ACKNOWLEDGED}:
+                    return existing
         request = self._request_control(
             session_id,
             ControlKind.CANCEL,
@@ -238,27 +255,46 @@ class SessionService:
         self._request_workspace_cleanup(session_id)
         return request
 
-    def resume(self, session_id: str) -> Task:
+    def resume(self, session_id: str, *, retry_provider_request_id: str | None = None) -> Task:
         session = self.store.get_session(session_id)
-        task = self._active_task(session)
+        return self._resume_active_task(self._active_task(session), retry_provider_request_id)
+
+    def _resume_active_task(self, task: Task, retry_provider_request_id: str | None) -> Task:
         if self.runtime is None:
             raise RuntimeError("Session runtime is not configured")
-        if task.runtime_condition is TaskRuntimeCondition.RECOVERY_REQUIRED:
+        if (
+            task.runtime_condition is TaskRuntimeCondition.RECOVERY_REQUIRED
+            and not self.store.can_reconcile_reads(task.id)
+        ):
             return task
         if task.status is TaskStatus.CREATED:
+            if retry_provider_request_id is not None:
+                raise ValueError("explicit retry requires an existing request")
             return self.runtime.run(task)
         checkpoint = self._load_runtime_checkpoint(task.id)
+        if retry_provider_request_id is not None:
+            return self.runtime.resume(
+                task, checkpoint, retry_provider_request_id=retry_provider_request_id
+            )
         return self.runtime.resume(task, checkpoint)
 
-    def resume_task(self, task_id: str) -> Task:
+    def resume_task(self, task_id: str, *, retry_provider_request_id: str | None = None) -> Task:
         """Resume either a Session Task or a legacy Task through one service."""
 
         task = self.store.get_task(task_id)
         if task.session_id is not None:
-            return self.resume(task.session_id)
+            if self.store.get_session(task.session_id).active_task_id != task.id:
+                if task.outcome is not TaskOutcome.ACTIVE:
+                    return task
+                raise ValueError("task is no longer active in this session")
+            return self._resume_active_task(task, retry_provider_request_id)
         if self.runtime is None:
             raise RuntimeError("Session runtime is not configured")
         checkpoint = self._load_runtime_checkpoint(task.id)
+        if retry_provider_request_id is not None:
+            return self.runtime.resume(
+                task, checkpoint, retry_provider_request_id=retry_provider_request_id
+            )
         return self.runtime.resume(task, checkpoint)
 
     def close(self, session_id: str) -> Session:

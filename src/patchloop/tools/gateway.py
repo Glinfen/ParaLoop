@@ -15,7 +15,7 @@ from time import perf_counter
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from patchloop.context.history import history_id
-from patchloop.domain import ErrorKind, ToolCall, ToolFailureV1, ToolResult
+from patchloop.domain import ErrorKind, ToolAdditionalContext, ToolCall, ToolFailureV1, ToolResult
 from patchloop.events import Event, EventLogger
 from patchloop.execution.policy import (
     ActionDescriptor,
@@ -440,6 +440,12 @@ class ToolGateway:
         self.claim_validator: Callable[[str, ToolCall], bool] | None = None
         self._executed_claims: set[tuple[str, str]] = set()
         self._consumed_approval_calls: set[tuple[str, str]] = set()
+
+    def is_builtin_file_read(self, name: str) -> bool:
+        from patchloop.tools.readonly import ListFilesTool, ReadFileTool
+
+        tool_type = {"list_files": ListFilesTool, "read_file": ReadFileTool}.get(name)
+        return tool_type is not None and type(self._tools.get(name)) is tool_type
 
     def specifications(self) -> list[ToolSpec]:
         self.policy.contract_version = self.context.tool_contract_version
@@ -1283,6 +1289,14 @@ class ToolGateway:
         result: ToolResult,
         started: float,
     ) -> ToolResult:
+        entries = self.context.diagnostics.pop("additional_contexts", None)
+        if isinstance(entries, list):
+            redactor = (
+                self.context.state_store.redactor if self.context.state_store else SecretRedactor()
+            )
+            result.additional_contexts = [
+                ToolAdditionalContext.model_validate(redactor.redact(entry)) for entry in entries
+            ]
         observation = self.context.diagnostics.pop("edit_observation", None)
         if result.success and isinstance(observation, dict):
             from patchloop.domain import EditObservation

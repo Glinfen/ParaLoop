@@ -49,14 +49,14 @@ def insert_tool_result_tx(
     *,
     ignore_existing: bool = False,
 ) -> None:
-    """Write only the receipt; callers retain checks, projections and journal ordering."""
+    """Commit a receipt and its ordered next-step inbox references on one connection."""
     statement = """
         INSERT INTO tool_calls (call_id, task_id, call_json, result_json, completed_at)
         VALUES (?, ?, ?, ?, ?)
     """
     if ignore_existing:
         statement += " ON CONFLICT(task_id, call_id) DO NOTHING"
-    connection.execute(
+    inserted = connection.execute(
         statement,
         (
             call.id,
@@ -66,6 +66,49 @@ def insert_tool_result_tx(
             datetime.now(UTC).isoformat(),
         ),
     )
+    if inserted.rowcount == 0:
+        # The original receipt owns its inbox entries, even on the legacy retry path.
+        return
+
+    task = require_task(resources, connection, task_id)
+    if task.session_id is not None:
+        effect = connection.execute(
+            "SELECT e.batch_position, s.step_index FROM effects e JOIN agent_steps s "
+            "ON e.task_id=s.task_id AND e.step_id=json_extract(s.payload_json,'$.id') "
+            "WHERE e.task_id=? AND e.provider_call_id=? ORDER BY s.step_index DESC LIMIT 1",
+            (task_id, call.id),
+        ).fetchone()
+        if effect:
+            step, position = effect["step_index"], effect["batch_position"]
+        else:
+            row = connection.execute(
+                "SELECT MAX(step_index) FROM agent_steps WHERE task_id=?", (task_id,)
+            ).fetchone()
+            step, position = row[0] or 0, 0
+        journal.append_once_tx(
+            resources,
+            connection,
+            task,
+            "tool/result",
+            call.id,
+            {"step": step, "position": position, "call_id": call.id, "success": result.success},
+        )
+        for ordinal, item in enumerate(result.additional_contexts):
+            journal.append_once_tx(
+                resources,
+                connection,
+                task,
+                "inbox/queued",
+                codec.canonical_payload([call.id, item.source, ordinal]),
+                {
+                    "step": step,
+                    "available_step": step + 1,
+                    "position": position,
+                    "call_id": call.id,
+                    "source": item.source,
+                    "ordinal": ordinal,
+                },
+            )
 
 
 def write_grant(connection: sqlite3.Connection, grant: ApprovalGrant) -> None:

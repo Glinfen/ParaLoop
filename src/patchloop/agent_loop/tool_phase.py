@@ -1,19 +1,14 @@
 """Execute/replay an ordered tool batch and present committed observations.
 
-Receives the complete ModelPhaseResult and shared AdvanceFrame; execution,
-parallel-read scheduling, claims and receipts remain owned by existing services.
-Only an AgentStep return permits normal step-end commits. A Task or RuntimeAdvance
-stops immediately at control/approval/input boundaries. Lease, tool and context
-errors propagate into the original AgentLoop exception boundary.
+Receives one complete model response. The scheduler delivers committed receipts
+in call order. Control, approval and execution errors return to the owning loop.
 """
 
 from __future__ import annotations
 
-from dataclasses import replace
 from typing import cast
 
 from patchloop.agent_loop.contracts import AdvanceFrame, ModelPhaseResult
-from patchloop.agent_loop.lifecycle import RuntimeLifecycle
 from patchloop.context import (
     ContextEngine,
 )
@@ -23,20 +18,21 @@ from patchloop.domain import (
     ErrorKind,
     Task,
 )
-from patchloop.execution.checkpointing import ExecutionStateWriter
+from patchloop.execution.approvals import ApprovalPending
 from patchloop.execution.context_bridge import ExecutionContextBridge
-from patchloop.execution.driver import RuntimeAdvance
 from patchloop.execution.memory_runtime import RuntimeMemoryAdapter
 from patchloop.execution.run_policies import (
     PolicyFacts,
     observe_result,
 )
+from patchloop.execution.runtime_contracts import PhaseFailure, ToolBatchInterrupted
 from patchloop.execution.runtime_events import RuntimeEvents
 from patchloop.execution.scope import RuntimeExecutionScope
 from patchloop.execution.session_inputs import SessionInputService
 from patchloop.execution.tool_execution import ToolExecutionService
 from patchloop.persistence import SQLiteStore
 from patchloop.persistence_contracts import (
+    ContractError,
     ControlRequested,
     InputRevisionConflict,
 )
@@ -47,6 +43,7 @@ from patchloop.providers.contracts import (
     ProviderError,
     ProviderErrorKind,
 )
+from patchloop.sandbox import SandboxCleanupError
 from patchloop.tools.gateway import ToolGateway
 
 
@@ -58,29 +55,25 @@ class ToolPhase:
         store: SQLiteStore | None,
         context: ContextService,
         bridge: ExecutionContextBridge,
-        writer: ExecutionStateWriter,
         inputs: SessionInputService,
         tools: ToolExecutionService,
         memory: RuntimeMemoryAdapter,
         scope: RuntimeExecutionScope,
         events: RuntimeEvents,
-        lifecycle: RuntimeLifecycle,
     ) -> None:
         self.gateway = gateway
         self.state_store = store
         self._context_service = context
         self._bridge = bridge
-        self._writer = writer
         self._inputs = inputs
         self._tools = tools
         self._memory = memory
         self._scope = scope
         self._emit = events
-        self._lifecycle = lifecycle
 
     def execute(
         self, task: Task, frame: AdvanceFrame, model: ModelPhaseResult, *, engine: ContextEngine
-    ) -> AgentStep | Task | RuntimeAdvance:
+    ) -> AgentStep:
         progress = frame.progress
         step = model.prepared.step
         response = model.prepared.response
@@ -125,51 +118,15 @@ class ToolPhase:
             check_read_batch,
         )
         for position, call in enumerate(response.tool_calls):
-            controlled = self._lifecycle.apply_pending_control(task)
-            if controlled is not None:
-                return controlled
-            pending_inputs = self._inputs.pending(
-                task,
-                step.consumed_input_sequence,
-            )
-            if pending_inputs:
-                return self._lifecycle.supersede_response_for_inputs(
-                    task,
-                    step,
-                    response.tool_calls,
-                    effects,
-                    pending_inputs,
-                    replace(
-                        progress,
-                        elapsed_seconds=progress.elapsed_seconds
-                        + (self._scope.clock() - frame.started_monotonic),
-                    ),
-                )
+            check_read_batch()
             effect = effects[position] if position < len(effects) else None
             try:
                 tool_receipt = tool_batch.get(position)
-                result = tool_receipt.result
-            except InputRevisionConflict:
-                return self._lifecycle.supersede_response_for_inputs(
-                    task,
-                    step,
-                    response.tool_calls,
-                    effects,
-                    self._inputs.pending(
-                        task,
-                        step.consumed_input_sequence,
-                    ),
-                    replace(
-                        progress,
-                        elapsed_seconds=progress.elapsed_seconds
-                        + (self._scope.clock() - frame.started_monotonic),
-                    ),
-                )
-            except ControlRequested:
-                controlled = self._lifecycle.apply_pending_control(task)
-                if controlled is None:
-                    raise
-                return controlled
+            except (ApprovalPending, ContractError, ProviderError, SandboxCleanupError):
+                raise
+            except Exception as exc:
+                raise ToolBatchInterrupted(f"Tool batch interrupted at {call.id}: {exc}") from exc
+            result = tool_receipt.result
             step.tool_results.append(result)
             if "retrieval.observation" in self.gateway.context.diagnostics:
                 self._emit(
@@ -218,21 +175,16 @@ class ToolPhase:
                     diff=self.gateway.context.changes.diff(),
                 )
             if (
-                (
-                    task.execution.tool_contract_version == "recovery_v1"
-                    or not task.execution.legacy_limits_enforced
-                )
-                and not self._tools.is_recovery_retry_placeholder(effect)
-                and self._tools.observe_recovery_result(task, call, result, effect)
-            ):
-                return self._lifecycle.fail(
-                    task,
+                task.execution.tool_contract_version == "recovery_v1"
+                or not task.execution.legacy_limits_enforced
+            ) and self._tools.observe_recovery_result(task, call, result, effect):
+                raise PhaseFailure(
                     ErrorKind.NO_PROGRESS,
                     "a tool failure group reached the retry limit",
                 )
             if (
                 not result.success
-                and not self._tools.is_recovery_retry_placeholder(effect)
+                and not self._tools.is_recovery_observation(effect)
                 and (task.execution.legacy_limits_enforced or not tool_receipt.replayed)
             ):
                 outcome = observe_result(
@@ -246,7 +198,7 @@ class ToolPhase:
                     outcome.repeated_errors,
                 )
                 if outcome.error_kind is not None:
-                    return self._lifecycle.fail(task, outcome.error_kind, outcome.error or "")
+                    raise PhaseFailure(outcome.error_kind, outcome.error or "")
         if task.execution.append_only_optimization in {"layered_v1", "harness_v1"}:
             progress.messages = self._context_service.present_tool_batch(
                 self._bridge.turn_input(task),
@@ -261,8 +213,7 @@ class ToolPhase:
             task.execution.legacy_limits_enforced
             and self.gateway.context.replan_count > task.budget.max_replans
         ):
-            return self._lifecycle.fail(
-                task,
+            raise PhaseFailure(
                 ErrorKind.BUDGET_EXCEEDED,
                 f"replan budget exceeded ({task.budget.max_replans})",
             )

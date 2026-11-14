@@ -30,6 +30,8 @@ from patchloop.providers.base import (
 
 
 class RuntimeCheckpoint(BaseModel):
+    # Transaction inputs only. Their durable identities live in the Session journal.
+    admitting_event_ids: tuple[str, ...] = Field(default=(), exclude=True)
     capabilities: dict[str, str] = Field(
         default_factory=dict, frozen=True, exclude_if=lambda v: not v
     )

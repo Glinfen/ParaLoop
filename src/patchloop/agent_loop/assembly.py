@@ -230,13 +230,11 @@ class RuntimeAssembly:
             store=self.state_store,
             context=self.context_service,
             bridge=self.bridge,
-            writer=self.writer,
             inputs=self.inputs,
             tools=self.tools,
             memory=self.memory,
             scope=self.scope,
             events=self.events,
-            lifecycle=self.lifecycle,
         )
         return AgentLoop(
             gateway=self.gateway,

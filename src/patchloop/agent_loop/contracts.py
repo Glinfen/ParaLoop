@@ -17,6 +17,7 @@ from patchloop.persistence.checkpoint_models import RuntimeCheckpoint
 class RunReady:
     task: Task
     checkpoint: RuntimeCheckpoint
+    restored_batch: bool
 
 
 @dataclass

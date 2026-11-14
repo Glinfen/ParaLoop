@@ -19,6 +19,7 @@ from patchloop.sandbox import (
     ManagedCommandIdentity,
     ManagedCommandStatus,
 )
+from patchloop.session import SessionService
 
 
 class _Clock:
@@ -176,6 +177,11 @@ def test_unverifiable_cleanup_blocks_takeover_and_requires_recovery(tmp_path: Pa
     assert store.get_execution(first.execution.id).status is ExecutionStatus.RECOVERY_REQUIRED
     command = store.list_managed_commands(first.execution.id)[0]
     assert command.status is ManagedCommandStatus.CLEANUP_FAILED
+    assert task.session_id is not None
+    control = SessionService(store).request_cancel(task.session_id, request_id="cancel-unclean")
+    assert control.status.value == "cleanup_failed"
+    assert command.id in control.cleanup_info
+    assert store.get_session(task.session_id).active_task_id == task.id
     with pytest.raises(RecoveryRequired):
         _acquire(
             _manager(store, clock, "execution-3"),

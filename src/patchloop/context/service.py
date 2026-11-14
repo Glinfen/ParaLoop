@@ -714,9 +714,7 @@ class ContextService(HarnessWorkflow, LayeredWorkflow, TieredWorkflow):
             raise RuntimeError("prompt-cache coordinator was not initialized")
         return ContextRuntimeSnapshot(
             messages=messages,
-            tool_specifications=(
-                self._prompt_cache.frozen_tools if tool_specifications is not None else None
-            ),
+            tool_specifications=tool_specifications,
             context_publication_state=self._context_publication,
             pending_context_compaction=self._pending_context_compaction,
             last_tiered_compaction=self._last_tiered_compaction,
@@ -1016,6 +1014,7 @@ class ContextService(HarnessWorkflow, LayeredWorkflow, TieredWorkflow):
         return self._require_cache().prepare_request(
             step_index,
             window.messages,
+            tools=specifications,
             provider=self._provider_name,
             model=self._provider_model(),
             thinking=self._provider_thinking(),

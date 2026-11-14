@@ -258,6 +258,19 @@ def test_compression_response_replays_without_duplicate_provider_call(
     assert len(final_provider.requests) == 1
     assert len(store.list_task_history(task.id, kind="tool_result")) == 1
     assert store.get_checkpoint(task.id).cache_epoch_state.generation == 1
+    events = store.list_events(result.session_id)
+    assistant = [e for e in events if e.type == "assistant/message"]
+    expected_requests = {
+        e.data["request_id"]
+        for e in events
+        if e.type == "provider.request.started" and e.data["purpose"] == "agent_step"
+    }
+    assert {e.data["request_id"] for e in assistant} == expected_requests
+    assert len(assistant) == 2
+    headers = [e for e in events if e.type == "request/header"]
+    assert {e.data["epoch"] for e in headers} == {0, 1}
+    assert all([t["name"] for t in e.data["value"]["tools"]] == ["read_file"] for e in headers)
+    assert not any(e.type == "developer/message" for e in events)
 
 
 @pytest.mark.parametrize("disabled_feature", list(ContextFeaturesV1.model_fields))

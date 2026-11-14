@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel, ConfigDict
 
 from patchloop.changes import FileChangeTracker
-from patchloop.domain import ErrorKind, Plan, PostEditDiagnostics
+from patchloop.domain import ErrorKind, Plan, PostEditDiagnostics, ToolAdditionalContext
 from patchloop.execution.policy import (
     ActionDescriptor,
     PolicyAction,
@@ -120,6 +120,14 @@ class ToolContext:
         self.restored_validation_call_ids: set[str] = set()
         if workspace is not None and workspace.effective_root.resolve() != self.repository:
             raise ValueError("workspace does not match tool repository")
+
+    def add_context(self, content: str, *, source: str) -> None:
+        """Attach a message to this call's receipt for the next model step."""
+        entry = ToolAdditionalContext(source=source, content=content)
+        entries = self.diagnostics.setdefault("additional_contexts", [])
+        if not isinstance(entries, list):
+            raise TypeError("additional_contexts must be a list")
+        entries.append(entry.model_dump(mode="json"))
 
     @property
     def legacy_limits_enforced(self) -> bool:

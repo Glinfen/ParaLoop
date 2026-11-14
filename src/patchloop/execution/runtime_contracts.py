@@ -8,10 +8,22 @@ owner. No transactions, I/O or task transitions are performed here.
 from dataclasses import dataclass, field
 from typing import Protocol
 
-from patchloop.domain import AgentStep, Plan, ToolResult
+from patchloop.domain import AgentStep, ErrorKind, Plan, ToolResult
 from patchloop.execution.models import Effect
 from patchloop.persistence_contracts import LeaseGuard
 from patchloop.providers.base import ModelMessage, ModelResponse, ToolSpec
+
+
+class PhaseFailure(Exception):
+    """A step policy rejected further progress with a task-level failure reason."""
+
+    def __init__(self, kind: ErrorKind, message: str) -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
+class ToolBatchInterrupted(RuntimeError):
+    """The batch stopped before it could deliver another durable receipt."""
 
 
 class ExecutionLease(Protocol):

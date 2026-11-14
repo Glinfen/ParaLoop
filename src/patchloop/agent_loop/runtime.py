@@ -23,7 +23,6 @@ from patchloop.events import EventLogger
 from patchloop.execution.bootstrap import (
     bind_or_validate_provider,
 )
-from patchloop.execution.driver import RuntimeAdvance, RuntimeDriver
 from patchloop.execution.model_accounting import ModelAccountingState
 from patchloop.execution.ownership import (
     ExecutionOwnershipManager,
@@ -147,12 +146,4 @@ class AgentRuntime:
         if isinstance(ready, Task):
             return ready
         loop = self._assembly.create_loop(engine=self.context_engine)
-        current_state = ready.checkpoint
-
-        def boundary() -> RuntimeAdvance:
-            nonlocal current_state
-            outcome = loop.advance(ready.task, current_state)
-            current_state = outcome.checkpoint
-            return outcome
-
-        return RuntimeDriver(boundary).run()
+        return loop.run_until_yield(ready).task
