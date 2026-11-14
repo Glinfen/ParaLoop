@@ -12,12 +12,15 @@ from patchloop.domain import (
     TaskRuntimeCondition,
 )
 from patchloop.execution.models import (
+    ControlStatus,
     Execution,
     ExecutionStatus,
     WorkspaceLease,
 )
 from patchloop.persistence.resources import StoreResources
 from patchloop.persistence_contracts import (
+    ControlRequested,
+    InputRevisionConflict,
     LeaseGuard,
     LeaseLost,
     RecoveryRequired,
@@ -30,6 +33,73 @@ from patchloop.persistence_contracts import (
 def check_version(entity_id: str, actual: int, expected: int | None) -> None:
     if expected is not None and actual != expected:
         raise StaleVersion(entity_id, expected, actual)
+
+
+def check_control_and_input(
+    connection: sqlite3.Connection, task: Task, expected_input_sequence: int | None
+) -> None:
+    pending_control_row = connection.execute(
+        """
+        SELECT id FROM control_requests
+        WHERE task_id = ? AND status IN (?, ?)
+        ORDER BY requested_at, id LIMIT 1
+        """,
+        (
+            task.id,
+            ControlStatus.REQUESTED.value,
+            ControlStatus.ACKNOWLEDGED.value,
+        ),
+    ).fetchone()
+    if pending_control_row is not None:
+        raise ControlRequested(task.id, str(pending_control_row["id"]))
+    if expected_input_sequence is not None and task.session_id is not None:
+        actual_input_sequence = int(
+            connection.execute(
+                "SELECT COALESCE(MAX(sequence), 0) FROM turns WHERE session_id = ?",
+                (task.session_id,),
+            ).fetchone()[0]
+        )
+        if actual_input_sequence != expected_input_sequence:
+            raise InputRevisionConflict(
+                task.session_id,
+                expected_input_sequence,
+                actual_input_sequence,
+            )
+
+
+def cleanup_blocker(connection: sqlite3.Connection, task_id: str) -> str | None:
+    command = connection.execute(
+        "SELECT c.id FROM managed_commands c JOIN executions x ON x.id=c.execution_id "
+        "WHERE x.task_id=? AND c.status IN ('running','cleanup_failed') LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if command:
+        return f"managed command requires cleanup: {command[0]}"
+    control = connection.execute(
+        "SELECT id FROM control_requests WHERE task_id=? AND status='cleanup_failed' LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    return f"control cleanup failed: {control[0]}" if control else None
+
+
+def only_missing_file_reads(connection: sqlite3.Connection, task_id: str) -> bool:
+    if cleanup_blocker(connection, task_id):
+        return False
+    rows = connection.execute(
+        "SELECT e.payload_json FROM effects e "
+        "LEFT JOIN recovery_dispositions d ON d.unknown_effect_id=e.id "
+        "WHERE e.task_id=? AND e.status IN ('unknown','executing') AND d.id IS NULL",
+        (task_id,),
+    ).fetchall()
+    from patchloop.execution.models import Effect
+
+    effects = [Effect.model_validate_json(row[0]) for row in rows]
+    return bool(effects) and all(
+        e.builtin_file_read
+        and e.action_kind == "read"
+        and e.tool_name in {"list_files", "read_file"}
+        for e in effects
+    )
 
 
 def validate_task_update(current: Task, requested: Task) -> None:

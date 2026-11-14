@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from datetime import UTC, datetime
 
 import patchloop.persistence.codec as codec
@@ -53,6 +54,42 @@ def _provider_request_identity(record: ProviderRequestRecord) -> tuple[object, .
     )
 
 
+def _record_failed_attempt(
+    resources: StoreResources,
+    connection: sqlite3.Connection,
+    request: ProviderRequestRecord,
+    attempt: ProviderAttemptRecord,
+    interrupted_text: str | None = None,
+) -> None:
+    if request.purpose.value != "agent_step":
+        return
+    task = db_rows.require_task(resources, connection, request.task_id)
+    data = {
+        "request_id": request.request_id,
+        "attempt_id": attempt.attempt_id,
+        "step": request.step_index,
+    }
+    journal.append_once_tx(
+        resources, connection, task, "assistant/attempt", attempt.attempt_id, data
+    )
+    if attempt.user_interrupted and interrupted_text:
+        prefix = resources.redactor.redact_text(interrupted_text)
+        if prefix.strip():
+            journal.append_once_tx(
+                resources,
+                connection,
+                task,
+                "assistant/message",
+                attempt.attempt_id,
+                {
+                    **data,
+                    "interrupted": True,
+                    "available_step": request.step_index + 1,
+                    "content": prefix,
+                },
+            )
+
+
 def _provider_usage_status(usage: ModelUsage) -> ProviderUsageStatus:
     if usage.input_tokens_reported is True or usage.output_tokens_reported is True:
         return ProviderUsageStatus.REPORTED
@@ -81,7 +118,7 @@ def begin_provider_request(
         guards.assert_guard(resources, connection, lease_guard)
         if lease_guard.task_id != record.task_id:
             raise LeaseLost(record.task_id)
-        db_rows.require_task(resources, connection, record.task_id)
+        task = db_rows.require_task(resources, connection, record.task_id)
         existing = db_rows.provider_request_row(resources, connection, record.request_id)
         if existing is not None:
             if _provider_request_identity(existing) != _provider_request_identity(record):
@@ -114,8 +151,10 @@ def begin_provider_request(
             if current.status is ProviderRequestStatus.INVALIDATED:
                 raise ProviderRequestConflict(record.request_id, "provider request was invalidated")
             return current
+        if task.session_id is not None and record.purpose.value == "agent_step":
+            session = db_rows.require_session(resources, connection, task.session_id)
+            record = record.model_copy(update={"session_event_sequence": session.event_sequence})
         db_rows.write_provider_request(resources, connection, record)
-        task = db_rows.require_task(resources, connection, record.task_id)
         if task.session_id is not None:
             journal.journal(
                 resources,
@@ -183,6 +222,7 @@ def begin_provider_attempt(
                         ),
                     }
                 )
+                _record_failed_attempt(resources, connection, request, interrupted)
                 db_rows.write_provider_attempt(resources, connection, interrupted)
                 journal.journal_provider_attempt(
                     resources,
@@ -284,6 +324,10 @@ def finish_provider_attempt(
         finished = attempt.model_copy(
             update={
                 "status": outcome.status,
+                "user_interrupted": (
+                    outcome.status is ProviderAttemptStatus.CANCELLED
+                    and outcome.interrupted_text is not None
+                ),
                 "finished_at": datetime.now(UTC),
                 "error_kind": outcome.error_kind,
                 "safe_message": resources.redactor.redact_text(outcome.safe_message or "") or None,
@@ -304,6 +348,7 @@ def finish_provider_attempt(
             finished,
             f"provider.attempt.{finished.status.value}",
         )
+        _record_failed_attempt(resources, connection, request, finished, outcome.interrupted_text)
         return finished
 
 
@@ -470,9 +515,9 @@ def invalidate_provider_request(
             raise LeaseLost(lease_guard.task_id)
         if request.status is ProviderRequestStatus.INVALIDATED:
             return request
-        if request.status is ProviderRequestStatus.COMPLETED:
+        if request.response is not None:
             raise ProviderRequestConflict(
-                request_id, "completed provider request cannot be invalidated"
+                request_id, "a persisted provider response cannot be invalidated"
             )
         now = datetime.now(UTC)
         for attempt in db_rows.provider_attempts_for_request(resources, connection, request_id):
@@ -488,6 +533,7 @@ def invalidate_provider_request(
                         ),
                     }
                 )
+                _record_failed_attempt(resources, connection, request, interrupted)
                 db_rows.write_provider_attempt(resources, connection, interrupted)
                 journal.journal_provider_attempt(
                     resources,

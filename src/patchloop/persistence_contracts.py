@@ -250,6 +250,7 @@ class ProviderRequestRecord(BaseModel):
         exclude_if=lambda value: value == "",
     )
     binding_fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+    session_event_sequence: int | None = Field(default=None, ge=0, exclude_if=lambda v: v is None)
     input_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
     status: ProviderRequestStatus = ProviderRequestStatus.PENDING
     response: ModelResponse | None = None
@@ -292,6 +293,7 @@ class ProviderRequestRecord(BaseModel):
 class ProviderAttemptOutcome(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    interrupted_text: str | None = Field(default=None, exclude=True)
     timeout_layer: str | None = Field(default=None, exclude_if=lambda v: v is None)
     status: ProviderAttemptStatus
     error_kind: str | None = Field(default=None, max_length=128)
@@ -331,6 +333,7 @@ class ProviderAttemptRecord(BaseModel):
     ordinal: int = Field(ge=1)
     timeout_layer: str | None = Field(default=None, exclude_if=lambda v: v is None)
     status: ProviderAttemptStatus = ProviderAttemptStatus.RUNNING
+    user_interrupted: bool = Field(default=False, exclude_if=lambda value: not value)
     started_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     finished_at: datetime | None = None
     error_kind: str | None = Field(default=None, max_length=128)
@@ -365,6 +368,36 @@ class ProviderAttemptRecord(BaseModel):
         if self.status is not ProviderAttemptStatus.RUNNING and self.finished_at is None:
             raise ValueError("terminal provider attempt requires a finish time")
         return self
+
+
+def can_retry_provider_request(
+    request: ProviderRequestRecord,
+    attempts: Sequence[ProviderAttemptRecord],
+    *,
+    task_id: str,
+    active_execution_id: str | None,
+) -> bool:
+    """Check the same transport facts for the CLI hint and the fenced authorization."""
+    if (
+        request.task_id != task_id
+        or request.purpose is not ProviderRequestPurpose.AGENT_STEP
+        or request.status is not ProviderRequestStatus.PENDING
+        or request.response is not None
+        or not attempts
+        or any(
+            a.status is ProviderAttemptStatus.RUNNING and a.execution_id == active_execution_id
+            for a in attempts
+        )
+    ):
+        return False
+    last = attempts[-1]
+    if last.status is ProviderAttemptStatus.RUNNING:
+        return last.execution_id != active_execution_id
+    return (
+        last.status in {ProviderAttemptStatus.FAILED, ProviderAttemptStatus.INTERRUPTED}
+        and last.request_sent is not False
+        and last.error_kind in {"timeout", "connection", "truncated"}
+    )
 
 
 class ProviderRequestConflict(ContractError):
@@ -513,6 +546,8 @@ class RuntimeStore(ModelCallStore, Protocol):
     def get_tool_result(self, task_id: str, call_id: str) -> ToolResult | None: ...
 
     def list_tool_results(self, task_id: str) -> list[ToolResult]: ...
+
+    def can_reconcile_reads(self, task_id: str) -> bool: ...
 
     def get_execution(self, execution_id: str) -> Execution: ...
 

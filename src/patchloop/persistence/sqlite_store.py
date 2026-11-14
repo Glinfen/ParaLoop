@@ -235,6 +235,11 @@ class SQLiteStore(SQLiteWorkspaceMixin):
     def get_task(self, task_id: str) -> Task:
         return sessions.get_task(self._resources, task_id)
 
+    def complete_task(
+        self, task: Task, step: AgentStep, summary: str, *, lease_guard: LeaseGuard | None
+    ) -> Task:
+        return sessions.complete_task(self._resources, task, step, summary, lease_guard=lease_guard)
+
     def record_step(self, step: AgentStep, *, lease_guard: LeaseGuard | None = None) -> None:
         return sessions.record_step(self._resources, step, lease_guard=lease_guard)
 
@@ -272,7 +277,25 @@ class SQLiteStore(SQLiteWorkspaceMixin):
     def save_checkpoint(
         self, checkpoint: RuntimeCheckpoint, *, lease_guard: LeaseGuard | None = None
     ) -> None:
-        return checkpoints.save_checkpoint(self._resources, checkpoint, lease_guard=lease_guard)
+        checkpoints.save_checkpoint(self._resources, checkpoint, lease_guard=lease_guard)
+
+    def start_task_checkpoint(
+        self, task: Task, checkpoint: RuntimeCheckpoint, *, lease_guard: LeaseGuard | None
+    ) -> Task:
+        started = checkpoints.save_checkpoint(
+            self._resources,
+            checkpoint,
+            lease_guard=lease_guard,
+            starting_task=task,
+        )
+        assert started is not None
+        return started
+
+    def can_reconcile_reads(self, task_id: str) -> bool:
+        return executions.can_reconcile_reads(self._resources, task_id)
+
+    def approval_continuations(self, task_id: str, *, lease_guard: LeaseGuard) -> set[str]:
+        return executions.approval_continuations(self._resources, task_id, lease_guard=lease_guard)
 
     def get_checkpoint(self, task_id: str) -> RuntimeCheckpoint:
         return checkpoints.get_checkpoint(self._resources, task_id)
@@ -745,6 +768,31 @@ class SQLiteStore(SQLiteWorkspaceMixin):
         self, event: SessionEvent, *, expected_sequence: int | None = None
     ) -> SessionEvent:
         return sessions.append_event(self._resources, event, expected_sequence=expected_sequence)
+
+    def prepare_request_history(
+        self,
+        task_id: str,
+        step: int,
+        epoch: int,
+        revision: int,
+        header: dict[str, Any],
+        context: dict[str, Any],
+        *,
+        lease_guard: LeaseGuard,
+    ) -> None:
+        sessions.prepare_request_history(
+            self._resources,
+            task_id,
+            step,
+            epoch,
+            revision,
+            header,
+            context,
+            lease_guard=lease_guard,
+        )
+
+    def pending_step_messages(self, task_id: str, step: int) -> list[SessionEvent]:
+        return sessions.pending_step_messages(self._resources, task_id, step)
 
     def list_events(self, session_id: str, *, after_sequence: int = 0) -> list[SessionEvent]:
         return sessions.list_events(self._resources, session_id, after_sequence=after_sequence)

@@ -337,7 +337,6 @@ def test_parallel_recovery_replays_receipts_but_does_not_retry_unknown_reads(
     monkeypatch,
     crash_before_commit,
 ):
-    from patchloop.domain import TaskRuntimeCondition
     from patchloop.tools import readonly
 
     class Store(SQLiteStore):
@@ -371,14 +370,14 @@ def test_parallel_recovery_replays_receipts_but_does_not_retry_unknown_reads(
         store.get_checkpoint(task.id),
     )
     assert sorted(invoked) == ["0", "1"]
-    if crash_before_commit:
-        assert result.runtime_condition is TaskRuntimeCondition.RECOVERY_REQUIRED
-        assert provider.requests == []
-        assert store.list_effects(task.id)[0].status.value == "unknown"
-        assert len(store.list_tool_results(task.id)) == 1
-    else:
-        assert result.status is TaskStatus.COMPLETED, result.error
-        assert len(store.list_tool_results(task.id)) == 2
+    assert result.status is TaskStatus.COMPLETED, result.error
+    results = store.list_tool_results(task.id)
+    assert len(results) == 2
+    missing = [r for r in results if not r.success]
+    assert len(missing) == int(crash_before_commit)
+    if missing:
+        assert "unavailable" in missing[0].output
+    assert len(provider.requests) == 1
 
 
 def test_permission_denial_never_dispatches_a_read_worker(tmp_path, monkeypatch):

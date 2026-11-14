@@ -10,6 +10,7 @@ import patchloop.persistence.guards as guards
 import patchloop.persistence.history as history
 import patchloop.persistence.journal as journal
 import patchloop.persistence.rows as db_rows
+import patchloop.persistence.sessions as sessions
 from patchloop.context.builder import parse_context_block
 from patchloop.context.history import (
     HistoryEntry,
@@ -449,15 +450,88 @@ def verify_harness_checkpoint_tx(
         ) from exc
 
 
+def _admit_inputs_tx(
+    resources: StoreResources,
+    connection: sqlite3.Connection,
+    task: Task,
+    checkpoint: checkpoint_models.RuntimeCheckpoint,
+) -> None:
+    if task.session_id is None:
+        return
+    for event_id in checkpoint.admitting_event_ids:
+        journal.append_once_tx(
+            resources,
+            connection,
+            task,
+            "input/admitted",
+            event_id,
+            {"step": checkpoint.next_step_index, "event_id": event_id},
+        )
+    prior = connection.execute(
+        "SELECT json_extract(payload_json, '$.consumed_input_sequence') "
+        "FROM checkpoints WHERE task_id=?",
+        (task.id,),
+    ).fetchone()
+    after = int(prior[0] or 0) if prior else 0
+    if prior is not None and checkpoint.consumed_input_sequence <= after:
+        return
+    turns = connection.execute(
+        "SELECT id, task_id, sequence, json_extract(payload_json, '$.role') AS role FROM turns "
+        "WHERE session_id=? AND sequence>? AND sequence<=? ORDER BY sequence",
+        (task.session_id, after, checkpoint.consumed_input_sequence),
+    ).fetchall()
+    if prior is None and checkpoint.next_step_index == 0:
+        history_count = sum(turn["role"] in {"user", "assistant"} for turn in turns)
+        for position, message in enumerate(
+            checkpoint.messages[: len(checkpoint.messages) - history_count]
+        ):
+            source = f"initial:{position}"
+            data = {"step": 0, "source": source, "role": message.role}
+            if position == len(checkpoint.messages) - history_count - 1 and message.role == "user":
+                data["task_goal"] = task.id
+            else:
+                data["content"] = message.content
+            journal.append_once_tx(resources, connection, task, "input/admitted", source, data)
+    for turn in turns:
+        if prior is not None and (turn["role"] != "user" or turn["task_id"] not in {None, task.id}):
+            continue
+        source = f"turn:{turn['id']}"
+        journal.append_once_tx(
+            resources,
+            connection,
+            task,
+            "input/admitted",
+            source,
+            {
+                "step": checkpoint.next_step_index,
+                "source": source,
+                "turn_id": turn["id"],
+                "role": turn["role"],
+                "turn_sequence": turn["sequence"],
+            },
+        )
+
+
 def save_checkpoint(
     resources: StoreResources,
     checkpoint: checkpoint_models.RuntimeCheckpoint,
     *,
     lease_guard: LeaseGuard | None = None,
-) -> None:
+    starting_task: Task | None = None,
+) -> Task | None:
     with connect_write(resources.path) as connection:
         guards.assert_legacy_write_guard(resources, connection, checkpoint.task_id, lease_guard)
         current = db_rows.require_task(resources, connection, checkpoint.task_id)
+        if starting_task is not None:
+            if starting_task.id != current.id or checkpoint.next_step_index != 0:
+                raise ValueError("initial checkpoint does not belong to starting task")
+            current = sessions.update_task_tx(
+                resources,
+                connection,
+                codec.redacted_task(resources, starting_task),
+                expected_version=starting_task.version,
+                lease_guard=lease_guard,
+            )
         verify_harness_checkpoint_tx(resources, connection, checkpoint, current)
         verify_reduction_publication_tx(resources, connection, checkpoint, current)
         completed = checkpoint.last_tiered_compaction
@@ -649,6 +723,7 @@ def save_checkpoint(
             raise StateConsistencyError(
                 "checkpoint plan state consistency conflict", task_id=current.id
             )
+        _admit_inputs_tx(resources, connection, current, checkpoint)
         connection.execute(
             """
             INSERT INTO checkpoints (task_id, payload_json, updated_at)
@@ -671,7 +746,7 @@ def save_checkpoint(
                 message = checkpoint.messages[index]
                 if parse_context_block(message) is None:
                     raise ValueError("context publication index is not a program block")
-                history.append_history_tx(
+                entry = history.append_history_tx(
                     resources,
                     connection,
                     checkpoint.task_id,
@@ -680,6 +755,29 @@ def save_checkpoint(
                     content=message.content,
                     created_at=checkpoint.updated_at,
                 )
+                # The checkpoint already holds the block. Admit its history reference once
+                # and preserve the originating step across later saves of the same epoch.
+                if (
+                    current.session_id
+                    and not connection.execute(
+                        "SELECT 1 FROM session_events WHERE id=?",
+                        (journal_event_id("input/admitted", current.id, entry.history_id),),
+                    ).fetchone()
+                ):
+                    journal.append_once_tx(
+                        resources,
+                        connection,
+                        current,
+                        "input/admitted",
+                        entry.history_id,
+                        {
+                            "step": checkpoint.next_step_index,
+                            "history_id": entry.history_id,
+                            "source": "program_publication",
+                            "role": message.role,
+                        },
+                    )
+        return current if starting_task is not None else None
 
 
 def get_checkpoint(resources: StoreResources, task_id: str) -> checkpoint_models.RuntimeCheckpoint:

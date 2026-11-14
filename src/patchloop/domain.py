@@ -678,10 +678,10 @@ class TaskExecutionConfig(BaseModel):
                 self.provider.capabilities.max_output_tokens,
             ):
                 raise ValueError("compaction generation exceeds client/model output allowance")
-        if (
-            self.command_execution_policy == "sandboxed_argv_v1"
-            and self.sandbox_backend not in {"docker", "managed"}
-        ):
+        if self.command_execution_policy == "sandboxed_argv_v1" and self.sandbox_backend not in {
+            "docker",
+            "managed",
+        }:
             raise ValueError("sandboxed_argv_v1 requires Docker isolation")
         if self.task_notes_policy != "legacy_v1" and self.append_only_optimization != "layered_v1":
             raise ValueError("on-demand task notes require layered_v1")
@@ -1018,7 +1018,16 @@ class EditObservation(BaseModel):
     large_reduction: bool = False
 
 
+class ToolAdditionalContext(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    source: str = Field(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9_.:-]+$")
+    content: str = Field(min_length=1)
+
+
 class ToolResult(BaseModel):
+    additional_contexts: list[ToolAdditionalContext] = Field(
+        default_factory=list, exclude_if=lambda v: not v
+    )
     edit_observation: EditObservation | None = Field(default=None, exclude_if=lambda v: v is None)
     post_edit_diagnostics: PostEditDiagnostics | None = Field(
         default=None, exclude_if=lambda v: v is None

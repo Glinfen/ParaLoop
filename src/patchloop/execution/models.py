@@ -181,6 +181,7 @@ class Effect(BaseModel):
     retry_of_effect_id: str | None = Field(default=None, min_length=1)
     supersedes_effect_id: str | None = Field(default=None, min_length=1)
     tool_name: str = Field(min_length=1, max_length=256)
+    builtin_file_read: bool = Field(default=False, exclude_if=lambda v: not v)
     action_kind: str = Field(default="unknown", min_length=1, max_length=64)
     arguments_summary: dict[str, Any] = Field(default_factory=dict)
     arguments_fingerprint: str = Field(default="", pattern=r"^(?:[a-f0-9]{64})?$")
@@ -224,7 +225,7 @@ class Effect(BaseModel):
                 ).encode()
             ).hexdigest()
         )
-        payload = {
+        payload: dict[str, object] = {
             "action_kind": self.action_kind,
             "arguments_summary": self.arguments_summary,
             "arguments_fingerprint": argument_fingerprint,
@@ -239,6 +240,8 @@ class Effect(BaseModel):
             ],
             "tool_name": self.tool_name,
         }
+        if self.builtin_file_read:
+            payload["builtin_file_read"] = True
         if self.preparation_failure is not None:
             payload["preparation_failure"] = self.preparation_failure.model_dump(mode="json")
         if self.tool_contract_version != "legacy_v1":

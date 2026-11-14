@@ -3,8 +3,8 @@
 AdvanceFrame carries the same working checkpoint and StepProgress across context
 preparation, frozen replay, pending-request save, provider execution, response and
 batch commits, accounting and assistant presentation. Existing services own all
-state/algorithms. A Task is an early stop; otherwise ModelPhaseResult has a full
-response and the window needed at step end. Errors propagate to AgentLoop.
+state and algorithms. A ModelPhaseResult has a full response and the window
+needed at step end. Errors propagate to AgentLoop.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from patchloop.context import (
     ContextEngine,
     ContextWindow,
 )
+from patchloop.context.presentation import semantic_hash
 from patchloop.context.service import ContextService
 from patchloop.domain import (
     AgentStep,
@@ -43,12 +44,13 @@ from patchloop.execution.run_policies import (
     exploration_reminders,
     model_budget_decision,
 )
-from patchloop.execution.runtime_contracts import PreparedStep
+from patchloop.execution.runtime_contracts import PhaseFailure, PreparedStep
 from patchloop.execution.runtime_events import RuntimeEvents
 from patchloop.execution.scope import RuntimeExecutionScope
 from patchloop.execution.session_inputs import SessionInputService
 from patchloop.execution.tool_execution import ToolExecutionService
 from patchloop.persistence import RuntimeCheckpoint, SQLiteStore
+from patchloop.persistence_contracts import ControlRequested
 from patchloop.providers.base import (
     ModelMessage,
     ModelResponse,
@@ -110,7 +112,7 @@ class ModelPhase:
 
     def prepare(
         self, task: Task, frame: AdvanceFrame, *, engine: ContextEngine
-    ) -> ModelPhaseResult | Task:
+    ) -> ModelPhaseResult:
         progress = frame.progress
         step_index = progress.next_step_index
         context = self._context_service
@@ -138,11 +140,33 @@ class ModelPhase:
                 )
             )
         )
-        if (
+        pending_id = frame.checkpoint.pending_provider_request_id
+        saved_request = (
+            self._model_calls.get_request(pending_id)
+            if pending_id is not None and self._model_calls.request_exists(pending_id)
+            else None
+        )
+        # A completed response must be paired with its original input revision, even
+        # when the user submitted a new turn before its batch was committed.
+        newer_input = (
+            pending_id is not None
+            and (saved_request is None or saved_request.response is None)
+            and bool(self._inputs.pending(task, frame.checkpoint.consumed_input_sequence))
+        )
+        if newer_input and context.pending_compaction is None:
+            replay_prompt = False
+        frozen_request = saved_request is not None and not newer_input
+        fresh = (
             persisted_step is None
+            and not frozen_request
             and not replay_prompt
-            and self._context_service.pending_compaction is None
-        ):
+            and context.pending_compaction is None
+        )
+        header_output_limit = self._ordinary_output_limit(task) if fresh else None
+        if fresh:
+            # Names advertised to the model come from this epoch's effective tool list.
+            specs = context.frozen_tools if append_only else self.gateway.specifications()
+            self._record_request_history(task, frame, specs)
             frame.checkpoint, progress.messages = self._inputs.consume(
                 task, frame.checkpoint, progress.messages
             )
@@ -163,9 +187,13 @@ class ModelPhase:
                 {"step": step_index, "effect_ids": step.effect_ids},
             )
         progress.tool_specifications = (
-            frame.checkpoint.tool_specifications
-            if frame.checkpoint.tool_specifications is not None
-            else self.gateway.specifications()
+            specs
+            if fresh
+            else (
+                frame.checkpoint.tool_specifications
+                if frame.checkpoint.tool_specifications is not None
+                else context.frozen_tools
+            )
         )
         finalizing = False
         if task.execution.exploration_policy == "bounded_v1":
@@ -174,12 +202,12 @@ class ModelPhase:
                 frame.checkpoint,
                 progress.messages,
                 step_index=step_index,
-                fresh_request=not replay_prompt and persisted_step is None,
+                fresh_request=fresh,
             )
             finalizing = decision.finalizing
             if decision.error_kind is not None:
-                return self._lifecycle.fail(task, decision.error_kind, decision.reason or "")
-        if not replay_prompt and persisted_step is None:
+                raise PhaseFailure(decision.error_kind, decision.reason or "")
+        if fresh:
             self._bridge.environment.prepare(
                 task, self.gateway, step_index, frame.checkpoint.consumed_input_sequence
             )
@@ -194,7 +222,7 @@ class ModelPhase:
                 progress.messages,
                 progress.tool_specifications,
                 context_engine,
-                replay=replay_prompt or persisted_step is not None,
+                replay=replay_prompt or frozen_request or persisted_step is not None,
             )
             progress.messages = list(window.messages)
             if persisted_step is None:
@@ -209,7 +237,7 @@ class ModelPhase:
                     step_index,
                 )
             except ContextBudgetError as exc:
-                return self._lifecycle.fail(task, ErrorKind.BUDGET_EXCEEDED, str(exc))
+                raise PhaseFailure(ErrorKind.BUDGET_EXCEEDED, str(exc)) from exc
         if (
             task.execution.context_budget_policy == "harness_window_v2"
             and task.execution.exploration_policy == "bounded_v1"
@@ -227,7 +255,7 @@ class ModelPhase:
             )
             finalizing = decision.finalizing
             if decision.error_kind is not None:
-                return self._lifecycle.fail(task, decision.error_kind, decision.reason or "")
+                raise PhaseFailure(decision.error_kind, decision.reason or "")
             window = window.model_copy(update={"messages": list(progress.messages)})
         self._context_service.observe_window(window)
         self._bridge.emit_built(
@@ -294,7 +322,7 @@ class ModelPhase:
                     pending_effects=bool(frame.checkpoint.pending_effect_ids),
                 )
                 if decision.error_kind is not None:
-                    return self._lifecycle.fail(task, decision.error_kind, decision.reason or "")
+                    raise PhaseFailure(decision.error_kind, decision.reason or "")
                 if decision.finalizing:
                     finalizing = True
                     self._policy.restore(decision.state)
@@ -356,6 +384,16 @@ class ModelPhase:
                         "ordinary request cannot fit before freezing",
                         details=admission.model_dump(mode="json"),
                     )
+        if (
+            response is None
+            and not self._model_calls.request_exists(provider_request_id)
+            and (
+                not fresh
+                or context.epoch_generation != epoch_before_context
+                or self._ordinary_output_limit(task) != header_output_limit
+            )
+        ):
+            self._record_request_history(task, frame, progress.tool_specifications)
         prepared_request = self._context_service.freeze_request(
             self._bridge.turn_input(task),
             step_index,
@@ -426,9 +464,9 @@ class ModelPhase:
             self._writer.save_checkpoint(frame.checkpoint)
         else:
             effects = list(prepared_step.effects)
-        controlled = self._lifecycle.apply_pending_control(task)
+        controlled = self._scope.pending_control(task)
         if controlled is not None:
-            return controlled
+            raise ControlRequested(task.id, controlled.id)
         usage_accounted = not self._model_calls.account_response(
             provider_request_id,
             response,
@@ -472,7 +510,7 @@ class ModelPhase:
         if budget_error is not None:
             if task.execution.append_only_optimization == "layered_v1":
                 raise ProviderError(ProviderErrorKind.BUDGET_EXCEEDED, budget_error)
-            return self._lifecycle.fail(task, ErrorKind.BUDGET_EXCEEDED, budget_error)
+            raise PhaseFailure(ErrorKind.BUDGET_EXCEEDED, budget_error)
         self._emit(
             "model.completed",
             task,
@@ -589,6 +627,41 @@ class ModelPhase:
             request,
             self.provider_binding,
             self._context_service.pending_compaction,
+        )
+
+    def _record_request_history(
+        self, task: Task, frame: AdvanceFrame, tools: list[ToolSpec]
+    ) -> None:
+        guard = self._scope.lease_guard()
+        if self.state_store is None or task.session_id is None or guard is None:
+            return
+        binding = self.provider_binding
+        header = {
+            "protocol": binding.protocol.value,
+            "dialect": binding.dialect.value,
+            "generation": binding.generation.model_dump(mode="json"),
+            "max_output_tokens": self._ordinary_output_limit(task),
+            "streaming": binding.transport.streaming,
+            "tools": [t.model_dump(mode="json") for t in tools],
+        }
+        context = {
+            "profile": binding.profile_id,
+            "route": semantic_hash({"base_url": binding.base_url}),
+            "model": binding.model,
+            "protocol": binding.protocol.value,
+            "window": binding.capabilities.context_window_tokens,
+            "input_window": task.budget.max_context_tokens,
+            "prompt_layout": task.execution.prompt_cache_layout.value,
+            "prompt_optimization": task.execution.append_only_optimization,
+        }
+        self.state_store.prepare_request_history(
+            task.id,
+            frame.progress.next_step_index,
+            self._context_service.epoch_generation,
+            frame.checkpoint.consumed_input_sequence,
+            header,
+            context,
+            lease_guard=guard,
         )
 
     def _ordinary_output_limit(self, task: Task) -> int | None:

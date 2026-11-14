@@ -202,6 +202,7 @@ class ToolExecutionService:
         calls: list[ToolCall],
         effects: list[Effect],
         paired_call_ids: set[str],
+        reason: str,
     ) -> Iterator[ToolExecutionReceipt]:
         """Pair each committed/cancelled call before the caller appends new input.
 
@@ -226,16 +227,28 @@ class ToolExecutionService:
                 paired_call_ids.add(call.id)
                 continue
             current = self.state_store.get_effect(effect.id)
-            if current.status not in {EffectStatus.PREPARED, EffectStatus.WAITING_FOR_APPROVAL}:
-                continue
+            if current.status not in {
+                EffectStatus.PREPARED,
+                EffectStatus.WAITING_FOR_APPROVAL,
+                EffectStatus.DENIED,
+                EffectStatus.CANCELLED,
+            }:
+                raise StateConsistencyError("missing settled tool result", task_id=task.id)
+            status = (
+                EffectStatus.DENIED
+                if current.status is EffectStatus.DENIED
+                else EffectStatus.CANCELLED
+            )
             result = self.gateway.observe_unexecuted(
                 task.id,
                 call,
-                "Effect cancelled because newer Session input was committed before claim",
-                effect_status=EffectStatus.CANCELLED.value,
+                "Effect was denied before backend execution"
+                if status is EffectStatus.DENIED
+                else reason,
+                effect_status=status.value,
                 next_action="replan_with_latest_requirements",
             )
-            self.settle_unexecuted_effect(current, call, result, status=EffectStatus.CANCELLED)
+            self.settle_unexecuted_effect(current, call, result, status=status)
             yield ToolExecutionReceipt(result, call.id, effect.id)
             paired_call_ids.add(call.id)
 
@@ -759,7 +772,7 @@ class ToolExecutionService:
             results = {
                 call.id: result
                 for call, result in self.state_store.list_committed_tool_calls(task.id)
-                if not self.is_recovery_retry_placeholder(effects.get(call.id))
+                if not self.is_recovery_observation(effects.get(call.id))
             }
         decision = ResultDecision(0, {})
         facts = PolicyFacts.from_task(task)
@@ -812,7 +825,7 @@ class ToolExecutionService:
         result: ToolResult,
         effect: Effect | None,
     ) -> bool:
-        if call.id in self._recovery.counted_call_ids:
+        if call.id in self._recovery.counted_call_ids or self.is_recovery_observation(effect):
             return False
         resource_version = result.resource_version
         if result.failure is not None and result.failure.details.kind in {"file", "edit_match"}:
@@ -912,13 +925,10 @@ class ToolExecutionService:
             lease_guard=guard,
         )
 
-    def cancel_pending(self, task: Task, reason: str) -> None:
-        """Close every unclaimed Provider call before ending or revising work."""
-
-        if self.state_store is None:
-            return
-        for effect in self.state_store.list_effects(task.id):
-            if effect.status not in {
+    def close_interrupted_calls(self, task: Task, effects: list[Effect], allowed: set[str]) -> None:
+        """Close only unapproved siblings while the bound approval is handled normally."""
+        for effect in effects:
+            if effect.id in allowed or effect.status not in {
                 EffectStatus.PREPARED,
                 EffectStatus.WAITING_FOR_APPROVAL,
             }:
@@ -931,15 +941,48 @@ class ToolExecutionService:
             result = self.gateway.observe_unexecuted(
                 task.id,
                 call,
-                reason,
+                "Interrupted before claim. The original tool call was not executed.",
                 effect_status=EffectStatus.CANCELLED.value,
+                next_action="replan_with_latest_requirements",
+            )
+            self.settle_unexecuted_effect(effect, call, result, status=EffectStatus.CANCELLED)
+
+    def cancel_pending(self, task: Task, reason: str) -> None:
+        """Close every unclaimed Provider call before ending or revising work."""
+
+        if self.state_store is None:
+            return
+        for effect in self.state_store.list_effects(task.id):
+            if effect.status not in {
+                EffectStatus.PREPARED,
+                EffectStatus.WAITING_FOR_APPROVAL,
+                EffectStatus.DENIED,
+            }:
+                continue
+            if effect.result_ref is not None:
+                continue
+            call = ToolCall(
+                id=effect.provider_call_id,
+                name=effect.tool_name,
+                arguments=effect.arguments_summary,
+            )
+            status = (
+                EffectStatus.DENIED
+                if effect.status is EffectStatus.DENIED
+                else EffectStatus.CANCELLED
+            )
+            result = self.gateway.observe_unexecuted(
+                task.id,
+                call,
+                reason,
+                effect_status=status.value,
                 next_action="await_updated_requirements",
             )
             self.settle_unexecuted_effect(
                 effect,
                 call,
                 result,
-                status=EffectStatus.CANCELLED,
+                status=status,
             )
 
     def reconcile(self, task: Task) -> Task:
@@ -952,7 +995,9 @@ class ToolExecutionService:
             raise LeaseLost(task.id)
         current_task = task
         for effect in self.state_store.list_effects(task.id):
-            if effect.status is EffectStatus.UNKNOWN:
+            if effect.status is EffectStatus.UNKNOWN and not (
+                effect.builtin_file_read and self.gateway.is_builtin_file_read(effect.tool_name)
+            ):
                 if self.state_store.get_recovery_disposition_for_effect(effect.id) is not None:
                     continue
                 _, current_task = self.state_store.mark_effect_unknown(
@@ -962,7 +1007,7 @@ class ToolExecutionService:
                     lease_guard=guard,
                 )
                 return current_task
-            if effect.status is not EffectStatus.EXECUTING:
+            if effect.status not in {EffectStatus.EXECUTING, EffectStatus.UNKNOWN}:
                 continue
             persisted_result = self.state_store.get_tool_result(task.id, effect.provider_call_id)
             reconciliation = reconcile_effect(
@@ -1152,6 +1197,13 @@ class ToolExecutionService:
             {"effect_id": retry.id, "retry_of_effect_id": retry.retry_of_effect_id},
         )
         return step
+
+    def is_recovery_observation(self, effect: Effect | None) -> bool:
+        """These receipts close the protocol pair without reporting a backend failure."""
+        return (
+            effect is not None
+            and effect.reconciliation_evidence.get("source") == "read_output_unavailable"
+        ) or self.is_recovery_retry_placeholder(effect)
 
     def is_recovery_retry_placeholder(self, effect: Effect | None) -> bool:
         if effect is None or effect.status is not EffectStatus.UNKNOWN or self.state_store is None:

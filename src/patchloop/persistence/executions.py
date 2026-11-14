@@ -71,9 +71,14 @@ def claim_execution(
             db_rows.expire_execution_row(resources, connection, active, current_time)
         task = db_rows.require_task(resources, connection, safe.task_id)
         guards.check_version(task.id, task.version, expected_version)
+        if task.outcome.value != "active" or session.active_task_id != task.id:
+            raise LeaseConflict(safe.task_id)
         if task.session_id != safe.session_id:
             raise ValueError("execution session does not own its task")
-        if task.runtime_condition is TaskRuntimeCondition.RECOVERY_REQUIRED:
+        if (
+            task.runtime_condition is TaskRuntimeCondition.RECOVERY_REQUIRED
+            and not guards.only_missing_file_reads(connection, task.id)
+        ):
             raise RecoveryRequired(task.id)
         active_rows = connection.execute(
             """
@@ -133,6 +138,7 @@ def claim_execution(
             data={
                 "execution_id": claimed.id,
                 "scope": "execution",
+                "prior_condition": task.runtime_condition.value,
                 "resource_id": claimed.task_id,
                 "owner_summary": lease_owner_summary(claimed.owner_id),
                 "generation": claimed.generation,
@@ -144,6 +150,33 @@ def claim_execution(
             },
         )
         return claimed
+
+
+def can_reconcile_reads(resources: StoreResources, task_id: str) -> bool:
+    with connect(resources.path) as connection:
+        return guards.only_missing_file_reads(connection, task_id)
+
+
+def approval_continuations(
+    resources: StoreResources, task_id: str, *, lease_guard: LeaseGuard
+) -> set[str]:
+    """An approval wait survives reconnects. A later stop or takeover invalidates that handoff."""
+    with connect(resources.path) as connection:
+        guards.assert_guard(resources, connection, lease_guard)
+        if lease_guard.task_id != task_id:
+            raise LeaseLost(task_id)
+        rows = connection.execute(
+            "SELECT a.effect_id FROM approvals a JOIN effects e ON e.id=a.effect_id "
+            "JOIN session_events requested ON requested.task_id=e.task_id "
+            "AND requested.type='approval.requested' "
+            "AND json_extract(requested.payload_json,'$.data.approval_id')=a.id "
+            "WHERE e.task_id=? AND a.status IN ('approved','pending','denied') AND NOT EXISTS ("
+            "SELECT 1 FROM session_events interruption WHERE interruption.task_id=e.task_id "
+            "AND interruption.sequence>requested.sequence "
+            "AND interruption.type IN ('control.requested','lease.takeover'))",
+            (task_id,),
+        ).fetchall()
+        return {row[0] for row in rows}
 
 
 def renew_execution(

@@ -11,6 +11,7 @@ from patchloop.domain import (
     PromptCacheLayout,
     StepStatus,
     Task,
+    TaskBudget,
     TaskExecutionConfig,
     TaskRuntimeCondition,
     TaskStatus,
@@ -29,6 +30,7 @@ from patchloop.persistence import SQLiteStore
 from patchloop.providers import FakeProvider, ModelResponse, ModelUsage
 from patchloop.runtime import AgentRuntime
 from patchloop.security import RiskLevel
+from patchloop.session import SessionService
 from patchloop.tools import (
     ListFilesTool,
     PermissionLevel,
@@ -174,7 +176,7 @@ def test_effect_identity_is_stable_and_preserves_model_batch_order() -> None:
 
 
 @pytest.mark.parametrize("recovery_policy", ["legacy_limits_v1", "feedback_v1"])
-def test_resume_marks_unverifiable_executing_effect_unknown(
+def test_interrupted_builtin_read_reports_unavailable_without_rerun(
     tmp_path: Path, recovery_policy
 ) -> None:
     repository = tmp_path / "repository"
@@ -192,6 +194,7 @@ def test_resume_marks_unverifiable_executing_effect_unknown(
         goal="Inspect",
         repository=str(repository),
         execution=TaskExecutionConfig(tool_recovery_policy=recovery_policy),
+        budget=TaskBudget(max_tool_failures=0),
     )
 
     with pytest.raises(KeyboardInterrupt, match="Effect preparation"):
@@ -210,7 +213,7 @@ def test_resume_marks_unverifiable_executing_effect_unknown(
     assert effects[0].batch_position == 0
     checkpoint = store.get_checkpoint(task.id)
 
-    resume_provider = FakeProvider([])
+    resume_provider = FakeProvider([ModelResponse(content="Used the recorded outcome.")])
     result = AgentRuntime(
         resume_provider,
         _gateway(repository),
@@ -218,14 +221,106 @@ def test_resume_marks_unverifiable_executing_effect_unknown(
         owner_id="worker-after-crash",
     ).resume(store.get_task(task.id), checkpoint)
 
-    assert result.status is TaskStatus.RUNNING
-    assert result.runtime_condition is TaskRuntimeCondition.RECOVERY_REQUIRED
-    assert len(first_provider.requests) == 1
-    assert resume_provider.requests == []
+    assert result.status is TaskStatus.COMPLETED
+    assert len(first_provider.requests) == len(resume_provider.requests) == 1
     effect = store.list_effects(task.id)[0]
-    assert effect.status is EffectStatus.UNKNOWN
-    assert effect.reconciliation_evidence["source"] == "result_missing"
-    assert store.list_tool_results(task.id) == []
+    assert effect.status is EffectStatus.FAILED
+    assert effect.reconciliation_evidence["source"] == "read_output_unavailable"
+    (observation,) = store.list_tool_results(task.id)
+    assert "unavailable" in observation.output and not observation.success
+    assert [m.tool_call_id for m in resume_provider.requests[0][0] if m.role == "tool"] == [
+        "provider-call-1"
+    ]
+
+
+@pytest.mark.parametrize("read_only", [True, False])
+def test_recovery_required_rechecks_all_uncertain_calls_before_acquiring(tmp_path, read_only):
+    class LostReceiptStore(SQLiteStore):
+        def claim_effect(self, effect_id, **kwargs):
+            effect = super().claim_effect(effect_id, **kwargs)
+            self.mark_effect_unknown(
+                effect_id,
+                expected_version=effect.version,
+                evidence={"source": "receipt unavailable"},
+                lease_guard=kwargs["lease_guard"],
+            )
+            raise KeyboardInterrupt("unknown before release")
+
+    class PluginRead(ListFilesTool):
+        pass
+
+    tool = ListFilesTool() if read_only else PluginRead()
+    store = LostReceiptStore(tmp_path / "state.db")
+    provider = FakeProvider(
+        [ModelResponse(tool_calls=[ToolCall(id="original", name="list_files", arguments={})])]
+    )
+    service = SessionService(
+        store, AgentRuntime(provider, ToolGateway(ToolContext(tmp_path), [tool]), state_store=store)
+    )
+    session = service.create(str(tmp_path))
+    task = service.start_task(session.id, "list files")
+    with pytest.raises(KeyboardInterrupt):
+        service.resume(session.id)
+    assert store.get_task(task.id).runtime_condition is TaskRuntimeCondition.RECOVERY_REQUIRED
+    assert store.can_reconcile_reads(task.id) is read_only
+    reopened = SQLiteStore(store.path)
+    final = FakeProvider([ModelResponse(content="finished")])
+    attempted = []
+    gateway = _CountingListGateway(tmp_path, ToolPolicy(), attempted)
+    resumed = SessionService(reopened, AgentRuntime(final, gateway, state_store=reopened)).resume(
+        session.id
+    )
+    assert attempted == []
+    if read_only:
+        assert resumed.status is TaskStatus.COMPLETED
+        assert "unavailable" in reopened.get_tool_result(task.id, "original").output
+        assert len(final.requests) == 1
+    else:
+        # Even a built-in on the new runtime cannot certify what the old plugin did.
+        assert resumed.runtime_condition is TaskRuntimeCondition.RECOVERY_REQUIRED
+        assert final.requests == []
+        service = SessionService(reopened)
+        blocked = service.request_cancel(session.id, request_id="cancel-unknown")
+        assert "unsettled tool" in blocked.cleanup_info
+        assert service.request_cancel(session.id, request_id=blocked.id) == blocked
+        assert reopened.get_session(session.id).active_task_id == task.id
+
+
+def test_ownerless_cancel_preserves_unknown_write_for_operator_disposition(tmp_path):
+    class BeforeReceipt(ToolGateway):
+        def execute_claimed(self, task_id, call, *, approval_consumed):
+            raise KeyboardInterrupt("after write claim")
+
+    policy = ToolPolicy(frozenset({PermissionLevel.WRITE}), require_plan_for_mutations=False)
+    store = SQLiteStore(tmp_path / "cancel.db")
+    gateway = BeforeReceipt(ToolContext(tmp_path), [ReplaceTextTool()], policy=policy)
+    target = tmp_path / "a.py"
+    target.write_text("before", encoding="utf-8")
+    call = ToolCall(
+        id="original-write",
+        name="replace_text",
+        arguments={
+            "path": "a.py",
+            "old_text": "before",
+            "new_text": "after",
+        },
+    )
+    provider = FakeProvider([ModelResponse(tool_calls=[call])])
+    service = SessionService(store, AgentRuntime(provider, gateway, state_store=store))
+    session = service.create(str(tmp_path))
+    task = service.start_task(session.id, "update file")
+    with pytest.raises(KeyboardInterrupt, match="after write claim"):
+        service.resume(session.id)
+    assert store.list_effects(task.id)[0].status is EffectStatus.EXECUTING
+    service = SessionService(SQLiteStore(store.path))
+    control = service.request_cancel(session.id, request_id="stop-write")
+    assert control.status.value == "acknowledged"
+    assert store.get_task(task.id).runtime_condition is TaskRuntimeCondition.RECOVERY_REQUIRED
+    assert store.list_effects(task.id)[0].status is EffectStatus.UNKNOWN
+    assert len(RecoveryService(store).pending(task.id)) == 1
+    assert store.get_session(session.id).active_task_id == task.id
+    assert target.read_text(encoding="utf-8") == "before"
+    assert len(provider.requests) == 1
 
 
 def _file_gateway(repository: Path, *, interrupt: bool = False) -> ToolGateway:
@@ -495,19 +590,24 @@ def test_explicit_approved_retry_executes_new_effect_once(tmp_path: Path, recove
         execution=TaskExecutionConfig(tool_recovery_policy=recovery_policy),
     )
 
+    class PluginListTool(ListFilesTool):
+        # A plugin with the same name does not have the builtin read recovery guarantee.
+        pass
+
+    plugin = PluginListTool()
     with pytest.raises(KeyboardInterrupt, match="Effect preparation"):
         AgentRuntime(
             FakeProvider(
                 [ModelResponse(tool_calls=[ToolCall(id="original-call", name="list_files")])]
             ),
-            _gateway(repository, interrupt=True),
+            _InterruptBeforeFirstToolGateway(ToolContext(repository), [plugin]),
             state_store=store,
             owner_id="worker-before-crash",
         ).run(task)
 
     AgentRuntime(
         FakeProvider([]),
-        _gateway(repository),
+        ToolGateway(ToolContext(repository), [plugin]),
         state_store=store,
         owner_id="reconciliation-worker",
     ).resume(store.get_task(task.id), store.get_checkpoint(task.id))

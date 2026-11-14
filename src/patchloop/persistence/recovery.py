@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from datetime import UTC, datetime
 
 import patchloop.persistence.codec as codec
+import patchloop.persistence.effects as effect_ops
 import patchloop.persistence.guards as guards
 import patchloop.persistence.journal as journal
 import patchloop.persistence.rows as db_rows
@@ -31,7 +33,6 @@ from patchloop.execution.models import (
     Effect,
     EffectStatus,
     Execution,
-    ExecutionStatus,
     RecoveryDisposition,
     RecoveryDispositionKind,
 )
@@ -51,95 +52,204 @@ from patchloop.sqlite_support import (
 from patchloop.storage import TaskNotFoundError
 
 
+def _cancel_tx(
+    resources: StoreResources,
+    connection: sqlite3.Connection,
+    task: Task,
+    request: ControlRequest,
+) -> tuple[Task, ControlRequest]:
+    existing = connection.execute(
+        "SELECT payload_json FROM control_requests WHERE id=?", (request.id,)
+    ).fetchone()
+    if existing:
+        saved = ControlRequest.model_validate_json(existing[0])
+        if (
+            saved.task_id != task.id
+            or saved.kind is not ControlKind.CANCEL
+            or (request.execution_id is not None and request.execution_id != saved.execution_id)
+        ):
+            raise ValueError("cancel request identity conflict")
+        request = saved
+    else:
+        pending = connection.execute(
+            "SELECT payload_json FROM control_requests WHERE task_id=? AND kind='cancel' "
+            "AND status IN ('requested','acknowledged') ORDER BY requested_at LIMIT 1",
+            (task.id,),
+        ).fetchone()
+        if not pending and task.outcome is not TaskOutcome.ACTIVE:
+            raise ValueError(f"task already ended: {task.id}")
+        request = (
+            ControlRequest.model_validate_json(pending[0])
+            if pending
+            else _request_control_tx(resources, connection, request, task.version)
+        )
+    if task.outcome is not TaskOutcome.ACTIVE or request.status not in {
+        ControlStatus.REQUESTED,
+        ControlStatus.ACKNOWLEDGED,
+    }:
+        return task, request
+    active = connection.execute(
+        "SELECT payload_json FROM executions WHERE task_id=? "
+        "AND status IN ('claimed','running','waiting_for_approval','paused')",
+        (task.id,),
+    ).fetchall()
+    if any(
+        Execution.model_validate_json(row[0]).lease_expires_at > datetime.now(UTC) for row in active
+    ):
+        return task, request
+
+    cleanup_failure = guards.cleanup_blocker(connection, task.id)
+    reason = cleanup_failure
+    unknown = connection.execute(
+        "SELECT e.id FROM effects e LEFT JOIN recovery_dispositions d ON d.unknown_effect_id=e.id "
+        "WHERE e.task_id=? AND e.status IN ('executing','unknown') AND d.id IS NULL LIMIT 1",
+        (task.id,),
+    ).fetchone()
+    if unknown:
+        reason = reason or f"unsettled tool execution requires verification: {unknown[0]}"
+    if reason or task.runtime_condition is TaskRuntimeCondition.RECOVERY_REQUIRED:
+        reason = reason or "existing recovery requirement must be resolved"
+        unresolved: list[str] = []
+        if not cleanup_failure and unknown:
+            # A disposition can only target UNKNOWN. An expired owner may have left
+            # a write EXECUTING without ever reaching the normal reconciliation path.
+            rows = connection.execute(
+                "SELECT payload_json FROM effects WHERE task_id=? AND status='executing'",
+                (task.id,),
+            ).fetchall()
+            for row in rows:
+                effect = Effect.model_validate_json(row[0])
+                effect = effect.model_copy(
+                    update={
+                        "status": EffectStatus.UNKNOWN,
+                        "version": effect.version + 1,
+                        "updated_at": datetime.now(UTC),
+                        "reconciliation_evidence": {"source": "cancel_without_receipt"},
+                    }
+                )
+                db_rows.write_effect_row(resources, connection, effect)
+                unresolved.append(effect.id)
+        updated = task.model_copy(
+            update={
+                "runtime_condition": TaskRuntimeCondition.RECOVERY_REQUIRED,
+                "error": reason,
+                "version": task.version + 1,
+                "updated_at": datetime.now(UTC),
+            }
+        )
+        if task.runtime_condition is not updated.runtime_condition or task.error != reason:
+            db_rows.write_task_row(resources, connection, updated)
+            journal.append_once_tx(
+                resources,
+                connection,
+                updated,
+                "cancel.recovery_required",
+                f"{request.id}:{updated.version}",
+                {"reason": reason, "unknown_effect_ids": unresolved},
+            )
+        else:
+            updated = task
+        if cleanup_failure:
+            request = _settle_control_tx(
+                resources,
+                connection,
+                request.id,
+                ControlStatus.CLEANUP_FAILED,
+                request.version,
+                reason,
+            )
+        elif request.status is ControlStatus.REQUESTED:
+            request = _settle_control_tx(
+                resources,
+                connection,
+                request.id,
+                ControlStatus.ACKNOWLEDGED,
+                request.version,
+                reason,
+            )
+        return updated, request
+
+    rows = connection.execute(
+        "SELECT payload_json FROM effects WHERE task_id=? "
+        "AND status IN ('prepared','waiting_for_approval','denied') "
+        "ORDER BY step_id,batch_position",
+        (task.id,),
+    ).fetchall()
+    for row in rows:
+        effect = Effect.model_validate_json(row[0])
+        if effect.result_ref:
+            continue
+        call = ToolCall(
+            id=effect.provider_call_id, name=effect.tool_name, arguments=effect.arguments_summary
+        )
+        status = (
+            EffectStatus.DENIED if effect.status is EffectStatus.DENIED else EffectStatus.CANCELLED
+        )
+        result = ToolResult(
+            call_id=call.id,
+            tool_name=call.name,
+            success=False,
+            error_kind=ErrorKind.PERMISSION_DENIED,
+            output=json.dumps(
+                {
+                    "effect_status": status.value,
+                    "backend_invoked": False,
+                    "reason": "task cancelled before backend execution",
+                }
+            ),
+        )
+        effect_ops.settle_unexecuted_tx(
+            resources,
+            connection,
+            effect,
+            call,
+            result,
+            status=status,
+            expected_version=effect.version,
+            result=result,
+        )
+    if request.status is ControlStatus.REQUESTED:
+        request = _settle_control_tx(
+            resources, connection, request.id, ControlStatus.ACKNOWLEDGED, request.version
+        )
+    request = _settle_control_tx(
+        resources, connection, request.id, ControlStatus.SETTLED, request.version
+    )
+    task.transition(TaskStatus.CANCELLED)
+    task.report = (
+        task.report.model_copy(update={"summary": "task cancelled"})
+        if task.report
+        else TaskReport(summary="task cancelled")
+    )
+    terminal = task.model_copy(update={"version": task.version + 1})
+    db_rows.write_task_row(resources, connection, terminal)
+    if terminal.session_id:
+        session = db_rows.require_session(resources, connection, terminal.session_id)
+        if session.active_task_id == terminal.id:
+            journal.journal(
+                resources,
+                connection,
+                session.model_copy(update={"active_task_id": None, "version": session.version + 1}),
+                event_type="task.updated",
+                event_id=journal_event_id("task.updated", terminal.id, terminal.version),
+                task_id=task.id,
+                data={
+                    "outcome": terminal.outcome.value,
+                    "condition": terminal.runtime_condition.value,
+                    "version": terminal.version,
+                },
+            )
+    return terminal, request
+
+
 def cancel_task(resources: StoreResources, task_id: str) -> Task:
     with connect_write(resources.path) as connection:
         task = db_rows.require_task(resources, connection, task_id)
-        if task.status not in {TaskStatus.CREATED, TaskStatus.RUNNING}:
+        if task.outcome is not TaskOutcome.ACTIVE:
             return task
-        existing = connection.execute(
-            """
-            SELECT payload_json FROM control_requests
-            WHERE task_id = ? AND kind = ? AND status IN (?, ?)
-            ORDER BY requested_at, id LIMIT 1
-            """,
-            (
-                task_id,
-                ControlKind.CANCEL.value,
-                ControlStatus.REQUESTED.value,
-                ControlStatus.ACKNOWLEDGED.value,
-            ),
-        ).fetchone()
-        if existing is not None:
-            return task
-        now = datetime.now(UTC)
-        active_row = connection.execute(
-            """
-            SELECT payload_json FROM executions
-            WHERE task_id = ? AND status IN (?, ?, ?, ?)
-            ORDER BY generation DESC LIMIT 1
-            """,
-            (
-                task_id,
-                ExecutionStatus.CLAIMED.value,
-                ExecutionStatus.RUNNING.value,
-                ExecutionStatus.WAITING_FOR_APPROVAL.value,
-                ExecutionStatus.PAUSED.value,
-            ),
-        ).fetchone()
-        active = (
-            None
-            if active_row is None
-            else Execution.model_validate_json(active_row["payload_json"])
-        )
-        if active is not None and active.lease_expires_at <= now:
-            active = None
-        request = ControlRequest(
-            task_id=task_id,
-            execution_id=None if active is None else active.id,
-            kind=ControlKind.CANCEL,
-            requested_at=now,
-        )
-        if active is None:
-            request.transition(ControlStatus.ACKNOWLEDGED)
-            request.transition(ControlStatus.SETTLED)
-        connection.execute(
-            """
-            INSERT INTO control_requests (
-                id, task_id, execution_id, kind, status, version,
-                requested_at, payload_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                request.id,
-                request.task_id,
-                request.execution_id,
-                request.kind.value,
-                request.status.value,
-                request.version,
-                request.requested_at.isoformat(),
-                codec.redacted_json(resources, request),
-            ),
-        )
-        if active is not None:
-            return task
-        task.transition(TaskStatus.CANCELLED)
-        terminal = task.model_copy(update={"version": task.version + 1})
-        db_rows.write_task_row(resources, connection, terminal)
-        if terminal.session_id is not None:
-            session = db_rows.require_session(resources, connection, terminal.session_id)
-            if session.active_task_id == terminal.id:
-                db_rows.write_session_row(
-                    resources,
-                    connection,
-                    session.model_copy(
-                        update={
-                            "active_task_id": None,
-                            "version": session.version + 1,
-                            "updated_at": now,
-                        }
-                    ),
-                )
-        return terminal
+        return _cancel_tx(
+            resources, connection, task, ControlRequest(task_id=task.id, kind=ControlKind.CANCEL)
+        )[0]
 
 
 def is_cancelled(resources: StoreResources, task_id: str) -> bool:
@@ -224,7 +334,25 @@ def request_cancel(
 ) -> ControlRequest:
     if request.kind is not ControlKind.CANCEL:
         raise ValueError("cancel request must use the cancel control kind")
-    return request_control(resources, request, expected_version=expected_version)
+    with connect_write(resources.path) as connection:
+        task = db_rows.require_task(resources, connection, request.task_id)
+        # Recheck ownership while holding the write lock. A new owner handles pending controls.
+        if expected_version != task.version:
+            prior = connection.execute(
+                "SELECT id FROM control_requests WHERE id=? AND task_id=?",
+                (request.id, task.id),
+            ).fetchone()
+            # A newer execution can win acquisition after the version was read. Keep the
+            # cancel bound to the same active task and let that owner claim it.
+            owner = connection.execute(
+                "SELECT 1 FROM executions WHERE task_id=? AND status IN "
+                "('claimed','running','waiting_for_approval','paused') "
+                "AND lease_expires_at>? LIMIT 1",
+                (task.id, datetime.now(UTC).isoformat()),
+            ).fetchone()
+            if not prior and not (owner and task.version > expected_version):
+                guards.check_version(task.id, task.version, expected_version)
+        return _cancel_tx(resources, connection, task, request)[1]
 
 
 def request_control(
@@ -232,39 +360,48 @@ def request_control(
 ) -> ControlRequest:
     safe = codec.redacted_model(resources, request, ControlRequest)
     with connect_write(resources.path) as connection:
-        task = db_rows.require_task(resources, connection, safe.task_id)
-        guards.check_version(task.id, task.version, expected_version)
-        if connection.execute("SELECT 1 FROM control_requests WHERE id = ?", (safe.id,)).fetchone():
-            raise ValueError(f"control request already exists: {safe.id}")
-        connection.execute(
-            """
-            INSERT INTO control_requests (
-                id, task_id, execution_id, kind, status, version,
-                requested_at, payload_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                safe.id,
-                safe.task_id,
-                safe.execution_id,
-                safe.kind.value,
-                safe.status.value,
-                safe.version,
-                safe.requested_at.isoformat(),
-                codec.redacted_json(resources, safe),
-            ),
+        return _request_control_tx(resources, connection, safe, expected_version)
+
+
+def _request_control_tx(
+    resources: StoreResources,
+    connection: sqlite3.Connection,
+    safe: ControlRequest,
+    expected_version: int,
+) -> ControlRequest:
+    task = db_rows.require_task(resources, connection, safe.task_id)
+    guards.check_version(task.id, task.version, expected_version)
+    if connection.execute("SELECT 1 FROM control_requests WHERE id = ?", (safe.id,)).fetchone():
+        raise ValueError(f"control request already exists: {safe.id}")
+    connection.execute(
+        """
+        INSERT INTO control_requests (
+            id, task_id, execution_id, kind, status, version,
+            requested_at, payload_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            safe.id,
+            safe.task_id,
+            safe.execution_id,
+            safe.kind.value,
+            safe.status.value,
+            safe.version,
+            safe.requested_at.isoformat(),
+            codec.redacted_json(resources, safe),
+        ),
+    )
+    if task.session_id is not None:
+        journal.journal(
+            resources,
+            connection,
+            db_rows.require_session(resources, connection, task.session_id),
+            event_id=journal_event_id("control.requested", safe.id, safe.version),
+            event_type="control.requested",
+            task_id=task.id,
+            data={"control_id": safe.id, "kind": safe.kind.value},
         )
-        if task.session_id is not None:
-            journal.journal(
-                resources,
-                connection,
-                db_rows.require_session(resources, connection, task.session_id),
-                event_id=journal_event_id("control.requested", safe.id, safe.version),
-                event_type="control.requested",
-                task_id=task.id,
-                data={"control_id": safe.id, "kind": safe.kind.value},
-            )
-        return safe
+    return safe
 
 
 def settle_control(
@@ -276,38 +413,51 @@ def settle_control(
     cleanup_info: str | None = None,
 ) -> ControlRequest:
     with connect_write(resources.path) as connection:
-        row = connection.execute(
-            "SELECT payload_json FROM control_requests WHERE id = ?", (request_id,)
-        ).fetchone()
-        if row is None:
-            raise KeyError(f"control request not found: {request_id}")
-        current = ControlRequest.model_validate_json(row["payload_json"])
-        guards.check_version(request_id, current.version, expected_version)
-        current.transition(status, cleanup_info=cleanup_info)
-        connection.execute(
-            """
-            UPDATE control_requests SET status = ?, version = ?, payload_json = ?
-            WHERE id = ?
-            """,
-            (
-                current.status.value,
-                current.version,
-                codec.redacted_json(resources, current),
-                current.id,
-            ),
+        return _settle_control_tx(
+            resources, connection, request_id, status, expected_version, cleanup_info
         )
-        task = db_rows.require_task(resources, connection, current.task_id)
-        if task.session_id is not None:
-            journal.journal(
-                resources,
-                connection,
-                db_rows.require_session(resources, connection, task.session_id),
-                event_id=journal_event_id("control.updated", current.id, current.version),
-                event_type="control.updated",
-                task_id=task.id,
-                data={"control_id": current.id, "status": current.status.value},
-            )
-        return current
+
+
+def _settle_control_tx(
+    resources: StoreResources,
+    connection: sqlite3.Connection,
+    request_id: str,
+    status: ControlStatus,
+    expected_version: int,
+    cleanup_info: str | None = None,
+) -> ControlRequest:
+    row = connection.execute(
+        "SELECT payload_json FROM control_requests WHERE id = ?", (request_id,)
+    ).fetchone()
+    if row is None:
+        raise KeyError(f"control request not found: {request_id}")
+    current = ControlRequest.model_validate_json(row["payload_json"])
+    guards.check_version(request_id, current.version, expected_version)
+    current.transition(status, cleanup_info=cleanup_info)
+    connection.execute(
+        """
+        UPDATE control_requests SET status = ?, version = ?, payload_json = ?
+        WHERE id = ?
+        """,
+        (
+            current.status.value,
+            current.version,
+            codec.redacted_json(resources, current),
+            current.id,
+        ),
+    )
+    task = db_rows.require_task(resources, connection, current.task_id)
+    if task.session_id is not None:
+        journal.journal(
+            resources,
+            connection,
+            db_rows.require_session(resources, connection, task.session_id),
+            event_id=journal_event_id("control.updated", current.id, current.version),
+            event_type="control.updated",
+            task_id=task.id,
+            data={"control_id": current.id, "status": current.status.value},
+        )
+    return current
 
 
 def get_pending_control(resources: StoreResources, task_id: str) -> ControlRequest | None:

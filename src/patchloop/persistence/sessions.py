@@ -5,12 +5,14 @@ from __future__ import annotations
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import patchloop.persistence.codec as codec
 import patchloop.persistence.guards as guards
 import patchloop.persistence.history as history
 import patchloop.persistence.journal as journal
 import patchloop.persistence.rows as db_rows
+from patchloop.context.presentation import semantic_hash
 from patchloop.domain import (
     AgentStep,
     SessionStatus,
@@ -29,7 +31,7 @@ from patchloop.persistence_contracts import (
     StaleVersion,
     SubmissionConflict,
 )
-from patchloop.session.models import Session, Turn
+from patchloop.session.models import Session, Turn, TurnRole
 from patchloop.sqlite_support import (
     connect,
     connect_write,
@@ -96,16 +98,26 @@ def record_step(
     resources: StoreResources, step: AgentStep, *, lease_guard: LeaseGuard | None = None
 ) -> None:
     with connect_write(resources.path) as connection:
-        guards.assert_legacy_write_guard(resources, connection, step.task_id, lease_guard)
-        connection.execute(
-            """
-            INSERT INTO agent_steps (task_id, step_index, payload_json)
-            VALUES (?, ?, ?)
-            ON CONFLICT(task_id, step_index) DO UPDATE SET
-                payload_json = excluded.payload_json
-            """,
-            (step.task_id, step.index, codec.redacted_json(resources, step)),
-        )
+        return _record_step_tx(resources, connection, step, lease_guard=lease_guard)
+
+
+def _record_step_tx(
+    resources: StoreResources,
+    connection: sqlite3.Connection,
+    step: AgentStep,
+    *,
+    lease_guard: LeaseGuard | None,
+) -> None:
+    guards.assert_legacy_write_guard(resources, connection, step.task_id, lease_guard)
+    connection.execute(
+        """
+        INSERT INTO agent_steps (task_id, step_index, payload_json)
+        VALUES (?, ?, ?)
+        ON CONFLICT(task_id, step_index) DO UPDATE SET
+            payload_json = excluded.payload_json
+        """,
+        (step.task_id, step.index, codec.redacted_json(resources, step)),
+    )
 
 
 def list_steps(resources: StoreResources, task_id: str) -> list[AgentStep]:
@@ -223,80 +235,90 @@ def append_turn(
 ) -> Turn:
     safe = codec.redacted_turn(resources, turn)
     with connect_write(resources.path) as connection:
-        session = db_rows.require_session(resources, connection, safe.session_id)
-        if session.status is SessionStatus.CLOSED:
-            raise ValueError("cannot append a turn to a closed session")
-        if safe.client_submission_id is not None:
-            existing = db_rows.turn_by_submission(
-                connection, safe.session_id, safe.client_submission_id
-            )
-            if existing is not None:
-                if db_rows.same_turn_submission(existing, safe):
-                    return existing
-                raise SubmissionConflict(session.id, safe.client_submission_id)
-        if expected_version is not None and session.version != expected_version:
-            raise StaleVersion(session.id, expected_version, session.version)
-        if safe.task_id is not None:
-            task = db_rows.require_task(resources, connection, safe.task_id)
-            if task.session_id != session.id:
-                raise ValueError("turn task does not belong to its session")
-        sequence = int(
-            connection.execute(
-                "SELECT COALESCE(MAX(sequence), 0) + 1 FROM turns WHERE session_id = ?",
-                (safe.session_id,),
-            ).fetchone()[0]
+        return _append_turn_tx(resources, connection, safe, expected_version=expected_version)
+
+
+def _append_turn_tx(
+    resources: StoreResources,
+    connection: sqlite3.Connection,
+    safe: Turn,
+    *,
+    expected_version: int | None,
+) -> Turn:
+    session = db_rows.require_session(resources, connection, safe.session_id)
+    if session.status is SessionStatus.CLOSED:
+        raise ValueError("cannot append a turn to a closed session")
+    if safe.client_submission_id is not None:
+        existing = db_rows.turn_by_submission(
+            connection, safe.session_id, safe.client_submission_id
         )
-        assigned = safe.model_copy(
-            update={
-                "sequence": sequence,
-                "task_id": safe.task_id or session.active_task_id,
-            }
-        )
+        if existing is not None:
+            if db_rows.same_turn_submission(existing, safe):
+                return existing
+            raise SubmissionConflict(session.id, safe.client_submission_id)
+    if expected_version is not None and session.version != expected_version:
+        raise StaleVersion(session.id, expected_version, session.version)
+    if safe.task_id is not None:
+        task = db_rows.require_task(resources, connection, safe.task_id)
+        if task.session_id != session.id:
+            raise ValueError("turn task does not belong to its session")
+    sequence = int(
         connection.execute(
-            """
-            INSERT INTO turns (
-                id, session_id, task_id, sequence, client_submission_id,
-                created_at, payload_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                assigned.id,
-                assigned.session_id,
+            "SELECT COALESCE(MAX(sequence), 0) + 1 FROM turns WHERE session_id = ?",
+            (safe.session_id,),
+        ).fetchone()[0]
+    )
+    assigned = safe.model_copy(
+        update={
+            "sequence": sequence,
+            "task_id": safe.task_id or session.active_task_id,
+        }
+    )
+    connection.execute(
+        """
+        INSERT INTO turns (
+            id, session_id, task_id, sequence, client_submission_id,
+            created_at, payload_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            assigned.id,
+            assigned.session_id,
+            assigned.task_id,
+            assigned.sequence,
+            assigned.client_submission_id,
+            assigned.created_at.isoformat(),
+            codec.redacted_json(resources, assigned),
+        ),
+    )
+    if assigned.task_id is not None and assigned.role.value == "user":
+        task = db_rows.require_task(resources, connection, assigned.task_id)
+        if task.execution.append_only_optimization == "layered_v1":
+            history.append_history_tx(
+                resources,
+                connection,
                 assigned.task_id,
-                assigned.sequence,
-                assigned.client_submission_id,
-                assigned.created_at.isoformat(),
-                codec.redacted_json(resources, assigned),
-            ),
-        )
-        if assigned.task_id is not None and assigned.role.value == "user":
-            task = db_rows.require_task(resources, connection, assigned.task_id)
-            if task.execution.append_only_optimization == "layered_v1":
-                history.append_history_tx(
-                    resources,
-                    connection,
-                    assigned.task_id,
-                    source_key=f"turn:{assigned.id}",
-                    kind="user_input",
-                    content=assigned.content,
-                    created_at=assigned.created_at,
-                    event_id=assigned.id,
-                )
-        _, _ = journal.journal(
-            resources,
-            connection,
-            session.model_copy(
-                update={
-                    "version": session.version + 1,
-                    "updated_at": datetime.now(UTC),
-                }
-            ),
-            event_id=journal_event_id("turn.appended", assigned.id, assigned.sequence),
-            event_type="turn.appended",
-            task_id=assigned.task_id,
-            data={"turn_id": assigned.id, "role": assigned.role.value},
-        )
-        return assigned
+                source_key=f"turn:{assigned.id}",
+                kind="user_input",
+                content=assigned.content,
+                created_at=assigned.created_at,
+                event_id=assigned.id,
+            )
+    _, _ = journal.journal(
+        resources,
+        connection,
+        session.model_copy(
+            update={
+                "version": session.version + 1,
+                "updated_at": datetime.now(UTC),
+            }
+        ),
+        event_id=journal_event_id("turn.appended", assigned.id, assigned.sequence),
+        event_type="turn.appended",
+        task_id=assigned.task_id,
+        data={"turn_id": assigned.id, "role": assigned.role.value},
+    )
+    return assigned
 
 
 def list_turns(
@@ -431,45 +453,97 @@ def update_task(
 
     safe = codec.redacted_task(resources, task)
     with connect_write(resources.path) as connection:
-        current = db_rows.require_task(resources, connection, safe.id)
-        guards.check_version(safe.id, current.version, expected_version)
-        if current.session_id is not None:
-            if lease_guard is None:
-                raise LeaseLost(current.id)
-            guards.assert_guard(resources, connection, lease_guard)
-        guards.validate_task_update(current, safe)
-        updated = safe.model_copy(
-            update={"version": current.version + 1, "updated_at": datetime.now(UTC)}
+        return update_task_tx(
+            resources, connection, safe, expected_version=expected_version, lease_guard=lease_guard
         )
-        db_rows.write_task_row(resources, connection, updated)
-        session: Session | None = None
-        if updated.outcome is not TaskOutcome.ACTIVE and updated.session_id is not None:
-            session = db_rows.require_session(resources, connection, updated.session_id)
-            if session.active_task_id == updated.id:
-                session = session.model_copy(
-                    update={
-                        "active_task_id": None,
-                        "version": session.version + 1,
-                        "updated_at": datetime.now(UTC),
-                    }
-                )
-        elif updated.session_id is not None:
-            session = db_rows.require_session(resources, connection, updated.session_id)
-        if session is not None:
-            journal.journal(
-                resources,
-                connection,
-                session,
-                event_id=journal_event_id("task.updated", updated.id, updated.version),
-                event_type="task.updated",
-                task_id=updated.id,
-                data={
-                    "outcome": updated.outcome.value,
-                    "condition": updated.runtime_condition.value,
-                    "version": updated.version,
-                },
+
+
+def update_task_tx(
+    resources: StoreResources,
+    connection: sqlite3.Connection,
+    safe: Task,
+    *,
+    expected_version: int,
+    lease_guard: LeaseGuard | None,
+) -> Task:
+    current = db_rows.require_task(resources, connection, safe.id)
+    guards.check_version(safe.id, current.version, expected_version)
+    if current.session_id is not None:
+        if lease_guard is None:
+            raise LeaseLost(current.id)
+        guards.assert_guard(resources, connection, lease_guard)
+    guards.validate_task_update(current, safe)
+    updated = safe.model_copy(
+        update={"version": current.version + 1, "updated_at": datetime.now(UTC)}
+    )
+    db_rows.write_task_row(resources, connection, updated)
+    session: Session | None = None
+    if updated.outcome is not TaskOutcome.ACTIVE and updated.session_id is not None:
+        session = db_rows.require_session(resources, connection, updated.session_id)
+        if session.active_task_id == updated.id:
+            session = session.model_copy(
+                update={
+                    "active_task_id": None,
+                    "version": session.version + 1,
+                    "updated_at": datetime.now(UTC),
+                }
             )
-        return updated
+    elif updated.session_id is not None:
+        session = db_rows.require_session(resources, connection, updated.session_id)
+    if session is not None:
+        journal.journal(
+            resources,
+            connection,
+            session,
+            event_id=journal_event_id("task.updated", updated.id, updated.version),
+            event_type="task.updated",
+            task_id=updated.id,
+            data={
+                "outcome": updated.outcome.value,
+                "condition": updated.runtime_condition.value,
+                "version": updated.version,
+            },
+        )
+    return updated
+
+
+def complete_task(
+    resources: StoreResources,
+    task: Task,
+    step: AgentStep,
+    summary: str,
+    *,
+    lease_guard: LeaseGuard | None,
+) -> Task:
+    safe = codec.redacted_task(resources, task)
+    with connect_write(resources.path) as connection:
+        current = db_rows.require_task(resources, connection, task.id)
+        guards.assert_legacy_write_guard(resources, connection, task.id, lease_guard)
+        if current.outcome is TaskOutcome.COMPLETED and current.result == safe.result:
+            return current
+        guards.check_version(current.id, current.version, task.version)
+        if current.outcome is not TaskOutcome.ACTIVE or step.task_id != task.id:
+            raise LeaseConflict(task.id)
+        if task.session_id is not None:
+            session = db_rows.require_session(resources, connection, task.session_id)
+            if session.active_task_id != task.id:
+                raise LeaseConflict(task.id)
+        guards.check_control_and_input(connection, current, step.consumed_input_sequence)
+        _record_step_tx(resources, connection, step, lease_guard=lease_guard)
+        if task.session_id is not None and summary.strip():
+            turn = Turn(
+                session_id=task.session_id,
+                task_id=task.id,
+                role=TurnRole.ASSISTANT,
+                content=summary,
+                client_submission_id=f"task-completion:{task.id}",
+            )
+            _append_turn_tx(
+                resources, connection, codec.redacted_turn(resources, turn), expected_version=None
+            )
+        return update_task_tx(
+            resources, connection, safe, expected_version=task.version, lease_guard=lease_guard
+        )
 
 
 def append_event(
@@ -483,7 +557,9 @@ def append_event(
         ).fetchone()
         if existing is not None:
             persisted = SessionEvent.model_validate_json(existing["payload_json"])
-            comparable = safe.model_copy(update={"sequence": persisted.sequence})
+            comparable = safe.model_copy(
+                update={"sequence": persisted.sequence, "timestamp": persisted.timestamp}
+            )
             if persisted.model_dump() == comparable.model_dump():
                 return persisted
             raise ValueError(f"event already exists with different content: {safe.id}")
@@ -517,6 +593,96 @@ def list_events(
             (session_id, after_sequence),
         ).fetchall()
     return [SessionEvent.model_validate_json(row["payload_json"]) for row in rows]
+
+
+def prepare_request_history(
+    resources: StoreResources,
+    task_id: str,
+    step: int,
+    epoch: int,
+    revision: int,
+    header: dict[str, Any],
+    context: dict[str, Any],
+    *,
+    lease_guard: LeaseGuard,
+) -> None:
+    """Publish configuration changes before the prompt window is constructed."""
+    with connect_write(resources.path) as connection:
+        guards.assert_guard(resources, connection, lease_guard)
+        if lease_guard.task_id != task_id:
+            raise LeaseLost(task_id)
+        task = db_rows.require_task(resources, connection, task_id)
+        if task.session_id is None:
+            return
+        for kind, value in (("request/context", context), ("request/header", header)):
+            row = connection.execute(
+                "SELECT payload_json FROM session_events WHERE session_id=? AND type=? "
+                "ORDER BY sequence DESC LIMIT 1",
+                (task.session_id, kind),
+            ).fetchone()
+            prior = SessionEvent.model_validate_json(row[0]).data if row else {}
+            safe = resources.continuation_codec.to_storage(value)
+            same_series = (prior.get("execution_id"), prior.get("epoch")) == (
+                lease_guard.execution_id,
+                epoch,
+            )
+            if prior.get("value") == safe and (kind == "request/context" or same_series):
+                continue
+            source = f"{lease_guard.execution_id}:{step}:{epoch}:{revision}:{semantic_hash(safe)}"
+            if kind == "request/header" and prior:
+                old = {spec["name"] for spec in prior["value"]["tools"]}
+                new = {spec["name"] for spec in value["tools"]}
+                if old != new:
+                    added, removed = sorted(new - old), sorted(old - new)
+                    content = "Available tools changed. " + " ".join(
+                        f"{label}: {', '.join(names)}."
+                        for label, names in (("Added", added), ("Removed", removed))
+                        if names
+                    )
+                    journal.append_once_tx(
+                        resources,
+                        connection,
+                        task,
+                        "developer/message",
+                        source,
+                        {
+                            "step": step,
+                            "available_step": step,
+                            "added": added,
+                            "removed": removed,
+                            "content": content,
+                        },
+                    )
+            journal.append_once_tx(
+                resources,
+                connection,
+                task,
+                kind,
+                source,
+                {
+                    "step": step,
+                    "epoch": epoch,
+                    "execution_id": lease_guard.execution_id,
+                    "value": safe,
+                },
+            )
+
+
+def pending_step_messages(resources: StoreResources, task_id: str, step: int) -> list[SessionEvent]:
+    with connect(resources.path) as connection:
+        rows = connection.execute(
+            "SELECT e.payload_json FROM session_events e WHERE e.task_id=? "
+            "AND (e.type IN ('inbox/queued','developer/message') OR "
+            "(e.type='assistant/message' AND json_extract(e.payload_json,'$.data.interrupted')=1)) "
+            "AND json_extract(e.payload_json,'$.data.available_step')<=? "
+            "AND NOT EXISTS (SELECT 1 FROM session_events a WHERE a.task_id=e.task_id "
+            "AND a.type='input/admitted' AND json_extract(a.payload_json,'$.data.event_id')=e.id) "
+            "ORDER BY json_extract(e.payload_json,'$.data.available_step'), "
+            "json_extract(e.payload_json,'$.data.position'), "
+            "json_extract(e.payload_json,'$.data.ordinal'), e.sequence",
+            (task_id, step),
+        ).fetchall()
+        return [SessionEvent.model_validate_json(row[0]) for row in rows]
 
 
 def insert_task_tx(resources: StoreResources, connection: sqlite3.Connection, task: Task) -> None:

@@ -1,4 +1,4 @@
-"""Advance at most one agent step within an already-held execution scope.
+"""Drive one owned task to its next handoff, one committed step at a time.
 
 The loop restores per-step progress, enforces control/deadlines, delegates model
 and tool phases, reviews final output and commits the original step-end sequence.
@@ -13,7 +13,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import replace
 
-from patchloop.agent_loop.contracts import AdvanceFrame
+from patchloop.agent_loop.contracts import AdvanceFrame, RunReady
 from patchloop.agent_loop.lifecycle import RuntimeLifecycle
 from patchloop.agent_loop.model_phase import ModelPhase
 from patchloop.agent_loop.tool_phase import ToolPhase
@@ -30,7 +30,6 @@ from patchloop.context.runtime_contracts import (
 )
 from patchloop.context.service import ContextService
 from patchloop.domain import (
-    AgentStep,
     ErrorKind,
     PromptCacheLayout,
     StepStatus,
@@ -41,16 +40,17 @@ from patchloop.execution.approvals import ApprovalPending
 from patchloop.execution.checkpointing import ExecutionStateWriter
 from patchloop.execution.context_bridge import ExecutionContextBridge
 from patchloop.execution.context_commit import ContextCommitAdapter
-from patchloop.execution.driver import RuntimeAdvance, advance_status_for_task
+from patchloop.execution.driver import RuntimeAdvance, advance_status_for_task, drive_until_yield
 from patchloop.execution.memory_runtime import RuntimeMemoryAdapter
 from patchloop.execution.model_calls import ModelCallService
+from patchloop.execution.models import EffectStatus
 from patchloop.execution.run_policies import (
     PolicyFacts,
     RunPolicyState,
     observe_action,
     review_final,
 )
-from patchloop.execution.runtime_contracts import StepProgress
+from patchloop.execution.runtime_contracts import PhaseFailure, StepProgress, ToolBatchInterrupted
 from patchloop.execution.runtime_events import RuntimeEvents
 from patchloop.execution.scope import RuntimeExecutionScope
 from patchloop.execution.session_inputs import SessionInputService
@@ -64,6 +64,7 @@ from patchloop.persistence import RuntimeCheckpoint, SQLiteStore
 from patchloop.persistence_contracts import (
     AdvanceStatus,
     ControlRequested,
+    InputRevisionConflict,
     LeaseLost,
     StateConsistencyError,
 )
@@ -120,6 +121,14 @@ class AgentLoop:
         self._tool = tool
         self.context_engine = engine
         self._bind_context_preparation = bind_context_preparation
+        self._restored_batch = False
+
+    def run_until_yield(self, ready: RunReady) -> RuntimeAdvance:
+        self._restored_batch = ready.restored_batch
+        return drive_until_yield(
+            self.advance(ready.task, ready.checkpoint),
+            lambda prior: self.advance(prior.task, prior.checkpoint),
+        )
 
     def advance(self, task: Task, checkpoint: RuntimeCheckpoint) -> RuntimeAdvance:
         outcome = self._advance(task, checkpoint)
@@ -248,8 +257,6 @@ class AgentLoop:
                     return controlled
 
                 model = self._model.prepare(task, frame, engine=context_engine)
-                if isinstance(model, Task):
-                    return model
                 assert progress.tool_specifications is not None
                 step = model.prepared.step
                 response = model.prepared.response
@@ -262,6 +269,7 @@ class AgentLoop:
                     step.consumed_input_sequence,
                 )
                 if pending_inputs:
+                    self._restored_batch = False
                     return self._lifecycle.supersede_response_for_inputs(
                         task,
                         step,
@@ -274,6 +282,35 @@ class AgentLoop:
                             + (self._scope.clock() - frame.started_monotonic),
                         ),
                     )
+                if self._restored_batch:
+                    self._restored_batch = False
+                    guard = self._scope.lease_guard()
+                    if effects and guard is not None and self.state_store is not None:
+                        allowed = self.state_store.approval_continuations(
+                            task.id, lease_guard=guard
+                        )
+                        unclaimed = any(
+                            effect.status
+                            in {EffectStatus.PREPARED, EffectStatus.WAITING_FOR_APPROVAL}
+                            for effect in effects
+                        )
+                        if unclaimed and allowed.isdisjoint(effect.id for effect in effects):
+                            return self._lifecycle.supersede_response_for_inputs(
+                                task,
+                                step,
+                                response.tool_calls,
+                                effects,
+                                [],
+                                replace(
+                                    progress,
+                                    elapsed_seconds=progress.elapsed_seconds
+                                    + self._scope.clock()
+                                    - frame.started_monotonic,
+                                ),
+                                interrupted=True,
+                            )
+                        self._tools.close_interrupted_calls(task, effects, allowed)
+                        model = replace(model, prepared=self._tools.restore_response(step))
                 if not response.tool_calls:
                     if not response.content.strip():
                         return self._lifecycle.fail(
@@ -297,13 +334,28 @@ class AgentLoop:
                             "retrieval.answer_reference_check", task, decision.reference_feedback
                         )
                     if decision.kind == "complete":
-                        return self._lifecycle.complete(
-                            task,
-                            step,
-                            step_index,
-                            response.content,
-                            completion_reason="provider_final",
-                        )
+                        try:
+                            return self._lifecycle.complete(
+                                task,
+                                step,
+                                step_index,
+                                response.content,
+                                completion_reason="provider_final",
+                            )
+                        except InputRevisionConflict:
+                            return self._lifecycle.supersede_response_for_inputs(
+                                task,
+                                step,
+                                response.tool_calls,
+                                effects,
+                                self._inputs.pending(task, step.consumed_input_sequence),
+                                replace(
+                                    progress,
+                                    elapsed_seconds=progress.elapsed_seconds
+                                    + self._scope.clock()
+                                    - frame.started_monotonic,
+                                ),
+                            )
                     self._policy.restore(decision.state)
                     for message in decision.messages:
                         self._bridge.append_messages(task, progress.messages, [message])
@@ -330,10 +382,22 @@ class AgentLoop:
                 if action.error is not None:
                     return self._lifecycle.fail(task, ErrorKind.NO_PROGRESS, action.error)
 
-                tool_outcome = self._tool.execute(task, frame, model, engine=context_engine)
-                if not isinstance(tool_outcome, AgentStep):
-                    return tool_outcome
-                step = tool_outcome
+                try:
+                    step = self._tool.execute(task, frame, model, engine=context_engine)
+                except InputRevisionConflict:
+                    return self._lifecycle.supersede_response_for_inputs(
+                        task,
+                        step,
+                        response.tool_calls,
+                        effects,
+                        self._inputs.pending(task, step.consumed_input_sequence),
+                        replace(
+                            progress,
+                            elapsed_seconds=progress.elapsed_seconds
+                            + self._scope.clock()
+                            - frame.started_monotonic,
+                        ),
+                    )
 
                 step.status = StepStatus.COMPLETED
                 step.finished_at = utc_now()
@@ -384,6 +448,12 @@ class AgentLoop:
                     checkpoint=frame.checkpoint,
                     detail=f"completed step {step_index}",
                 )
+        except PhaseFailure as exc:
+            return self._lifecycle.fail(task, exc.kind, str(exc))
+        except ToolBatchInterrupted as exc:
+            if self.state_store is None:
+                return self._lifecycle.fail(task, ErrorKind.EXECUTION_ERROR, str(exc))
+            return self._lifecycle.pause_for_tool_batch(task, exc)
         except ApprovalPending:
             return task
         except MemoryStoreError as exc:
@@ -403,14 +473,12 @@ class AgentLoop:
         except TransportControlError as exc:
             if exc.action == "lease_lost":
                 raise LeaseLost(task.id) from exc
-            if append_only and self.state_store is not None:
+            if self.state_store is not None:
                 frame.checkpoint = self.state_store.get_checkpoint(task.id)
-            frame.checkpoint = frame.checkpoint.model_copy(
-                update={
-                    "elapsed_seconds": progress.elapsed_seconds
-                    + (self._scope.clock() - frame.started_monotonic),
-                    "updated_at": utc_now(),
-                }
+            frame.checkpoint = self._writer.account_response(
+                frame.checkpoint,
+                self._model_calls.snapshot(),
+                progress.elapsed_seconds + self._scope.clock() - frame.started_monotonic,
             )
             self._writer.save_checkpoint(frame.checkpoint)
             controlled = self._lifecycle.apply_pending_control(task)

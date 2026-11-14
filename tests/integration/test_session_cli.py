@@ -554,12 +554,13 @@ def test_session_start_and_approval_commands_use_persisted_services(
                 tool_calls=[
                     ToolCall(
                         id="plan-1",
-                        name="update_plan",
+                        name="rewrite_todo_list",
                         arguments={
+                            "expected_revision": 0,
                             "items": [
-                                {"description": "Update README", "status": "running"},
+                                {"description": "Update README", "status": "in_progress"},
                                 {"description": "Verify README", "status": "pending"},
-                            ]
+                            ],
                         },
                     )
                 ]
@@ -622,6 +623,10 @@ def test_session_start_and_approval_commands_use_persisted_services(
     assert listed.returncode == 0, listed.stderr
     approval = json.loads(listed.stdout)["items"][0]
     assert approval["status"] == ApprovalStatus.PENDING.value
+    assert approval["purpose"] == "Update README"
+    assert "replace_text" in approval["action"]
+    assert "path:readme.md" in approval["resources"].lower()
+    assert approval["policy_reason"]
 
     decided = _run_cli_process(
         tmp_path,

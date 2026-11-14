@@ -24,6 +24,7 @@ from patchloop.persistence_contracts import (
     ProviderRequestRecord,
     ProviderRequestStatus,
     ProviderUsageStatus,
+    can_retry_provider_request,
 )
 from patchloop.providers.base import (
     ControlAction,
@@ -90,31 +91,8 @@ class ModelCallService:
         # A crash can leave the old attempt RUNNING. Ownership has already been
         # acquired here, so a different execution ID cannot still hold the lease.
         # begin_provider_attempt atomically records that old attempt as interrupted.
-        stale_running = bool(
-            attempts
-            and guard is not None
-            and attempts[-1].status is ProviderAttemptStatus.RUNNING
-            and attempts[-1].execution_id != guard.execution_id
-        )
-        if (
-            request.task_id != task_id
-            or request.purpose is not ProviderRequestPurpose.AGENT_STEP
-            or request.status is not ProviderRequestStatus.PENDING
-            or request.response is not None
-            or not attempts
-            or any(
-                a.status is ProviderAttemptStatus.RUNNING
-                and (guard is None or a.execution_id == guard.execution_id)
-                for a in attempts
-            )
-            or (
-                not stale_running
-                and (
-                    attempts[-1].status
-                    not in {ProviderAttemptStatus.FAILED, ProviderAttemptStatus.INTERRUPTED}
-                    or attempts[-1].error_kind not in {"timeout", "connection", "truncated"}
-                )
-            )
+        if guard is None or not can_retry_provider_request(
+            request, attempts, task_id=task_id, active_execution_id=guard.execution_id
         ):
             raise ValueError("explicit provider retry requires the exact failed transport request")
         self._authorized_retry_request_id = request_id
@@ -323,13 +301,12 @@ class ModelCallService:
                     and any(
                         attempt.execution_id != guard.execution_id
                         and attempt.request_sent is not False
+                        and attempt.error_kind
+                        not in {"authentication", "configuration", "rate_limit"}
                         for attempt in prior_attempts
                     )
                 ):
                     if self._authorized_retry_request_id != request.request_id:
-                        self.state_store.invalidate_provider_request(
-                            request.request_id, lease_guard=guard
-                        )
                         self.account_attempts(request.request_id)
                         raise ProviderError(
                             ProviderErrorKind.TRUNCATED,
@@ -368,6 +345,7 @@ class ModelCallService:
                 )
 
         active_attempt_id: str | None = None
+        visible_text: list[str] = []
         budget_error: ProviderError | None = None
 
         def observe(event: ProviderEvent) -> None:
@@ -382,6 +360,7 @@ class ModelCallService:
                 if event.attempt_id is None:
                     raise RuntimeError("attempt_started event has no attempt ID")
                 active_attempt_id = event.attempt_id
+                visible_text.clear()
                 if (
                     policy.append_only_optimization == "layered_v1"
                     and policy.budget.max_cost_usd is not None
@@ -452,8 +431,21 @@ class ModelCallService:
                         )
                     except LeaseLost:
                         raise TransportControlError("lease_lost") from None
+            elif (
+                event.type is ProviderEventType.TEXT_DELTA
+                and active_attempt_id is not None
+                and event.attempt_id == active_attempt_id
+                and event.request_id == request.request_id
+                and request.purpose is ProviderRequestPurpose.AGENT_STEP
+            ):
+                visible_text.append(event.delta or "")
             elif event.type is ProviderEventType.ATTEMPT_FAILED:
                 if active_attempt_id is not None:
+                    if (
+                        event.attempt_id != active_attempt_id
+                        or event.request_id != request.request_id
+                    ):
+                        raise TransportControlError("lease_lost")
                     if event.failed_response is not None and self.state_store is not None:
                         failed_guard = self._lease_guard()
                         if failed_guard is None:
@@ -495,6 +487,10 @@ class ModelCallService:
                                 if value is not None
                             },
                         ),
+                        interrupted_text="".join(visible_text)
+                        if event.error_kind == ProviderErrorKind.CANCELLED
+                        and self._provider_request_control() in {"pause", "cancel"}
+                        else None,
                     )
                     active_attempt_id = None
             elif event.type is ProviderEventType.USAGE and event.attempt_id is not None:
@@ -585,7 +581,13 @@ class ModelCallService:
                 assert budget_error is not None
                 raise budget_error from None
             if not (isinstance(exc, TransportControlError) and exc.action == "lease_lost"):
-                self._finish_provider_attempt(active_attempt_id, exc)
+                self._finish_provider_attempt(
+                    active_attempt_id,
+                    exc,
+                    interrupted_text="".join(visible_text)
+                    if isinstance(exc, TransportControlError) and exc.action in {"pause", "cancel"}
+                    else None,
+                )
                 if active_attempt_id is not None:
                     emit(
                         "provider.attempt.finished",
@@ -620,6 +622,8 @@ class ModelCallService:
         self,
         attempt_id: str | None,
         error: ProviderError,
+        *,
+        interrupted_text: str | None = None,
     ) -> None:
         if attempt_id is None:
             return
@@ -643,6 +647,7 @@ class ModelCallService:
                 attempt_id,
                 ProviderAttemptOutcome(
                     status=status,
+                    interrupted_text=interrupted_text,
                     error_kind=error.kind.value,
                     safe_message=error.safe_message,
                     usage_status=usage_status,

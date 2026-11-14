@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
@@ -34,6 +35,7 @@ from patchloop.providers.contracts import (
     ProviderTransportConfig,
     ReasoningTransport,
 )
+from patchloop.providers.transport import TransportControlError
 from patchloop.runtime import AgentRuntime
 from patchloop.session import SessionService
 from patchloop.tools import ToolContext, ToolGateway
@@ -56,7 +58,7 @@ def _binding(protocol: ProviderProtocol) -> ProviderBinding:
                 if protocol is ProviderProtocol.RESPONSES
                 else ReasoningTransport.NONE
             ),
-            context_window_tokens=128_000,
+            context_window_tokens=160_000,
             max_output_tokens=4_096,
             usage_supported=True,
         ),
@@ -107,6 +109,7 @@ class _ScriptedGateway:
     ) -> ModelResponse:
         del control
         self.requests.append(request)
+        attempt_id = str(uuid4())
         if on_event is not None:
             on_event(
                 ProviderEvent(
@@ -119,7 +122,7 @@ class _ScriptedGateway:
                 ProviderEvent(
                     type=ProviderEventType.ATTEMPT_STARTED,
                     request_id=request.request_id,
-                    attempt_id=f"attempt-{len(self.requests)}",
+                    attempt_id=attempt_id,
                     sequence=1,
                 )
             )
@@ -129,7 +132,7 @@ class _ScriptedGateway:
                     ProviderEvent(
                         type=ProviderEventType.TEXT_DELTA,
                         request_id=request.request_id,
-                        attempt_id=f"attempt-{len(self.requests)}",
+                        attempt_id=attempt_id,
                         sequence=2,
                         delta="incomplete",
                     )
@@ -141,7 +144,7 @@ class _ScriptedGateway:
                 ProviderEvent(
                     type=ProviderEventType.RESPONSE_COMPLETED,
                     request_id=request.request_id,
-                    attempt_id=f"attempt-{len(self.requests)}",
+                    attempt_id=attempt_id,
                     sequence=2,
                     response=response,
                 )
@@ -443,3 +446,215 @@ def test_partial_provider_output_pauses_without_persisting_effects(tmp_path: Pat
     request_id = provider.requests[0].request_id
     assert store.get_provider_request(request_id).status is ProviderRequestStatus.PENDING
     assert store.list_provider_attempts(request_id)[0].status is ProviderAttemptStatus.FAILED
+    assert len([e for e in store.list_events(session.id) if e.type == "assistant/attempt"]) == 1
+    assert not any(e.type == "assistant/message" for e in store.list_events(session.id))
+
+
+@pytest.mark.parametrize(
+    "kind, tries", [(ProviderErrorKind.CONNECTION, 3), (ProviderErrorKind.AUTHENTICATION, 1)]
+)
+def test_failed_attempts_return_one_step_to_the_user(tmp_path, kind, tries):
+    store = SQLiteStore(tmp_path / "failures.db")
+    binding = _binding(ProviderProtocol.CHAT_COMPLETIONS)
+
+    class Failures(_ScriptedGateway):
+        def complete_request(self, request, *, control, on_event):
+            self.requests.append(request)
+            for n in range(tries):
+                attempt = str(uuid4())
+                on_event(
+                    ProviderEvent(
+                        type=ProviderEventType.ATTEMPT_STARTED,
+                        request_id=request.request_id,
+                        attempt_id=attempt,
+                        sequence=n * 2,
+                    )
+                )
+                on_event(
+                    ProviderEvent(
+                        type=ProviderEventType.ATTEMPT_FAILED,
+                        request_id=request.request_id,
+                        attempt_id=attempt,
+                        sequence=n * 2 + 1,
+                        error_kind=kind.value,
+                        request_sent=False,
+                    )
+                )
+            raise ProviderError(kind, "scripted request failure", request_sent=False)
+
+    model = Failures(binding, [])
+    service = SessionService(
+        store, AgentRuntime(model, ToolGateway(ToolContext(tmp_path), []), state_store=store)
+    )
+    session = service.create(str(tmp_path))
+    task = service.start_task(session.id, "answer")
+    paused = service.resume(session.id)
+    assert paused.runtime_condition is TaskRuntimeCondition.PAUSED
+    assert len(model.requests) == 1 and len(store.list_steps(task.id)) == 1
+    logical = model.requests[0].request_id
+    assert store.get_checkpoint(task.id).pending_provider_request_id == logical
+    assert len(store.list_provider_attempts(logical)) == tries
+    attempts = [e for e in store.list_events(session.id) if e.type == "assistant/attempt"]
+    assert len(attempts) == tries and all(e.data["request_id"] == logical for e in attempts)
+    assert not any(e.type == "assistant/message" for e in store.list_events(session.id))
+    if kind is ProviderErrorKind.AUTHENTICATION:
+        assert "configuration" in paused.report.summary
+
+
+@pytest.mark.parametrize("with_text", [True, False])
+def test_user_pause_delivers_only_the_visible_prefix_of_that_attempt(tmp_path, with_text):
+    store = SQLiteStore(tmp_path / "stream.db")
+    binding = _binding(ProviderProtocol.RESPONSES)
+    secret = "sk-proj-abcdefghijklmnopqrstuvwxyz123456"
+
+    class InterruptStream(_ScriptedGateway):
+        def complete_request(self, request, *, control, on_event):
+            self.requests.append(request)
+            events = [(ProviderEventType.ATTEMPT_STARTED, None)]
+            if with_text:
+                events.extend(
+                    [
+                        (ProviderEventType.TEXT_DELTA, "Partial answer sk-proj-"),
+                        (ProviderEventType.TEXT_DELTA, "abcdefghijklmnopqrstuvwxyz123456"),
+                    ]
+                )
+            events.extend(
+                [
+                    (ProviderEventType.REASONING_DELTA, "unpublished reasoning"),
+                    (ProviderEventType.TOOL_CALL_DELTA, "unfinished arguments"),
+                ]
+            )
+            for n, (kind, delta) in enumerate(events):
+                on_event(
+                    ProviderEvent(
+                        type=kind,
+                        request_id=request.request_id,
+                        attempt_id="stopped-stream",
+                        sequence=n,
+                        delta=delta,
+                    )
+                )
+            service.request_pause(session.id)
+            assert control() == "pause"
+            on_event(
+                ProviderEvent(
+                    type=ProviderEventType.ATTEMPT_FAILED,
+                    request_id=request.request_id,
+                    attempt_id="stopped-stream",
+                    sequence=len(events),
+                    error_kind="cancelled",
+                    request_sent=True,
+                    usage_unknown=True,
+                )
+            )
+            raise TransportControlError("pause")
+
+    first = InterruptStream(binding, [])
+    service = SessionService(
+        store, AgentRuntime(first, ToolGateway(ToolContext(tmp_path), []), state_store=store)
+    )
+    session = service.create(str(tmp_path))
+    task = service.start_task(
+        session.id, "answer", budget=TaskBudget.for_new_task(max_cost_usd=None)
+    )
+    assert service.resume(session.id).runtime_condition is TaskRuntimeCondition.PAUSED
+    (record,) = store.list_provider_attempts(first.requests[0].request_id)
+    assert record.user_interrupted and record.usage_status.value == "unknown"
+    assert store.get_checkpoint(task.id).unknown_usage_attempts == 1
+    events = store.list_events(session.id)
+    assert len([e for e in events if e.type == "assistant/attempt"]) == 1
+    prefix = [e for e in events if e.type == "assistant/message"]
+    assert [e.data["content"] for e in prefix] == (
+        ["Partial answer [REDACTED]"] if with_text else []
+    )
+    assert all(e.data["interrupted"] for e in prefix)
+    assert not store.list_effects(task.id) and not store.list_turns(session.id)
+
+    store = SQLiteStore(store.path)
+    next_model = _ScriptedGateway(binding, [ModelResponse(content="complete")])
+    resumed = SessionService(
+        store, AgentRuntime(next_model, ToolGateway(ToolContext(tmp_path), []), state_store=store)
+    )
+    result = resumed.resume_task(task.id)
+    assert result.status is TaskStatus.COMPLETED, result.report
+    (request,) = next_model.requests
+    assert request.step_index == 1
+    messages = request.messages
+    assert sum(
+        m.role == "assistant" and m.content == "Partial answer [REDACTED]" for m in messages
+    ) == int(with_text)
+    assert not any(
+        value in m.content
+        for m in messages
+        for value in (secret, "unpublished reasoning", "unfinished arguments")
+    )
+    assert store.get_checkpoint(task.id).unknown_usage_attempts == 1
+
+
+@pytest.mark.parametrize("entry", ["session", "task"])
+def test_cli_retries_only_the_named_ambiguous_request(tmp_path, monkeypatch, entry):
+    from typer.testing import CliRunner
+
+    import patchloop.cli as cli
+
+    store = SQLiteStore(tmp_path / ".patchloop" / "patchloop.db")
+    binding = _binding(ProviderProtocol.CHAT_COMPLETIONS)
+    first = _ScriptedGateway(
+        binding,
+        [],
+        failure=ProviderError(
+            ProviderErrorKind.TRUNCATED,
+            "incomplete stream",
+            request_sent=True,
+            usage_unknown=True,
+        ),
+    )
+    service = SessionService(
+        store, AgentRuntime(first, ToolGateway(ToolContext(tmp_path), []), state_store=store)
+    )
+    session = service.create(str(tmp_path))
+    task = service.start_task(
+        session.id, "answer", budget=TaskBudget.for_new_task(max_cost_usd=None)
+    )
+    assert service.resume(session.id).runtime_condition is TaskRuntimeCondition.PAUSED
+    (original,) = first.requests
+    record = store.get_provider_request(original.request_id)
+    next_model = _ScriptedGateway(binding, [ModelResponse(content="done")])
+    services = cli._workspace_services(tmp_path)
+    instructions = cli._next_commands(services, session.id, store.get_task(task.id), [], [])
+    hints = [cmd for cmd in instructions if "--retry-provider-request-id" in cmd]
+    assert len(hints) == 2 and all(cmd.endswith(original.request_id) for cmd in hints)
+
+    def new_service(services, task, **kwargs):
+        return SessionService(
+            store,
+            AgentRuntime(next_model, ToolGateway(ToolContext(tmp_path), []), state_store=store),
+        )
+
+    monkeypatch.setattr(cli, "_session_runtime_service", new_service)
+    cmd = (
+        ["session", "--repo", str(tmp_path), "resume", session.id]
+        if entry == "session"
+        else ["resume", task.id, "--repo", str(tmp_path)]
+    )
+    runner = CliRunner()
+    ordinary = runner.invoke(cli.app, cmd)
+    assert ordinary.exit_code != 0
+    assert next_model.requests == []
+    assert store.get_provider_request(record.request_id) == record
+    wrong = runner.invoke(cli.app, [*cmd, "--retry-provider-request-id", "other-request"])
+    assert wrong.exit_code != 0 and next_model.requests == []
+    result = runner.invoke(cli.app, [*cmd, "--retry-provider-request-id", original.request_id])
+    assert result.exit_code == 0, result.output
+    assert next_model.requests[-1].messages == original.messages
+    assert len(next_model.requests) == 1
+    assert (
+        store.get_provider_request(record.request_id).session_event_sequence
+        == record.session_event_sequence
+    )
+    attempts = store.list_provider_attempts(record.request_id)
+    assert [attempt.status for attempt in attempts] == [
+        ProviderAttemptStatus.FAILED,
+        ProviderAttemptStatus.SUCCEEDED,
+    ]
+    assert attempts[0].usage_status.value == "unknown"

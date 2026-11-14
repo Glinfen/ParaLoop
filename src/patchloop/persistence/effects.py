@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
@@ -30,7 +31,6 @@ from patchloop.execution.approvals import (
 from patchloop.execution.models import (
     Approval,
     ApprovalStatus,
-    ControlStatus,
     Effect,
     EffectStatus,
 )
@@ -42,9 +42,7 @@ from patchloop.execution.policy import (
 from patchloop.persistence.resources import StoreResources
 from patchloop.persistence_contracts import (
     ApprovalConflict,
-    ControlRequested,
     EffectIdentityConflict,
-    InputRevisionConflict,
     LeaseConflict,
     LeaseGuard,
     LeaseLost,
@@ -272,6 +270,20 @@ def prepare_effect_batch(
             """,
             (safe_step.task_id, safe_step.index, codec.redacted_json(resources, safe_step)),
         )
+        if provider_request is not None and provider_request.purpose.value == "agent_step":
+            assert provider_request.response is not None
+            journal.append_once_tx(
+                resources,
+                connection,
+                task,
+                "assistant/message",
+                provider_request.request_id,
+                {
+                    "request_id": provider_request.request_id,
+                    "step": safe_step.index,
+                    "call_ids": [call.id for call in provider_request.response.tool_calls],
+                },
+            )
         for effect in new_effects:
             journal.insert_effect_tx(resources, connection, effect)
         if new_effects and task.session_id is not None:
@@ -361,33 +373,7 @@ def claim_effect(
         if current.status is not EffectStatus.PREPARED:
             raise LeaseConflict(effect_id)
         task = db_rows.require_task(resources, connection, current.task_id)
-        pending_control_row = connection.execute(
-            """
-            SELECT id FROM control_requests
-            WHERE task_id = ? AND status IN (?, ?)
-            ORDER BY requested_at, id LIMIT 1
-            """,
-            (
-                task.id,
-                ControlStatus.REQUESTED.value,
-                ControlStatus.ACKNOWLEDGED.value,
-            ),
-        ).fetchone()
-        if pending_control_row is not None:
-            raise ControlRequested(task.id, str(pending_control_row["id"]))
-        if expected_input_sequence is not None and task.session_id is not None:
-            actual_input_sequence = int(
-                connection.execute(
-                    "SELECT COALESCE(MAX(sequence), 0) FROM turns WHERE session_id = ?",
-                    (task.session_id,),
-                ).fetchone()[0]
-            )
-            if actual_input_sequence != expected_input_sequence:
-                raise InputRevisionConflict(
-                    task.session_id,
-                    expected_input_sequence,
-                    actual_input_sequence,
-                )
+        guards.check_control_and_input(connection, task, expected_input_sequence)
         actual_workspace = task.repository
         if task.execution.tool_contract_version != current.tool_contract_version:
             raise LeaseConflict(effect_id)
@@ -543,7 +529,15 @@ def commit_effect(
         current = db_rows.require_effect(resources, connection, safe.id)
         guards.check_version(safe.id, current.version, expected_version)
         current.assert_identity_compatible(safe)
-        if current.status is not EffectStatus.EXECUTING:
+        missing_read = (
+            current.status is EffectStatus.UNKNOWN
+            and current.builtin_file_read
+            and current.action_kind == "read"
+            and current.tool_name in {"list_files", "read_file"}
+            and safe.reconciliation_evidence.get("source") == "read_output_unavailable"
+            and safe.status is EffectStatus.FAILED
+        )
+        if current.status is not EffectStatus.EXECUTING and not missing_read:
             raise ValueError(f"effect is not executing: {safe.id}")
         if safe.status not in {
             EffectStatus.SUCCEEDED,
@@ -685,109 +679,129 @@ def settle_unexecuted_effect(
         safe_result = codec.redacted_model(resources, result, ToolResult)
         if current.task_id != execution.task_id:
             raise LeaseLost(current.task_id)
-        guards.check_version(effect_id, current.version, expected_version)
-        if current.status not in {
-            EffectStatus.PREPARED,
-            EffectStatus.WAITING_FOR_APPROVAL,
-            status,
-        }:
-            raise ValueError(f"Effect cannot be settled from {current.status}")
-        if safe_call.id != current.provider_call_id or safe_result.call_id != safe_call.id:
-            raise ValueError("tool observation does not belong to the Effect")
-        existing = connection.execute(
-            """
-            SELECT call_json, result_json FROM tool_calls
-            WHERE task_id = ? AND call_id = ?
-            """,
-            (current.task_id, safe_call.id),
-        ).fetchone()
-        if existing is not None:
-            if (
-                ToolCall.model_validate_json(existing["call_json"]) != safe_call
-                or ToolResult.model_validate_json(existing["result_json"]) != safe_result
-                or current.status is not status
-            ):
-                raise ValueError(
-                    f"tool call already committed with different content: {safe_call.id}"
-                )
-            return current
-        reference = f"tool-result:{current.task_id}:{safe_call.id}"
-        settled = current.model_copy(
-            update={
-                "status": status,
-                "result_ref": reference,
-                "observation_ref": reference,
-                "version": current.version + 1,
-                "updated_at": datetime.now(UTC),
-            }
+        return settle_unexecuted_tx(
+            resources,
+            connection,
+            current,
+            safe_call,
+            safe_result,
+            status=status,
+            expected_version=expected_version,
+            result=result,
         )
-        settled = codec.redacted_model(resources, settled, Effect)
-        db_rows.write_effect_row(resources, connection, settled)
-        if current.approval_id is not None:
-            row = connection.execute(
-                "SELECT payload_json FROM approvals WHERE id = ?",
-                (current.approval_id,),
-            ).fetchone()
-            if row is not None:
-                approval = Approval.model_validate_json(row["payload_json"])
-                if approval.status is ApprovalStatus.PENDING:
-                    db_rows.write_approval_row(
-                        resources,
-                        connection,
-                        approval.model_copy(
-                            update={
-                                "status": ApprovalStatus.EXPIRED,
-                                "decision_source": "effect_settled",
-                                "decided_at": datetime.now(UTC),
-                                "version": approval.version + 1,
-                            }
-                        ),
-                    )
-        db_rows.insert_tool_result_tx(
-            resources, connection, current.task_id, safe_call, safe_result
-        )
-        task = db_rows.require_task(resources, connection, current.task_id)
+
+
+def settle_unexecuted_tx(
+    resources: StoreResources,
+    connection: sqlite3.Connection,
+    current: Effect,
+    safe_call: ToolCall,
+    safe_result: ToolResult,
+    *,
+    status: EffectStatus,
+    expected_version: int,
+    result: ToolResult,
+) -> Effect:
+    effect_id = current.id
+    guards.check_version(effect_id, current.version, expected_version)
+    if current.status not in {
+        EffectStatus.PREPARED,
+        EffectStatus.WAITING_FOR_APPROVAL,
+        status,
+    }:
+        raise ValueError(f"Effect cannot be settled from {current.status}")
+    if safe_call.id != current.provider_call_id or safe_result.call_id != safe_call.id:
+        raise ValueError("tool observation does not belong to the Effect")
+    existing = connection.execute(
+        """
+        SELECT call_json, result_json FROM tool_calls
+        WHERE task_id = ? AND call_id = ?
+        """,
+        (current.task_id, safe_call.id),
+    ).fetchone()
+    if existing is not None:
         if (
-            task.execution.append_only_optimization == "layered_v1"
-            or task.execution.tool_contract_version == "recovery_v1"
+            ToolCall.model_validate_json(existing["call_json"]) != safe_call
+            or ToolResult.model_validate_json(existing["result_json"]) != safe_result
+            or current.status is not status
         ):
-            history.append_history_tx(
-                resources,
-                connection,
-                current.task_id,
-                source_key=f"tool-result:{safe_call.id}",
-                kind="tool_result",
-                content=codec.redacted_json(resources, safe_result),
-                call_id=safe_call.id,
-            )
-            history.append_tool_diagnostic_tx(
-                resources,
-                connection,
-                current.task_id,
-                safe_call,
-                safe_result,
-                stack=result._captured_stack,
-                available_tools=result._available_tools,
-            )
-        if task.session_id is not None:
-            event, _ = journal.journal(
-                resources,
-                connection,
-                db_rows.require_session(resources, connection, task.session_id),
-                event_id=journal_event_id("effect.settled", settled.id, settled.version),
-                event_type="effect.settled",
-                task_id=task.id,
-                trace_id=settled.provider_call_id,
-                data={"effect_id": settled.id, "status": settled.status.value},
-            )
-            journal.advance_checkpoint_event_cursor(
-                resources,
-                connection,
-                task.id,
-                event.sequence,
-                completed_effect_id=settled.id,
-            )
-        return settled
+            raise ValueError(f"tool call already committed with different content: {safe_call.id}")
+        return current
+    reference = f"tool-result:{current.task_id}:{safe_call.id}"
+    settled = current.model_copy(
+        update={
+            "status": status,
+            "result_ref": reference,
+            "observation_ref": reference,
+            "version": current.version + 1,
+            "updated_at": datetime.now(UTC),
+        }
+    )
+    settled = codec.redacted_model(resources, settled, Effect)
+    db_rows.write_effect_row(resources, connection, settled)
+    if current.approval_id is not None:
+        row = connection.execute(
+            "SELECT payload_json FROM approvals WHERE id = ?",
+            (current.approval_id,),
+        ).fetchone()
+        if row is not None:
+            approval = Approval.model_validate_json(row["payload_json"])
+            if approval.status in {ApprovalStatus.PENDING, ApprovalStatus.APPROVED}:
+                db_rows.write_approval_row(
+                    resources,
+                    connection,
+                    approval.model_copy(
+                        update={
+                            "status": ApprovalStatus.EXPIRED,
+                            "decision_source": "effect_settled",
+                            "decided_at": datetime.now(UTC),
+                            "version": approval.version + 1,
+                        }
+                    ),
+                )
+    db_rows.insert_tool_result_tx(resources, connection, current.task_id, safe_call, safe_result)
+    task = db_rows.require_task(resources, connection, current.task_id)
+    if (
+        task.execution.append_only_optimization == "layered_v1"
+        or task.execution.tool_contract_version == "recovery_v1"
+    ):
+        history.append_history_tx(
+            resources,
+            connection,
+            current.task_id,
+            source_key=f"tool-result:{safe_call.id}",
+            kind="tool_result",
+            content=codec.redacted_json(resources, safe_result),
+            call_id=safe_call.id,
+        )
+        history.append_tool_diagnostic_tx(
+            resources,
+            connection,
+            current.task_id,
+            safe_call,
+            safe_result,
+            stack=result._captured_stack,
+            available_tools=result._available_tools,
+        )
+    if task.session_id is not None:
+        event, _ = journal.journal(
+            resources,
+            connection,
+            db_rows.require_session(resources, connection, task.session_id),
+            event_id=journal_event_id("effect.settled", settled.id, settled.version),
+            event_type="effect.settled",
+            task_id=task.id,
+            trace_id=settled.provider_call_id,
+            data={"effect_id": settled.id, "status": settled.status.value},
+        )
+        journal.advance_checkpoint_event_cursor(
+            resources,
+            connection,
+            task.id,
+            event.sequence,
+            completed_effect_id=settled.id,
+        )
+    return settled
 
 
 def commit_tool_result(

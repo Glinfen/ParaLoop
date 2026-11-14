@@ -36,6 +36,10 @@ class CheckpointAcceptedPort(Protocol):
 
 
 class CheckpointStore(Protocol):
+    def start_task_checkpoint(
+        self, task: Task, checkpoint: RuntimeCheckpoint, *, lease_guard: LeaseGuard | None
+    ) -> Task: ...
+
     def save_checkpoint(
         self, checkpoint: RuntimeCheckpoint, *, lease_guard: LeaseGuard | None = None
     ) -> None: ...
@@ -46,6 +50,10 @@ class CheckpointStore(Protocol):
         *,
         expected_version: int,
         lease_guard: LeaseGuard | None = None,
+    ) -> Task: ...
+
+    def complete_task(
+        self, task: Task, step: AgentStep, summary: str, *, lease_guard: LeaseGuard | None
     ) -> Task: ...
 
     def record_step(self, step: AgentStep, *, lease_guard: LeaseGuard | None = None) -> None: ...
@@ -172,6 +180,24 @@ class ExecutionStateWriter:
             self.state_store.save_checkpoint(checkpoint, lease_guard=self._lease.lease_guard())
         if self.accepted is not None:
             self.accepted.accept_committed(checkpoint)
+
+    def start_task_checkpoint(self, task: Task, checkpoint: RuntimeCheckpoint) -> None:
+        if self.state_store is not None:
+            stored = self.state_store.start_task_checkpoint(
+                task,
+                checkpoint,
+                lease_guard=self._lease.lease_guard(),
+            )
+            task.version = stored.version
+        if self.accepted is not None:
+            self.accepted.accept_committed(checkpoint)
+
+    def complete_task(self, task: Task, step: AgentStep, summary: str) -> Task:
+        if self.state_store is None:
+            return task
+        return self.state_store.complete_task(
+            task, step, summary, lease_guard=self._lease.lease_guard()
+        )
 
     def record_step(self, step: AgentStep) -> None:
         if self.state_store is not None:
