@@ -15,7 +15,7 @@ from patchloop.execution.approvals import ApprovalPending, ApprovalService
 from patchloop.execution.ownership import ExecutionOwnershipManager
 from patchloop.persistence import RUNTIME_SCHEMA_VERSION, SQLiteStore
 from patchloop.persistence_contracts import LeaseLost
-from patchloop.workspace.models import OwnershipKind, VerificationInput
+from patchloop.workspace.models import OwnershipKind, VerificationInput, WorkspaceMode
 from patchloop.workspace.ownership import WorkspaceConflict, file_state
 from patchloop.workspace.service import WorkspaceService
 
@@ -277,16 +277,98 @@ def test_interrupted_operation_requires_recovery(service: WorkspaceService) -> N
     assert service.store.get_workspace(workspace_id).status == "recovery_required"
 
 
-def test_dirty_source_refuses_worktree_before_approval(service: WorkspaceService) -> None:
-    from patchloop.workspace.models import WorkspaceMode
+@pytest.mark.parametrize("base", [None, "starting-branch"])
+def test_worktree_keeps_requested_commit_across_source_changes(service: WorkspaceService, base):
+    assert service.ownership is not None
+    task = service.store.get_task(service.ownership.execution.task_id)
+    root = Path(task.repository)
+    session_id = task.session_id or ""
+    git(root, "switch", "-c", "starting-branch")
+    original = git(root, "rev-parse", "HEAD").decode().strip()
+    (root / "agent.txt").write_bytes(b"staged\n")
+    git(root, "add", "agent.txt")
+    (root / "agent.txt").write_bytes(b"unstaged\n")
+    (root / "scratch.txt").write_bytes(b"untracked\n")
+
+    def open_worktree():
+        return service.open(session_id, root, mode=WorkspaceMode.WORKTREE, base_revision=base)
+
+    with pytest.raises(ApprovalPending) as pending:
+        open_worktree()
+    request = service.store.get_effect(pending.value.approval.effect_id)
+    assert request.arguments_summary["revision"] == original
+    assert not Path(request.arguments_summary["target"]).exists()
+
+    # Advance the selected branch using a different path; keep the user's staged edit.
+    (root / "user.txt").write_bytes(b"later commit\n")
+    git(root, "commit", "-m", "advance source", "--", "user.txt")
+    git(root, "switch", "-c", "other-work")
+    (root / "agent.txt").write_bytes(b"latest unstaged\n")
+    source_index = (root / ".git" / "index").read_bytes()
+    approve_pending(service, pending.value)
+    service = WorkspaceService(SQLiteStore(service.store.path), ownership=service.ownership)
+    later = git(root, "rev-parse", "HEAD").decode().strip()
+    with pytest.raises(WorkspaceConflict, match="already pinned"):
+        service.open(session_id, root, mode=WorkspaceMode.WORKTREE, base_revision=later)
+    handle = open_worktree()
+    assert len(service.store.list_approvals(task.id)) == 1
+    assert handle.base_revision == git(handle.effective_root, "rev-parse", "HEAD").decode().strip()
+    assert handle.base_revision == original
+    assert git(handle.effective_root, "rev-parse", "--abbrev-ref", "HEAD").strip() == b"HEAD"
+    assert (handle.effective_root / "agent.txt").read_bytes().splitlines() == [b"baseline"]
+    assert (handle.effective_root / "user.txt").read_bytes().splitlines() == [b"user baseline"]
+    assert not (handle.effective_root / "scratch.txt").exists()
+    assert (root / ".git" / "index").read_bytes() == source_index
+    assert git(root, "show", ":agent.txt") == b"staged\n"
+    assert (root / "agent.txt").read_bytes() == b"latest unstaged\n"
+    assert (root / "scratch.txt").read_bytes() == b"untracked\n"
+
+    # Reopen from SQLite after another source commit and exercise the workspace ledger.
+    git(root, "commit", "--allow-empty", "--only", "-m", "advance again")
+    service.manager.release(service.ownership)
+    service.ownership = service.manager.acquire(
+        session_id=session_id, task_id=task.id, owner_id="next", repository=handle.effective_root
+    )
+    reopened = WorkspaceService(SQLiteStore(service.store.path), ownership=service.ownership)
+    assert reopened.open(session_id, root, mode=WorkspaceMode.WORKTREE).id == handle.id
+    edit(reopened, handle.id, "agent.txt", b"isolated edit\n")
+    assert (root / "agent.txt").read_bytes() == b"latest unstaged\n"
+    assert handle.worktree_git_dir is not None
+    (handle.worktree_git_dir / "patchloop-owner").write_text("replaced", encoding="ascii")
+    with pytest.raises(WorkspaceConflict, match="ownership marker"):
+        reopened.diff(handle.id)
+    assert reopened.store.get_workspace(handle.id).status == "recovery_required"
+
+
+def test_worktree_creation_rechecks_policy_after_approval(service: WorkspaceService) -> None:
+    from patchloop.execution.policy import PolicyAction, PolicyRule, PolicyRuleEffect, ResourceKind
 
     assert service.ownership is not None
     task = service.store.get_task(service.ownership.execution.task_id)
     root = Path(task.repository)
-    (root / "agent.txt").write_bytes(b"dirty source")
-    with pytest.raises(WorkspaceConflict, match="clean source"):
-        service.open(task.session_id or "", root, mode=WorkspaceMode.WORKTREE)
-    assert not service.store.list_approvals(task.id)
+    session_id = task.session_id or ""
+    with pytest.raises(ApprovalPending) as pending:
+        service.open(session_id, root, mode=WorkspaceMode.WORKTREE)
+    approve_pending(service, pending.value)
+    handle = service.store.list_workspaces(session_id)[0]
+    service.store.put_policy_rule(
+        PolicyRule(
+            id="deny-create",
+            source="session",
+            session_id=session_id,
+            workspace_ref=task.repository,
+            action=PolicyAction.GIT,
+            resource_kind=ResourceKind.WORKSPACE,
+            pattern=handle.id,
+            effect=PolicyRuleEffect.DENY,
+            policy_version="1",
+        )
+    )
+    with pytest.raises(PermissionError):
+        service.open(session_id, root, mode=WorkspaceMode.WORKTREE)
+    effect = service.store.get_effect(pending.value.approval.effect_id)
+    assert not Path(effect.arguments_summary["target"]).exists()
+    assert len(service.git.worktrees(root)) == 1
 
 
 def test_binary_tracked_file_restored_from_git_blob(service: WorkspaceService) -> None:
@@ -303,7 +385,6 @@ def test_binary_tracked_file_restored_from_git_blob(service: WorkspaceService) -
 
 def test_dirty_worktree_cleanup_failure_preserves_directory(service: WorkspaceService) -> None:
     from patchloop.workspace.git import GitCommandError
-    from patchloop.workspace.models import WorkspaceMode
 
     assert service.ownership is not None
     task = service.store.get_task(service.ownership.execution.task_id)

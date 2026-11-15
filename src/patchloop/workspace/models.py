@@ -97,6 +97,7 @@ class WorkspaceHandle(WorkspaceModel):
     effective_root: Path
     mode: WorkspaceMode = WorkspaceMode.DIRECT
     base_revision: str | None = None
+    requested_base_ref: str | None = Field(default=None, exclude_if=lambda value: value is None)
     baseline_digest: str = ""
     status: WorkspaceStatus = WorkspaceStatus.OPEN
     legacy_direct: bool = False

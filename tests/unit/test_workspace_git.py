@@ -75,6 +75,27 @@ def test_worktree_gitfile_and_source_isolation(repository: Path, tmp_path: Path)
     assert not target.exists()
 
 
+@pytest.mark.parametrize("worktree_config", ["true", "false"])
+def test_worktree_with_shared_core_worktree_preserves_source_checkout(
+    repository: Path, worktree_config: str
+) -> None:
+    adapter = GitAdapter()
+    target = repository / "isolated"
+    git(repository, "config", "core.worktree", str(repository))
+    git(repository, "config", "extensions.worktreeConfig", worktree_config)
+    config = (repository / ".git" / "config").read_bytes()
+    index = (repository / ".git" / "index").read_bytes()
+    (repository / "tracked.txt").write_bytes(b"unfinished local change")
+
+    adapter.create_worktree(repository, target, "HEAD")
+    assert (repository / "tracked.txt").read_bytes() == b"unfinished local change"
+    assert (repository / ".git" / "index").read_bytes() == index
+    assert (repository / ".git" / "config").read_bytes() == config
+    assert adapter.discover(target).repository_root == target
+    assert (target / "tracked.txt").read_text() == "baseline\n"
+    assert not adapter.status(target).dirty
+
+
 @pytest.mark.parametrize(
     "data", [b"garbage\0", b"? foo", b"1 M N...\0", b"2 R. N... 1 1 1 a b R100 x\0"]
 )

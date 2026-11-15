@@ -9,14 +9,16 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from patchloop.cli import app
+from patchloop.cli import CliExitCode, app
+from patchloop.domain import ToolCall
 from patchloop.execution.approvals import ApprovalService
 from patchloop.persistence import SQLiteStore
+from patchloop.providers import FakeProvider, ModelResponse
 from patchloop.session.service import SessionService
 
 
-def test_worktree_source_isolation_and_cleanup(tmp_path: Path) -> None:
-    (tmp_path / "tracked").write_bytes(b"source\n")
+def test_worktree_source_isolation_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    (tmp_path / "tracked").write_bytes(b"committed baseline\n")
     for args in (
         ["init"],
         ["config", "user.name", "Test"],
@@ -25,6 +27,10 @@ def test_worktree_source_isolation_and_cleanup(tmp_path: Path) -> None:
         ["commit", "-m", "baseline"],
     ):
         subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "tracked").write_bytes(b"staged in source\n")
+    subprocess.run(["git", "add", "tracked"], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "tracked").write_bytes(b"unfinished source edit\n")
+    (tmp_path / "scratch").write_bytes(b"local only")
     source_index = (tmp_path / ".git" / "index").read_bytes()
     runner = CliRunner()
     created = runner.invoke(
@@ -33,21 +39,45 @@ def test_worktree_source_isolation_and_cleanup(tmp_path: Path) -> None:
     assert created.exit_code == 0, created.output
     store = SQLiteStore(tmp_path / ".patchloop" / "patchloop.db")
     session = store.list_sessions()[0]
-    args = ["workspace", "open", session.id, "--repo", str(tmp_path), "--mode", "worktree"]
-    pending = runner.invoke(app, args)
-    assert pending.exit_code == 3, pending.output
-    ApprovalService(store).decide_current(
-        json.loads(pending.output)["approval_id"], approved=True, source="test"
+    provider = FakeProvider(
+        [
+            ModelResponse(
+                tool_calls=[ToolCall(id="read", name="read_file", arguments={"path": "tracked"})]
+            ),
+            ModelResponse(content="Done"),
+        ]
     )
-    opened = runner.invoke(app, args)
+    monkeypatch.setattr("patchloop.cli._provider_from_env", lambda: provider)
+    start = ["session", "--repo", str(tmp_path), "start", session.id, "Read the tracked file"]
+    pending = runner.invoke(app, start)
+    assert pending.exit_code == CliExitCode.WAITING_FOR_APPROVAL, pending.output
+    assert not provider.requests
+    approval_request = json.loads(pending.output)
+    ApprovalService(store).decide_current(
+        approval_request["approval_id"], approved=True, source="test"
+    )
+    started = runner.invoke(app, start)
+    assert started.exit_code == 0, started.output
+    reply = next(message for message in provider.requests[1][0] if message.tool_call_id == "read")
+    assert "committed baseline" in reply.content
+    assert "unfinished source edit" not in reply.content
+    opened = runner.invoke(
+        app, ["workspace", "open", session.id, "--repo", str(tmp_path), "--mode", "worktree"]
+    )
     assert opened.exit_code == 0, opened.output
-    data = json.loads(opened.output)["data"]
+    response = json.loads(opened.output)
+    data = response["data"]
+    assert data["base_revision"] in response["message"]
+    assert "source checkout" in response["message"]
+    assert approval_request["message"] == response["message"]
     target = Path(data["effective_root"])
+    assert (target / "tracked").read_bytes().splitlines() == [b"committed baseline"]
+    assert not (target / "scratch").exists()
     (target / "tracked").write_bytes(b"agent\n")
     review = runner.invoke(app, ["workspace", "diff", data["id"], "--repo", str(tmp_path)])
     assert review.exit_code == 0, review.output
     assert json.loads(review.output)["data"]["paths"][0]["ownership"] == "agent"
-    assert (tmp_path / "tracked").read_bytes() == b"source\n"
+    assert (tmp_path / "tracked").read_bytes() == b"unfinished source edit\n"
     assert (tmp_path / ".git" / "index").read_bytes() == source_index
     accepted = runner.invoke(
         app, ["workspace", "accept", data["id"], "--path", "tracked", "--repo", str(tmp_path)]
@@ -83,7 +113,7 @@ def test_worktree_source_isolation_and_cleanup(tmp_path: Path) -> None:
     )
     committed = runner.invoke(app, commit_args)
     assert committed.exit_code == 0, committed.output
-    assert (tmp_path / "tracked").read_bytes() == b"source\n"
+    assert (tmp_path / "tracked").read_bytes() == b"unfinished source edit\n"
     assert (tmp_path / ".git" / "index").read_bytes() == source_index
     args = ["workspace", "close", data["id"], "--repo", str(tmp_path)]
     with pytest.raises(ValueError, match="approve workspace close"):
@@ -98,11 +128,12 @@ def test_worktree_source_isolation_and_cleanup(tmp_path: Path) -> None:
     closed = runner.invoke(app, args)
     assert closed.exit_code == 0, closed.output
     assert not target.exists()
+    assert (tmp_path / "scratch").read_bytes() == b"local only"
+    assert (tmp_path / ".git" / "index").read_bytes() == source_index
 
 
 def test_runtime_lazily_binds_workspace_and_records_effect(tmp_path: Path) -> None:
-    from patchloop.domain import Task, ToolCall
-    from patchloop.providers import FakeProvider, ModelResponse
+    from patchloop.domain import Task
     from patchloop.runtime import AgentRuntime
     from patchloop.tools import PermissionLevel, ToolContext, ToolGateway, ToolPolicy, WriteFileTool
 

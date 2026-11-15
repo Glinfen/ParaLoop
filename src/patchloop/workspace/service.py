@@ -108,13 +108,6 @@ class WorkspaceService:
             project = self.store.projects.for_session(handle.session_id)
             if project and handle.session_id != project.session_id:
                 self.project_source(project)
-            if (
-                handle.mode == WorkspaceMode.WORKTREE
-                and not (project and handle.session_id == project.session_id)
-                and self.git.revision(handle.repository.repository_root)
-                != handle.repository.revision
-            ):
-                raise WorkspaceConflict("source repository HEAD or branch changed")
         except Exception as exc:
             self._recovery(handle, str(exc))
             raise
@@ -243,12 +236,21 @@ class WorkspaceService:
         workspace_ref = str(handle.effective_root)
         if self.ownership is not None:
             workspace_ref = self.store.get_task(self.ownership.execution.task_id).repository
-        project = self.store.projects.for_session(handle.session_id)
-        if project and handle.cleanup_status == "creating":
-            # A detached checkout consumes an object ID, never the user's live index/files.
+        if handle.mode == WorkspaceMode.WORKTREE and handle.cleanup_status == "creating":
+            # Creation reads an immutable commit. Only the repository binding and policy
+            # can affect authorization; edits in the source checkout are independent.
+            source = self.git.discover(handle.effective_root)
+            if (
+                source.identity != handle.repository.identity
+                or source.git_dir != handle.repository.git_dir
+                or source.repository_root != handle.repository.repository_root
+            ):
+                raise WorkspaceConflict(
+                    "source repository identity changed during worktree creation"
+                )
             return digest(
                 {
-                    "identity": self.git.discover(handle.effective_root).identity,
+                    "identity": source.identity,
                     "revision": handle.base_revision,
                     "configuration": config.fingerprint,
                     "rules": [
@@ -540,65 +542,66 @@ class WorkspaceService:
                 raise WorkspaceConflict("project workspace binding mismatch")
         if canonical_path(Path(session.workspace_ref)) != info.repository_root:
             raise WorkspaceConflict("session repository mismatch")
-        existing = [
-            item
-            for item in self.store.list_workspaces(session_id)
-            if item.status != WorkspaceStatus.CLOSED
-        ]
-        if existing:
-            if existing[0].mode != mode:
-                raise WorkspaceConflict("session already has another workspace mode")
-            if existing[0].cleanup_status != "creating":
-                return self._load(existing[0].id)
-            if existing[0].active_effect_id is not None:
-                self._recovery(
-                    existing[0], "worktree creation was interrupted; inspect managed path"
-                )
-                raise WorkspaceConflict("worktree creation requires reconciliation")
-            if not fixed_source and info.revision != existing[0].repository.revision:
-                self._recovery(existing[0], "source revision changed during worktree creation")
-                raise WorkspaceConflict("source revision changed")
-            if base_revision is None:
-                base_revision = existing[0].base_revision
-        self._assert(info.repository_root, session_id)
-        revision = self.git.resolve_revision(info.repository_root, base_revision or "HEAD")
-        if mode == WorkspaceMode.DIRECT and revision != info.revision.head:
-            raise WorkspaceConflict("direct mode must use current HEAD")
-        handle = WorkspaceHandle(
-            id=digest(
-                {
-                    "session": session_id,
-                    "repository": str(info.repository_root),
-                    "mode": mode,
-                    "revision": revision,
-                    "generation": len(self.store.list_workspaces(session_id)),
-                }
-            ),
-            session_id=session_id,
-            repository=info,
-            effective_root=info.repository_root,
-            mode=mode,
-            base_revision=revision,
-            legacy_direct=legacy_direct,
+        workspaces = self.store.list_workspaces(session_id)
+        existing = next(
+            (item for item in workspaces if item.status != WorkspaceStatus.CLOSED), None
         )
-        if existing:
-            handle = existing[0]
+        if existing is not None and existing.mode != mode:
+            raise WorkspaceConflict("session already has another workspace mode")
+        if existing is not None and existing.cleanup_status != "creating":
+            return self._load(existing.id)
         ownership = self._assert(info.repository_root, session_id)
+        if existing is None:
+            ref = base_revision or "HEAD"
+            revision = self.git.resolve_revision(info.repository_root, ref)
+            if mode == WorkspaceMode.DIRECT and revision != info.revision.head:
+                raise WorkspaceConflict("direct mode must use current HEAD")
+            handle = WorkspaceHandle(
+                id=digest(
+                    {
+                        "session": session_id,
+                        "repository": str(info.repository_root),
+                        "mode": mode,
+                        "revision": revision,
+                        "generation": len(workspaces),
+                    }
+                ),
+                session_id=session_id,
+                repository=info,
+                effective_root=info.repository_root,
+                mode=mode,
+                base_revision=revision,
+                requested_base_ref=ref if mode == WorkspaceMode.WORKTREE else None,
+                legacy_direct=legacy_direct,
+            )
+        else:
+            handle = existing
+            if handle.active_effect_id is not None:
+                self._recovery(handle, "worktree creation was interrupted; inspect managed path")
+                raise WorkspaceConflict("worktree creation requires reconciliation")
+            if handle.status != WorkspaceStatus.OPEN or handle.base_revision is None:
+                raise WorkspaceConflict(
+                    handle.recovery_advice or "worktree creation requires recovery"
+                )
+            revision = handle.base_revision
+            # Older pending handles store only the SHA. It remains authoritative on retry.
+            if (
+                base_revision is not None
+                and handle.requested_base_ref is not None
+                and base_revision not in {handle.requested_base_ref, revision}
+                and self.git.resolve_revision(info.repository_root, base_revision) != revision
+            ):
+                raise WorkspaceConflict(f"worktree creation is already pinned to {revision}")
         handle.lease_owner = ownership.execution.owner_id
         handle.lease_generation = (
             ownership.workspace_lease.generation if ownership.workspace_lease else None
         )
         if mode == WorkspaceMode.WORKTREE:
-            if not fixed_source and any(
-                item.path.split("/")[0] != ".patchloop"
-                for item in self.git.status(info.repository_root).paths
-            ):
-                raise WorkspaceConflict("worktree mode requires a clean source repository")
             target = self._managed_target(handle)
             if target.exists() or target.is_symlink():
                 raise WorkspaceConflict("managed worktree destination already exists")
             handle.cleanup_status = "creating"
-            if not existing:
+            if existing is None:
                 self.store.create_workspace(handle)
             self._authorized(
                 handle,

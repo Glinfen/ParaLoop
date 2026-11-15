@@ -22,6 +22,10 @@ from patchloop.workspace.service import WorkspaceService
 workspace_app = typer.Typer(help="Review, verify and manage persistent Git workspaces.")
 
 
+def worktree_checkout_message(revision: str) -> str:
+    return f"Worktree at {revision}. Uncommitted changes stay in the source checkout."
+
+
 def _settle_maintenance_cancel(store: SQLiteStore, task_id: str, guard: LeaseGuard) -> bool:
     control = store.get_pending_control(task_id)
     if control is None or control.kind != ControlKind.CANCEL:
@@ -139,7 +143,13 @@ def workspace_command(
     repo: Annotated[Path, typer.Option("--repo")] = Path("."),
     json_output: Annotated[bool, typer.Option("--json/--human")] = True,
     mode: Annotated[WorkspaceMode | None, typer.Option("--mode")] = None,
-    base_revision: Annotated[str | None, typer.Option("--base-revision")] = None,
+    base_revision: Annotated[
+        str | None,
+        typer.Option(
+            "--base-revision",
+            help="Starting commit or ref for a worktree. Defaults to HEAD.",
+        ),
+    ] = None,
     scope: Annotated[str, typer.Option("--scope")] = "default",
     paths: Annotated[list[str] | None, typer.Option("--path")] = None,
     command: Annotated[list[str] | None, typer.Option("--arg")] = None,
@@ -221,12 +231,15 @@ def workspace_command(
                 store, manager=manager, ownership=ownership, config_version=session.config_version
             )
             if action == "open":
-                output["data"] = service.open(
+                handle = service.open(
                     session.id,
                     Path(session.workspace_ref),
                     mode=mode or WorkspaceMode(session.workspace_mode),
                     base_revision=base_revision or session.workspace_base_revision,
-                ).model_dump(mode="json")
+                )
+                output["data"] = handle.model_dump(mode="json")
+                if handle.managed_worktree and handle.base_revision:
+                    output["message"] = worktree_checkout_message(handle.base_revision)
             elif action == "status":
                 output["data"] = service.status(identifier)
             elif action == "diff":
@@ -271,6 +284,9 @@ def workspace_command(
             approval_id=exc.approval.id,
             next_command=f"patchloop approval --repo {repo} approve {exc.approval.id}",
         )
+        if action == "open":
+            effect = store.get_effect(exc.approval.effect_id)
+            output["message"] = worktree_checkout_message(effect.arguments_summary["revision"])
         exit_code = 3
     except (RuntimeError, ValueError, KeyError, OSError) as exc:
         output.update(

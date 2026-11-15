@@ -131,7 +131,11 @@ from patchloop.tools import (
 )
 from patchloop.tools.base import Tool
 from patchloop.tools.catalog import repository_tools
-from patchloop.workspace.cli import prepare_session_workspace, workspace_app
+from patchloop.workspace.cli import (
+    prepare_session_workspace,
+    workspace_app,
+    worktree_checkout_message,
+)
 from patchloop.workspace.models import WorkspaceMode
 from patchloop.workspace.service import WorkspaceService
 
@@ -1396,11 +1400,13 @@ def start_session_task(
             ),
         )
     except ApprovalPending as exc:
+        effect = services.store.get_effect(exc.approval.effect_id)
         _echo_json(
             {
                 "schema_version": CLI_SCHEMA_VERSION,
                 "status": "approval_required",
                 "approval_id": exc.approval.id,
+                "message": worktree_checkout_message(effect.arguments_summary["revision"]),
             }
         )
         raise typer.Exit(code=int(CliExitCode.WAITING_FOR_APPROVAL)) from None

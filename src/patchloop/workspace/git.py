@@ -584,20 +584,8 @@ class GitAdapter:
         branch: str | None = None,
     ) -> WorktreeInfo:
         revision = self.resolve_revision(repository, revision)
-        try:
-            filters = self._run(
-                repository,
-                ["config", "--name-only", "--get-regexp", r"^filter\..*\.(smudge|process)$"],
-            )
-        except GitCommandError as exc:
-            if exc.returncode != 1:
-                raise
-            filters = b""
-        overrides: list[str] = []
-        for key_bytes in filters.splitlines():
-            key = key_bytes.decode("utf-8")
-            overrides.extend(["-c", key + "=", "-c", key.rsplit(".", 1)[0] + ".required=false"])
-        args = [*overrides, "worktree", "add"]
+        target = target.resolve()
+        args = ["worktree", "add", "--no-checkout"]
         if branch is None:
             args.append("--detach")
         else:
@@ -605,7 +593,65 @@ class GitAdapter:
                 raise GitError("managed branches must use patchloop/ prefix")
             self._run(repository, ["check-ref-format", "--branch", branch])
             args.extend(["-b", branch])
-        self._run(repository, [*args, "--", str(target.resolve()), revision])
+        self._run(repository, [*args, "--", str(target), revision])
+
+        # A shared core.worktree may name the source checkout. Bind both the index
+        # and the files to the new worktree before materializing the approved commit.
+        git_file = target / ".git"
+        git_dir = Path(
+            os.fsdecode(
+                self._run(
+                    target, [f"--git-dir={git_file}", "rev-parse", "--absolute-git-dir"]
+                ).rstrip(b"\r\n")
+            )
+        )
+        backlink = (git_dir / "gitdir").read_bytes().rstrip(b"\r\n")
+        if (git_dir / os.fsdecode(backlink)).resolve(strict=True) != git_file:
+            raise GitError("new worktree gitdir does not belong to the requested destination")
+        destination = [f"--git-dir={git_dir}", f"--work-tree={target}"]
+        self._run(
+            target,
+            [
+                *destination,
+                "config",
+                "--file",
+                str(git_dir / "config.worktree"),
+                "core.worktree",
+                str(target),
+            ],
+        )
+        try:
+            filters = self._run(
+                target,
+                [
+                    *destination,
+                    "config",
+                    "--null",
+                    "--name-only",
+                    "--get-regexp",
+                    r"^filter\..*\.(smudge|process)$",
+                ],
+            )
+        except GitCommandError as exc:
+            if exc.returncode != 1:
+                raise
+            filters = b""
+        overrides: list[str] = []
+        for key_bytes in filters.split(b"\0")[:-1]:
+            key = key_bytes.decode("utf-8")
+            overrides.extend(["-c", key + "=", "-c", key.rsplit(".", 1)[0] + ".required=false"])
+        self._run(
+            target,
+            [
+                *destination,
+                *overrides,
+                "read-tree",
+                "-m",
+                "-u",
+                "--no-recurse-submodules",
+                revision,
+            ],
+        )
         return next(
             item
             for item in self.worktrees(repository)
