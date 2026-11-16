@@ -547,6 +547,17 @@ class GitAdapter:
         head = self.resolve_revision(repository, revision)
         return self._run(repository, ["cat-file", "blob", head + ":" + relative])
 
+    def uses_text_merge(self, repository: Path, relative: str) -> bool:
+        fields = self._run(repository, ["check-attr", "-z", "merge", "--", relative]).split(b"\0")
+        if len(fields) != 4 or fields[2] not in {b"set", b"text", b"unspecified"}:
+            return False
+        if fields[2] == b"unspecified":
+            default = self._result(repository, ["config", "--get", "merge.default"])
+            return default.returncode == 1 or (
+                default.returncode == 0 and default.stdout.strip() == b"text"
+            )
+        return True
+
     def diff(self, repository: Path, relative: str, *, staged: bool = False) -> str:
         args = ["diff", "--no-ext-diff", "--no-textconv"]
         if staged:

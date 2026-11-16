@@ -17,6 +17,7 @@ from patchloop.persistence import SQLiteStore
 from patchloop.persistence_contracts import LeaseConflict, StaleVersion
 from patchloop.project.models import (
     Checks,
+    CoordinationMode,
     JobStatus,
     Project,
     ProjectConflict,
@@ -85,6 +86,8 @@ class ProjectService:
         checks: Checks,
         execution: TaskExecutionConfig,
         env_file: Path | None = None,
+        *,
+        coordination: CoordinationMode = "off",
     ) -> Project:
         check_snapshot(checks)
         info = self.git.discover(root)
@@ -104,6 +107,7 @@ class ProjectService:
                 "execution": execution.model_dump(mode="json"),
                 "policy": policy.fingerprint,
                 "env_file": str(env_file) if env_file else None,
+                **({"coordination": coordination} if coordination != "off" else {}),
             }
         )
         project = self.projects.register(
@@ -115,6 +119,7 @@ class ProjectService:
                 initial_sha=sha,
                 checks=checks,
                 execution=execution,
+                coordination=coordination,
                 env_file=env_file,
                 policy_fingerprint=policy.fingerprint,
                 config_digest=config,
@@ -300,6 +305,7 @@ class ProjectService:
         )
         return {
             "project_id": project.id,
+            "coordination": project.coordination,
             "status": project.status,
             "phase": project.phase,
             "reason": project.reason,

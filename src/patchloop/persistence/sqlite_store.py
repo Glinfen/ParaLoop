@@ -781,6 +781,9 @@ class SQLiteStore(SQLiteWorkspaceMixin):
     ) -> SessionEvent:
         return sessions.append_event(self._resources, event, expected_sequence=expected_sequence)
 
+    def get_session_event(self, event_id: str) -> SessionEvent | None:
+        return sessions.get_event(self._resources, event_id)
+
     def prepare_request_history(
         self,
         task_id: str,

@@ -168,7 +168,12 @@ class ModelPhase:
             specs = context.frozen_tools if append_only else self.gateway.specifications()
             self._record_request_history(task, frame, specs)
             frame.checkpoint, progress.messages = self._inputs.consume(
-                task, frame.checkpoint, progress.messages
+                task,
+                frame.checkpoint,
+                progress.messages,
+                observations=self.gateway.step_observations()
+                if pending_id is None and self.gateway.step_observations is not None
+                else (),
             )
         step = persisted_step or AgentStep(
             task_id=task.id,

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Protocol
 
@@ -73,12 +73,14 @@ class SessionInputService:
         task: Task,
         state: RuntimeCheckpoint,
         messages: list[ModelMessage],
+        *,
+        observations: Sequence[tuple[SessionEvent, str]] = (),
     ) -> tuple[RuntimeCheckpoint, list[ModelMessage]]:
         if self.state_store is None or task.session_id is None:
             return state, messages
         turns = self.pending(task, state.consumed_input_sequence)
         extras = self.state_store.pending_step_messages(task.id, state.next_step_index)
-        if not turns and not extras:
+        if not turns and not extras and not observations:
             return state, messages
         pending_request_id = state.pending_provider_request_id
         if turns and pending_request_id is not None:
@@ -126,13 +128,20 @@ class SessionInputService:
                 if turn.role is TurnRole.USER and turn.task_id in {None, task.id}
             ],
         )
+        if observations:
+            self._append_messages(
+                task,
+                updated_messages,
+                [ModelMessage(role="user", content=content) for _, content in observations],
+            )
         updated = state.model_copy(
             update={
                 "messages": updated_messages,
                 "consumed_input_sequence": turns[-1].sequence
                 if turns
                 else state.consumed_input_sequence,
-                "admitting_event_ids": tuple(e.id for e in extras),
+                "admitting_event_ids": tuple(e.id for e in extras)
+                + tuple(e.id for e, _ in observations),
                 "pending_provider_request_id": None,
             }
         )

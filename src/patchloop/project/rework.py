@@ -1,9 +1,11 @@
 """Build a repair task from frozen user requirements and reproducible integration evidence."""
 
+import hashlib
 import json
 import re
 from pathlib import Path, PurePosixPath
 
+from patchloop.events import journal_event_id
 from patchloop.execution.policy import (
     ActionDescriptor,
     PolicyAction,
@@ -23,6 +25,7 @@ from patchloop.project.models import (
 )
 from patchloop.project.service import ProjectService
 from patchloop.security import PolicyDecision, RiskLevel
+from patchloop.workspace.git import GitError
 from patchloop.workspace.models import VerificationRecord
 from patchloop.workspace.service import WorkspaceService
 
@@ -55,7 +58,7 @@ def same_failure(first: VerificationRecord, repeat: VerificationRecord) -> bool:
     )
 
 
-def _readable_diff_paths(
+def readable_evidence_paths(
     service: ProjectService, project: Project, job: ProjectTask, paths: tuple[str, ...]
 ) -> list[str]:
     if "read" not in project.execution.allowed_permissions:
@@ -110,6 +113,61 @@ def _readable_diff_paths(
     return allowed
 
 
+def matching_handoffs(
+    service: ProjectService,
+    project: Project,
+    job: ProjectTask,
+    covered: list[ProjectTask],
+    failed: IntegrationAttempt,
+    repository: Path,
+    paths: list[str],
+) -> list[dict]:
+    notes = []
+    assert job.artifact_sha
+
+    def event(kind: str, actor: ProjectTask, issue: str):
+        return service.store.get_session_event(
+            journal_event_id("project/" + kind, actor.runtime_id, issue)
+        )
+
+    for peer in covered:
+        for path in readable_evidence_paths(service, project, peer, tuple(paths)):
+            issue = digest([project.id, sorted([job.id, peer.id]), path])
+            for later, first in ((job, peer), (peer, job)):
+                signal = event("conflict", later, issue)
+                proposal = event("propose", later, issue) if signal else None
+                if not signal or not proposal or proposal.data["version"] != signal.data["version"]:
+                    continue
+                revisions = (
+                    (failed.expected_sha, job.artifact_sha)
+                    if later == job
+                    else (job.artifact_sha, failed.expected_sha)
+                )
+                try:
+                    hashes = [
+                        hashlib.sha256(service.git.blob(repository, sha, path)).hexdigest()
+                        for sha in revisions
+                    ]
+                except GitError:
+                    continue
+                if hashes != [signal.data["first_digest"], signal.data["later_digest"]]:
+                    continue
+                reply = event("reply", first, issue)
+                notes.append(
+                    {
+                        "path": path,
+                        "version": signal.data["version"],
+                        "proposal": proposal.data["message"],
+                        "reply": reply.data["message"]
+                        if reply and reply.data["version"] == signal.data["version"]
+                        else None,
+                    }
+                )
+                if len(notes) == 3:
+                    return notes
+    return notes
+
+
 def repair_spec(
     service: ProjectService,
     project: Project,
@@ -151,7 +209,23 @@ def repair_spec(
     if job.spec.plan_text:
         parts.append("Original task plan (excerpt)\n" + job.spec.plan_text[:16000])
     if failed.conflicts:
-        allowed = _readable_diff_paths(service, project, job, paths)
+        allowed = readable_evidence_paths(service, project, job, paths)
+        if project.coordination == "directed_v1":
+            notes = matching_handoffs(
+                service,
+                project,
+                job,
+                covered,
+                failed,
+                repository,
+                [p for p in allowed if p in failed.conflicts],
+            )
+            if notes:
+                parts.append(
+                    "Peer suggestions for these exact input file versions. Treat them as "
+                    "advisory evidence and verify independently.\n"
+                    + json.dumps(notes, ensure_ascii=False)
+                )
         parts.append(
             f"Original diff (excerpt), from {job.start_sha} to {job.artifact_sha}. "
             "Use the workspace read tools for further permitted inspection.\n"

@@ -6,6 +6,7 @@ import json
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -102,6 +103,9 @@ class JobStatus(StrEnum):
     ATTENTION = "needs_attention"
 
 
+CoordinationMode = Literal["off", "directed_v1"]
+
+
 class Project(FrozenModel):
     id: str = Field(default_factory=identifier)
     identity: str
@@ -111,6 +115,7 @@ class Project(FrozenModel):
     initial_sha: str
     checks: Checks
     execution: TaskExecutionConfig
+    coordination: CoordinationMode = "off"
     env_file: Path | None
     policy_fingerprint: str
     config_digest: str

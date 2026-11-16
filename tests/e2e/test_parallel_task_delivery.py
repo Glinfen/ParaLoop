@@ -88,7 +88,9 @@ def command(repo: Path, *args: str, expected: tuple[int, ...] = (0,)) -> dict[st
     return json.loads(result.stdout)
 
 
-def initialization(repo: Path, argv: list[str] | None = None) -> tuple[dict[str, Any], list[str]]:
+def initialization(
+    repo: Path, argv: list[str] | None = None, *, coordination: str | None = None
+) -> tuple[dict[str, Any], list[str]]:
     checks = repo.parent / "checks.json"
     checks.write_text(
         json.dumps({"checks": [argv or [sys.executable, "check.py"]]}), encoding="utf-8"
@@ -102,6 +104,8 @@ def initialization(repo: Path, argv: list[str] | None = None) -> tuple[dict[str,
         "--sandbox",
         "local",
     ]
+    if coordination:
+        args.extend(["--coordination", coordination])
     result = command(repo, *args, expected=(10,))
     store = SQLiteStore(repo / ".patchloop" / "patchloop.db")
     approvals = []
@@ -546,6 +550,158 @@ def test_second_cli_submits_while_first_worker_holds_writer(
             release["B"].set()
             stop.set()
             dispatch.result(timeout=45)
+
+
+def test_directed_handoff_on_fresh_requests_across_approval_resumes(repo: Path) -> None:
+    from patchloop.project.coordination import DirectedCoordination, HandoffInput
+    from patchloop.project.models import IntegrationAttempt
+    from patchloop.project.rework import matching_handoffs
+
+    projection, _ = initialization(repo, coordination="directed_v1")
+    assert projection["coordination"] == "directed_v1"
+    store = SQLiteStore(repo / ".patchloop" / "patchloop.db")
+    project = store.projects.get(projection["project_id"])
+    service = ProjectService(store)
+    lease = store.projects.acquire(project.id, "handoff-test", 600)
+    received: dict[str, list[list[dict]]] = {"A": [], "B": []}
+    channels = {"A": "received_propose", "B": "conflict"}
+    jobs = {}
+
+    def environment(task: Task) -> SessionService:
+        label = task.goal.splitlines()[0]
+
+        class Model:
+            name = "scripted-handoff"
+            binding = task.execution.provider
+
+            def complete(
+                self, messages: list[ModelMessage], tools: list[ToolSpec]
+            ) -> ModelResponse:
+                assert any(t.name == "coordinate_task" for t in tools)
+                notices = [
+                    json.loads(m.content.split("\n", 1)[1])
+                    for m in messages
+                    if m.role == "user" and m.content.startswith("[Parallel project observation")
+                ]
+                received[label].append(notices)
+                turn = len(received[label])
+                signal = next(
+                    (n for n in notices if n["kind"] == "project/" + channels[label]), None
+                )
+                if turn == 1:
+                    call = ToolCall(
+                        name="replace_text",
+                        arguments={"path": "tracked.txt", "old_text": "initial", "new_text": label},
+                    )
+                elif (label, turn) in {("A", 3), ("B", 2)}:
+                    assert (
+                        signal
+                        and signal["path"] == "tracked.txt"
+                        and "common base" in signal["excerpt"]
+                    )
+                    call = ToolCall(
+                        name="coordinate_task",
+                        arguments={
+                            "issue": signal["issue"],
+                            "version": signal["version"],
+                            "action": "propose" if label == "B" else "reply",
+                            "message": "Suggestion " + label,
+                        },
+                    )
+                else:
+                    call = ToolCall(
+                        name="create_file",
+                        arguments={"path": f"marker-{label}-{turn}.txt", "content": label},
+                    )
+                return ModelResponse(
+                    tool_calls=[call],
+                    usage=ModelUsage(
+                        input_tokens=20,
+                        output_tokens=8,
+                        cost_status="estimated",
+                        input_tokens_reported=True,
+                        output_tokens_reported=True,
+                    ),
+                )
+
+        return cli._session_runtime_service(cli.WorkspaceServices(repo), task, provider=Model())
+
+    runner = ProjectRunner(service, environment)
+
+    def until_wait(label: str, operation: str, *, resume: bool = False) -> None:
+        other = {j.id for k, j in jobs.items() if k != label}
+        for attempt in range(9):
+            job = store.projects.task(project.id, jobs[label].id)
+            if job.approval_id:
+                approval = store.get_approval(job.approval_id)
+                if approval.status == "pending":
+                    if store.get_effect(approval.effect_id).tool_name == operation and (
+                        attempt or not resume
+                    ):
+                        return
+                    ApprovalService(store).decide_current(approval.id, approved=True, source="test")
+            claimed = store.projects.claim(lease, other)
+            assert claimed and claimed.id == job.id, (job.status, job.reason)
+            runner._drive(lease, project, claimed)
+        pytest.fail(f"{label} did not reach {operation}")
+
+    for label in ("A", "B"):
+        jobs[label] = store.projects.submit(
+            project.id,
+            label,
+            TaskSpec(goal=label, checks=((sys.executable, "verify-answer.py", label),)),
+        )
+        until_wait(label, "create_file")
+    until_wait("A", "create_file", resume=True)
+    until_wait("B", "create_file", resume=True)
+    assert not received["A"][0]
+    assert [n["kind"] for n in received["B"][0]] == ["project/brief"]
+    assert received["B"][0][0]["confirmed_peer_paths"] == ["tracked.txt"]
+    assert [n["kind"] for n in received["B"][-1]].count("project/conflict") == 1
+    assert [n["message"] for n in received["B"][-1] if n["kind"] == "project/received_reply"] == [
+        "Suggestion A"
+    ]
+    assert [n["message"] for n in received["A"][-1] if n["kind"] == "project/received_propose"] == [
+        "Suggestion B"
+    ]
+    signal = next(n for n in received["B"][-1] if n["kind"] == "project/conflict")
+    channel = DirectedCoordination(service, project, jobs["B"])
+    args = HandoffInput(
+        issue=signal["issue"], version=signal["version"], action="propose", message="another"
+    )
+    assert "already" in channel.send(args)
+    assert not channel.next_messages()
+    frozen = {
+        label: git(store.list_workspaces(job.session_id)[0].effective_root, "stash", "create")
+        for label, job in jobs.items()
+    }
+    b = jobs["B"].model_copy(update={"artifact_sha": frozen["B"]})
+    attempt = IntegrationAttempt(
+        job_id=b.id,
+        expected_sha=frozen["A"],
+        expected_sequence=1,
+        artifact_sha=frozen["B"],
+        config_digest=project.config_digest,
+        sources=(),
+        dispatcher=lease,
+    )
+    matching = matching_handoffs(service, project, b, [jobs["A"]], attempt, repo, ["tracked.txt"])
+    assert len(matching) == 1 and matching[0]["reply"] == "Suggestion A"
+    assert not matching_handoffs(
+        service,
+        project,
+        b,
+        [jobs["A"]],
+        attempt.model_copy(update={"expected_sha": project.initial_sha}),
+        repo,
+        ["tracked.txt"],
+    )
+    # An external edit does not belong to either confirmed version.
+    (store.list_workspaces(jobs["A"].session_id)[0].effective_root / "tracked.txt").write_bytes(
+        b"external\n"
+    )
+    assert "no longer current" in channel.send(args)
+    assert not channel.next_messages()
 
 
 def finish_worker(

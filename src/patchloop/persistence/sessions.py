@@ -582,6 +582,14 @@ def append_event(
         return assigned
 
 
+def get_event(resources: StoreResources, event_id: str) -> SessionEvent | None:
+    with connect(resources.path) as connection:
+        row = connection.execute(
+            "SELECT payload_json FROM session_events WHERE id=?", (event_id,)
+        ).fetchone()
+    return SessionEvent.model_validate_json(row[0]) if row else None
+
+
 def list_events(
     resources: StoreResources, session_id: str, *, after_sequence: int = 0
 ) -> list[SessionEvent]:

@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from patchloop.context.history import history_id
 from patchloop.domain import ErrorKind, ToolAdditionalContext, ToolCall, ToolFailureV1, ToolResult
-from patchloop.events import Event, EventLogger
+from patchloop.events import Event, EventLogger, SessionEvent
 from patchloop.execution.policy import (
     ActionDescriptor,
     PolicyAction,
@@ -438,6 +438,7 @@ class ToolGateway:
         self.ownership_assertion = ownership_assertion
         self.history: list[ToolResult] = []
         self.claim_validator: Callable[[str, ToolCall], bool] | None = None
+        self.step_observations: Callable[[], list[tuple[SessionEvent, str]]] | None = None
         self._executed_claims: set[tuple[str, str]] = set()
         self._consumed_approval_calls: set[tuple[str, str]] = set()
 

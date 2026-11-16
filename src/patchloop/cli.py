@@ -503,19 +503,26 @@ def _session_runtime_service(
         else create_command_sandbox(task.execution)
     )
     trace = EventLogger(_state_dir(services.repository) / "traces" / f"{task.id}.jsonl")
-    gateway = ToolGateway(
-        ToolContext(Path(task.repository), sandbox),
-        _all_tools(
-            layered=task.execution.append_only_optimization == "layered_v1",
-            recovery=task.execution.tool_contract_version == "recovery_v1",
-            edit_recovery=task.execution.edit_recovery_policy == "last_edit_v1",
-            retrieval_profile=task.execution.retrieval_profile,
-            jedi_navigation=task.execution.python_navigation == "jedi_v1",
-            python_index=task.execution.python_code_intelligence,
-        ),
-        trace,
-        policy,
+    tools = _all_tools(
+        layered=task.execution.append_only_optimization == "layered_v1",
+        recovery=task.execution.tool_contract_version == "recovery_v1",
+        edit_recovery=task.execution.edit_recovery_policy == "last_edit_v1",
+        retrieval_profile=task.execution.retrieval_profile,
+        jedi_navigation=task.execution.python_navigation == "jedi_v1",
+        python_index=task.execution.python_code_intelligence,
     )
+    channel = None
+    if project and project.coordination == "directed_v1":
+        from patchloop.project.coordination import CoordinateTaskTool, DirectedCoordination, present
+        from patchloop.project.service import ProjectService
+
+        job = services.store.projects.task(project.id, task.id.removeprefix("project-dev-"))
+        if not job.repair_for:
+            channel = DirectedCoordination(ProjectService(services.store), project, job)
+            tools.append(CoordinateTaskTool(channel))
+    gateway = ToolGateway(ToolContext(Path(task.repository), sandbox), tools, trace, policy)
+    if channel is not None:
+        gateway.step_observations = lambda: [(e, present(e)) for e in channel.next_messages()]
     runtime = AgentRuntime(
         provider,
         gateway,

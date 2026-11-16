@@ -12,7 +12,13 @@ import typer
 
 from patchloop.domain import TaskExecutionConfig
 from patchloop.persistence import SQLiteStore
-from patchloop.project.models import Checks, ProjectConflict, ProjectStatus, TaskSpec
+from patchloop.project.models import (
+    Checks,
+    CoordinationMode,
+    ProjectConflict,
+    ProjectStatus,
+    TaskSpec,
+)
 from patchloop.project.runner import ProjectRunner
 from patchloop.project.service import ProjectService
 from patchloop.providers.config import ProfileResolver
@@ -71,6 +77,7 @@ def initialize(
     model: Annotated[str | None, typer.Option("--model")] = None,
     provider_config: Annotated[Path | None, typer.Option("--provider-config")] = None,
     env_file: Annotated[Path | None, typer.Option("--env-file")] = None,
+    coordination: Annotated[CoordinationMode, typer.Option("--coordination")] = "off",
 ) -> None:
     with project_errors():
         root, service = ctx.obj
@@ -84,7 +91,12 @@ def initialize(
             allowed_permissions=["read", "write", "execute"],
         )
         project = service.initialize(
-            root, base, Checks.model_validate_json(checks.read_bytes()), execution, env_file
+            root,
+            base,
+            Checks.model_validate_json(checks.read_bytes()),
+            execution,
+            env_file,
+            coordination=coordination,
         )
         emit(service.project_status(project))
         if project.status == ProjectStatus.WAITING:
