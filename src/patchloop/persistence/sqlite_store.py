@@ -62,6 +62,7 @@ from patchloop.persistence_contracts import (
     ProviderAttemptOutcome,
     ProviderAttemptRecord,
     ProviderRequestRecord,
+    RequestHistory,
     WorkspaceLeaseGuard,
 )
 from patchloop.providers.base import (
@@ -334,6 +335,9 @@ class SQLiteStore(SQLiteWorkspaceMixin):
     def append_turn(self, turn: Turn, *, expected_version: int | None = None) -> Turn:
         return sessions.append_turn(self._resources, turn, expected_version=expected_version)
 
+    def initial_dialogue(self, task: Task) -> tuple[list[Turn], int]:
+        return sessions.initial_dialogue(self._resources, task)
+
     def list_turns(self, session_id: str, *, after_sequence: int = 0) -> list[Turn]:
         return sessions.list_turns(self._resources, session_id, after_sequence=after_sequence)
 
@@ -479,10 +483,19 @@ class SQLiteStore(SQLiteWorkspaceMixin):
         )
 
     def begin_provider_request(
-        self, record: ProviderRequestRecord, *, lease_guard: LeaseGuard
+        self,
+        record: ProviderRequestRecord,
+        *,
+        lease_guard: LeaseGuard,
+        request_history: RequestHistory | None = None,
+        explicit_retry: bool = False,
     ) -> ProviderRequestRecord:
         return provider_requests.begin_provider_request(
-            self._resources, record, lease_guard=lease_guard
+            self._resources,
+            record,
+            lease_guard=lease_guard,
+            request_history=request_history,
+            explicit_retry=explicit_retry,
         )
 
     def begin_provider_attempt(
@@ -769,30 +782,18 @@ class SQLiteStore(SQLiteWorkspaceMixin):
     ) -> SessionEvent:
         return sessions.append_event(self._resources, event, expected_sequence=expected_sequence)
 
-    def prepare_request_history(
-        self,
-        task_id: str,
-        step: int,
-        epoch: int,
-        revision: int,
-        header: dict[str, Any],
-        context: dict[str, Any],
-        *,
-        lease_guard: LeaseGuard,
-    ) -> None:
-        sessions.prepare_request_history(
-            self._resources,
-            task_id,
-            step,
-            epoch,
-            revision,
-            header,
-            context,
-            lease_guard=lease_guard,
-        )
+    def tool_change_projection(
+        self, task: Task, step: int, names: list[str]
+    ) -> tuple[str | None, set[str], set[str]]:
+        return sessions.tool_change_projection(self._resources, task, step, names)
 
     def pending_step_messages(self, task_id: str, step: int) -> list[SessionEvent]:
         return sessions.pending_step_messages(self._resources, task_id, step)
+
+    def admitted_step_sources(
+        self, task_id: str, step: int
+    ) -> tuple[list[Turn], list[SessionEvent]]:
+        return sessions.admitted_step_sources(self._resources, task_id, step)
 
     def list_events(self, session_id: str, *, after_sequence: int = 0) -> list[SessionEvent]:
         return sessions.list_events(self._resources, session_id, after_sequence=after_sequence)

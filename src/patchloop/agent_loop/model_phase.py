@@ -19,7 +19,6 @@ from patchloop.context import (
     ContextEngine,
     ContextWindow,
 )
-from patchloop.context.presentation import semantic_hash
 from patchloop.context.service import ContextService
 from patchloop.domain import (
     AgentStep,
@@ -153,8 +152,10 @@ class ModelPhase:
             and (saved_request is None or saved_request.response is None)
             and bool(self._inputs.pending(task, frame.checkpoint.consumed_input_sequence))
         )
-        if newer_input and context.pending_compaction is None:
-            replay_prompt = False
+        if newer_input:
+            self._model_calls.check_retry_target(None)
+            if context.pending_compaction is None:
+                replay_prompt = False
         frozen_request = saved_request is not None and not newer_input
         fresh = (
             persisted_step is None
@@ -162,14 +163,13 @@ class ModelPhase:
             and not replay_prompt
             and context.pending_compaction is None
         )
-        header_output_limit = self._ordinary_output_limit(task) if fresh else None
         if fresh:
             # Names advertised to the model come from this epoch's effective tool list.
             specs = context.frozen_tools if append_only else self.gateway.specifications()
-            self._record_request_history(task, frame, specs)
             frame.checkpoint, progress.messages = self._inputs.consume(
                 task, frame.checkpoint, progress.messages
             )
+
         step = persisted_step or AgentStep(
             task_id=task.id,
             index=step_index,
@@ -195,6 +195,27 @@ class ModelPhase:
                 else context.frozen_tools
             )
         )
+        tool_change = None
+        if persisted_step is None and not frozen_request and self.state_store and task.session_id:
+            change, admitted, provisional = self.state_store.tool_change_projection(
+                task, step_index, [t.name for t in progress.tool_specifications]
+            )
+            if fresh:
+                # Replace only unsent declarations when a checkpoint is rebuilt.
+                progress.messages = [
+                    m
+                    for m in progress.messages
+                    if m.role != "developer"
+                    or m.content in admitted
+                    or (m.tool_change_step != step_index and m.content not in provisional)
+                ]
+            if change:
+                tool_change = ModelMessage(
+                    role="developer", content=change, tool_change_step=step_index
+                )
+                if tool_change not in progress.messages:
+                    self._bridge.append_messages(task, progress.messages, [tool_change])
+                    tool_change = progress.messages[-1]
         finalizing = False
         if task.execution.exploration_policy == "bounded_v1":
             frame.checkpoint, decision = self._prepare_exploration_request(
@@ -228,6 +249,7 @@ class ModelPhase:
             if persisted_step is None:
                 step.consumed_input_sequence = frame.checkpoint.consumed_input_sequence
         else:
+            required_inputs = self._inputs.required_window_inputs(task, step_index)
             try:
                 window, layered_memory, memory_projection = self._context_service.prepare_legacy(
                     self._bridge.turn_input(task),
@@ -235,8 +257,11 @@ class ModelPhase:
                     progress.tool_specifications,
                     context_engine,
                     step_index,
+                    required_inputs,
                 )
             except ContextBudgetError as exc:
+                if required_inputs:
+                    raise ProviderError(ProviderErrorKind.CONTEXT_LIMIT, str(exc)) from exc
                 raise PhaseFailure(ErrorKind.BUDGET_EXCEEDED, str(exc)) from exc
         if (
             task.execution.context_budget_policy == "harness_window_v2"
@@ -257,6 +282,7 @@ class ModelPhase:
             if decision.error_kind is not None:
                 raise PhaseFailure(decision.error_kind, decision.reason or "")
             window = window.model_copy(update={"messages": list(progress.messages)})
+        window = _keep_tool_change(window, progress.messages, tool_change)
         self._context_service.observe_window(window)
         self._bridge.emit_built(
             task,
@@ -363,6 +389,7 @@ class ModelPhase:
                         replay=False,
                     )
                     progress.messages = list(window.messages)
+                    window = _keep_tool_change(window, progress.messages, tool_change)
                     provider_request_id = self._provider_request_id(
                         task,
                         purpose=ProviderRequestPurpose.AGENT_STEP,
@@ -384,16 +411,6 @@ class ModelPhase:
                         "ordinary request cannot fit before freezing",
                         details=admission.model_dump(mode="json"),
                     )
-        if (
-            response is None
-            and not self._model_calls.request_exists(provider_request_id)
-            and (
-                not fresh
-                or context.epoch_generation != epoch_before_context
-                or self._ordinary_output_limit(task) != header_output_limit
-            )
-        ):
-            self._record_request_history(task, frame, progress.tool_specifications)
         prepared_request = self._context_service.freeze_request(
             self._bridge.turn_input(task),
             step_index,
@@ -629,52 +646,17 @@ class ModelPhase:
             self._context_service.pending_compaction,
         )
 
-    def _record_request_history(
-        self, task: Task, frame: AdvanceFrame, tools: list[ToolSpec]
-    ) -> None:
-        guard = self._scope.lease_guard()
-        if self.state_store is None or task.session_id is None or guard is None:
-            return
-        binding = self.provider_binding
-        header = {
-            "protocol": binding.protocol.value,
-            "dialect": binding.dialect.value,
-            "generation": binding.generation.model_dump(mode="json"),
-            "max_output_tokens": self._ordinary_output_limit(task),
-            "streaming": binding.transport.streaming,
-            "tools": [t.model_dump(mode="json") for t in tools],
-        }
-        context = {
-            "profile": binding.profile_id,
-            "route": semantic_hash({"base_url": binding.base_url}),
-            "model": binding.model,
-            "protocol": binding.protocol.value,
-            "window": binding.capabilities.context_window_tokens,
-            "input_window": task.budget.max_context_tokens,
-            "prompt_layout": task.execution.prompt_cache_layout.value,
-            "prompt_optimization": task.execution.append_only_optimization,
-        }
-        self.state_store.prepare_request_history(
-            task.id,
-            frame.progress.next_step_index,
-            self._context_service.epoch_generation,
-            frame.checkpoint.consumed_input_sequence,
-            header,
-            context,
-            lease_guard=guard,
-        )
 
     def _ordinary_output_limit(self, task: Task) -> int | None:
         return self._model_calls.ordinary_output_limit(self._model_call_policy(task))
 
     def _execute_request(self, task: Task, request: ProviderRequest) -> ModelResponse:
         policy = self._model_call_policy(task)
+        existing = self._model_calls.request_exists(request.request_id)
         return self._model_calls.execute(
             policy,
             request,
-            None
-            if self._model_calls.request_exists(request.request_id)
-            else self._request_admission_policy(task, request),
+            None if existing else self._request_admission_policy(task, request),
             emit=lambda name, data: self._emit(name, task, data),
         )
 
@@ -694,3 +676,15 @@ class ModelPhase:
             epoch_generation=epoch_generation,
             input_revision=input_revision,
         )
+
+
+def _keep_tool_change(
+    window: ContextWindow, messages: list[ModelMessage], change: ModelMessage | None
+) -> ContextWindow:
+    """Keep the current declaration visible even when older history was compacted."""
+    if change is None or change in window.messages:
+        return window
+    visible = [*window.messages, change]
+    if change not in messages:
+        messages.append(change)
+    return window.model_copy(update={"messages": visible})

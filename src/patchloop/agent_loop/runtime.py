@@ -9,6 +9,7 @@ preflight pause path; validation, lease and cleanup errors can propagate.
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import suppress
 
 from patchloop.agent_loop.assembly import RuntimeAssembly
 from patchloop.agent_loop.contracts import RunReady
@@ -17,6 +18,7 @@ from patchloop.context import (
 )
 from patchloop.domain import (
     Task,
+    TaskOutcome,
     TaskRuntimeCondition,
 )
 from patchloop.events import EventLogger
@@ -39,6 +41,7 @@ from patchloop.providers.contracts import (
     ProviderBinding,
     ProviderError,
 )
+from patchloop.storage import TaskNotFoundError
 from patchloop.tools.gateway import ToolGateway
 
 
@@ -100,17 +103,23 @@ class AgentRuntime:
         self._assembly.scope.manager = self.ownership_manager
         with self._assembly.scope.execution(task) as prepared:
             self.ownership_manager = self._assembly.scope.manager
-            if self.state_store is not None:
-                try:
+            try:
+                if self.state_store is not None:
                     prepared = bind_or_validate_provider(
                         prepared,
                         self.provider_binding,
                         self.state_store,
                         self._assembly.scope.lease_guard(),
                     )
-                except ProviderError as exc:
-                    return self._assembly.lifecycle.pause_for_provider_error(prepared, exc)
-            return action(prepared)
+            except ProviderError as exc:
+                result = self._assembly.lifecycle.pause_for_provider_error(prepared, exc)
+            else:
+                result = action(prepared)
+        if self.state_store is not None and result.outcome is TaskOutcome.ACTIVE:
+            released = self.state_store.get_task(result.id)
+            if released.version != result.version:
+                return released
+        return result
 
     def run(self, task: Task) -> Task:
         def initialize(owned_task: Task) -> Task:
@@ -125,6 +134,9 @@ class AgentRuntime:
         *,
         retry_provider_request_id: str | None = None,
     ) -> Task:
+        if checkpoint.task_id != task.id:
+            raise ValueError("checkpoint does not belong to task")
+
         if retry_provider_request_id is not None:
             current = self.state_store.get_task(task.id) if self.state_store else task
             if current.runtime_condition not in {
@@ -133,14 +145,31 @@ class AgentRuntime:
                 TaskRuntimeCondition.IDLE,
             }:
                 raise ValueError("explicit retry requires a paused checkpoint or interrupted owner")
-        return self._with_execution_ownership(
-            task,
-            lambda owned_task: self._drive(
+
+        def restore(owned_task: Task) -> Task:
+            state = checkpoint
+            if self.state_store is not None:
+                # Direct callers can import a checkpoint before the first local save.
+                with suppress(TaskNotFoundError):
+                    durable = self.state_store.get_checkpoint(owned_task.id)
+                    if (
+                        self._assembly.scope.claimed_task_version != task.version
+                        or durable.updated_at != checkpoint.updated_at
+                        # Older writers could admit an inbox item without changing the timestamp.
+                        or durable.messages != checkpoint.messages
+                        or durable.consumed_input_sequence > checkpoint.consumed_input_sequence
+                        or durable.next_step_index > checkpoint.next_step_index
+                    ):
+                        state = durable
+            return self._drive(
                 self._assembly.lifecycle.restore(
-                    owned_task, checkpoint, retry_provider_request_id=retry_provider_request_id
+                    owned_task,
+                    state,
+                    retry_provider_request_id=retry_provider_request_id,
                 )
-            ),
-        )
+            )
+
+        return self._with_execution_ownership(task, restore)
 
     def _drive(self, ready: RunReady | Task) -> Task:
         if isinstance(ready, Task):

@@ -7,8 +7,10 @@ from datetime import UTC, datetime
 import patchloop.persistence.codec as codec
 import patchloop.persistence.guards as guards
 import patchloop.persistence.journal as journal
+import patchloop.persistence.recovery as recovery
 import patchloop.persistence.rows as db_rows
 from patchloop.domain import (
+    TaskOutcome,
     TaskRuntimeCondition,
 )
 from patchloop.events import (
@@ -16,6 +18,7 @@ from patchloop.events import (
     lease_owner_summary,
 )
 from patchloop.execution.models import (
+    ControlRequest,
     Execution,
     ExecutionStatus,
     WorkspaceLease,
@@ -210,14 +213,14 @@ def release_execution(resources: StoreResources, lease_guard: LeaseGuard, *, now
         db_rows.write_execution_row(resources, connection, released)
         task = db_rows.require_task(resources, connection, released.task_id)
         if task.runtime_condition is TaskRuntimeCondition.RUNNING:
-            idle_task = task.model_copy(
+            task = task.model_copy(
                 update={
                     "runtime_condition": TaskRuntimeCondition.IDLE,
                     "version": task.version + 1,
                     "updated_at": now,
                 }
             )
-            db_rows.write_task_row(resources, connection, idle_task)
+            db_rows.write_task_row(resources, connection, task)
         if task.session_id is not None:
             journal.journal(
                 resources,
@@ -235,6 +238,16 @@ def release_execution(resources: StoreResources, lease_guard: LeaseGuard, *, now
                     "recovery_advice": "safe to acquire a new execution lease",
                 },
             )
+        if task.outcome is TaskOutcome.ACTIVE:
+            pending = connection.execute(
+                "SELECT payload_json FROM control_requests WHERE task_id=? AND kind='cancel' "
+                "AND status IN ('requested','acknowledged') ORDER BY requested_at LIMIT 1",
+                (task.id,),
+            ).fetchone()
+            if pending:
+                recovery._cancel_tx(
+                    resources, connection, task, ControlRequest.model_validate_json(pending[0])
+                )
 
 
 def assert_execution(

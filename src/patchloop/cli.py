@@ -6,7 +6,8 @@ import hashlib
 import json
 import os
 import subprocess
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import IntEnum
@@ -58,6 +59,7 @@ from patchloop.evaluation import (
 )
 from patchloop.events import EventLogger, lease_owner_summary
 from patchloop.execution.approvals import ApprovalPending, ApprovalService
+from patchloop.execution.model_calls import pause_provider_on_keyboard_interrupt
 from patchloop.execution.models import Approval, Effect
 from patchloop.execution.policy import ApprovalScopeKind
 from patchloop.execution.policy_config import load_policy_configuration
@@ -277,6 +279,9 @@ def _echo_json_line(value: object) -> None:
 
 
 def _command_error(exc: Exception) -> Never:
+    if isinstance(exc, typer.Exit):
+        # An interactive handler already emitted the control result and exit code.
+        raise exc
     message = exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)
     conflict_types = (
         ApprovalConflict,
@@ -547,28 +552,17 @@ class _ProviderEventWriter:
 
 
 class _HumanProviderWriter:
-    """Render safe lifecycle progress while buffering text across chunk boundaries."""
+    """Render transport progress. The task result owns publication of the answer."""
 
     def __init__(self) -> None:
-        self.redactor = SecretRedactor()
-        self._text: list[str] = []
         self._reasoning_announced = False
 
     def __call__(self, event: ProviderEvent) -> None:
-        if event.type.value == "text_delta":
-            self._text.append(event.delta or "")
-        elif event.type.value == "reasoning_delta" and not self._reasoning_announced:
+        if event.type.value == "reasoning_delta" and not self._reasoning_announced:
             typer.echo("[provider] reasoning", err=True)
             self._reasoning_announced = True
         elif event.type.value in {"request_started", "attempt_started", "request_failed"}:
             typer.echo(f"[provider] {event.type.value}", err=True)
-        elif event.type.value == "response_completed":
-            self.flush()
-
-    def flush(self) -> None:
-        if self._text:
-            typer.echo(self.redactor.redact_text("".join(self._text)))
-            self._text.clear()
 
 
 def _echo_human_task(task: Task, services: WorkspaceServices) -> None:
@@ -604,7 +598,19 @@ def _tool_policy(task: Task) -> ToolPolicy:
     return policy
 
 
-def _pause_interrupted_session(services: WorkspaceServices, session_id: str) -> None:
+@contextmanager
+def _interactive_execution(services: WorkspaceServices, task: Task) -> Iterator[None]:
+    try:
+        with pause_provider_on_keyboard_interrupt():
+            yield
+    except KeyboardInterrupt:
+        session_id = task.session_id or services.session.task(task.id).session_id
+        if session_id is None:
+            raise
+        _pause_interrupted_session(services, session_id)
+
+
+def _pause_interrupted_session(services: WorkspaceServices, session_id: str) -> Never:
     """Persist Ctrl+C as pause and drive cleanup to a durable boundary when possible."""
 
     try:
@@ -753,6 +759,10 @@ def _retry_command(services: WorkspaceServices, task: Task) -> str | None:
         request_id = checkpoint.pending_provider_request_id
         if not request_id or checkpoint.pending_effect_ids:
             return None
+        if task.session_id and services.session.turns(
+            task.session_id, after_sequence=checkpoint.consumed_input_sequence
+        ):
+            return None
         request = services.store.get_provider_request(request_id)
         attempts = services.store.list_provider_attempts(request_id)
     except (KeyError, TaskNotFoundError):
@@ -784,6 +794,8 @@ def _next_commands(
         f"patchloop replay {task.id} --repo {repository}",
     ]
     if task.outcome.value != "active":
+        if session_open and services.session.get(session_id).active_task_id is None:
+            return [f'{prefix} start {session_id} "<goal>"', *inspection_commands]
         return inspection_commands
     commands = [
         f'{prefix} send {session_id} "<message>"',
@@ -1376,14 +1388,13 @@ def start_session_task(
     ) as exc:
         _command_error(exc)
     try:
-        result = _session_runtime_service(
-            services,
-            task,
-            provider=provider,
-            provider_event_observer=event_writer,
-        ).resume(session_id)
-    except KeyboardInterrupt:
-        _pause_interrupted_session(services, session_id)
+        with _interactive_execution(services, task):
+            result = _session_runtime_service(
+                services,
+                task,
+                provider=provider,
+                provider_event_observer=event_writer,
+            ).resume(session_id)
     except (
         ContractError,
         KeyError,
@@ -1395,7 +1406,6 @@ def start_session_task(
     ) as exc:
         _command_error(exc)
     if event_writer is not None:
-        event_writer.flush()
         _echo_human_task(result, services)
         if (exit_code := _task_exit_code(result)) is not CliExitCode.SUCCESS:
             raise typer.Exit(code=int(exit_code))
@@ -1462,13 +1472,13 @@ def cancel_session(context: typer.Context, session_id: Annotated[str, typer.Argu
     services = _services_from_context(context)
     try:
         request = services.session.request_cancel(session_id)
+        task = services.session.task(request.task_id)
     except (ContractError, KeyError, TaskNotFoundError, ValueError) as exc:
         _command_error(exc)
-    task = services.session.active_task(session_id)
     _echo_json(
         _command_payload(
             services,
-            data=request.model_dump(mode="json"),
+            data={**request.model_dump(mode="json"), "control_status": request.status.value},
             session_id=session_id,
             task=task,
             status="cancel_requested",
@@ -1521,13 +1531,14 @@ def resume_session(
                 provider_event_observer=event_writer,
             )
         )
-        result = (
-            runtime_service.resume(session_id, retry_provider_request_id=retry_provider_request_id)
-            if retry_provider_request_id is not None
-            else runtime_service.resume(session_id)
-        )
-    except KeyboardInterrupt:
-        _pause_interrupted_session(services, session_id)
+        with _interactive_execution(services, task):
+            result = (
+                runtime_service.resume(
+                    session_id, retry_provider_request_id=retry_provider_request_id
+                )
+                if retry_provider_request_id is not None
+                else runtime_service.resume(session_id)
+            )
     except (
         ContractError,
         KeyError,
@@ -1539,7 +1550,6 @@ def resume_session(
     ) as exc:
         _command_error(exc)
     if event_writer is not None:
-        event_writer.flush()
         _echo_human_task(result, services)
         if (exit_code := _task_exit_code(result)) is not CliExitCode.SUCCESS:
             raise typer.Exit(code=int(exit_code))
@@ -3221,12 +3231,13 @@ def run_task(
             budget=budget,
             execution=execution,
         )
-        result = _session_runtime_service(
-            services,
-            task,
-            provider=provider,
-            provider_event_observer=event_writer,
-        ).resume(session.id)
+        with _interactive_execution(services, task):
+            result = _session_runtime_service(
+                services,
+                task,
+                provider=provider,
+                provider_event_observer=event_writer,
+            ).resume(session.id)
     except (
         ContractError,
         KeyError,
@@ -3263,8 +3274,6 @@ def run_task(
         if (exit_code := _task_exit_code(result)) is not CliExitCode.SUCCESS:
             raise typer.Exit(code=int(exit_code))
     elif human:
-        assert isinstance(event_writer, _HumanProviderWriter)
-        event_writer.flush()
         _echo_human_task(result, services)
         if (exit_code := _task_exit_code(result)) is not CliExitCode.SUCCESS:
             raise typer.Exit(code=int(exit_code))
@@ -3309,13 +3318,14 @@ def resume_task(
         _command_error(ValueError(f"task cannot resume from status: {task.status}"))
     try:
         runtime_service = _session_runtime_service(services, task, provider=provider)
-        result = (
-            runtime_service.resume_task(
-                task.id, retry_provider_request_id=retry_provider_request_id
+        with _interactive_execution(services, task):
+            result = (
+                runtime_service.resume_task(
+                    task.id, retry_provider_request_id=retry_provider_request_id
+                )
+                if retry_provider_request_id is not None
+                else runtime_service.resume_task(task.id)
             )
-            if retry_provider_request_id is not None
-            else runtime_service.resume_task(task.id)
-        )
     except (
         ContractError,
         KeyError,

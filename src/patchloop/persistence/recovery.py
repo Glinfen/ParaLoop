@@ -301,11 +301,16 @@ def mark_effect_unknown(
             )
             db_rows.write_task_row(resources, connection, recovery_task)
         if task.session_id is not None:
+            event_id = journal_event_id("effect.recovery_required", unknown.id, unknown.version)
+            if connection.execute(
+                "SELECT 1 FROM session_events WHERE id=?", (event_id,)
+            ).fetchone():
+                return unknown, recovery_task
             event, _ = journal.journal(
                 resources,
                 connection,
                 db_rows.require_session(resources, connection, task.session_id),
-                event_id=journal_event_id("effect.recovery_required", unknown.id, unknown.version),
+                event_id=event_id,
                 event_type="effect.recovery_required",
                 task_id=task.id,
                 trace_id=unknown.provider_call_id,

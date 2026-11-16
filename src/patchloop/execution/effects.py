@@ -215,6 +215,8 @@ def revalidate_effect_call(effect: Effect, call: ToolCall, gateway: ToolGateway)
 
     if call.id != effect.provider_call_id or call.name != effect.tool_name:
         raise ValueError(f"provider call no longer matches prepared Effect: {effect.id}")
+    if effect.builtin_file_read and not gateway.is_builtin_file_read(call.name):
+        raise ValueError(f"built-in file reader changed before execution: {call.name}")
     if effect.tool_contract_version != gateway.context.tool_contract_version:
         raise ValueError("tool contract version changed for prepared Effect")
     if effect.preparation_error is not None:
@@ -310,11 +312,7 @@ def reconcile_effect(
             evidence={"source": "persisted_tool_result"},
             result=persisted_result,
         )
-    if (
-        effect.builtin_file_read
-        and effect.action_kind == "read"
-        and gateway.is_builtin_file_read(effect.tool_name)
-    ):
+    if effect.is_builtin_file_read:
         return EffectReconciliation(
             outcome=ReconcileOutcome.CONFIRMED_RESULT,
             evidence={"source": "read_output_unavailable"},

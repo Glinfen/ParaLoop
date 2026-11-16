@@ -21,6 +21,7 @@ from patchloop.providers.base import (
     ProviderRequest,
     ToolSpec,
 )
+from patchloop.providers.chat import ChatCompletionsAdapter
 from patchloop.providers.continuation import ContinuationCodec
 from patchloop.providers.contracts import (
     ChatDialect,
@@ -35,10 +36,11 @@ from patchloop.providers.contracts import (
     ProviderTransportConfig,
     ReasoningTransport,
 )
+from patchloop.providers.responses import ResponsesAdapter
 from patchloop.providers.transport import TransportControlError
 from patchloop.runtime import AgentRuntime
 from patchloop.session import SessionService
-from patchloop.tools import ToolContext, ToolGateway
+from patchloop.tools import ListFilesTool, ToolContext, ToolGateway
 
 
 def _binding(protocol: ProviderProtocol) -> ProviderBinding:
@@ -589,6 +591,455 @@ def test_user_pause_delivers_only_the_visible_prefix_of_that_attempt(tmp_path, w
         for value in (secret, "unpublished reasoning", "unfinished arguments")
     )
     assert store.get_checkpoint(task.id).unknown_usage_attempts == 1
+
+
+@pytest.mark.parametrize("cut", ["keyboard", "keyboard_task", "after_receipt"])
+def test_interrupted_step_restores_reported_usage_and_plain_deepseek_history(
+    tmp_path, monkeypatch, cut
+):
+    import sqlite3
+    from contextlib import closing
+
+    from typer.testing import CliRunner
+
+    import patchloop.cli as cli
+
+    payload = _binding(ProviderProtocol.CHAT_COMPLETIONS).model_dump(exclude={"fingerprint"})
+    payload["dialect"] = ChatDialect.DEEPSEEK
+    payload["generation"]["reasoning_enabled"] = True
+    payload["capabilities"]["reasoning_transport"] = ReasoningTransport.DEEPSEEK_TEXT
+    binding = ProviderBinding.model_validate(payload)
+    adapter = ChatCompletionsAdapter(binding.dialect)
+    store = SQLiteStore(tmp_path / ".patchloop" / "patchloop.db")
+    service = SessionService(store)
+    session = service.create(str(tmp_path))
+    task = service.start_task(
+        session.id,
+        "answer",
+        execution=TaskExecutionConfig.for_new_task(
+            provider=binding,
+            tool_contract_version="recovery_v1" if cut == "keyboard_task" else "legacy_v1",
+        ),
+    )
+
+    class Interrupted(_ScriptedGateway):
+        def complete_request(self, request, *, control, on_event):
+            self.requests.append(request)
+            for n, (kind, data) in enumerate(
+                [
+                    (ProviderEventType.ATTEMPT_STARTED, {}),
+                    (ProviderEventType.TEXT_DELTA, {"delta": "visible prefix"}),
+                    (
+                        ProviderEventType.USAGE,
+                        {
+                            "usage_final": True,
+                            "usage": ModelUsage(
+                                input_tokens=25,
+                                output_tokens=4,
+                                cost_usd=0.01,
+                                input_tokens_reported=True,
+                                output_tokens_reported=True,
+                            ),
+                        },
+                    ),
+                ]
+            ):
+                on_event(
+                    ProviderEvent(
+                        type=kind,
+                        request_id=request.request_id,
+                        attempt_id="interrupted",
+                        sequence=n,
+                        **data,
+                    )
+                )
+            if cut == "after_receipt":
+                service.request_pause(session.id)
+                raise TransportControlError("pause")
+            raise KeyboardInterrupt
+
+    first = Interrupted(binding, [])
+    monkeypatch.setattr(cli.ProviderFactory, "create", lambda *args: first)
+    monkeypatch.setattr(cli, "_all_tools", lambda **kwargs: [ListFilesTool()])
+    if cut != "after_receipt":
+        # Exercise the CLI's real runtime and handler, through lease release and settlement.
+        command = ["session", "--repo", str(tmp_path), "resume", session.id]
+        if cut == "keyboard_task":
+            service.request_pause(session.id)
+            running = cli._session_runtime_service(cli._workspace_services(tmp_path), task)
+            assert running.resume(session.id).runtime_condition is TaskRuntimeCondition.PAUSED
+            assert not first.requests
+            with closing(sqlite3.connect(store.path)) as connection, connection:
+                saved = connection.execute(
+                    "SELECT json_extract(payload_json,'$.tool_recovery_policy'), "
+                    "json_extract(payload_json,'$.tool_contract_version') "
+                    "FROM checkpoints WHERE task_id=?",
+                    (task.id,),
+                ).fetchone()
+                assert saved == ("feedback_v1", "recovery_v1")
+                # Reopen the initial checkpoint as written before these fields were saved.
+                connection.execute(
+                    "UPDATE checkpoints SET payload_json=json_remove(payload_json, "
+                    "'$.tool_recovery_policy', '$.tool_contract_version') WHERE task_id=?",
+                    (task.id,),
+                )
+            assert store.get_checkpoint(task.id).tool_contract_version == "recovery_v1"
+            record_step = running.store.record_step
+
+            def stop_at_step_start(step, **kwargs):
+                record_step(step, **kwargs)
+                raise KeyboardInterrupt
+
+            with monkeypatch.context() as patch:
+                patch.setattr(running.store, "record_step", stop_at_step_start)
+                with pytest.raises(KeyboardInterrupt):
+                    running.resume(session.id)
+            assert len(store.list_steps(task.id)) == 1 and not first.requests
+            command = ["resume", task.id, "--repo", str(tmp_path)]
+        outcome = CliRunner().invoke(cli.app, command)
+        assert outcome.exit_code == 130, (outcome.output, outcome.exception)
+        assert service.task(task.id).runtime_condition is TaskRuntimeCondition.PAUSED
+    else:
+        finish = store.finish_provider_attempt
+
+        def stop_after_receipt(*args, **kwargs):
+            finish(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "finish_provider_attempt", stop_after_receipt)
+            with pytest.raises(KeyboardInterrupt):
+                SessionService(
+                    store,
+                    AgentRuntime(
+                        first,
+                        ToolGateway(ToolContext(tmp_path), [ListFilesTool()]),
+                        state_store=store,
+                    ),
+                ).resume(session.id)
+    (attempt,) = store.list_provider_attempts(first.requests[0].request_id)
+    assert attempt.user_interrupted and attempt.usage.input_tokens == 25
+    (step,) = store.list_steps(task.id)
+    assert step.status.value == "cancelled" and step.finished_at is not None
+    assert [
+        e.data["content"]
+        for e in store.list_events(session.id)
+        if e.type == "assistant/message" and e.data.get("interrupted")
+    ] == ["visible prefix"]
+
+    class EncodingGateway(_ScriptedGateway):
+        def complete_request(self, request, **kwargs):
+            assert adapter.encode(request, self.binding).body["tools"]
+            return super().complete_request(request, **kwargs)
+
+    reopened = SQLiteStore(store.path)
+    next_model = EncodingGateway(
+        binding,
+        [
+            ModelResponse(
+                content="completed answer",
+                usage=ModelUsage(
+                    input_tokens=3,
+                    output_tokens=1,
+                    input_tokens_reported=True,
+                    output_tokens_reported=True,
+                    cost_usd=0.001,
+                ),
+            ),
+            ModelResponse(content="second completed answer"),
+        ],
+    )
+    resumed = SessionService(
+        reopened,
+        AgentRuntime(
+            next_model, ToolGateway(ToolContext(tmp_path), [ListFilesTool()]), state_store=reopened
+        ),
+    )
+    if cut == "after_receipt":
+        assert resumed.resume(session.id).runtime_condition is TaskRuntimeCondition.PAUSED
+    result = resumed.resume(session.id)
+    assert result.status is TaskStatus.COMPLETED, result.report
+    assert (result.report.input_tokens, result.report.output_tokens, result.report.cost_usd) == (
+        28,
+        5,
+        pytest.approx(0.011),
+    )
+    assert (result.report.provider_requests, result.report.provider_attempts) == (2, 2)
+    assert any(
+        m.content == "visible prefix" and m.role == "assistant"
+        for m in next_model.requests[0].messages
+    )
+    resumed.start_task(session.id, "continue", execution=task.execution)
+    assert resumed.resume(session.id).status is TaskStatus.COMPLETED
+    assert any(
+        m.content == result.result and m.role == "assistant"
+        for m in next_model.requests[1].messages
+    )
+
+
+@pytest.mark.parametrize("failure", ["408", "sent_then_unsent", "502_then_429", "502_then_401"])
+def test_exhausted_transport_preserves_retry_for_the_exact_frozen_request(tmp_path, failure):
+    from tests.unit.test_provider_gateway import FakeResponse, FakeTransport, make_gateway
+
+    raw = _binding(ProviderProtocol.CHAT_COMPLETIONS).model_dump(exclude={"fingerprint"})
+    raw["transport"].update(
+        streaming=False, max_retries=2, retry_delay_seconds=0, retry_ambiguous_transport_errors=True
+    )
+    binding = ProviderBinding.model_validate(raw)
+    if failure == "sent_then_unsent":
+        failures = [
+            FakeResponse(status_code=502),
+            *[
+                ProviderError(
+                    ProviderErrorKind.CONNECTION,
+                    "connection refused",
+                    request_sent=False,
+                    retryable=True,
+                )
+                for _ in range(2)
+            ],
+        ]
+    else:
+        codes = {"408": [408] * 3, "502_then_429": [502, 429, 429], "502_then_401": [502, 401]}
+        failures = [FakeResponse(status_code=code) for code in codes[failure]]
+    transport = FakeTransport(failures)
+    store = SQLiteStore(tmp_path / "retry.db")
+
+    def service(gateway):
+        return SessionService(
+            store, AgentRuntime(gateway, ToolGateway(ToolContext(tmp_path), []), state_store=store)
+        )
+
+    initial = service(make_gateway(transport, binding=binding))
+    session = initial.create(str(tmp_path))
+    task = initial.start_task(
+        session.id, "answer", budget=TaskBudget.for_new_task(max_cost_usd=None)
+    )
+    assert initial.resume(session.id).runtime_condition is TaskRuntimeCondition.PAUSED
+    request_id = store.get_checkpoint(task.id).pending_provider_request_id
+    attempts = store.list_provider_attempts(request_id)
+    assert len(attempts) == transport.open_count == len(failures)
+    assert [a.request_sent for a in attempts] == (
+        [True, False, False] if failure == "sent_then_unsent" else [True] * len(failures)
+    )
+    if failure == "408":
+        assert all(a.error_kind == "timeout" for a in attempts)
+    model = _ScriptedGateway(binding, [ModelResponse(content="done")])
+    recovered = service(model)
+    assert recovered.resume(session.id).runtime_condition is TaskRuntimeCondition.PAUSED
+    assert not model.requests
+    assert (
+        recovered.resume(session.id, retry_provider_request_id=request_id).status
+        is TaskStatus.COMPLETED
+    )
+    assert [r.request_id for r in model.requests] == [request_id]
+
+
+@pytest.mark.parametrize("legacy_receipt", [False, True], ids=["new", "previous-version"])
+def test_http_authentication_refusal_can_resume_with_default_budget(tmp_path, legacy_receipt):
+    from patchloop.sqlite_support import connect_write
+    from tests.unit.test_provider_gateway import FakeResponse, FakeTransport, make_gateway
+
+    binding = _billable(_binding(ProviderProtocol.CHAT_COMPLETIONS))
+    transport = FakeTransport([FakeResponse(status_code=401)])
+    store = SQLiteStore(tmp_path / "auth.db")
+    tools = ToolGateway(ToolContext(tmp_path), [])
+    service = SessionService(
+        store, AgentRuntime(make_gateway(transport, binding=binding), tools, state_store=store)
+    )
+    session = service.create(str(tmp_path))
+    task = service.start_task(
+        session.id, "answer", execution=TaskExecutionConfig.for_new_task(provider=binding)
+    )
+    assert task.budget.max_cost_usd == 5
+    paused = service.resume(session.id)
+    assert paused.runtime_condition is TaskRuntimeCondition.PAUSED
+    assert "Correct the provider configuration" in paused.report.summary
+    checkpoint = store.get_checkpoint(task.id)
+    request_id = checkpoint.pending_provider_request_id
+    (failed,) = store.list_provider_attempts(request_id)
+    assert failed.request_sent and failed.error_kind == "authentication"
+    assert failed.usage_status.value == "unreported" and failed.usage is None
+    if legacy_receipt:
+        with connect_write(store.path) as db:
+            db.execute(
+                "UPDATE provider_attempts SET payload_json=json_set(payload_json,"
+                "'$.usage_status','unknown') WHERE id=?",
+                (failed.attempt_id,),
+            )
+            db.execute(
+                "UPDATE checkpoints SET payload_json=json_set(payload_json,"
+                "'$.unknown_usage_attempts',1,'$.unknown_model_usage_steps',json('[0]'),"
+                "'$.reserved_cost_usd',?,'$.cost_status','unknown') WHERE task_id=?",
+                (failed.budget_reservation_usd, task.id),
+            )
+    usage = ModelUsage(
+        input_tokens=8,
+        output_tokens=2,
+        cost_usd=0.000012,
+        cost_status="estimated",
+        input_tokens_reported=True,
+        output_tokens_reported=True,
+    )
+    corrected = _ScriptedGateway(binding, [ModelResponse(content="done", usage=usage)])
+    result = SessionService(store, AgentRuntime(corrected, tools, state_store=store)).resume(
+        session.id
+    )
+    assert result.status is TaskStatus.COMPLETED, result.report
+    assert [r.request_id for r in corrected.requests] == [request_id]
+    assert result.report.unknown_usage_attempts == 0
+    assert not store.get_checkpoint(task.id).unknown_model_usage_steps
+    assert result.report.cost_usd == pytest.approx(usage.cost_usd)
+    assert store.get_checkpoint(task.id).reserved_cost_usd == 0
+
+
+@pytest.mark.parametrize("arrival", ["before_resume", "before_registration"])
+def test_new_turn_does_not_transfer_explicit_retry_authorization(tmp_path, monkeypatch, arrival):
+    import patchloop.cli as cli
+
+    binding = _binding(ProviderProtocol.CHAT_COMPLETIONS)
+    first = _ScriptedGateway(
+        binding,
+        [],
+        failure=ProviderError(
+            ProviderErrorKind.TRUNCATED, "lost response", request_sent=True, usage_unknown=True
+        ),
+    )
+    store = SQLiteStore(tmp_path / ".patchloop" / "patchloop.db")
+    tools = ToolGateway(ToolContext(tmp_path), [])
+    service = SessionService(store, AgentRuntime(first, tools, state_store=store))
+    session = service.create(str(tmp_path))
+    task = service.start_task(
+        session.id, "answer", budget=TaskBudget.for_new_task(max_cost_usd=None)
+    )
+    assert service.resume(session.id).runtime_condition is TaskRuntimeCondition.PAUSED
+    (original,) = first.requests
+
+    def append():
+        service.append_message(session.id, "Use the new instruction", client_submission_id="update")
+
+    next_model = _ScriptedGateway(binding, [ModelResponse(content="done")])
+    resumed = SessionService(store, AgentRuntime(next_model, tools, state_store=store))
+    if arrival == "before_resume":
+        append()
+        with pytest.raises(ValueError, match="new session input"):
+            resumed.resume(session.id, retry_provider_request_id=original.request_id)
+    else:
+        begin = store.begin_provider_request
+
+        def commit_turn_then_register(record, **kwargs):
+            if kwargs.get("explicit_retry"):
+                append()
+            return begin(record, **kwargs)
+
+        monkeypatch.setattr(store, "begin_provider_request", commit_turn_then_register)
+        rejected = resumed.resume(session.id, retry_provider_request_id=original.request_id)
+        assert rejected.runtime_condition is TaskRuntimeCondition.PAUSED
+    assert cli._retry_command(cli._workspace_services(tmp_path), store.get_task(task.id)) is None
+    assert not next_model.requests
+    assert store.get_checkpoint(task.id).pending_provider_request_id == original.request_id
+    assert store.get_provider_request(original.request_id).status is ProviderRequestStatus.PENDING
+    assert resumed.resume(session.id).status is TaskStatus.COMPLETED
+    (new,) = next_model.requests
+    assert new.request_id != original.request_id
+    assert any("Use the new instruction" in m.content for m in new.messages)
+    assert (
+        store.get_provider_request(original.request_id).status is ProviderRequestStatus.INVALIDATED
+    )
+
+
+def test_human_resume_only_prints_the_committed_answer(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    import patchloop.cli as cli
+
+    store = SQLiteStore(tmp_path / ".patchloop" / "patchloop.db")
+    service = SessionService(store)
+    session = service.create(str(tmp_path))
+    task = service.start_task(
+        session.id, "answer", budget=TaskBudget.for_new_task(max_cost_usd=None)
+    )
+
+    class Streaming(_ScriptedGateway):
+        def complete_request(self, request, *, control=None, on_event=None):
+            def observe(event):
+                if event.type is ProviderEventType.RESPONSE_COMPLETED:
+                    on_event(
+                        event.model_copy(
+                            update={
+                                "type": ProviderEventType.TEXT_DELTA,
+                                "delta": event.response.content,
+                                "response": None,
+                            }
+                        )
+                    )
+                    on_event(event)
+                    if len(self.requests) == 1:
+                        service.append_message(
+                            session.id, "new requirement", client_submission_id="update"
+                        )
+                else:
+                    on_event(event)
+
+            return super().complete_request(request, control=control, on_event=observe)
+
+    model = Streaming(
+        _binding(ProviderProtocol.CHAT_COMPLETIONS),
+        [ModelResponse(content="obsolete answer"), ModelResponse(content="committed answer")],
+    )
+
+    def runtime(services, task, **kwargs):
+        return SessionService(
+            store,
+            AgentRuntime(
+                model,
+                ToolGateway(ToolContext(tmp_path), []),
+                state_store=store,
+                provider_event_observer=kwargs["provider_event_observer"],
+            ),
+        )
+
+    monkeypatch.setattr(cli, "_session_runtime_service", runtime)
+    result = CliRunner().invoke(
+        cli.app, ["session", "--repo", str(tmp_path), "--human", "resume", session.id]
+    )
+    assert result.exit_code == 0, result.output
+    assert "obsolete answer" not in result.output
+    assert result.output.count("committed answer") == 1
+    assert store.get_task(task.id).result == "committed answer"
+    assert [t.content for t in service.turns(session.id) if t.role.value == "assistant"] == [
+        "committed answer"
+    ]
+
+
+def test_header_tracks_effective_responses_adapter_defaults(tmp_path):
+    store = SQLiteStore(tmp_path / "headers.db")
+    session = SessionService(store).create(str(tmp_path))
+    base = _binding(ProviderProtocol.RESPONSES)
+    for multiple in [True, False]:
+        payload = base.model_dump(exclude={"fingerprint"})
+        payload["capabilities"]["multiple_tool_calls"] = multiple
+        binding = ProviderBinding.model_validate(payload)
+        gateway = _ScriptedGateway(binding, [ModelResponse(content="done")])
+        service = SessionService(
+            store,
+            AgentRuntime(
+                gateway, ToolGateway(ToolContext(tmp_path), [ListFilesTool()]), state_store=store
+            ),
+        )
+        task = service.start_task(
+            session.id, "answer", execution=TaskExecutionConfig.for_new_task(provider=binding)
+        )
+        assert service.resume(session.id).status is TaskStatus.COMPLETED
+        (header,) = [
+            e.data["value"]
+            for e in store.list_events(session.id)
+            if e.type == "request/header" and e.task_id == task.id
+        ]
+        body = ResponsesAdapter().encode(gateway.requests[0], binding).body
+        options = header["wire_options"]
+        assert options == {k: v for k, v in body.items() if k not in {"input", "tools"}}
+        assert options.get("parallel_tool_calls") is (None if multiple else False)
 
 
 @pytest.mark.parametrize("entry", ["session", "task"])

@@ -176,8 +176,9 @@ def test_effect_identity_is_stable_and_preserves_model_batch_order() -> None:
 
 
 @pytest.mark.parametrize("recovery_policy", ["legacy_limits_v1", "feedback_v1"])
+@pytest.mark.parametrize("reader_registered", [True, False])
 def test_interrupted_builtin_read_reports_unavailable_without_rerun(
-    tmp_path: Path, recovery_policy
+    tmp_path: Path, recovery_policy, reader_registered
 ) -> None:
     repository = tmp_path / "repository"
     repository.mkdir()
@@ -216,7 +217,7 @@ def test_interrupted_builtin_read_reports_unavailable_without_rerun(
     resume_provider = FakeProvider([ModelResponse(content="Used the recorded outcome.")])
     result = AgentRuntime(
         resume_provider,
-        _gateway(repository),
+        _gateway(repository) if reader_registered else ToolGateway(ToolContext(repository), []),
         state_store=store,
         owner_id="worker-after-crash",
     ).resume(store.get_task(task.id), checkpoint)
@@ -238,10 +239,16 @@ def test_recovery_required_rechecks_all_uncertain_calls_before_acquiring(tmp_pat
     class LostReceiptStore(SQLiteStore):
         def claim_effect(self, effect_id, **kwargs):
             effect = super().claim_effect(effect_id, **kwargs)
-            self.mark_effect_unknown(
+            unknown, _ = self.mark_effect_unknown(
                 effect_id,
                 expected_version=effect.version,
                 evidence={"source": "receipt unavailable"},
+                lease_guard=kwargs["lease_guard"],
+            )
+            self.mark_effect_unknown(
+                effect_id,
+                expected_version=unknown.version,
+                evidence=unknown.reconciliation_evidence,
                 lease_guard=kwargs["lease_guard"],
             )
             raise KeyboardInterrupt("unknown before release")
@@ -263,6 +270,7 @@ def test_recovery_required_rechecks_all_uncertain_calls_before_acquiring(tmp_pat
         service.resume(session.id)
     assert store.get_task(task.id).runtime_condition is TaskRuntimeCondition.RECOVERY_REQUIRED
     assert store.can_reconcile_reads(task.id) is read_only
+    assert sum(e.type == "effect.recovery_required" for e in store.list_events(session.id)) == 1
     reopened = SQLiteStore(store.path)
     final = FakeProvider([ModelResponse(content="finished")])
     attempted = []

@@ -773,6 +773,7 @@ class ContextService(HarnessWorkflow, LayeredWorkflow, TieredWorkflow):
         specifications: list[ToolSpec],
         context_engine: ContextEngine,
         step_index: int,
+        required_inputs: list[ModelMessage] | None = None,
     ) -> tuple[ContextWindow, LayeredMemoryContext | None, str | None]:
         prompt_cache = self._require_cache()
         stable_layout = prompt_cache.layout is PromptCacheLayout.STABLE
@@ -811,6 +812,7 @@ class ContextService(HarnessWorkflow, LayeredWorkflow, TieredWorkflow):
                     len(prompt_cache.publication_messages) if stable_layout else 0
                 ),
                 task_memory_in_system=not stable_layout,
+                required_inputs=required_inputs or (),
             )
         elif stable_layout:
             window = context_engine.build(
@@ -824,6 +826,7 @@ class ContextService(HarnessWorkflow, LayeredWorkflow, TieredWorkflow):
                 history_token_budget=(layered_memory.allocation.recent_history_tokens),
                 enable_task_memory=False,
                 excluded_history_values=(self._memory.inactive_values()),
+                required_inputs=required_inputs or (),
             )
         else:
             request_messages = self._with_runtime_memory(messages, layered_memory)
@@ -835,6 +838,7 @@ class ContextService(HarnessWorkflow, LayeredWorkflow, TieredWorkflow):
                 history_token_budget=(layered_memory.allocation.recent_history_tokens),
                 enable_task_memory=False,
                 excluded_history_values=(self._memory.inactive_values()),
+                required_inputs=required_inputs or (),
             )
             self._memory.observe(
                 step_index,

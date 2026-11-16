@@ -94,12 +94,7 @@ def only_missing_file_reads(connection: sqlite3.Connection, task_id: str) -> boo
     from patchloop.execution.models import Effect
 
     effects = [Effect.model_validate_json(row[0]) for row in rows]
-    return bool(effects) and all(
-        e.builtin_file_read
-        and e.action_kind == "read"
-        and e.tool_name in {"list_files", "read_file"}
-        for e in effects
-    )
+    return bool(effects) and all(e.is_builtin_file_read for e in effects)
 
 
 def validate_task_update(current: Task, requested: Task) -> None:
@@ -158,8 +153,11 @@ def assert_guard(
     connection: sqlite3.Connection,
     guard: LeaseGuard,
     *,
+    task_id: str | None = None,
     now: datetime | None = None,
 ) -> Execution:
+    if task_id is not None and guard.task_id != task_id:
+        raise LeaseLost(task_id)
     row = connection.execute(
         "SELECT payload_json FROM executions WHERE id = ?", (guard.execution_id,)
     ).fetchone()

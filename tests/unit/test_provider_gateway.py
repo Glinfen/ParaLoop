@@ -499,8 +499,10 @@ def test_explicit_retry_waits_one_minute_and_stops_after_three_attempts(failure,
         result = gateway.complete_request(make_request(), on_event=events.append)
         assert result.content == "complete"
     else:
-        with pytest.raises(ProviderError):
+        with pytest.raises(ProviderError) as exhausted:
             gateway.complete_request(make_request(), on_event=events.append)
+        if failure == "408":
+            assert exhausted.value.kind is ProviderErrorKind.TIMEOUT
     assert transport.open_count == 3
     assert clock.value == pytest.approx(120)
     assert all(config.total_timeout_seconds == 180 for config in transport.timeouts)

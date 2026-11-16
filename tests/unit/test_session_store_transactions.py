@@ -29,7 +29,17 @@ from patchloop.execution.models import (
     RecoveryDispositionKind,
 )
 from patchloop.persistence import SQLiteStore
-from patchloop.persistence_contracts import LeaseConflict, LeaseGuard, StaleVersion
+from patchloop.persistence_contracts import (
+    LeaseConflict,
+    LeaseGuard,
+    LeaseLost,
+    ProviderAttemptOutcome,
+    ProviderAttemptRecord,
+    ProviderAttemptStatus,
+    ProviderRequestRecord,
+    StaleVersion,
+)
+from patchloop.providers.base import ProviderRequestPurpose
 from patchloop.security import CredentialBinding
 from patchloop.session.models import Session, SessionCheckpoint, Turn, TurnRole
 from tests.support.fake_store import FakeStore
@@ -104,6 +114,52 @@ def test_create_and_update_task_are_conditional(runtime_store: object) -> None:
     updated = runtime_store.update_task(running, expected_version=task.version)
     assert updated.version == task.version + 1
     assert runtime_store.get_task(task.id).goal == "First"
+
+
+def test_effect_and_checkpoint_writes_require_the_target_tasks_lease(runtime_store):
+    store = runtime_store
+    owner, effect = _owned_prepared_effect(store)
+    target = store.get_task(effect.task_id)
+    session = store.create_session(Session(workspace_ref="second"))
+    other = store.start_task(
+        session.id, Task(goal="Inspect", repository="second"), expected_version=session.version
+    )
+    execution = store.claim_execution(
+        Execution(
+            session_id=session.id,
+            task_id=other.id,
+            owner_id="second",
+            lease_token="second-token",
+            lease_expires_at=_execution().lease_expires_at,
+        ),
+        expected_version=other.version,
+    )
+    foreign = LeaseGuard(
+        execution.id, other.id, execution.lease_token, execution.generation, execution.owner_id
+    )
+    original = store.commit_checkpoint(
+        SessionCheckpoint(session_id=target.session_id, task_id=target.id),
+        expected_version=target.version,
+        lease_guard=owner,
+    )
+    with pytest.raises(LeaseLost):
+        store.commit_checkpoint(original, expected_version=target.version, lease_guard=foreign)
+    with pytest.raises(LeaseLost):
+        store.claim_effect(effect.id, expected_version=effect.version, lease_guard=foreign)
+    assert store.get_effect(effect.id) == effect
+    assert store.get_session_checkpoint(target.id) == original
+    claimed = store.claim_effect(effect.id, expected_version=effect.version, lease_guard=owner)
+    events = store.list_events(target.session_id)
+    with pytest.raises(LeaseLost):
+        store.commit_effect(
+            claimed.model_copy(update={"status": EffectStatus.SUCCEEDED}),
+            expected_version=claimed.version,
+            result_ref="result",
+            observation_ref=None,
+            lease_guard=foreign,
+        )
+    assert store.get_effect(effect.id) == claimed
+    assert store.list_events(target.session_id) == events
 
 
 def test_commit_tool_result_is_idempotent_but_rejects_conflicts(runtime_store: object) -> None:
@@ -412,6 +468,55 @@ def test_checkpoint_cursors_and_effects_must_be_backed_by_session_facts(
         lease_guard=guard,
     )
     assert committed.pending_effect_ids == [claimed.id]
+
+
+def test_checkpoint_accounts_for_an_interrupted_request_by_its_attempt(runtime_store) -> None:
+    guard, _ = _owned_prepared_effect(runtime_store)
+    task = runtime_store.get_task(guard.task_id)
+    request = runtime_store.begin_provider_request(
+        ProviderRequestRecord(
+            request_id="request-1",
+            task_id=task.id,
+            purpose=ProviderRequestPurpose.AGENT_STEP,
+            step_index=0,
+            input_digest="a" * 64,
+            binding_fingerprint="b" * 64,
+        ),
+        lease_guard=guard,
+    )
+    attempt = runtime_store.begin_provider_attempt(
+        ProviderAttemptRecord(
+            attempt_id="attempt-1",
+            request_id=request.request_id,
+            execution_id=guard.execution_id,
+            ordinal=1,
+        ),
+        lease_guard=guard,
+    )
+    checkpoint = SessionCheckpoint(
+        task_id=task.id,
+        session_id=task.session_id,
+        accounted_provider_request_ids=[request.request_id],
+        accounted_provider_attempt_ids=[attempt.attempt_id],
+    )
+    with pytest.raises(ValueError, match="without a response"):
+        runtime_store.commit_checkpoint(
+            checkpoint, expected_version=task.version, lease_guard=guard
+        )
+    runtime_store.finish_provider_attempt(
+        attempt.attempt_id,
+        ProviderAttemptOutcome(status=ProviderAttemptStatus.CANCELLED, interrupted_text=""),
+        lease_guard=guard,
+    )
+    runtime_store.invalidate_provider_request(request.request_id, lease_guard=guard)
+    with pytest.raises(ValueError, match="without a response"):
+        runtime_store.commit_checkpoint(
+            checkpoint.model_copy(update={"accounted_provider_attempt_ids": []}),
+            expected_version=task.version,
+            lease_guard=guard,
+        )
+    runtime_store.commit_checkpoint(checkpoint, expected_version=task.version, lease_guard=guard)
+    assert runtime_store.get_session_checkpoint(task.id) == checkpoint
 
 
 def test_sqlite_effect_persists_credential_reference_without_secret(tmp_path: Path) -> None:

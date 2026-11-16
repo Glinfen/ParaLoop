@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from enum import StrEnum
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, Self
 
 from pydantic import (
     BaseModel,
@@ -25,6 +25,15 @@ class ModelMessage(BaseModel):
     tool_calls: list[ToolCall] = Field(default_factory=list)
     tool_call_id: str | None = None
     continuation: ProviderContinuation | None = None
+    tool_change_step: int | None = Field(default=None, ge=0, exclude_if=lambda v: v is None)
+
+    def wire_message(self) -> Self:
+        # Detached tool data has no matching function call on this protocol window.
+        if self.role == "tool_context":
+            return self.model_copy(update={"role": "user"})
+        if self.tool_change_step is not None:
+            return self.model_copy(update={"tool_change_step": None})
+        return self
 
     @model_serializer(mode="wrap")
     def serialize_compatibly(

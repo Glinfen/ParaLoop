@@ -12,7 +12,6 @@ import patchloop.persistence.guards as guards
 import patchloop.persistence.history as history
 import patchloop.persistence.journal as journal
 import patchloop.persistence.rows as db_rows
-from patchloop.context.presentation import semantic_hash
 from patchloop.domain import (
     AgentStep,
     SessionStatus,
@@ -28,6 +27,8 @@ from patchloop.persistence_contracts import (
     LeaseConflict,
     LeaseGuard,
     LeaseLost,
+    ProviderRequestRecord,
+    RequestHistory,
     StaleVersion,
     SubmissionConflict,
 )
@@ -336,6 +337,35 @@ def list_turns(
     return [Turn.model_validate_json(row["payload_json"]) for row in rows]
 
 
+def initial_dialogue_tx(
+    connection: sqlite3.Connection, task: Task, *, through_sequence: int | None = None
+) -> tuple[list[Turn], int]:
+    """Project session history and its high-water mark from the same read."""
+    rows = connection.execute(
+        """SELECT t.payload_json, t.sequence,
+                  (t.task_id IS NULL OR t.task_id=? OR
+                   json_extract(t.payload_json, '$.role')='assistant' OR
+                   EXISTS (SELECT 1 FROM session_events a WHERE a.task_id=t.task_id
+                           AND a.type='input/admitted'
+                           AND json_extract(a.payload_json, '$.data.turn_id')=t.id) OR
+                   t.sequence<=COALESCE((SELECT json_extract(c.payload_json,
+                       '$.consumed_input_sequence') FROM checkpoints c WHERE c.task_id=t.task_id),0)
+                  ) AS eligible
+           FROM turns t WHERE t.session_id=? AND (? IS NULL OR t.sequence<=?)
+           ORDER BY t.sequence""",
+        (task.id, task.session_id, through_sequence, through_sequence),
+    ).fetchall()
+    return (
+        [Turn.model_validate_json(row["payload_json"]) for row in rows if row["eligible"]],
+        rows[-1]["sequence"] if rows else 0,
+    )
+
+
+def initial_dialogue(resources: StoreResources, task: Task) -> tuple[list[Turn], int]:
+    with connect(resources.path) as connection:
+        return initial_dialogue_tx(connection, task)
+
+
 def start_task(
     resources: StoreResources, session_id: str, task: Task, *, expected_version: int
 ) -> Task:
@@ -471,7 +501,7 @@ def update_task_tx(
     if current.session_id is not None:
         if lease_guard is None:
             raise LeaseLost(current.id)
-        guards.assert_guard(resources, connection, lease_guard)
+        guards.assert_guard(resources, connection, lease_guard, task_id=current.id)
     guards.validate_task_update(current, safe)
     updated = safe.model_copy(
         update={"version": current.version + 1, "updated_at": datetime.now(UTC)}
@@ -595,84 +625,154 @@ def list_events(
     return [SessionEvent.model_validate_json(row["payload_json"]) for row in rows]
 
 
-def prepare_request_history(
+def _last_request_metadata(
+    connection: sqlite3.Connection, session_id: str, kind: str
+) -> dict[str, Any]:
+    # Pre-AL databases may have a provisional header beyond the last registered request.
+    row = connection.execute(
+        """SELECT e.payload_json FROM session_events e WHERE e.session_id=? AND e.type=?
+           AND (json_extract(e.payload_json,'$.data.request_id') IS NOT NULL OR EXISTS (
+               SELECT 1 FROM provider_requests r
+               WHERE r.task_id=e.task_id AND r.purpose='agent_step'
+               AND r.step_index=json_extract(e.payload_json,'$.data.step')
+               AND r.epoch_generation=json_extract(e.payload_json,'$.data.epoch')
+               AND e.sequence<=json_extract(r.payload_json,'$.session_event_sequence')
+               AND NOT EXISTS (SELECT 1 FROM session_events h WHERE h.task_id=r.task_id
+                   AND h.type='request/header'
+                   AND json_extract(h.payload_json,'$.data.request_id')=r.id)))
+           ORDER BY e.sequence DESC LIMIT 1""",
+        (session_id, kind),
+    ).fetchone()
+    return SessionEvent.model_validate_json(row[0]).data if row else {}
+
+
+def _tool_change(previous: dict[str, Any], names: list[str]) -> dict[str, Any] | None:
+    if not previous:
+        return None
+    old = {spec["name"] for spec in previous["value"]["tools"]}
+    added, removed = sorted(set(names) - old), sorted(old - set(names))
+    if not added and not removed:
+        return None
+    content = "Available tools changed. " + " ".join(
+        f"{label}: {', '.join(items)}."
+        for label, items in (("Added", added), ("Removed", removed))
+        if items
+    )
+    return {"added": added, "removed": removed, "content": content}
+
+
+def tool_change_projection(
+    resources: StoreResources, task: Task, step: int, names: list[str]
+) -> tuple[str | None, set[str], set[str]]:
+    assert task.session_id is not None
+    with connect(resources.path) as connection:
+        change = _tool_change(
+            _last_request_metadata(connection, task.session_id, "request/header"), names
+        )
+        rows = connection.execute(
+            """SELECT json_extract(e.payload_json,'$.data.content'),
+                      e.sequence <= COALESCE((SELECT MAX(json_extract(r.payload_json,
+                           '$.session_event_sequence')) FROM provider_requests r
+                           WHERE r.task_id=e.task_id AND r.purpose='agent_step'
+                           AND r.step_index=?),0)
+               FROM session_events e WHERE e.task_id=? AND e.type='developer/message'
+               AND json_extract(e.payload_json,'$.data.step')=?
+               AND json_extract(e.payload_json,'$.data.added') IS NOT NULL""",
+            (step, task.id, step),
+        ).fetchall()
+        return (
+            str(change["content"]) if change else None,
+            {row[0] for row in rows if row[1]},
+            {row[0] for row in rows if not row[1]},
+        )
+
+
+def commit_request_history_tx(
     resources: StoreResources,
-    task_id: str,
-    step: int,
-    epoch: int,
-    revision: int,
-    header: dict[str, Any],
-    context: dict[str, Any],
-    *,
-    lease_guard: LeaseGuard,
+    connection: sqlite3.Connection,
+    task: Task,
+    record: ProviderRequestRecord,
+    execution_id: str,
+    history: RequestHistory,
 ) -> None:
-    """Publish configuration changes before the prompt window is constructed."""
-    with connect_write(resources.path) as connection:
-        guards.assert_guard(resources, connection, lease_guard)
-        if lease_guard.task_id != task_id:
-            raise LeaseLost(task_id)
-        task = db_rows.require_task(resources, connection, task_id)
-        if task.session_id is None:
-            return
-        for kind, value in (("request/context", context), ("request/header", header)):
-            row = connection.execute(
-                "SELECT payload_json FROM session_events WHERE session_id=? AND type=? "
-                "ORDER BY sequence DESC LIMIT 1",
-                (task.session_id, kind),
-            ).fetchone()
-            prior = SessionEvent.model_validate_json(row[0]).data if row else {}
-            safe = resources.continuation_codec.to_storage(value)
-            same_series = (prior.get("execution_id"), prior.get("epoch")) == (
-                lease_guard.execution_id,
-                epoch,
-            )
-            if prior.get("value") == safe and (kind == "request/context" or same_series):
-                continue
-            source = f"{lease_guard.execution_id}:{step}:{epoch}:{revision}:{semantic_hash(safe)}"
-            if kind == "request/header" and prior:
-                old = {spec["name"] for spec in prior["value"]["tools"]}
-                new = {spec["name"] for spec in value["tools"]}
-                if old != new:
-                    added, removed = sorted(new - old), sorted(old - new)
-                    content = "Available tools changed. " + " ".join(
-                        f"{label}: {', '.join(names)}."
-                        for label, names in (("Added", added), ("Removed", removed))
-                        if names
-                    )
-                    journal.append_once_tx(
-                        resources,
-                        connection,
-                        task,
-                        "developer/message",
-                        source,
-                        {
-                            "step": step,
-                            "available_step": step,
-                            "added": added,
-                            "removed": removed,
-                            "content": content,
-                        },
-                    )
-            journal.append_once_tx(
-                resources,
-                connection,
-                task,
-                kind,
-                source,
-                {
-                    "step": step,
-                    "epoch": epoch,
-                    "execution_id": lease_guard.execution_id,
-                    "value": safe,
-                },
-            )
+    assert task.session_id is not None
+    step, epoch = record.step_index, record.epoch_generation
+    for kind, value in (("request/context", history.context), ("request/header", history.header)):
+        previous = _last_request_metadata(connection, task.session_id, kind)
+        safe = resources.continuation_codec.to_storage(value)
+        same_series = (previous.get("execution_id"), previous.get("epoch")) == (execution_id, epoch)
+        if previous.get("value") == safe and (kind == "request/context" or same_series):
+            continue
+        if kind == "request/header":
+            change = _tool_change(previous, [tool["name"] for tool in safe["tools"]])
+            if change:
+                event = journal.append_once_tx(
+                    resources,
+                    connection,
+                    task,
+                    "developer/message",
+                    record.request_id,
+                    {
+                        "request_id": record.request_id,
+                        "step": step,
+                        "available_step": step,
+                        **change,
+                    },
+                )
+                assert event is not None
+                journal.append_once_tx(
+                    resources,
+                    connection,
+                    task,
+                    "input/admitted",
+                    event.id,
+                    {"step": step, "event_id": event.id},
+                )
+        journal.append_once_tx(
+            resources,
+            connection,
+            task,
+            kind,
+            record.request_id,
+            {
+                "request_id": record.request_id,
+                "step": step,
+                "epoch": epoch,
+                "execution_id": execution_id,
+                "value": safe,
+            },
+        )
+
+
+def admitted_step_sources(
+    resources: StoreResources, task_id: str, step: int
+) -> tuple[list[Turn], list[SessionEvent]]:
+    """Inputs required by this step, including admissions committed before a restart."""
+    with connect(resources.path) as connection:
+        rows = connection.execute(
+            """SELECT t.payload_json, e.payload_json FROM session_events a
+               LEFT JOIN turns t ON t.id=json_extract(a.payload_json,'$.data.turn_id')
+                 AND (t.task_id IS NULL OR t.task_id=a.task_id)
+               LEFT JOIN session_events e ON e.id=json_extract(a.payload_json,'$.data.event_id')
+                 AND (e.type!='developer/message'
+                   OR json_extract(e.payload_json,'$.data.added') IS NULL)
+               WHERE a.task_id=? AND a.type='input/admitted'
+                 AND json_extract(a.payload_json,'$.data.step')=?
+               ORDER BY a.sequence""",
+            (task_id, step),
+        ).fetchall()
+    return (
+        [Turn.model_validate_json(t) for t, _ in rows if t is not None],
+        [SessionEvent.model_validate_json(e) for _, e in rows if e is not None],
+    )
 
 
 def pending_step_messages(resources: StoreResources, task_id: str, step: int) -> list[SessionEvent]:
     with connect(resources.path) as connection:
         rows = connection.execute(
             "SELECT e.payload_json FROM session_events e WHERE e.task_id=? "
-            "AND (e.type IN ('inbox/queued','developer/message') OR "
+            "AND (e.type='inbox/queued' OR (e.type='developer/message' AND "
+            "json_extract(e.payload_json,'$.data.added') IS NULL) OR "
             "(e.type='assistant/message' AND json_extract(e.payload_json,'$.data.interrupted')=1)) "
             "AND json_extract(e.payload_json,'$.data.available_step')<=? "
             "AND NOT EXISTS (SELECT 1 FROM session_events a WHERE a.task_id=e.task_id "

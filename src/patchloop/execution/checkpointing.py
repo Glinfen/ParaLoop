@@ -82,6 +82,8 @@ class ExecutionStateWriter:
         return RuntimeCheckpoint.model_validate(
             {
                 "capabilities": task.execution.enabled_capabilities,
+                "tool_recovery_policy": task.execution.tool_recovery_policy,
+                "tool_contract_version": task.execution.tool_contract_version,
                 "task_id": task.id,
                 "session_id": task.session_id,
                 "consumed_input_sequence": consumed_input_sequence,

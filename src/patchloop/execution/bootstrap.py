@@ -214,17 +214,7 @@ def reconcile_pending_model_request(
             ProviderRequestStatus.COMPLETED,
         }
         attempts = calls.list_attempts(request.request_id)
-        usage_known = bool(attempts) and all(
-            attempt.request_sent is False
-            or (
-                attempt.usage is not None
-                and attempt.usage.input_tokens_reported is True
-                and attempt.usage.output_tokens_reported is True
-                and attempt.usage.usage_consistent
-                and attempt.usage.cost_status != "unknown"
-            )
-            for attempt in attempts
-        )
+        usage_known = bool(attempts) and all(attempt.usage_resolved for attempt in attempts)
     if (
         request_created
         and steps.persisted_response_step(task.id, step_index) is None

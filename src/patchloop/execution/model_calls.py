@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict
 from time import monotonic
 
 from patchloop.context.engine import ContextEngine
+from patchloop.context.presentation import semantic_hash
 from patchloop.execution.model_accounting import ModelAccountingState
 from patchloop.execution.model_call_contracts import (
     ModelCallEvents,
@@ -15,16 +18,20 @@ from patchloop.execution.model_call_contracts import (
     RequestAdmissionPolicy,
 )
 from patchloop.persistence_contracts import (
+    InputRevisionConflict,
     LeaseGuard,
     LeaseLost,
     ModelCallStore,
     ProviderAttemptOutcome,
     ProviderAttemptRecord,
     ProviderAttemptStatus,
+    ProviderRequestConflict,
     ProviderRequestRecord,
     ProviderRequestStatus,
     ProviderUsageStatus,
+    RequestHistory,
     can_retry_provider_request,
+    requires_provider_reconciliation,
 )
 from patchloop.providers.base import (
     ControlAction,
@@ -50,8 +57,20 @@ from patchloop.providers.contracts import (
     ProviderErrorKind,
     termination_details,
 )
+from patchloop.providers.factory import effective_request_header
 from patchloop.providers.transport import TransportControlError
 from patchloop.providers.usage import UsageNormalizer
+
+_interactive_pause = ContextVar("interactive_provider_pause", default=False)
+
+
+@contextmanager
+def pause_provider_on_keyboard_interrupt() -> Iterator[None]:
+    token = _interactive_pause.set(True)
+    try:
+        yield
+    finally:
+        _interactive_pause.reset(token)
 
 
 class ModelCallService:
@@ -99,11 +118,67 @@ class ModelCallService:
         self._acknowledged_unknown_attempt_ids |= frozenset(a.attempt_id for a in attempts)
         return self._acknowledged_unknown_attempt_ids
 
+    def check_retry_target(self, request_id: str | None) -> None:
+        if self._authorized_retry_request_id not in {None, request_id}:
+            raise ProviderError(
+                ProviderErrorKind.TRUNCATED,
+                "the frozen retry request changed; resume without a retry ID",
+            )
+
     def snapshot(self) -> ModelAccountingState:
         return self._accounting.model_copy(deep=True)
 
-    def restore(self, snapshot: ModelAccountingState) -> None:
+    def restore(self, snapshot: ModelAccountingState, *, task_id: str | None = None) -> None:
         self._accounting = snapshot.model_copy(deep=True)
+        if not (task_id and self.state_store and snapshot.unknown_usage_attempts):
+            return
+        attempts = self.state_store.list_task_provider_attempts(task_id)
+        accounted = set(snapshot.accounted_provider_attempt_ids)
+        if not any(
+            a.rejected_credentials
+            and a.usage_status is ProviderUsageStatus.UNKNOWN
+            and a.attempt_id in accounted
+            for a in attempts
+        ):
+            return
+        # Older writers charged a reservation for plain HTTP authentication refusals.
+        # Bound the cached totals by the remaining possible charges, also on repeat restore.
+        outstanding = [
+            a
+            for a in attempts
+            if not a.rejected_credentials
+            and a.request_sent is not False
+            and (
+                a.usage_status is ProviderUsageStatus.UNKNOWN
+                or (a.usage is not None and a.usage.cost_status == "unknown")
+                or a.status is ProviderAttemptStatus.RUNNING
+            )
+        ]
+        state = self._accounting
+        state.unknown_usage_attempts = min(state.unknown_usage_attempts, len(outstanding))
+        state.reserved_cost_usd = min(
+            state.reserved_cost_usd, sum(a.budget_reservation_usd for a in outstanding)
+        )
+        if state.unknown_model_usage_steps:
+            steps = {
+                rid: self.get_request(rid).step_index for rid in {a.request_id for a in attempts}
+            }
+            refused_steps = {steps[a.request_id] for a in attempts if a.rejected_credentials}
+            unresolved_steps = {steps[a.request_id] for a in attempts if not a.usage_resolved}
+            resolved = refused_steps - unresolved_steps
+            state.unknown_model_usage_steps = [
+                s for s in state.unknown_model_usage_steps if s not in resolved
+            ]
+        if (
+            not outstanding
+            and not state.unknown_model_usage_steps
+            and state.cost_status == "unknown"
+        ):
+            state.cost_status = (
+                "estimated"
+                if any(a.usage and a.usage.cost_status == "estimated" for a in attempts)
+                else "legacy"
+            )
 
     def get_request(self, request_id: str) -> ProviderRequestRecord:
         if self.state_store is None:
@@ -146,6 +221,15 @@ class ModelCallService:
             self.account_attempts(request_id)
         return True
 
+    def account_interrupted_request(self, request_id: str) -> None:
+        state = self._accounting
+        if request_id not in state.accounted_provider_request_ids:
+            state.provider_requests = max(
+                state.provider_requests, len(state.accounted_provider_request_ids) + 1
+            )
+            state.accounted_provider_request_ids.append(request_id)
+        self.account_attempts(request_id)
+
     def execute(
         self,
         policy: ModelCallPolicy,
@@ -156,6 +240,7 @@ class ModelCallService:
     ) -> ModelResponse:
         """Run or recover one logical provider request without committing partial output."""
 
+        self.check_retry_target(request.request_id)
         if not self.request_exists(request.request_id):
             if admission_policy is None:
                 raise ValueError("a new request requires an admission policy")
@@ -291,6 +376,7 @@ class ModelCallService:
             guard = self._lease_guard()
             if guard is None:
                 raise LeaseLost(policy.task_id)
+            prior_attempts: list[ProviderAttemptRecord] = []
             if self.request_exists(request.request_id):
                 prior = self.state_store.get_provider_request(request.request_id)
                 prior_attempts = self.state_store.list_provider_attempts(request.request_id)
@@ -298,38 +384,65 @@ class ModelCallService:
                     prior.response is None
                     and prior.input_digest == record.input_digest
                     and prior.binding_fingerprint == record.binding_fingerprint
+                    and self._authorized_retry_request_id != request.request_id
                     and any(
                         attempt.execution_id != guard.execution_id
-                        and attempt.request_sent is not False
-                        and attempt.error_kind
-                        not in {"authentication", "configuration", "rate_limit"}
+                        and requires_provider_reconciliation(attempt)
                         for attempt in prior_attempts
                     )
                 ):
-                    if self._authorized_retry_request_id != request.request_id:
-                        self.account_attempts(request.request_id)
-                        raise ProviderError(
-                            ProviderErrorKind.TRUNCATED,
-                            "prior provider request has no committed response; "
-                            "reconciliation required",
-                            request_sent=False,
-                            usage_unknown=any(
-                                attempt.usage is None or attempt.usage.cost_status == "unknown"
-                                for attempt in prior_attempts
-                            ),
-                        )
-                    self._authorized_retry_request_id = None
-                    emit(
-                        "provider.request.retry_authorized",
-                        {
-                            "request_id": request.request_id,
-                            "prior_attempt_ids": [a.attempt_id for a in prior_attempts],
-                            "input_digest": prior.input_digest,
-                            "source": "explicit_resume",
-                            "usage_remains_unknown": True,
-                        },
+                    self.account_attempts(request.request_id)
+                    raise ProviderError(
+                        ProviderErrorKind.TRUNCATED,
+                        "prior provider request has no committed response; reconciliation required",
+                        request_sent=False,
+                        usage_unknown=any(not attempt.usage_resolved for attempt in prior_attempts),
                     )
-            stored = self.state_store.begin_provider_request(record, lease_guard=guard)
+            if self._authorized_retry_request_id == request.request_id:
+                try:
+                    stored = self.state_store.begin_provider_request(
+                        record, lease_guard=guard, explicit_retry=True
+                    )
+                except (InputRevisionConflict, ProviderRequestConflict) as exc:
+                    raise ProviderError(
+                        ProviderErrorKind.TRUNCATED,
+                        "the frozen retry request changed; resume without a retry ID",
+                    ) from exc
+                self._authorized_retry_request_id = None
+                emit(
+                    "provider.request.retry_authorized",
+                    {
+                        "request_id": request.request_id,
+                        "prior_attempt_ids": [a.attempt_id for a in prior_attempts],
+                        "input_digest": stored.input_digest,
+                        "source": "explicit_resume",
+                        "usage_remains_unknown": True,
+                    },
+                )
+            elif (
+                not request_existed
+                and policy.prompt_cache_layout is not None
+                and request.purpose is ProviderRequestPurpose.AGENT_STEP
+            ):
+                binding = self.provider_binding
+                history = RequestHistory(
+                    effective_request_header(binding, request),
+                    {
+                        "profile": binding.profile_id,
+                        "route": semantic_hash({"base_url": binding.base_url}),
+                        "model": binding.model,
+                        "protocol": binding.protocol.value,
+                        "window": binding.capabilities.context_window_tokens,
+                        "input_window": policy.budget.max_context_tokens,
+                        "prompt_layout": policy.prompt_cache_layout,
+                        "prompt_optimization": policy.append_only_optimization,
+                    },
+                )
+                stored = self.state_store.begin_provider_request(
+                    record, lease_guard=guard, request_history=history
+                )
+            else:
+                stored = self.state_store.begin_provider_request(record, lease_guard=guard)
             if stored.status in {
                 ProviderRequestStatus.RESPONSE_READY,
                 ProviderRequestStatus.COMPLETED,
@@ -532,11 +645,32 @@ class ModelCallService:
 
         try:
             self._assert_ownership()
-            response = self._provider_gateway.complete_request(
-                request,
-                control=self._provider_request_control,
-                on_event=observe,
-            )
+            try:
+                response = self._provider_gateway.complete_request(
+                    request,
+                    control=self._provider_request_control,
+                    on_event=observe,
+                )
+            except KeyboardInterrupt:
+                if (
+                    _interactive_pause.get()
+                    and active_attempt_id is not None
+                    and request.purpose is ProviderRequestPurpose.AGENT_STEP
+                ):
+                    self._assert_ownership()
+                    # The signal can arrive inside the observer, before its start
+                    # transaction or after its terminal receipt has committed.
+                    if self.state_store is None or any(
+                        a.attempt_id == active_attempt_id
+                        and a.status is ProviderAttemptStatus.RUNNING
+                        for a in self.list_attempts(request.request_id)
+                    ):
+                        self._finish_provider_attempt(
+                            active_attempt_id,
+                            TransportControlError("pause"),
+                            interrupted_text="".join(visible_text),
+                        )
+                raise
             self._assert_ownership()
             emit(
                 "provider.request.completed",
@@ -629,6 +763,10 @@ class ModelCallService:
             return
         reservation = self._accounting.attempt_reservations.pop(attempt_id, 0.0)
         usage = self._accounting.attempt_usages.pop(attempt_id, None)
+        may_have_usage = error.request_sent and (
+            error.kind is not ProviderErrorKind.AUTHENTICATION or error.usage_unknown
+            or error.partial_output or usage is not None
+        )
         diagnostics = termination_details(**error.details)
         if self.state_store is not None and (guard := self._lease_guard()) is not None:
             status = (
@@ -640,7 +778,7 @@ class ModelCallService:
                 ProviderUsageStatus.REPORTED
                 if usage is not None
                 else ProviderUsageStatus.UNKNOWN
-                if error.request_sent
+                if may_have_usage
                 else ProviderUsageStatus.UNREPORTED
             )
             finished = self.state_store.finish_provider_attempt(
@@ -664,7 +802,7 @@ class ModelCallService:
         if usage is not None and attempt_id not in self._accounting.accounted_provider_attempt_ids:
             self._accounting.record_usage(usage)
             self._accounting.accounted_provider_attempt_ids.append(attempt_id)
-        if error.request_sent and (usage is None or usage.cost_status == "unknown"):
+        if may_have_usage and (usage is None or usage.cost_status == "unknown"):
             self._accounting.attempt_reservations[attempt_id] = reservation
             self._accounting.unknown_usage_attempts += 1
             self._accounting.cost_status = "unknown"
@@ -705,6 +843,7 @@ class ModelCallService:
                         ProviderAttemptStatus.INTERRUPTED,
                     }
                     and attempt.request_sent is not False
+                    and not attempt.rejected_credentials
                     and (attempt.usage is None or attempt.usage.cost_status == "unknown")
                 ):
                     self._accounting.cost_status = "unknown"
@@ -722,6 +861,8 @@ class ModelCallService:
         if self.state_store is None:
             return
         for attempt in self.state_store.list_provider_attempts(request_id):
+            if attempt.rejected_credentials:
+                continue
             usage_unknown = attempt.usage_status is ProviderUsageStatus.UNKNOWN or (
                 attempt.status is ProviderAttemptStatus.SUCCEEDED
                 and (attempt.usage is None or attempt.usage.cost_status == "unknown")
@@ -780,6 +921,7 @@ class ModelCallService:
                     pending_output += prior.output_reservation_tokens or 0
                 elif (
                     prior.usage_status is ProviderUsageStatus.UNKNOWN
+                    and not prior.rejected_credentials
                     and (prior.request_sent is not False)
                     and any(
                         limit is not None

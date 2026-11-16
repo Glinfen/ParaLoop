@@ -204,7 +204,7 @@ def invalidate_task_note(
     lease_guard: LeaseGuard,
 ) -> TaskNoteContentV1:
     with connect_write(resources.path) as connection:
-        guards.assert_guard(resources, connection, lease_guard)
+        guards.assert_guard(resources, connection, lease_guard, task_id=task_id)
         task = db_rows.require_task(resources, connection, task_id)
         row = connection.execute(
             """SELECT payload_json FROM task_note_revisions

@@ -135,7 +135,7 @@ def prepare_effects(
         if task.session_id is not None:
             if lease_guard is None:
                 raise LeaseLost(task_id)
-            guards.assert_guard(resources, connection, lease_guard)
+            guards.assert_guard(resources, connection, lease_guard, task_id=task_id)
         prepared: list[Effect] = []
         new_effects: list[Effect] = []
         for effect in safe_effects:
@@ -363,12 +363,14 @@ def claim_effect(
 ) -> Effect:
     # Expiry is a lifecycle event even when the following claim is rejected.
     observed = get_effect(resources, effect_id)
+    if lease_guard.task_id != observed.task_id:
+        raise LeaseLost(observed.task_id)
     if observed.approval_id is not None:
         approvals.get_approval(resources, observed.approval_id)
     approvals.list_grants(resources, sessions.get_task(resources, observed.task_id).repository)
     with connect_write(resources.path) as connection:
-        guards.assert_guard(resources, connection, lease_guard)
         current = db_rows.require_effect(resources, connection, effect_id)
+        guards.assert_guard(resources, connection, lease_guard, task_id=current.task_id)
         guards.check_version(effect_id, current.version, expected_version)
         if current.status is not EffectStatus.PREPARED:
             raise LeaseConflict(effect_id)
@@ -525,15 +527,13 @@ def commit_effect(
 
     safe = codec.redacted_model(resources, effect, Effect)
     with connect_write(resources.path) as connection:
-        guards.assert_guard(resources, connection, lease_guard)
         current = db_rows.require_effect(resources, connection, safe.id)
+        guards.assert_guard(resources, connection, lease_guard, task_id=current.task_id)
         guards.check_version(safe.id, current.version, expected_version)
         current.assert_identity_compatible(safe)
         missing_read = (
             current.status is EffectStatus.UNKNOWN
-            and current.builtin_file_read
-            and current.action_kind == "read"
-            and current.tool_name in {"list_files", "read_file"}
+            and current.is_builtin_file_read
             and safe.reconciliation_evidence.get("source") == "read_output_unavailable"
             and safe.status is EffectStatus.FAILED
         )
@@ -827,7 +827,7 @@ def commit_tool_result(
         if task.session_id is not None:
             if lease_guard is None:
                 raise LeaseLost(task_id)
-            guards.assert_guard(resources, connection, lease_guard)
+            guards.assert_guard(resources, connection, lease_guard, task_id=task_id)
         row = connection.execute(
             """
             SELECT call_json, result_json FROM tool_calls

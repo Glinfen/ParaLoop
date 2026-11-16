@@ -33,6 +33,7 @@ class ModelCallPolicy:
     finalization_pending: bool = False
     compression_policy: str = "legacy_v1"
     harness_compaction_max_output_tokens: int | None = None
+    prompt_cache_layout: str | None = None
 
 
 class ModelCallPort(Protocol):

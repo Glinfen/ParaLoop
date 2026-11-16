@@ -197,6 +197,7 @@ class RuntimeAssembly:
             task_id=task.id,
             budget=task.budget.model_copy(deep=True),
             task_binding=task.execution.provider,
+            prompt_cache_layout=task.execution.prompt_cache_layout.value,
             append_only_optimization=task.execution.append_only_optimization,
             context_budget_policy=task.execution.context_budget_policy,
             compression_policy=task.execution.compression_policy,

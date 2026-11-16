@@ -995,18 +995,17 @@ class ToolExecutionService:
             raise LeaseLost(task.id)
         current_task = task
         for effect in self.state_store.list_effects(task.id):
-            if effect.status is EffectStatus.UNKNOWN and not (
-                effect.builtin_file_read and self.gateway.is_builtin_file_read(effect.tool_name)
-            ):
+            if effect.status is EffectStatus.UNKNOWN:
                 if self.state_store.get_recovery_disposition_for_effect(effect.id) is not None:
                     continue
-                _, current_task = self.state_store.mark_effect_unknown(
-                    effect.id,
-                    expected_version=effect.version,
-                    evidence=effect.reconciliation_evidence,
-                    lease_guard=guard,
-                )
-                return current_task
+                if not effect.is_builtin_file_read:
+                    _, current_task = self.state_store.mark_effect_unknown(
+                        effect.id,
+                        expected_version=effect.version,
+                        evidence=effect.reconciliation_evidence,
+                        lease_guard=guard,
+                    )
+                    return current_task
             if effect.status not in {EffectStatus.EXECUTING, EffectStatus.UNKNOWN}:
                 continue
             persisted_result = self.state_store.get_tool_result(task.id, effect.provider_call_id)

@@ -1132,9 +1132,11 @@ def test_second_task_requires_a_new_one_time_approval(tmp_path: Path) -> None:
     assert not (repository / "second.txt").exists()
 
 
+@pytest.mark.parametrize("separate_responses", [False, True], ids=["one-batch", "after-read"])
 def test_new_input_pairs_completed_calls_before_cancelling_pending_approval(
     tmp_path: Path,
     monkeypatch,
+    separate_responses: bool,
 ) -> None:
     repository = tmp_path / "repository"
     repository.mkdir()
@@ -1157,22 +1159,16 @@ def test_new_input_pairs_completed_calls_before_cancelling_pending_approval(
 
         monkeypatch.setattr(tool, "run", counted)
 
+    read = ToolCall(id="completed-read", name="read_file", arguments={"path": "a.py"})
+    write = ToolCall(
+        id="pending-write",
+        name="replace_text",
+        arguments={"path": "a.py", "old_text": "VALUE = 1", "new_text": "VALUE = 2"},
+    )
     provider = FakeProvider(
         [
-            ModelResponse(
-                tool_calls=[
-                    ToolCall(id="completed-read", name="read_file", arguments={"path": "a.py"}),
-                    ToolCall(
-                        id="pending-write",
-                        name="replace_text",
-                        arguments={
-                            "path": "a.py",
-                            "old_text": "VALUE = 1",
-                            "new_text": "VALUE = 2",
-                        },
-                    ),
-                ]
-            ),
+            ModelResponse(tool_calls=group)
+            for group in ([[read], [write]] if separate_responses else [[read, write]])
         ]
     )
     service = SessionService(
@@ -1225,18 +1221,21 @@ def test_new_input_pairs_completed_calls_before_cancelling_pending_approval(
     assert completed.status is TaskStatus.COMPLETED
     assert target.read_bytes() == original
     assert calls == ["read_file"]
-    assert len(provider.requests) == len(resumed_provider.requests) == 1
+    assert len(provider.requests) == (2 if separate_responses else 1)
+    assert len(resumed_provider.requests) == 1
+    if separate_responses:
+        assert any(
+            m.tool_call_id == read.id and "VALUE = 1" in m.content for m in provider.requests[1][0]
+        )
     request = resumed_provider.requests[0][0]
-    assistant_index = next(index for index, message in enumerate(request) if message.tool_calls)
-    assert [
-        message.tool_call_id for message in request[assistant_index + 1 : assistant_index + 3]
-    ] == [
-        "completed-read",
-        "pending-write",
-    ]
-    assert request[assistant_index + 3].content == turn.content
-
-    assert "VALUE = 1" in request[assistant_index + 1].content
+    for index, message in enumerate(request):
+        if message.tool_calls:
+            ids = [call.id for call in message.tool_calls]
+            assert [m.tool_call_id for m in request[index + 1 : index + 1 + len(ids)]] == ids
+    results = [m for m in request if m.role == "tool"]
+    assert [m.tool_call_id for m in results] == [read.id, write.id]
+    assert request[request.index(results[-1]) + 1].content == turn.content
+    assert "VALUE = 1" in results[0].content
     assert not store.get_tool_result(task.id, "pending-write").success
     assert [
         e.data["call_id"] for e in store.list_events(session.id) if e.type == "tool/result"

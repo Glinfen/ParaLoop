@@ -92,6 +92,7 @@ class RuntimeExecutionScope:
         self.owner_id = owner_id
         self.clock = clock
         self.deadline_monotonic: float | None = None
+        self.claimed_task_version: int | None = None
         self._ownership: ExecutionOwnership | None = None
         self._heartbeat: LeaseHeartbeat | None = None
         self._managed_sandbox: ManagedCommandSandbox | None = None
@@ -131,6 +132,7 @@ class RuntimeExecutionScope:
             expected_version=prepared.version,
             workspace_writer=workspace_writer,
         )
+        self.claimed_task_version = prepared.version
         prepared = self.state_store.get_task(prepared.id)
         self.gateway.context.session_id = prepared.session_id or ""
         self.gateway.context.task_id = prepared.id

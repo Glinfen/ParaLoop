@@ -11,6 +11,8 @@ import patchloop.persistence.guards as guards
 import patchloop.persistence.history as history
 import patchloop.persistence.journal as journal
 import patchloop.persistence.rows as db_rows
+import patchloop.persistence.sessions as sessions
+from patchloop.domain import AgentStep, StepStatus
 from patchloop.events import (
     journal_event_id,
 )
@@ -25,6 +27,7 @@ from patchloop.persistence_contracts import (
     ProviderRequestRecord,
     ProviderRequestStatus,
     ProviderUsageStatus,
+    RequestHistory,
 )
 from patchloop.providers.base import (
     ModelResponse,
@@ -110,7 +113,12 @@ def list_task_provider_attempts(
 
 
 def begin_provider_request(
-    resources: StoreResources, record: ProviderRequestRecord, *, lease_guard: LeaseGuard
+    resources: StoreResources,
+    record: ProviderRequestRecord,
+    *,
+    lease_guard: LeaseGuard,
+    request_history: RequestHistory | None = None,
+    explicit_retry: bool = False,
 ) -> ProviderRequestRecord:
     if record.status is not ProviderRequestStatus.PENDING or record.response is not None:
         raise ValueError("new provider request must be pending and have no response")
@@ -120,6 +128,10 @@ def begin_provider_request(
             raise LeaseLost(record.task_id)
         task = db_rows.require_task(resources, connection, record.task_id)
         existing = db_rows.provider_request_row(resources, connection, record.request_id)
+        if explicit_retry:
+            if existing is None or existing.status is not ProviderRequestStatus.PENDING:
+                raise ProviderRequestConflict(record.request_id, "retry requires a pending request")
+            guards.check_control_and_input(connection, task, existing.input_revision)
         if existing is not None:
             if _provider_request_identity(existing) != _provider_request_identity(record):
                 raise ProviderRequestConflict(record.request_id)
@@ -152,6 +164,10 @@ def begin_provider_request(
                 raise ProviderRequestConflict(record.request_id, "provider request was invalidated")
             return current
         if task.session_id is not None and record.purpose.value == "agent_step":
+            if request_history is not None:
+                sessions.commit_request_history_tx(
+                    resources, connection, task, record, lease_guard.execution_id, request_history
+                )
             session = db_rows.require_session(resources, connection, task.session_id)
             record = record.model_copy(update={"session_event_sequence": session.event_sequence})
         db_rows.write_provider_request(resources, connection, record)
@@ -349,7 +365,30 @@ def finish_provider_attempt(
             f"provider.attempt.{finished.status.value}",
         )
         _record_failed_attempt(resources, connection, request, finished, outcome.interrupted_text)
+        if finished.user_interrupted and request.purpose.value == "agent_step":
+            _close_interrupted_step(resources, connection, request, finished, lease_guard)
         return finished
+
+
+def _close_interrupted_step(
+    resources: StoreResources,
+    connection: sqlite3.Connection,
+    request: ProviderRequestRecord,
+    attempt: ProviderAttemptRecord,
+    lease_guard: LeaseGuard,
+) -> None:
+    row = connection.execute(
+        "SELECT s.payload_json FROM agent_steps s JOIN checkpoints c ON c.task_id=s.task_id "
+        "WHERE s.task_id=? AND s.step_index=? "
+        "AND json_extract(c.payload_json,'$.pending_provider_request_id')=?",
+        (request.task_id, request.step_index, request.request_id),
+    ).fetchone()
+    if row:
+        step = AgentStep.model_validate_json(row[0])
+        if step.status is StepStatus.RUNNING and step.model_response is None:
+            step.status = StepStatus.CANCELLED
+            step.finished_at = attempt.finished_at
+            sessions._record_step_tx(resources, connection, step, lease_guard=lease_guard)
 
 
 def commit_provider_response(
@@ -513,6 +552,9 @@ def invalidate_provider_request(
             raise KeyError(f"provider request not found: {request_id}")
         if request.task_id != execution.task_id:
             raise LeaseLost(lease_guard.task_id)
+        attempts = db_rows.provider_attempts_for_request(resources, connection, request_id)
+        if attempts and attempts[-1].user_interrupted and request.purpose.value == "agent_step":
+            _close_interrupted_step(resources, connection, request, attempts[-1], lease_guard)
         if request.status is ProviderRequestStatus.INVALIDATED:
             return request
         if request.response is not None:
@@ -520,7 +562,7 @@ def invalidate_provider_request(
                 request_id, "a persisted provider response cannot be invalidated"
             )
         now = datetime.now(UTC)
-        for attempt in db_rows.provider_attempts_for_request(resources, connection, request_id):
+        for attempt in attempts:
             if attempt.status is ProviderAttemptStatus.RUNNING:
                 interrupted = attempt.model_copy(
                     update={

@@ -33,6 +33,7 @@ from patchloop.persistence_contracts import (
     LeaseGuard,
     ProviderRequestStatus,
     StateConsistencyError,
+    has_accounted_interruption,
 )
 from patchloop.providers.base import (
     ModelMessage,
@@ -41,7 +42,7 @@ from patchloop.providers.base import (
 from patchloop.providers.continuation import (
     ContinuationCodec,
 )
-from patchloop.session.models import Session, SessionCheckpoint
+from patchloop.session.models import Session, SessionCheckpoint, Turn
 from patchloop.sqlite_support import (
     connect,
     connect_write,
@@ -475,13 +476,12 @@ def _admit_inputs_tx(
     after = int(prior[0] or 0) if prior else 0
     if prior is not None and checkpoint.consumed_input_sequence <= after:
         return
-    turns = connection.execute(
-        "SELECT id, task_id, sequence, json_extract(payload_json, '$.role') AS role FROM turns "
-        "WHERE session_id=? AND sequence>? AND sequence<=? ORDER BY sequence",
-        (task.session_id, after, checkpoint.consumed_input_sequence),
-    ).fetchall()
     if prior is None and checkpoint.next_step_index == 0:
-        history_count = sum(turn["role"] in {"user", "assistant"} for turn in turns)
+        history, _ = sessions.initial_dialogue_tx(
+            connection, task, through_sequence=checkpoint.consumed_input_sequence
+        )
+        turns = [t for t in history if t.role.value in {"user", "assistant"}]
+        history_count = len(turns)
         for position, message in enumerate(
             checkpoint.messages[: len(checkpoint.messages) - history_count]
         ):
@@ -492,10 +492,18 @@ def _admit_inputs_tx(
             else:
                 data["content"] = message.content
             journal.append_once_tx(resources, connection, task, "input/admitted", source, data)
+    else:
+        turns = [
+            Turn.model_validate_json(row[0])
+            for row in connection.execute(
+                "SELECT payload_json FROM turns WHERE session_id=? AND sequence>? AND sequence<=? "
+                "AND (task_id IS NULL OR task_id=?) AND json_extract(payload_json,'$.role')='user' "
+                "ORDER BY sequence",
+                (task.session_id, after, checkpoint.consumed_input_sequence, task.id),
+            )
+        ]
     for turn in turns:
-        if prior is not None and (turn["role"] != "user" or turn["task_id"] not in {None, task.id}):
-            continue
-        source = f"turn:{turn['id']}"
+        source = f"turn:{turn.id}"
         journal.append_once_tx(
             resources,
             connection,
@@ -505,9 +513,9 @@ def _admit_inputs_tx(
             {
                 "step": checkpoint.next_step_index,
                 "source": source,
-                "turn_id": turn["id"],
-                "role": turn["role"],
-                "turn_sequence": turn["sequence"],
+                "turn_id": turn.id,
+                "role": turn.role.value,
+                "turn_sequence": turn.sequence,
             },
         )
 
@@ -785,9 +793,41 @@ def get_checkpoint(resources: StoreResources, task_id: str) -> checkpoint_models
         row = connection.execute(
             "SELECT payload_json FROM checkpoints WHERE task_id = ?", (task_id,)
         ).fetchone()
-    if row is None:
-        raise TaskNotFoundError(f"checkpoint:{task_id}")
-    return codec._adapt_checkpoint_json(row["payload_json"], checkpoint_models.RuntimeCheckpoint)
+        if row is None:
+            raise TaskNotFoundError(f"checkpoint:{task_id}")
+        checkpoint = codec._adapt_checkpoint_json(
+            row["payload_json"], checkpoint_models.RuntimeCheckpoint
+        )
+        # Earlier initial checkpoints omitted both policies. A bare step-start row
+        # can already exist, even though no request or tool execution has occurred.
+        if (
+            checkpoint.next_step_index == 0
+            and checkpoint.messages
+            and checkpoint.pending_model_request_step is None
+            and checkpoint.pending_provider_request_id is None
+            and not checkpoint.pending_effect_ids
+            and {"tool_recovery_policy", "tool_contract_version"}.isdisjoint(
+                checkpoint.model_fields_set
+            )
+        ):
+            original = connection.execute(
+                "SELECT payload_json FROM tasks WHERE id = ? "
+                "AND NOT EXISTS (SELECT 1 FROM agent_steps WHERE task_id = tasks.id AND "
+                "(step_index != 0 OR json_extract(payload_json,'$.status') != 'running' "
+                "OR json_extract(payload_json,'$.model_response') IS NOT NULL)) "
+                "AND NOT EXISTS (SELECT 1 FROM effects WHERE task_id = tasks.id) "
+                "AND NOT EXISTS (SELECT 1 FROM provider_requests WHERE task_id = tasks.id)",
+                (task_id,),
+            ).fetchone()
+            if original is not None:
+                execution = codec._decode_task_payload(original["payload_json"]).execution
+                checkpoint = checkpoint.model_copy(
+                    update={
+                        "tool_recovery_policy": execution.tool_recovery_policy,
+                        "tool_contract_version": execution.tool_contract_version,
+                    }
+                )
+        return checkpoint
 
 
 def commit_checkpoint(
@@ -799,13 +839,13 @@ def commit_checkpoint(
 ) -> SessionCheckpoint:
     safe = codec.redacted_model(resources, checkpoint, SessionCheckpoint)
     with connect_write(resources.path) as connection:
-        guards.assert_guard(resources, connection, lease_guard)
+        guards.assert_guard(resources, connection, lease_guard, task_id=safe.task_id)
         task = db_rows.require_task(resources, connection, safe.task_id)
         guards.check_version(task.id, task.version, expected_version)
         if task.session_id != safe.session_id:
             raise ValueError("checkpoint session does not own its task")
         session = db_rows.require_session(resources, connection, safe.session_id)
-        validate_checkpoint_references(connection, safe, session)
+        validate_checkpoint_references(resources, connection, safe, session)
         connection.execute(
             """
             INSERT INTO checkpoints (task_id, payload_json, updated_at)
@@ -841,6 +881,7 @@ def get_session_checkpoint(resources: StoreResources, task_id: str) -> SessionCh
 
 
 def validate_checkpoint_references(
+    resources: StoreResources,
     connection: sqlite3.Connection,
     checkpoint: SessionCheckpoint,
     session: Session,
@@ -883,7 +924,15 @@ def validate_checkpoint_references(
         ).fetchone()
         if row is None or row["task_id"] != checkpoint.task_id:
             raise ValueError("checkpoint references a provider request outside its task")
-        if request_id in checkpoint.accounted_provider_request_ids and row["response_json"] is None:
+        if (
+            request_id in checkpoint.accounted_provider_request_ids
+            and row["response_json"] is None
+            and not has_accounted_interruption(
+                ProviderRequestStatus(row["status"]),
+                db_rows.provider_attempts_for_request(resources, connection, request_id),
+                checkpoint,
+            )
+        ):
             raise ValueError("checkpoint accounts for a provider request without a response")
         if (
             request_id == checkpoint.pending_provider_request_id

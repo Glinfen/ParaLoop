@@ -284,16 +284,41 @@ class RuntimeLifecycle:
         )
         if task.runtime_condition is TaskRuntimeCondition.RECOVERY_REQUIRED:
             return task
+        self._model_calls = self._create_model_calls(self._acknowledged_unknown_attempt_ids)
+        self._model_calls.restore(
+            ModelAccountingState.model_validate(checkpoint.model_dump()), task_id=task.id
+        )
+        pending_id = checkpoint.pending_provider_request_id
+        if pending_id and self._model_calls.request_exists(pending_id):
+            attempts = self._model_calls.list_attempts(pending_id)
+            if attempts and attempts[-1].user_interrupted and self.state_store is not None:
+                guard = self._scope.lease_guard()
+                assert guard is not None
+                self.state_store.invalidate_provider_request(pending_id, lease_guard=guard)
+                self._model_calls.account_interrupted_request(pending_id)
+                checkpoint = self._writer.account_response(
+                    checkpoint, self._model_calls.snapshot(), checkpoint.elapsed_seconds
+                ).model_copy(
+                    update={
+                        "next_step_index": checkpoint.next_step_index + 1,
+                        "pending_provider_request_id": None,
+                        "pending_model_request_step": None,
+                    }
+                )
+                self._writer.save_checkpoint(checkpoint)
         controlled = self.apply_pending_control(task)
         if controlled is not None:
             return controlled
-        self._model_calls = self._create_model_calls(self._acknowledged_unknown_attempt_ids)
         if retry_provider_request_id is not None:
             if (
                 checkpoint.pending_provider_request_id != retry_provider_request_id
                 or checkpoint.pending_effect_ids
             ):
                 raise ValueError("explicit retry does not match the paused checkpoint")
+            if self._inputs.pending(task, checkpoint.consumed_input_sequence):
+                raise ValueError(
+                    "new session input supersedes this request; resume without a retry ID"
+                )
             if any(
                 limit is not None
                 for limit in (
@@ -309,21 +334,6 @@ class RuntimeLifecycle:
                 retry_provider_request_id,
                 task_id=task.id,
             )
-        pending_id = checkpoint.pending_provider_request_id
-        if pending_id and self._model_calls.request_exists(pending_id):
-            attempts = self._model_calls.list_attempts(pending_id)
-            if attempts and attempts[-1].user_interrupted and self.state_store is not None:
-                guard = self._scope.lease_guard()
-                assert guard is not None
-                self.state_store.invalidate_provider_request(pending_id, lease_guard=guard)
-                checkpoint = checkpoint.model_copy(
-                    update={
-                        "next_step_index": checkpoint.next_step_index + 1,
-                        "pending_provider_request_id": None,
-                        "pending_model_request_step": None,
-                    }
-                )
-                self._writer.save_checkpoint(checkpoint)
         reconciled = reconcile_pending_model_request(
             task,
             checkpoint,
@@ -335,7 +345,9 @@ class RuntimeLifecycle:
         if reconciled is not checkpoint:
             self._writer.save_checkpoint(reconciled)
         checkpoint = reconciled
-        self._model_calls.restore(ModelAccountingState.model_validate(checkpoint.model_dump()))
+        self._model_calls.restore(
+            ModelAccountingState.model_validate(checkpoint.model_dump()), task_id=task.id
+        )
         self._context_service.restore(
             self._bridge.turn_input(task),
             ContextRuntimeSnapshot.from_checkpoint_fields(checkpoint.model_dump()),

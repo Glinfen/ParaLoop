@@ -74,6 +74,7 @@ from patchloop.persistence_contracts import (
     StaleVersion,
     SubmissionConflict,
     WorkspaceLeaseGuard,
+    has_accounted_interruption,
 )
 from patchloop.providers.base import ModelResponse, ModelUsage, ProviderRequestPurpose
 from patchloop.providers.contracts import termination_details
@@ -926,10 +927,18 @@ class FakeStore:
         return prepared
 
     def begin_provider_request(
-        self, record: ProviderRequestRecord, *, lease_guard: LeaseGuard
+        self,
+        record: ProviderRequestRecord,
+        *,
+        lease_guard: LeaseGuard,
+        explicit_retry: bool = False,
     ) -> ProviderRequestRecord:
         self._assert_provider_guard(record.task_id, lease_guard)
         existing = self.provider_requests.get(record.request_id)
+        if explicit_retry:
+            if existing is None or existing.status is not ProviderRequestStatus.PENDING:
+                raise ProviderRequestConflict(record.request_id, "retry requires a pending request")
+            self._check_control_and_input(self.get_task(record.task_id), existing.input_revision)
         if existing is not None:
             if _provider_request_identity(existing) != _provider_request_identity(record):
                 raise ProviderRequestConflict(record.request_id)
@@ -1062,6 +1071,10 @@ class FakeStore:
         finished = attempt.model_copy(
             update={
                 "status": outcome.status,
+                "user_interrupted": (
+                    outcome.status is ProviderAttemptStatus.CANCELLED
+                    and outcome.interrupted_text is not None
+                ),
                 "finished_at": datetime.now(UTC),
                 "error_kind": outcome.error_kind,
                 "safe_message": self._safe_provider_value(outcome.safe_message),
@@ -1696,6 +1709,8 @@ class FakeStore:
         expected_input_sequence: int | None = None,
     ) -> Effect:
         observed = self.get_effect(effect_id)
+        if observed.task_id != lease_guard.task_id:
+            raise LeaseLost(observed.task_id)
         if observed.approval_id is not None:
             self.get_approval(observed.approval_id)
         self.list_grants(self.get_task(observed.task_id).repository)
@@ -1705,18 +1720,7 @@ class FakeStore:
         if current.status is not EffectStatus.PREPARED:
             raise LeaseConflict(effect_id)
         task = self.get_task(current.task_id)
-        pending_control = self.get_pending_control(task.id)
-        if pending_control is not None:
-            raise ControlRequested(task.id, pending_control.id)
-        if expected_input_sequence is not None and task.session_id is not None:
-            turns = self.turns.get(task.session_id, [])
-            actual_input_sequence = max((turn.sequence for turn in turns), default=0)
-            if actual_input_sequence != expected_input_sequence:
-                raise InputRevisionConflict(
-                    task.session_id,
-                    expected_input_sequence,
-                    actual_input_sequence,
-                )
+        self._check_control_and_input(task, expected_input_sequence)
         actual_workspace = task.repository
         actual_config: str = (
             config_version
@@ -1832,8 +1836,10 @@ class FakeStore:
         call: ToolCall | None = None,
         result: ToolResult | None = None,
     ) -> Effect:
-        self._assert_guard(lease_guard)
         current = self._copy(self.effects[effect.id])
+        if lease_guard.task_id != current.task_id:
+            raise LeaseLost(current.task_id)
+        self._assert_guard(lease_guard)
         self._check_version(effect.id, current.version, expected_version)
         if current.status is not EffectStatus.EXECUTING:
             raise ValueError(f"effect is not executing: {effect.id}")
@@ -2085,6 +2091,18 @@ class FakeStore:
             raise LeaseLost(task.id)
         self._assert_guard(lease_guard)
 
+    def _check_control_and_input(self, task: Task, expected_input_sequence: int | None) -> None:
+        pending_control = self.get_pending_control(task.id)
+        if pending_control is not None:
+            raise ControlRequested(task.id, pending_control.id)
+        if expected_input_sequence is not None and task.session_id is not None:
+            turns = self.turns.get(task.session_id, [])
+            actual_input_sequence = max((turn.sequence for turn in turns), default=0)
+            if actual_input_sequence != expected_input_sequence:
+                raise InputRevisionConflict(
+                    task.session_id, expected_input_sequence, actual_input_sequence
+                )
+
     def request_control(self, request: ControlRequest, *, expected_version: int) -> ControlRequest:
         task = self.get_task(request.task_id)
         self._check_version(request.task_id, task.version, expected_version)
@@ -2305,8 +2323,10 @@ class FakeStore:
         expected_version: int,
         lease_guard: LeaseGuard,
     ) -> SessionCheckpoint:
-        self._assert_guard(lease_guard)
         task = self.get_task(checkpoint.task_id)
+        if lease_guard.task_id != task.id:
+            raise LeaseLost(task.id)
+        self._assert_guard(lease_guard)
         self._check_version(checkpoint.task_id, task.version, expected_version)
         if task.session_id != checkpoint.session_id:
             raise ValueError("checkpoint session does not own its task")
@@ -2334,7 +2354,13 @@ class FakeStore:
             request = self.provider_requests.get(request_id)
             if request is None or request.task_id != checkpoint.task_id:
                 raise ValueError("checkpoint references a provider request outside its task")
-            if request_id in checkpoint.accounted_provider_request_ids and request.response is None:
+            if (
+                request_id in checkpoint.accounted_provider_request_ids
+                and request.response is None
+                and not has_accounted_interruption(
+                    request.status, self.list_provider_attempts(request_id), checkpoint
+                )
+            ):
                 raise ValueError("checkpoint accounts for a provider request without a response")
             if (
                 request_id == checkpoint.pending_provider_request_id

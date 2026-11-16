@@ -210,6 +210,14 @@ class Effect(BaseModel):
         return self.task_id, self.step_id, self.batch_position
 
     @property
+    def is_builtin_file_read(self) -> bool:
+        return (
+            self.builtin_file_read
+            and self.action_kind == "read"
+            and self.tool_name in {"list_files", "read_file"}
+        )
+
+    @property
     def params_summary(self) -> dict[str, Any]:
         return self.arguments_summary
 

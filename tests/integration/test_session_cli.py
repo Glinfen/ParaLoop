@@ -388,7 +388,12 @@ def test_session_cli_sends_messages_and_requests_controls(tmp_path: Path) -> Non
     cancelled = runner.invoke(app, [*prefix, "cancel", second.id])
 
     assert cancelled.exit_code == 0, cancelled.output
-    assert json.loads(cancelled.stdout)["kind"] == ControlKind.CANCEL.value
+    payload = json.loads(cancelled.stdout)
+    assert payload["kind"] == ControlKind.CANCEL.value
+    assert payload["task_id"] == "task-cancel" and payload["status"] == "cancelled"
+    assert payload["control_status"] == "settled"
+    assert any(f"start {second.id}" in cmd for cmd in payload["next_commands"])
+    assert store.get_control_request(payload["id"]).status.value == "settled"
 
 
 def test_session_enter_persists_messages_and_exit_does_not_cancel(tmp_path: Path) -> None:

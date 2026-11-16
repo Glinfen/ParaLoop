@@ -7,7 +7,7 @@ import pytest
 from patchloop.agent_loop import AgentRuntime
 from patchloop.context.prompts import SYSTEM_PROMPT
 from patchloop.domain import PromptCacheLayout, Task, TaskExecutionConfig, TaskStatus
-from patchloop.persistence import RuntimeCheckpoint
+from patchloop.persistence import RuntimeCheckpoint, SQLiteStore
 from patchloop.providers import FakeProvider, ModelMessage, ModelResponse
 from patchloop.runtime import SYSTEM_PROMPT as OLD_SYSTEM_PROMPT
 from patchloop.runtime import AgentRuntime as OldRuntime
@@ -59,3 +59,28 @@ def test_run_and_resume_without_store_keep_their_call_forms(tmp_path, entry):
     )
     result = runtime.resume(task, checkpoint, retry_provider_request_id=None)
     assert result.status is TaskStatus.COMPLETED and result.result == "resumed"
+
+
+def test_resume_imports_a_checkpoint_into_a_store_without_a_snapshot(tmp_path):
+    store = SQLiteStore(tmp_path / "import.db")
+    task = Task(
+        goal="finish",
+        repository=str(tmp_path),
+        execution=TaskExecutionConfig(prompt_cache_layout=PromptCacheLayout.LEGACY),
+    )
+    task.transition(TaskStatus.RUNNING)
+    checkpoint = RuntimeCheckpoint(
+        task_id=task.id,
+        next_step_index=0,
+        messages=[
+            ModelMessage(role="system", content=SYSTEM_PROMPT),
+            ModelMessage(role="user", content=task.goal),
+        ],
+    )
+    runtime = AgentRuntime(
+        FakeProvider([ModelResponse(content="imported")]),
+        ToolGateway(ToolContext(tmp_path), []),
+        state_store=store,
+    )
+    assert runtime.resume(task, checkpoint).result == "imported"
+    assert store.get_task(task.id).status is TaskStatus.COMPLETED

@@ -92,6 +92,37 @@ def test_context_engine_rejects_mandatory_content_over_budget() -> None:
         engine.build(messages, [], None)
 
 
+def test_admitted_tool_context_stays_labelled_when_the_call_cannot_fit():
+    engine = ContextEngine(max_tokens=400, max_tool_output_chars=8000, recent_steps=1)
+    call = ToolCall(id="read", name="read_file", arguments={"path": "large" * 800})
+    context = {
+        "call_id": call.id,
+        "tool_name": call.name,
+        "additional_contexts": [{"source": "review", "content": "Keep this note."}],
+    }
+    note = ModelMessage(
+        role="tool_context", content=json.dumps({"type": "untrusted_tool_context", **context})
+    )
+    secret = "sk-abcdefghijklmnopqrstuvwxyz123456"
+    revision = ModelMessage(role="user", content=f"Use the revised instructions. Key {secret}")
+    prefix = [
+        ModelMessage(role="system", content="system"),
+        ModelMessage(role="user", content="inspect"),
+    ]
+    messages = [
+        *prefix,
+        ModelMessage(role="assistant", content="", tool_calls=[call]),
+        ModelMessage(
+            role="tool", tool_call_id=call.id, content=json.dumps({**context, "output": "read"})
+        ),
+        revision,
+    ]
+    window = engine.build(messages, [], None, required_inputs=[note, revision])
+    assert window.messages[:-1] == [*prefix, note]
+    assert window.messages[-1].content == "Use the revised instructions. Key [REDACTED]"
+    assert window.debug.estimated_tokens <= engine.max_tokens
+
+
 def test_context_redacts_credentials_before_provider_messages() -> None:
     secret = "sk-abcdefghijklmnopqrstuvwxyz123456"
     engine = ContextEngine(max_tokens=1_000, max_tool_output_chars=256, recent_steps=1)
