@@ -348,7 +348,7 @@ def test_protected_read_stays_denied_and_next_safe_read_succeeds(
 
 
 @pytest.mark.parametrize("recovery_policy", ["legacy_limits_v1", "feedback_v1"])
-def test_file_change_cancels_old_effect_then_new_edit_succeeds(
+def test_actual_edit_validates_latest_file_then_new_edit_succeeds(
     tmp_path: Path, recovery_policy
 ) -> None:
     repository = tmp_path / "repository"
@@ -420,7 +420,7 @@ def test_file_change_cancels_old_effect_then_new_edit_succeeds(
     assert result.status is TaskStatus.COMPLETED, result.error
     old = store.get_tool_result(task.id, "old-edit")
     assert old is not None and old.failure is not None
-    assert old.failure.code == "file_precondition_changed"
+    assert old.failure.code == "edit_match_missing"
     assert old.failure.backend_invoked is False
     assert store.get_tool_result(task.id, "new-edit").success  # type: ignore[union-attr]
     assert target.read_text(encoding="utf-8") == "# Final requirement\n"
@@ -843,7 +843,8 @@ def test_feedback_crash_after_third_failure_replays_batch_and_write_once(tmp_pat
     assert (tmp_path / "a.txt").read_text() == "needle"
     checkpoint = store.get_checkpoint(task.id)
     assert checkpoint.tool_failures == result.report.failed_tool_calls == 3
-    assert len(checkpoint.tool_recovery_state.counted_call_ids) == 5
+    assert checkpoint.tool_recovery_state.counted_call_ids == ["write", "bad-1", "bad-2", "bad"]
+    assert store.get_tool_result(task.id, "good").recovery_source == "not_executed"
     assert result.report.tool_recovery["failure_observed"] == 3
     assert [m.tool_call_id for m in provider.requests[0][0] if m.role == "tool"] == [
         c.id for c in calls
@@ -899,12 +900,11 @@ def test_feedback_new_input_invalidates_old_write_without_requiring_todo(
                 )
             return super().claim_effect(effect_id, **kwargs)
 
-        def settle_unexecuted_effect(self, effect_id, **kwargs):
-            settled = super().settle_unexecuted_effect(effect_id, **kwargs)
-            if crash_after_cancel and not self.interrupted and kwargs["call"].id == "stale-2":
+        def save_checkpoint(self, checkpoint, **kwargs):
+            super().save_checkpoint(checkpoint, **kwargs)
+            if crash_after_cancel and not self.interrupted and checkpoint.repair_tail:
                 self.interrupted = True
                 raise KeyboardInterrupt("after cancellation commit")
-            return settled
 
     store = Store(tmp_path / "state.db")
     calls = [
@@ -965,10 +965,10 @@ def test_feedback_new_input_invalidates_old_write_without_requiring_todo(
     assert not gateway.context.requires_replan
     assert result.plan is None
     checkpoint = store.get_checkpoint(task.id)
-    assert result.report.failed_tool_calls == checkpoint.tool_failures == 2
-    assert result.report.tool_recovery["failure_observed"] == 2
+    assert result.report.failed_tool_calls == checkpoint.tool_failures == 0
+    assert result.report.tool_recovery["failure_observed"] == 0
     assert result.report.tool_calls == 3
-    assert checkpoint.tool_recovery_state.counted_call_ids == [call.id for call in calls]
+    assert checkpoint.tool_recovery_state.counted_call_ids == ["fresh"]
     assert [call.id for call, _ in store.list_committed_tool_calls(task.id)] == [
         call.id for call in calls
     ]
@@ -1019,7 +1019,7 @@ def test_feedback_gateway_rebinding_does_not_inherit_legacy_gate(tmp_path):
         execution=TaskExecutionConfig(tool_recovery_policy="legacy_limits_v1"),
     )
     # Bootstrap itself is also used by callers reusing a Gateway across Tasks.
-    from patchloop.execution.bootstrap import reset_tool_context
+    from patchloop.agent_loop.lifecycle import reset_tool_context
 
     reset_tool_context(legacy, gateway, task.id)
     assert (

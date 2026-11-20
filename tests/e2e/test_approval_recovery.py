@@ -21,6 +21,7 @@ from patchloop.runtime import AgentRuntime
 from patchloop.security import PolicyDecision, RiskLevel
 from patchloop.tools import (
     PermissionLevel,
+    ReadFileTool,
     ReplaceTextTool,
     ToolContext,
     ToolGateway,
@@ -64,8 +65,11 @@ def _replace_response(*, path: str = "README.md") -> ModelResponse:
 
 @pytest.mark.parametrize("layout", [PromptCacheLayout.LEGACY, PromptCacheLayout.APPEND_ONLY])
 @pytest.mark.parametrize("recovery_policy", ["legacy_limits_v1", "feedback_v1"])
+@pytest.mark.parametrize(
+    "resume_while_waiting", [False, True], ids=["approve-first", "resume-first"]
+)
 def test_runtime_persists_approval_and_yields_without_tool_failure(
-    tmp_path: Path, layout: PromptCacheLayout, recovery_policy
+    tmp_path: Path, layout: PromptCacheLayout, recovery_policy: str, resume_while_waiting: bool
 ) -> None:
     repository = tmp_path / "repository"
     repository.mkdir()
@@ -78,7 +82,12 @@ def test_runtime_persists_approval_and_yields_without_tool_failure(
         approval_threshold=RiskLevel.MEDIUM,
         approval_handler=lambda request: callbacks.append(request.call_id) or True,
     )
-    provider = FakeProvider([_plan_response(), _replace_response()])
+    batch = _replace_response()
+    batch.tool_calls.append(
+        ToolCall(id="read-after", name="read_file", arguments={"path": "README.md"})
+    )
+    provider = FakeProvider([_plan_response(), batch])
+    tools = [UpdatePlanTool(), ReplaceTextTool(), ReadFileTool()]
     task = Task(
         id="task-1",
         goal="Update README",
@@ -92,7 +101,7 @@ def test_runtime_persists_approval_and_yields_without_tool_failure(
         provider,
         ToolGateway(
             ToolContext(repository),
-            [UpdatePlanTool(), ReplaceTextTool()],
+            tools,
             policy=policy,
         ),
         state_store=store,
@@ -117,22 +126,20 @@ def test_runtime_persists_approval_and_yields_without_tool_failure(
     assert store.list_approvals(task.id) == [approval]
 
     checkpoint = store.get_checkpoint(task.id)
-    resume_provider = FakeProvider([])
-    resumed = AgentRuntime(
-        resume_provider,
-        ToolGateway(
-            ToolContext(repository),
-            [UpdatePlanTool(), ReplaceTextTool()],
-            policy=policy,
-        ),
-        state_store=store,
-        owner_id="approval-worker-after-restart",
-    ).resume(store.get_task(task.id), checkpoint)
+    if resume_while_waiting:
+        resume_provider = FakeProvider([])
+        resumed = AgentRuntime(
+            resume_provider,
+            ToolGateway(ToolContext(repository), tools, policy=policy),
+            state_store=store,
+            owner_id="approval-worker-after-restart",
+        ).resume(store.get_task(task.id), checkpoint)
 
-    assert resumed.runtime_condition is TaskRuntimeCondition.WAITING_FOR_APPROVAL
-    assert resume_provider.requests == []
-    assert store.list_approvals(task.id) == [approval]
-    assert target.read_text(encoding="utf-8") == "# Before\n"
+        assert resumed.runtime_condition is TaskRuntimeCondition.WAITING_FOR_APPROVAL
+        assert resume_provider.requests == []
+        assert store.get_tool_result(task.id, "read-after") is None
+        assert store.list_approvals(task.id) == [approval]
+        assert target.read_text(encoding="utf-8") == "# Before\n"
 
     decided, authorized_effect, ready_task = ApprovalService(store).decide(
         approval.id,
@@ -175,7 +182,7 @@ def test_runtime_persists_approval_and_yields_without_tool_failure(
         completion_provider,
         ToolGateway(
             ToolContext(repository),
-            [UpdatePlanTool(), ReplaceTextTool()],
+            tools,
             policy=policy,
         ),
         state_store=store,
@@ -191,6 +198,8 @@ def test_runtime_persists_approval_and_yields_without_tool_failure(
     assert store.get_approval(approval.id).status is ApprovalStatus.CONSUMED
     assert store.get_tool_result(task.id, "replace-1") is not None
     assert len(completion_provider.requests) == 1
+    after = store.get_tool_result(task.id, "read-after")
+    assert after.success and "After" in after.output
     assert (
         ApprovalService(store)
         .decide(
@@ -368,3 +377,78 @@ def test_changed_execution_conditions_expire_old_approval(tmp_path: Path) -> Non
     assert waiting_effect.status is EffectStatus.PREPARED
     assert waiting_effect.approval_id is None
     assert waiting_task.runtime_condition is TaskRuntimeCondition.IDLE
+
+
+@pytest.mark.parametrize("cut", ["interrupt", "database_error", "changed_text", "changed_eol"])
+def test_invalid_approval_closes_the_batch_before_dispatch(tmp_path, monkeypatch, cut):
+    import sqlite3
+
+    target = tmp_path / "README.md"
+    target.write_bytes(b"Before\r\n")
+    store = SQLiteStore(tmp_path / "state.db")
+    policy = ToolPolicy(
+        frozenset({PermissionLevel.READ, PermissionLevel.WRITE}),
+        approval_threshold=RiskLevel.MEDIUM,
+    )
+
+    def runtime(provider):
+        return AgentRuntime(
+            provider,
+            ToolGateway(
+                ToolContext(tmp_path),
+                [UpdatePlanTool(), ReplaceTextTool(), ReadFileTool()],
+                policy=policy,
+            ),
+            state_store=store,
+        )
+
+    batch = _replace_response()
+    batch.tool_calls.append(
+        ToolCall(id="read-after", name="read_file", arguments={"path": "README.md"})
+    )
+    task = runtime(FakeProvider([_plan_response(), batch])).run(
+        Task(goal="update README", repository=str(tmp_path))
+    )
+    (approval,) = store.list_approvals(task.id)
+    ApprovalService(store).decide(
+        approval.id,
+        approved=True,
+        source="operator",
+        expected_version=approval.version,
+        workspace_ref=str(tmp_path),
+        policy_version=policy.version,
+        config_version="1",
+    )
+
+    def interrupt(*args, **kwargs):
+        if cut == "database_error":
+            raise sqlite3.OperationalError("before approved claim")
+        raise KeyboardInterrupt("before approved claim")
+
+    if cut in {"interrupt", "database_error"}:
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "claim_effect", interrupt)
+            if cut == "interrupt":
+                with pytest.raises(KeyboardInterrupt, match="before approved claim"):
+                    runtime(FakeProvider([])).resume(
+                        store.get_task(task.id), store.get_checkpoint(task.id)
+                    )
+            else:
+                paused = runtime(FakeProvider([])).resume(
+                    store.get_task(task.id), store.get_checkpoint(task.id)
+                )
+                assert paused.runtime_condition is TaskRuntimeCondition.PAUSED
+    else:
+        target.write_bytes(b"Changed\r\n" if cut == "changed_text" else b"Before\n")
+    before_resume = target.read_bytes()
+    provider = FakeProvider([ModelResponse(content="Checked the interrupted operation.")])
+    assert (
+        runtime(provider).resume(store.get_task(task.id), store.get_checkpoint(task.id)).status
+        is TaskStatus.COMPLETED
+    )
+    assert target.read_bytes() == before_resume
+    assert [
+        store.get_tool_result(task.id, call_id).recovery_source
+        for call_id in ("replace-1", "read-after")
+    ] == ["not_executed", "not_executed"]
+    assert store.get_approval(approval.id).status is ApprovalStatus.EXPIRED

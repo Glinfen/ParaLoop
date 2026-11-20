@@ -22,10 +22,8 @@ from patchloop.domain import (
     TaskRuntimeCondition,
 )
 from patchloop.events import EventLogger
-from patchloop.execution.bootstrap import (
-    bind_or_validate_provider,
-)
-from patchloop.execution.model_accounting import ModelAccountingState
+from patchloop.execution.model_call_contracts import ModelAccountingState
+from patchloop.execution.model_calls import bind_or_validate_provider
 from patchloop.execution.ownership import (
     ExecutionOwnershipManager,
 )
@@ -151,7 +149,12 @@ class AgentRuntime:
             if self.state_store is not None:
                 # Direct callers can import a checkpoint before the first local save.
                 with suppress(TaskNotFoundError):
-                    durable = self.state_store.get_checkpoint(owned_task.id)
+                    loader = getattr(self.state_store, "resume_checkpoint", None)
+                    durable = (
+                        self.state_store.get_checkpoint(owned_task.id)
+                        if loader is None
+                        else loader(owned_task.id, lease_guard=self._assembly.scope.lease_guard())
+                    )
                     if (
                         self._assembly.scope.claimed_task_version != task.version
                         or durable.updated_at != checkpoint.updated_at

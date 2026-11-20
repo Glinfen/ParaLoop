@@ -16,6 +16,7 @@ from patchloop.domain import AgentStep, StepStatus
 from patchloop.events import (
     journal_event_id,
 )
+from patchloop.persistence.projection import SessionArchive, SessionDelta
 from patchloop.persistence.resources import StoreResources
 from patchloop.persistence_contracts import (
     LeaseGuard,
@@ -32,11 +33,14 @@ from patchloop.persistence_contracts import (
 from patchloop.providers.base import (
     ModelResponse,
     ModelUsage,
+    ProviderRequest,
 )
 from patchloop.providers.continuation import (
     ContinuationCodec,
 )
 from patchloop.providers.contracts import termination_details
+from patchloop.session.models import RequestBoundary
+from patchloop.session.projection import freeze_request, input_digest, project_request
 from patchloop.sqlite_support import (
     connect,
     connect_write,
@@ -112,6 +116,33 @@ def list_task_provider_attempts(
     return [ProviderAttemptRecord.model_validate_json(row["payload_json"]) for row in rows]
 
 
+def project_provider_request(
+    resources: StoreResources, request_id: str, *, for_replay: bool = False
+) -> ProviderRequest:
+    with connect(resources.path) as connection:
+        return project_provider_request_tx(connection, request_id, for_replay=for_replay)
+
+
+def project_provider_request_tx(
+    connection: sqlite3.Connection, request_id: str, *, for_replay: bool = False
+) -> ProviderRequest:
+    row = connection.execute(
+        "SELECT i.task_id,i.boundary,i.replayable,r.input_digest FROM session_request_inputs i "
+        "JOIN provider_requests r ON r.id=i.request_id WHERE i.request_id=?",
+        (request_id,),
+    ).fetchone()
+    if row is None:
+        raise KeyError(f"no frozen Session input for request {request_id}")
+    restored = project_request(SessionArchive(connection, row[0]), json.loads(row[1]))
+    if restored.task_id != row[0] or restored.request_id != request_id:
+        raise ProviderRequestConflict(request_id, "Session window belongs to another request")
+    if for_replay and (not row[2] or input_digest(restored) != row[3]):
+        raise ProviderRequestConflict(
+            request_id, "frozen request cannot be replayed after redaction"
+        )
+    return restored
+
+
 def begin_provider_request(
     resources: StoreResources,
     record: ProviderRequestRecord,
@@ -122,6 +153,30 @@ def begin_provider_request(
 ) -> ProviderRequestRecord:
     if record.status is not ProviderRequestStatus.PENDING or record.response is not None:
         raise ValueError("new provider request must be pending and have no response")
+    original = request_history.request if request_history else None
+
+    def prepare_input(delta: SessionDelta) -> tuple[RequestBoundary, bool]:
+        assert original is not None
+        headers = original.model_dump(mode="json", exclude={"messages", "tools"})
+        safe_headers = resources.continuation_codec.to_storage(headers)
+        boundary = freeze_request(
+            delta,
+            safe_headers,
+            messages=delta.sequence("messages", original.messages),
+            tools=delta.sequence("tools", original.tools),
+        )
+        return (
+            boundary,
+            not delta.cache.first_redaction
+            and headers == safe_headers
+            and input_digest(original) == record.input_digest,
+        )
+
+    delta = SessionDelta(record.task_id, resources.continuation_codec, resources.request_cache)
+    boundary = None
+    replayable = False
+    if original is not None:
+        boundary, replayable = prepare_input(delta)
     with connect_write(resources.path) as connection:
         guards.assert_guard(resources, connection, lease_guard)
         if lease_guard.task_id != record.task_id:
@@ -163,14 +218,48 @@ def begin_provider_request(
             if current.status is ProviderRequestStatus.INVALIDATED:
                 raise ProviderRequestConflict(record.request_id, "provider request was invalidated")
             return current
-        if task.session_id is not None and record.purpose.value == "agent_step":
-            if request_history is not None:
+        if task.session_id is not None:
+            if (
+                request_history is not None
+                and record.purpose.value == "agent_step"
+                and request_history.context.get("prompt_layout") is not None
+            ):
                 sessions.commit_request_history_tx(
                     resources, connection, task, record, lease_guard.execution_id, request_history
                 )
             session = db_rows.require_session(resources, connection, task.session_id)
             record = record.model_copy(update={"session_event_sequence": session.event_sequence})
         db_rows.write_provider_request(resources, connection, record)
+        if boundary is not None:
+            if (
+                delta.previous
+                and not connection.execute(
+                    "SELECT 1 FROM session_request_inputs WHERE request_id=? AND task_id=? "
+                    "AND json_extract(boundary,'$.messages')=? "
+                    "AND json_extract(boundary,'$.tools')=?",
+                    (
+                        delta.previous.anchor,
+                        task.id,
+                        delta.previous.head("messages"),
+                        delta.previous.head("tools"),
+                    ),
+                ).fetchone()
+            ):
+                delta = SessionDelta(task.id, resources.continuation_codec, None)
+                boundary, replayable = prepare_input(delta)
+            delta.flush(connection)
+            if record.purpose.value == "agent_step":
+                checkpoint_row = connection.execute(
+                    "SELECT payload_json FROM checkpoints WHERE task_id=?", (task.id,)
+                ).fetchone()
+                if checkpoint_row is not None:
+                    cursor = json.loads(checkpoint_row[0])
+                    if cursor.get("schema_version") == "2.0":
+                        boundary["working"] = cursor["window"]
+            connection.execute(
+                "INSERT INTO session_request_inputs VALUES (?,?,?,?)",
+                (record.request_id, task.id, json.dumps(boundary), replayable),
+            )
         if task.session_id is not None:
             journal.journal(
                 resources,
@@ -181,7 +270,10 @@ def begin_provider_request(
                 task_id=task.id,
                 data={"request_id": record.request_id, "purpose": record.purpose.value},
             )
-        return record
+    if boundary is not None:
+        delta.cache.anchor = record.request_id
+        resources.request_cache = delta.cache
+    return record
 
 
 def begin_provider_attempt(

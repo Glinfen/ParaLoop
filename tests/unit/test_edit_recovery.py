@@ -20,6 +20,28 @@ from patchloop.tools.edit_observation import edit_display, observe_edit
 from patchloop.verification import repeat_check_feedback
 
 
+def test_multiline_replace_preserves_each_matched_line_ending(tmp_path):
+    from patchloop.tools.write import ReplaceTextInput, ReplaceTextTool
+
+    path = tmp_path / "mixed.txt"
+    path.write_bytes(b"one\r\ntwo\r\none\ntwo\n")
+    edit = ReplaceTextInput(
+        path="mixed.txt", old_text="one\ntwo", new_text="three\nfour", expected_occurrences=2
+    )
+    gateway = ToolGateway(
+        ToolContext(tmp_path),
+        [ReplaceTextTool()],
+        policy=ToolPolicy(
+            frozenset({PermissionLevel.WRITE}),
+            require_plan_for_mutations=False,
+            approval_threshold=None,
+        ),
+    )
+    result = gateway.execute("edit", ToolCall(name="replace_text", arguments=edit.model_dump()))
+    assert result.success, result.output
+    assert path.read_bytes() == b"three\r\nfour\r\nthree\nfour\n"
+
+
 @pytest.mark.parametrize(
     "field,value",
     [

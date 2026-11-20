@@ -11,7 +11,7 @@ import typer
 
 from patchloop.domain import Task, TaskOutcome, TaskRuntimeCondition, TaskStatus
 from patchloop.execution.approvals import ApprovalPending
-from patchloop.execution.ownership import ExecutionOwnershipManager, LeaseHeartbeat
+from patchloop.execution.ownership import ExecutionOwnershipManager
 from patchloop.persistence import SQLiteStore
 from patchloop.security import SecretRedactor
 from patchloop.workspace.models import VerificationInput, WorkspaceMode
@@ -55,8 +55,6 @@ def prepare_session_workspace(
         owner_id="workspace-cli-" + uuid4().hex,
         repository=session.workspace_ref,
     )
-    heartbeat = LeaseHeartbeat(manager, ownership)
-    heartbeat.start()
     try:
         service = WorkspaceService(
             store, manager=manager, ownership=ownership, config_version=session.config_version
@@ -77,7 +75,6 @@ def prepare_session_workspace(
             lease_guard=ownership.lease_guard,
         )
     finally:
-        heartbeat.stop()
         manager.release(ownership)
 
 
@@ -100,7 +97,6 @@ def workspace_command(
     action = context.info_name or "status"
     manager = None
     ownership = None
-    heartbeat = None
     output: dict[str, Any] = {"schema_version": "1.0", "status": "ok"}
     exit_code = 0
     try:
@@ -151,8 +147,6 @@ def workspace_command(
                 owner_id="workspace-cli-" + uuid4().hex,
                 repository=root,
             )
-            heartbeat = LeaseHeartbeat(manager, ownership)
-            heartbeat.start()
             service = WorkspaceService(
                 store, manager=manager, ownership=ownership, config_version=session.config_version
             )
@@ -218,8 +212,6 @@ def workspace_command(
         )
         exit_code = 1
     finally:
-        if heartbeat is not None:
-            heartbeat.stop()
         if manager is not None and ownership is not None:
             manager.release(ownership)
     typer.echo(

@@ -1025,6 +1025,9 @@ class ToolAdditionalContext(BaseModel):
 
 
 class ToolResult(BaseModel):
+    recovery_source: (
+        Literal["not_executed", "read_output_unavailable", "interrupted_unknown"] | None
+    ) = Field(default=None, exclude_if=lambda value: value is None)
     additional_contexts: list[ToolAdditionalContext] = Field(
         default_factory=list, exclude_if=lambda v: not v
     )

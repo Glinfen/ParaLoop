@@ -10,7 +10,6 @@ from patchloop.domain import Task, TaskRuntimeCondition, TaskStatus, ToolCall, T
 from patchloop.execution.approvals import build_approval
 from patchloop.execution.effects import arguments_fingerprint
 from patchloop.execution.models import (
-    ApprovalStatus,
     Effect,
     EffectStatus,
     Execution,
@@ -147,7 +146,7 @@ def test_persisted_recovery_helpers_do_not_require_callers_to_rebuild_effect_ide
     assert result.output == "verified by operator"
 
 
-def test_create_retry_keeps_unknown_and_requires_new_exact_approval(
+def test_legacy_retry_builder_requests_model_reassessment(
     recovery_store: object,
 ) -> None:
     task, unknown = _unknown_effect(recovery_store)
@@ -185,20 +184,17 @@ def test_create_retry_keeps_unknown_and_requires_new_exact_approval(
         expected_version=task.version,
     )
 
-    assert resolution.task.runtime_condition is TaskRuntimeCondition.WAITING_FOR_APPROVAL
+    assert resolution.task.runtime_condition is TaskRuntimeCondition.IDLE
     assert recovery_store.get_effect(unknown.id).status is EffectStatus.UNKNOWN
-    waiting = recovery_store.get_effect(retry.id)
-    assert waiting.status is EffectStatus.WAITING_FOR_APPROVAL
-    assert waiting.retry_of_effect_id == unknown.id
-    assert waiting.approval_id == approval.id
-    assert recovery_store.get_approval(approval.id).status is ApprovalStatus.PENDING
-    original_observation = recovery_store.get_tool_result(task.id, unknown.provider_call_id)
-    assert original_observation is not None
-    assert '"backend_result": "unknown"' in original_observation.output
-    assert retry.id in original_observation.output
+    assert [e.id for e in recovery_store.list_effects(task.id)] == [unknown.id]
+    assert not recovery_store.list_approvals(task.id)
+    assert (
+        "may already have taken effect"
+        in recovery_store.get_tool_result(task.id, unknown.provider_call_id).output
+    )
 
 
-def test_retry_pending_builds_a_new_exact_effect_and_approval(recovery_store: object) -> None:
+def test_retry_pending_commits_an_operator_turn(recovery_store: object) -> None:
     task, unknown = _unknown_effect(recovery_store)
 
     resolution = RecoveryService(recovery_store).retry_pending(
@@ -211,12 +207,11 @@ def test_retry_pending_builds_a_new_exact_effect_and_approval(recovery_store: ob
         config_version="1",
     )
 
-    assert resolution.retry_effect is not None
-    assert resolution.retry_effect.id != unknown.id
-    assert resolution.retry_effect.retry_of_effect_id == unknown.id
-    assert resolution.retry_effect.status is EffectStatus.WAITING_FOR_APPROVAL
-    assert resolution.retry_approval is not None
-    assert resolution.retry_approval.effect_id == resolution.retry_effect.id
+    assert resolution.retry_effect is None and resolution.retry_approval is None
+    turns = recovery_store.list_turns(task.session_id)
+    assert [t.client_submission_id for t in turns if t.client_submission_id] == [
+        f"recover-retry:{resolution.disposition.id}"
+    ]
 
 
 def test_retry_pending_rejects_missing_duplicate_risk_acknowledgement_without_mutation(
@@ -243,6 +238,14 @@ def test_retry_pending_rejects_missing_duplicate_risk_acknowledgement_without_mu
 
 def test_abandon_cancels_task_but_preserves_unknown_evidence(recovery_store: object) -> None:
     task, unknown = _unknown_effect(recovery_store)
+    execution = recovery_store.get_execution("execution-1")
+    recovery_store.release_execution(
+        LeaseGuard(
+            execution.id, task.id, execution.lease_token, execution.generation, execution.owner_id
+        ),
+        now=datetime.now(UTC),
+    )
+    task = recovery_store.get_task(task.id)
 
     resolution = RecoveryService(recovery_store).abandon(
         task_id=task.id,
@@ -288,3 +291,88 @@ def test_confirm_result_rejects_changed_action_without_mutation(recovery_store: 
         recovery_store.get_task(task.id).runtime_condition is TaskRuntimeCondition.RECOVERY_REQUIRED
     )
     assert recovery_store.get_effect(unknown.id).status is EffectStatus.UNKNOWN
+
+
+def test_confirmation_after_pairing_adds_evidence_without_replacing_receipt(tmp_path):
+    from patchloop.persistence_contracts import RecoveryRequired
+
+    store = SQLiteStore(tmp_path / "paired.db")
+    task, unknown = _unknown_effect(store)
+    (execution,) = store.list_executions(task.id)
+    guard = LeaseGuard(
+        execution.id, task.id, execution.lease_token, execution.generation, execution.owner_id
+    )
+    store.pair_interrupted_results(task.id, lease_guard=guard)
+    original = store.get_tool_result(task.id, unknown.provider_call_id)
+    service = RecoveryService(store)
+    values = dict(
+        task_id=task.id,
+        unknown_effect_id=unknown.id,
+        success=True,
+        output="found in the workspace",
+        evidence={"check": "observed file"},
+        decision_source="operator",
+    )
+    first = service.confirm_persisted_result(**values)
+    assert service.confirm_persisted_result(**values).disposition == first.disposition
+    assert original.recovery_source == "interrupted_unknown"
+    assert store.get_tool_result(task.id, unknown.provider_call_id) == original
+    assert store.get_effect(unknown.id).status is EffectStatus.UNKNOWN
+    with pytest.raises(RecoveryRequired):
+        service.confirm_persisted_result(**{**values, "success": False})
+    evidence = [e for e in store.list_events(task.session_id) if e.type == "recovery.resolved"]
+    assert [e.data["confirmed_result"]["output"] for e in evidence] == [values["output"]]
+
+
+def test_unconsumed_legacy_retry_becomes_one_user_turn(tmp_path):
+    from patchloop.execution.models import RecoveryDisposition, RecoveryDispositionKind
+    from patchloop.sqlite_support import connect_write
+
+    store = SQLiteStore(tmp_path / "old-retry.db")
+    task, old = _unknown_effect(store)
+    (execution,) = store.list_executions(task.id)
+    guard = LeaseGuard(
+        execution.id, task.id, execution.lease_token, execution.generation, execution.owner_id
+    )
+    retry = Effect(
+        task_id=task.id,
+        step_id="old-retry-step",
+        batch_position=0,
+        provider_call_id="old-retry-call",
+        action_kind="write",
+        tool_name=old.tool_name,
+        arguments_summary=old.arguments_summary,
+        retry_of_effect_id=old.id,
+    )
+    store.prepare_effects([retry], expected_version=task.version, lease_guard=guard)
+    decision = RecoveryDisposition(
+        unknown_effect_id=old.id,
+        kind=RecoveryDispositionKind.CREATE_RETRY,
+        retry_effect_id=retry.id,
+        evidence={"duplicate_risk_acknowledged": True},
+        decision_source="old-cli",
+    )
+    with connect_write(store.path) as db:
+        db.execute(
+            "INSERT INTO recovery_dispositions "
+            "(id,unknown_effect_id,kind,retry_effect_id,decision_source,created_at,payload_json) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (
+                decision.id,
+                old.id,
+                decision.kind.value,
+                retry.id,
+                decision.decision_source,
+                decision.created_at.isoformat(),
+                decision.model_dump_json(),
+            ),
+        )
+    for _ in range(2):
+        store.pair_interrupted_results(task.id, lease_guard=guard)
+    turns = store.list_turns(task.session_id)
+    assert [t.client_submission_id for t in turns if t.client_submission_id] == [
+        f"recover-retry:{decision.id}"
+    ]
+    assert store.get_effect(retry.id).status is EffectStatus.CANCELLED
+    assert store.get_recovery_disposition(decision.id) == decision
+    assert store.get_tool_result(task.id, retry.provider_call_id) is None

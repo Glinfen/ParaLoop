@@ -29,8 +29,11 @@ from patchloop.context.runtime_contracts import (
     ContextRuntimeSnapshot,
     ContextTurnInput,
 )
-from patchloop.execution.model_accounting import ModelAccountingState
-from patchloop.execution.model_call_contracts import ModelCallPolicy, ModelCallPort
+from patchloop.execution.model_call_contracts import (
+    ModelAccountingState,
+    ModelCallPolicy,
+    ModelCallPort,
+)
 from patchloop.memory.notes import TaskNoteContentV1
 from patchloop.persistence_contracts import LeaseGuard
 from patchloop.prompt_cache.coordinator import PrefixBudget, PromptCacheCoordinator

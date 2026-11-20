@@ -8,11 +8,13 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict
 from time import monotonic
+from typing import Protocol, cast
 
 from patchloop.context.engine import ContextEngine
 from patchloop.context.presentation import semantic_hash
-from patchloop.execution.model_accounting import ModelAccountingState
+from patchloop.domain import Task
 from patchloop.execution.model_call_contracts import (
+    ModelAccountingState,
     ModelCallEvents,
     ModelCallPolicy,
     RequestAdmissionPolicy,
@@ -36,6 +38,7 @@ from patchloop.persistence_contracts import (
 from patchloop.providers.base import (
     ControlAction,
     EncodedRequest,
+    ModelProvider,
     ModelResponse,
     ProviderEvent,
     ProviderEventObserver,
@@ -44,6 +47,7 @@ from patchloop.providers.base import (
     ProviderRequest,
     ProviderRequestPurpose,
 )
+from patchloop.providers.base import ProviderGateway as ProviderGatewayPort
 from patchloop.providers.context_budget import (
     admit_context,
     context_safety_units,
@@ -52,12 +56,19 @@ from patchloop.providers.context_budget import (
 )
 from patchloop.providers.continuation import ContinuationCodec
 from patchloop.providers.contracts import (
+    ChatDialect,
+    ProviderAuth,
     ProviderBinding,
+    ProviderCapabilities,
     ProviderError,
     ProviderErrorKind,
+    ProviderGeneration,
+    ProviderProtocol,
+    ProviderTransportConfig,
     termination_details,
 )
 from patchloop.providers.factory import effective_request_header
+from patchloop.providers.gateway import LegacyProviderAdapter
 from patchloop.providers.transport import TransportControlError
 from patchloop.providers.usage import UsageNormalizer
 
@@ -73,6 +84,17 @@ def pause_provider_on_keyboard_interrupt() -> Iterator[None]:
         _interactive_pause.reset(token)
 
 
+class RequestWriter(Protocol):
+    def begin_provider_request(
+        self,
+        record: ProviderRequestRecord,
+        *,
+        lease_guard: LeaseGuard,
+        request_history: RequestHistory | None = None,
+        explicit_retry: bool = False,
+    ) -> ProviderRequestRecord: ...
+
+
 class ModelCallService:
     def __init__(
         self,
@@ -80,6 +102,7 @@ class ModelCallService:
         binding: ProviderBinding,
         *,
         store: ModelCallStore | None,
+        request_writer: RequestWriter | None = None,
         provider_name: str,
         lease_guard: Callable[[], LeaseGuard | None],
         assert_ownership: Callable[[], None],
@@ -91,6 +114,7 @@ class ModelCallService:
         self._provider_gateway = gateway
         self.provider_binding = binding
         self.state_store = store
+        self._request_writer = request_writer or store
         self._provider_name = provider_name
         self._lease_guard = lease_guard
         self._assert_ownership = assert_ownership
@@ -130,10 +154,17 @@ class ModelCallService:
 
     def restore(self, snapshot: ModelAccountingState, *, task_id: str | None = None) -> None:
         self._accounting = snapshot.model_copy(deep=True)
-        if not (task_id and self.state_store and snapshot.unknown_usage_attempts):
+        if not (task_id and self.state_store):
             return
         attempts = self.state_store.list_task_provider_attempts(task_id)
         accounted = set(snapshot.accounted_provider_attempt_ids)
+        for request_id in dict.fromkeys(
+            a.request_id for a in attempts if a.attempt_id not in accounted
+        ):
+            if self.get_request(request_id).status is ProviderRequestStatus.INVALIDATED:
+                self.account_interrupted_request(request_id)
+        if not snapshot.unknown_usage_attempts:
+            return
         if not any(
             a.rejected_credentials
             and a.usage_status is ProviderUsageStatus.UNKNOWN
@@ -316,6 +347,62 @@ class ModelCallService:
                 "runtime provider does not match the task provider binding",
             )
 
+        prior_request = (
+            self.get_request(request.request_id)
+            if self.request_exists(request.request_id)
+            else None
+        )
+        guard = self._lease_guard() if self.state_store is not None else None
+        prior_attempts: list[ProviderAttemptRecord] = []
+        if self.state_store is not None:
+            if guard is None:
+                raise LeaseLost(policy.task_id)
+            if prior_request is not None:
+                prior_attempts = self.state_store.list_provider_attempts(request.request_id)
+                if (
+                    prior_request.response is None
+                    and prior_request.binding_fingerprint == self.provider_binding.fingerprint
+                    and self._authorized_retry_request_id != request.request_id
+                    and any(
+                        attempt.execution_id != guard.execution_id
+                        and requires_provider_reconciliation(attempt)
+                        for attempt in prior_attempts
+                    )
+                ):
+                    self.account_attempts(
+                        request.request_id, owning_execution_id=guard.execution_id
+                    )
+                    raise ProviderError(
+                        ProviderErrorKind.TRUNCATED,
+                        "prior provider request has no committed response; reconciliation required",
+                        request_sent=False,
+                        usage_unknown=any(not attempt.usage_resolved for attempt in prior_attempts),
+                    )
+        if prior_request is not None and prior_request.response is None:
+            # A new transport attempt must use the previously admitted request bytes.
+            project = getattr(self.state_store, "project_provider_request", None)
+            if project is not None:
+                try:
+                    archived = project(request.request_id, for_replay=True)
+                except KeyError:
+                    pass  # V1 boundaries are authenticated by the original digest below.
+                except ProviderRequestConflict as exc:
+                    raise ProviderError(
+                        ProviderErrorKind.TRUNCATED,
+                        "the frozen request cannot be replayed; resume with new input",
+                        request_sent=False,
+                    ) from exc
+                else:
+                    if self._authorized_retry_request_id == request.request_id and (
+                        archived.input_revision != request.input_revision
+                        or archived.tools != request.tools
+                    ):
+                        raise ProviderError(
+                            ProviderErrorKind.TRUNCATED, "the frozen retry request changed"
+                        )
+                    request = archived.model_copy(
+                        update={"total_timeout_seconds": request.total_timeout_seconds}
+                    )
         record = ProviderRequestRecord(
             request_id=request.request_id,
             task_id=request.task_id,
@@ -325,11 +412,15 @@ class ModelCallService:
             input_revision=request.input_revision,
             compression_part=request.compression_part,
             binding_fingerprint=self.provider_binding.fingerprint,
-            input_digest=ContinuationCodec.input_digest(
+            # A durable response is bound to the original logical request. Reading it
+            # does not transmit the (possibly redacted) historical input again.
+            input_digest=prior_request.input_digest
+            if prior_request is not None and prior_request.response is not None
+            else ContinuationCodec.input_digest(
                 request.model_dump(mode="json", exclude={"request_id", "total_timeout_seconds"})
             ),
         )
-        request_existed = self.request_exists(request.request_id)
+        request_existed = prior_request is not None
         if policy.exploration_policy == "bounded_v1":
             emit(
                 "retrieval.request_projection",
@@ -373,34 +464,11 @@ class ModelCallService:
                 },
             )
         if self.state_store is not None:
-            guard = self._lease_guard()
-            if guard is None:
-                raise LeaseLost(policy.task_id)
-            prior_attempts: list[ProviderAttemptRecord] = []
-            if self.request_exists(request.request_id):
-                prior = self.state_store.get_provider_request(request.request_id)
-                prior_attempts = self.state_store.list_provider_attempts(request.request_id)
-                if (
-                    prior.response is None
-                    and prior.input_digest == record.input_digest
-                    and prior.binding_fingerprint == record.binding_fingerprint
-                    and self._authorized_retry_request_id != request.request_id
-                    and any(
-                        attempt.execution_id != guard.execution_id
-                        and requires_provider_reconciliation(attempt)
-                        for attempt in prior_attempts
-                    )
-                ):
-                    self.account_attempts(request.request_id)
-                    raise ProviderError(
-                        ProviderErrorKind.TRUNCATED,
-                        "prior provider request has no committed response; reconciliation required",
-                        request_sent=False,
-                        usage_unknown=any(not attempt.usage_resolved for attempt in prior_attempts),
-                    )
+            assert guard is not None
+            assert self._request_writer is not None
             if self._authorized_retry_request_id == request.request_id:
                 try:
-                    stored = self.state_store.begin_provider_request(
+                    stored = self._request_writer.begin_provider_request(
                         record, lease_guard=guard, explicit_retry=True
                     )
                 except (InputRevisionConflict, ProviderRequestConflict) as exc:
@@ -419,11 +487,7 @@ class ModelCallService:
                         "usage_remains_unknown": True,
                     },
                 )
-            elif (
-                not request_existed
-                and policy.prompt_cache_layout is not None
-                and request.purpose is ProviderRequestPurpose.AGENT_STEP
-            ):
+            elif not request_existed:
                 binding = self.provider_binding
                 history = RequestHistory(
                     effective_request_header(binding, request),
@@ -437,12 +501,13 @@ class ModelCallService:
                         "prompt_layout": policy.prompt_cache_layout,
                         "prompt_optimization": policy.append_only_optimization,
                     },
+                    request=request,
                 )
-                stored = self.state_store.begin_provider_request(
+                stored = self._request_writer.begin_provider_request(
                     record, lease_guard=guard, request_history=history
                 )
             else:
-                stored = self.state_store.begin_provider_request(record, lease_guard=guard)
+                stored = self._request_writer.begin_provider_request(record, lease_guard=guard)
             if stored.status in {
                 ProviderRequestStatus.RESPONSE_READY,
                 ProviderRequestStatus.COMPLETED,
@@ -764,8 +829,10 @@ class ModelCallService:
         reservation = self._accounting.attempt_reservations.pop(attempt_id, 0.0)
         usage = self._accounting.attempt_usages.pop(attempt_id, None)
         may_have_usage = error.request_sent and (
-            error.kind is not ProviderErrorKind.AUTHENTICATION or error.usage_unknown
-            or error.partial_output or usage is not None
+            error.kind is not ProviderErrorKind.AUTHENTICATION
+            or error.usage_unknown
+            or error.partial_output
+            or usage is not None
         )
         diagnostics = termination_details(**error.details)
         if self.state_store is not None and (guard := self._lease_guard()) is not None:
@@ -813,12 +880,21 @@ class ModelCallService:
         if attempt_id not in self._accounting.accounted_provider_attempt_ids:
             self._accounting.accounted_provider_attempt_ids.append(attempt_id)
 
-    def account_attempts(self, request_id: str) -> None:
+    def account_attempts(self, request_id: str, *, owning_execution_id: str | None = None) -> None:
         if self.state_store is None:
             return
         for attempt in self.state_store.list_provider_attempts(request_id):
+            status = attempt.status
             if (
-                attempt.status is not ProviderAttemptStatus.RUNNING
+                status is ProviderAttemptStatus.RUNNING
+                and owning_execution_id is not None
+                and attempt.execution_id != owning_execution_id
+            ):
+                # The old writer lost its execution lock. A later retry or superseding
+                # input will close the attempt row, which must not count its usage twice.
+                status = ProviderAttemptStatus.INTERRUPTED
+            if (
+                status is not ProviderAttemptStatus.RUNNING
                 and attempt.attempt_id not in self._accounting.accounted_provider_attempt_ids
             ):
                 if self._accounting.provider_attempts <= len(
@@ -826,7 +902,7 @@ class ModelCallService:
                 ):
                     self._accounting.provider_attempts += 1
                 if (
-                    attempt.status
+                    status
                     in {
                         ProviderAttemptStatus.FAILED,
                         ProviderAttemptStatus.CANCELLED,
@@ -836,7 +912,7 @@ class ModelCallService:
                 ):
                     self._accounting.record_usage(attempt.usage)
                 if (
-                    attempt.status
+                    status
                     in {
                         ProviderAttemptStatus.FAILED,
                         ProviderAttemptStatus.CANCELLED,
@@ -1127,3 +1203,103 @@ class ModelCallService:
                 )
             cap = min(cap, remaining)
         return cap
+
+
+class ProviderBindingStore(Protocol):
+    def update_task(
+        self, task: Task, *, expected_version: int, lease_guard: LeaseGuard | None = None
+    ) -> Task: ...
+
+
+def adapt_provider(
+    provider: ModelProvider | ProviderGatewayPort,
+) -> ProviderGatewayPort:
+    nested = getattr(provider, "gateway", None)
+    if callable(getattr(nested, "complete_request", None)):
+        return cast(ProviderGatewayPort, nested)
+    if callable(getattr(provider, "complete_request", None)):
+        return cast(ProviderGatewayPort, provider)
+    return LegacyProviderAdapter(
+        cast(ModelProvider, provider),
+        validate_tool_names=False,
+        check_control_after_complete=False,
+    )
+
+
+def binding_for_provider(
+    provider: ModelProvider | ProviderGatewayPort,
+    gateway: ProviderGatewayPort,
+) -> ProviderBinding:
+    for candidate in (gateway, provider):
+        binding = getattr(candidate, "binding", None)
+        if isinstance(binding, ProviderBinding):
+            return binding
+    return ProviderBinding(
+        profile_id="legacy",
+        protocol=ProviderProtocol.CHAT_COMPLETIONS,
+        dialect=ChatDialect.STANDARD,
+        model="legacy",
+        base_url="https://legacy-provider.invalid",
+        auth=ProviderAuth.NONE,
+        capabilities=ProviderCapabilities(
+            tools=True,
+            multiple_tool_calls=True,
+            streaming=False,
+            context_window_tokens=1_000_000,
+            max_output_tokens=100_000,
+            usage_supported=True,
+            cache_usage_supported=True,
+        ),
+        generation=ProviderGeneration(max_output_tokens=100_000),
+        transport=ProviderTransportConfig(streaming=False, max_retries=0),
+    )
+
+
+def display_name_for_provider(provider: object) -> str:
+    name = getattr(provider, "name", None)
+    return name if isinstance(name, str) and name else "provider-gateway"
+
+
+def bind_or_validate_provider(
+    task: Task,
+    binding: ProviderBinding,
+    store: ProviderBindingStore | None,
+    lease_guard: LeaseGuard | None,
+) -> Task:
+    current = task.execution.provider
+    if current is not None:
+        if current.fingerprint != binding.fingerprint:
+            raise ProviderError(
+                ProviderErrorKind.CONFIGURATION,
+                "runtime provider does not match the task provider binding",
+            )
+        if (
+            current.profile_id != "legacy"
+            and current.pricing is None
+            and task.budget.max_cost_usd is not None
+        ):
+            raise ProviderError(
+                ProviderErrorKind.PRICING_REQUIRED,
+                "provider pricing is required when a task has a dollar budget",
+            )
+        return task
+    if (
+        binding.profile_id != "legacy"
+        and binding.pricing is None
+        and task.budget.max_cost_usd is not None
+    ):
+        raise ProviderError(
+            ProviderErrorKind.PRICING_REQUIRED,
+            "provider pricing is required when a task has a dollar budget",
+        )
+    bound = task.model_copy(
+        update={"execution": task.execution.model_copy(update={"provider": binding})}
+    )
+    if store is None:
+        return bound
+    updated = store.update_task(
+        bound,
+        expected_version=task.version,
+        lease_guard=lease_guard,
+    )
+    return updated

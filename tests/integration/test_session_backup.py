@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sqlite3
 import threading
@@ -130,11 +131,28 @@ def test_failed_migration_keeps_backup_and_rolls_database_back(
         assert runtime_schema_version(connection) == 0
 
 
-def test_explicit_rollback_preserves_upgraded_data_before_restore(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "deep",
+    [
+        False,
+        pytest.param(
+            True, marks=pytest.mark.skipif(os.name != "nt", reason="Windows SQLite path length")
+        ),
+    ],
+)
+def test_explicit_rollback_preserves_upgraded_data_before_restore(
+    tmp_path: Path, deep: bool
+) -> None:
+    if deep:
+        while len(str(tmp_path)) < 190:
+            tmp_path = tmp_path / "migration-directory"
+        tmp_path.mkdir(parents=True, exist_ok=True)
     database = _copy_legacy_database(tmp_path)
     store = SQLiteStore(database)
     backup = store.last_migration_backup
     assert backup is not None
+    if deep:
+        assert len(str(backup.backup)) > 260 and backup.manifest.is_file()
     store.create_session(Session(id="post-upgrade-session", workspace_ref="workspace"))
 
     with pytest.raises(ValueError, match="writers to be stopped"):

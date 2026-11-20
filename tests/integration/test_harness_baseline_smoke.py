@@ -7,7 +7,7 @@ import pytest
 
 from benchmarks.harness_baseline_smoke import run, scenario_files
 from patchloop.domain import ToolCall
-from patchloop.execution.bootstrap import binding_for_provider
+from patchloop.execution.model_calls import binding_for_provider
 from patchloop.providers import FakeProvider, ModelResponse, ModelUsage
 from patchloop.providers.contracts import ProviderBinding
 from patchloop.runtime import AgentRuntime

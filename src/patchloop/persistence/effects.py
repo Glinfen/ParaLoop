@@ -53,6 +53,7 @@ from patchloop.sqlite_support import (
     connect,
     connect_write,
 )
+from patchloop.workspace.models import ChangeRecord
 
 
 def record_tool_call(
@@ -80,6 +81,68 @@ def get_tool_result(resources: StoreResources, task_id: str, call_id: str) -> To
             (task_id, call_id),
         ).fetchone()
     return None if row is None else ToolResult.model_validate_json(row["result_json"])
+
+
+def count_tool_results(resources: StoreResources, task_id: str) -> int:
+    with connect(resources.path) as connection:
+        return int(
+            connection.execute(
+                "SELECT COUNT(*) FROM tool_calls WHERE task_id=?", (task_id,)
+            ).fetchone()[0]
+        )
+
+
+def effects_for_call(resources: StoreResources, task_id: str, call_id: str) -> list[Effect]:
+    with connect(resources.path) as connection:
+        rows = connection.execute(
+            "SELECT payload_json FROM effects WHERE task_id=? AND provider_call_id=? "
+            "ORDER BY rowid DESC",
+            (task_id, call_id),
+        ).fetchall()
+    return [Effect.model_validate_json(row[0]) for row in rows]
+
+
+def committed_edit_for_restore(
+    resources: StoreResources, task_id: str, call_id: str, path: str
+) -> tuple[Effect, bool] | None:
+    """Read the source receipt and check only later edits in registration order."""
+    with connect(resources.path) as connection:
+        row = connection.execute(
+            """SELECT e.payload_json, EXISTS (
+                 SELECT 1 FROM task_tool_sequences later
+                 JOIN effects n ON n.task_id=later.task_id AND n.provider_call_id=later.call_id
+                 JOIN tool_calls r ON r.task_id=later.task_id AND r.call_id=later.call_id
+                 WHERE later.task_id=s.task_id AND later.sequence>s.sequence
+                   AND n.status='succeeded' AND json_extract(r.result_json,'$.success')=1
+                   AND (json_extract(n.payload_json,'$.edit_snapshot.path')=:path
+                        OR (json_extract(n.payload_json,'$.edit_snapshot') IS NULL AND EXISTS (
+                          SELECT 1 FROM json_each(n.payload_json,'$.file_preconditions') p
+                          WHERE json_extract(p.value,'$.path')=:path
+                        )))
+               ) AS superseded
+               FROM task_tool_sequences s
+               JOIN tool_calls c ON c.task_id=s.task_id AND c.call_id=s.call_id
+               JOIN effects e ON e.task_id=s.task_id AND e.provider_call_id=s.call_id
+               WHERE s.task_id=:task AND s.call_id=:call AND e.status='succeeded'
+                 AND json_extract(c.result_json,'$.success')=1
+               ORDER BY e.rowid DESC LIMIT 1""",
+            {"task": task_id, "call": call_id, "path": path},
+        ).fetchone()
+    return None if row is None else (Effect.model_validate_json(row[0]), bool(row[1]))
+
+
+def step_effects(resources: StoreResources, task_id: str, step_id: str) -> list[Effect]:
+    with connect(resources.path) as connection:
+        rows = connection.execute(
+            """WITH RECURSIVE batch(id,payload_json) AS (
+                 SELECT id,payload_json FROM effects WHERE task_id=? AND step_id=?
+                 UNION SELECT e.id,e.payload_json FROM effects e JOIN batch b
+                   ON e.task_id=? AND json_extract(e.payload_json,'$.supersedes_effect_id')=b.id
+               ) SELECT payload_json FROM batch
+                 ORDER BY json_extract(payload_json,'$.batch_position')""",
+            (task_id, step_id, task_id),
+        ).fetchall()
+    return [Effect.model_validate_json(row[0]) for row in rows]
 
 
 def list_tool_results(resources: StoreResources, task_id: str) -> list[ToolResult]:
@@ -376,6 +439,8 @@ def claim_effect(
             raise LeaseConflict(effect_id)
         task = db_rows.require_task(resources, connection, current.task_id)
         guards.check_control_and_input(connection, task, expected_input_sequence)
+        if task.outcome.value != "active":
+            raise LeaseLost(task.id)
         actual_workspace = task.repository
         if task.execution.tool_contract_version != current.tool_contract_version:
             raise LeaseConflict(effect_id)
@@ -522,6 +587,7 @@ def commit_effect(
     result: ToolResult | None = None,
     mutation: PreparedTaskMutation | None = None,
     history_capture: tuple[str, bool, int] | None = None,
+    workspace_change: ChangeRecord | None = None,
 ) -> Effect:
     """Atomically persist an Effect result, replay cursor, and journal event."""
 
@@ -529,16 +595,7 @@ def commit_effect(
     with connect_write(resources.path) as connection:
         current = db_rows.require_effect(resources, connection, safe.id)
         guards.assert_guard(resources, connection, lease_guard, task_id=current.task_id)
-        guards.check_version(safe.id, current.version, expected_version)
         current.assert_identity_compatible(safe)
-        missing_read = (
-            current.status is EffectStatus.UNKNOWN
-            and current.is_builtin_file_read
-            and safe.reconciliation_evidence.get("source") == "read_output_unavailable"
-            and safe.status is EffectStatus.FAILED
-        )
-        if current.status is not EffectStatus.EXECUTING and not missing_read:
-            raise ValueError(f"effect is not executing: {safe.id}")
         if safe.status not in {
             EffectStatus.SUCCEEDED,
             EffectStatus.FAILED,
@@ -572,6 +629,25 @@ def commit_effect(
                 raise ValueError(
                     f"tool call already committed with different content: {safe_call.id}"
                 )
+            if (
+                existing is not None
+                and current.status is safe.status
+                and (
+                    current.result_ref == result_ref
+                    and current.observation_ref == observation_ref
+                    and current.edit_snapshot == safe.edit_snapshot
+                )
+            ):
+                return current
+        guards.check_version(safe.id, current.version, expected_version)
+        missing_read = (
+            current.status is EffectStatus.UNKNOWN
+            and current.is_builtin_file_read
+            and safe.reconciliation_evidence.get("source") == "read_output_unavailable"
+            and safe.status is EffectStatus.FAILED
+        )
+        if current.status is not EffectStatus.EXECUTING and not missing_read:
+            raise ValueError(f"effect is not executing: {safe.id}")
         committed = safe.model_copy(
             update={
                 "result_ref": result_ref,
@@ -590,6 +666,25 @@ def commit_effect(
             db_rows.insert_tool_result_tx(
                 resources, connection, safe.task_id, safe_call, safe_result, ignore_existing=True
             )
+            if workspace_change is not None:
+                from patchloop.workspace.store import save_change_tx
+
+                change = workspace_change
+                workspace = connection.execute(
+                    "SELECT session_id FROM workspaces WHERE id=?", (change.workspace_id,)
+                ).fetchone()
+                if (
+                    not safe_result.success
+                    or safe.status is not EffectStatus.SUCCEEDED
+                    or not change.effect_ids
+                    or change.effect_ids[-1] != safe.id
+                    or safe.edit_snapshot is None
+                    or safe.edit_snapshot.path != change.path
+                    or workspace is None
+                    or workspace[0] != task.session_id
+                ):
+                    raise ValueError("workspace change requires its successful effect receipt")
+                save_change_tx(connection, change)
             task = db_rows.require_task(resources, connection, safe.task_id)
             if (
                 task.execution.append_only_optimization == "layered_v1"
@@ -731,6 +826,9 @@ def settle_unexecuted_tx(
     settled = current.model_copy(
         update={
             "status": status,
+            "reconciliation_evidence": {"source": "not_executed"}
+            if status is EffectStatus.CANCELLED
+            else current.reconciliation_evidence,
             "result_ref": reference,
             "observation_ref": reference,
             "version": current.version + 1,

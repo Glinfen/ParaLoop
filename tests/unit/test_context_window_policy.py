@@ -2,7 +2,7 @@ import pytest
 from pydantic import ValidationError
 
 from patchloop.domain import Task, TaskBudget, TaskExecutionConfig
-from patchloop.execution.bootstrap import binding_for_provider
+from patchloop.execution.model_calls import binding_for_provider
 from patchloop.providers.base import ModelMessage, ProviderRequest
 from patchloop.providers.context_budget import admit_context
 from patchloop.providers.contracts import ProviderBinding, validate_context_window

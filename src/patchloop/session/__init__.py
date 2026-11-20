@@ -2,7 +2,7 @@
 
 from typing import TYPE_CHECKING, Any
 
-from patchloop.session.models import Session, SessionCheckpoint, Turn, TurnRole
+from patchloop.session.models import Session, SessionCheckpoint, SessionCursor, Turn, TurnRole
 
 if TYPE_CHECKING:
     from patchloop.session.service import SessionRuntime, SessionService
@@ -19,6 +19,7 @@ def __getattr__(name: str) -> Any:
 __all__ = [
     "Session",
     "SessionCheckpoint",
+    "SessionCursor",
     "SessionRuntime",
     "SessionService",
     "Turn",

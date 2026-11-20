@@ -17,7 +17,7 @@ class FileChangeTracker:
 
     def capture(self, path: Path) -> None:
         if path not in self._original:
-            self._original[path] = path.read_text(encoding="utf-8") if path.exists() else None
+            self._original[path] = self._current(path)
 
     def import_workspace_changes(self, changes: Sequence[ChangeRecord]) -> None:
         """Import text baselines; binary/unsafe paths remain in the workspace ledger."""
@@ -85,4 +85,4 @@ class FileChangeTracker:
 
     @staticmethod
     def _current(path: Path) -> str | None:
-        return path.read_text(encoding="utf-8") if path.exists() else None
+        return path.read_bytes().decode("utf-8") if path.exists() else None

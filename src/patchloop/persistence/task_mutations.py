@@ -89,7 +89,13 @@ def apply_task_mutation_tx(
     ).fetchone()
     if row is not None:
         payload = json.loads(row["payload_json"])
-        payload["plan"] = mutation.next_plan.model_dump(mode="json")
+        plan = resources.continuation_codec.to_storage(mutation.next_plan.model_dump(mode="json"))
+        if payload.get("schema_version") == "2.0":
+            from patchloop.persistence.projection import SessionArchive
+
+            payload["plan_ref"] = SessionArchive(connection, task.id).store(plan)
+        else:
+            payload["plan"] = plan
         payload["requires_replan"] = False
         connection.execute(
             "UPDATE checkpoints SET payload_json = ?, updated_at = ? WHERE task_id = ?",

@@ -1,41 +1,58 @@
-"""Single checkpoint mapping and durable-write adapter.
-
-build_checkpoint consumes detached owner snapshots without writing. save_checkpoint
-commits through Store before notifying its accepted port; failures never advance
-the context merge base. Task/step writes retain their original transactions and
-version synchronization. No second authoritative checkpoint is cached here.
-"""
+"""Publish model inputs, tool receipts, checkpoints and final results through one writer."""
 
 from __future__ import annotations
 
-from typing import Protocol
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Protocol, TypedDict
 
-from patchloop.context.runtime_contracts import (
-    ContextRuntimeSnapshot,
-)
+from patchloop.context.mutations import PreparedTaskMutation
+from patchloop.context.runtime_contracts import ContextRuntimeSnapshot
 from patchloop.domain import (
     AgentStep,
     Task,
+    ToolCall,
+    ToolResult,
     utc_now,
 )
-from patchloop.execution.memory_runtime import MemoryRuntimeSnapshot
-from patchloop.execution.model_accounting import ModelAccountingState
-from patchloop.execution.runtime_contracts import ExecutionFacts, ExecutionLease, StepProgress
-from patchloop.execution.tool_recovery import ToolRecoveryStateV1
+from patchloop.execution.model_call_contracts import ModelAccountingState
+from patchloop.execution.models import (
+    Effect,
+    EffectStatus,
+    ExecutionFacts,
+    ExecutionLease,
+    FileEffectPrecondition,
+)
+from patchloop.execution.policy import PolicyEvaluation, PolicyRule
+from patchloop.execution.tool_feedback import ToolRecoveryStateV1
+from patchloop.memory.runtime import MemoryRuntimeSnapshot
 from patchloop.persistence import RuntimeCheckpoint
 from patchloop.persistence_contracts import (
     LeaseGuard,
+    LeaseLost,
+    ProviderRequestRecord,
+    RequestHistory,
+    RuntimeStore,
 )
 from patchloop.prompt_cache.coordinator import PromptCacheCheckpointFields
 from patchloop.providers.base import ModelMessage, ToolSpec
 from patchloop.session.models import Session
+
+if TYPE_CHECKING:
+    from patchloop.agent_loop.contracts import StepProgress
+    from patchloop.workspace.models import ChangeRecord
+
+
+class _EffectCommitOptions(TypedDict, total=False):
+    mutation: PreparedTaskMutation
+    history_capture: tuple[str, bool, int]
+    workspace_change: ChangeRecord
 
 
 class CheckpointAcceptedPort(Protocol):
     def accept_committed(self, checkpoint: RuntimeCheckpoint) -> None: ...
 
 
-class CheckpointStore(Protocol):
+class CheckpointStore(RuntimeStore, Protocol):
     def start_task_checkpoint(
         self, task: Task, checkpoint: RuntimeCheckpoint, *, lease_guard: LeaseGuard | None
     ) -> Task: ...
@@ -61,11 +78,140 @@ class CheckpointStore(Protocol):
     def get_session(self, session_id: str) -> Session: ...
 
 
-class ExecutionStateWriter:
+class SessionWriter:
     def __init__(self, store: CheckpointStore | None, lease: ExecutionLease) -> None:
         self.state_store = store
         self._lease = lease
         self.accepted: CheckpointAcceptedPort | None = None
+
+    def commit_batch(
+        self,
+        task: Task,
+        step: AgentStep,
+        effects: list[Effect],
+        *,
+        provider_request_id: str | None = None,
+    ) -> list[Effect]:
+        if self.state_store is not None:
+            return self.state_store.prepare_effect_batch(
+                step,
+                effects,
+                expected_version=task.version,
+                lease_guard=self._lease.lease_guard(),
+                provider_request_id=provider_request_id,
+            )
+        return effects
+
+    def settle_unexecuted_effect(
+        self,
+        effect: Effect,
+        call: ToolCall,
+        result: ToolResult,
+        *,
+        status: EffectStatus = EffectStatus.DENIED,
+    ) -> Effect:
+        if self.state_store is None:
+            return effect.model_copy(update={"status": status})
+        guard = self._lease.lease_guard()
+        if guard is None:
+            raise LeaseLost(effect.task_id)
+        return self.state_store.settle_unexecuted_effect(
+            effect.id,
+            status=status,
+            expected_version=effect.version,
+            call=call,
+            result=result,
+            lease_guard=guard,
+        )
+
+    def commit_claimed_effect(
+        self,
+        effect: Effect,
+        call: ToolCall,
+        result: ToolResult,
+        *,
+        edit_snapshot: FileEffectPrecondition | None = None,
+        workspace_change: ChangeRecord | None = None,
+        mutation: PreparedTaskMutation | None = None,
+        history_capture: tuple[str, bool, int] | None = None,
+    ) -> ToolResult:
+        if self.state_store is None:
+            return result
+        guard = self._lease.lease_guard()
+        if guard is None:
+            raise LeaseLost(effect.task_id)
+        status = EffectStatus.SUCCEEDED if result.success else EffectStatus.FAILED
+        terminal = effect.model_copy(
+            update={
+                "status": status,
+                "edit_snapshot": edit_snapshot if result.success else None,
+            }
+        )
+        reference = f"tool-result:{effect.task_id}:{call.id}"
+        options: _EffectCommitOptions = {}
+        if mutation is not None:
+            options["mutation"] = mutation
+        if history_capture is not None:
+            options["history_capture"] = history_capture
+        if workspace_change is not None:
+            options["workspace_change"] = workspace_change
+        self.state_store.commit_effect(
+            terminal,
+            expected_version=effect.version,
+            result_ref=reference,
+            observation_ref=reference,
+            lease_guard=guard,
+            call=call,
+            result=result,
+            **options,
+        )
+        return result
+
+    def begin_provider_request(
+        self,
+        record: ProviderRequestRecord,
+        *,
+        lease_guard: LeaseGuard,
+        request_history: RequestHistory | None = None,
+        explicit_retry: bool = False,
+    ) -> ProviderRequestRecord:
+        if self.state_store is None:
+            raise RuntimeError("request publication needs a session store")
+        return self.state_store.begin_provider_request(
+            record,
+            lease_guard=lease_guard,
+            request_history=request_history,
+            explicit_retry=explicit_retry,
+        )
+
+    def claim_tool(
+        self,
+        task: Task,
+        effect: Effect,
+        *,
+        policy_version: str,
+        config_version: str,
+        decision: str,
+        rules: tuple[PolicyRule, ...],
+        evaluation: PolicyEvaluation | None,
+        input_sequence: int | None,
+    ) -> Effect:
+        guard = self._lease.lease_guard()
+        if self.state_store is None or guard is None:
+            raise LeaseLost(task.id)
+        return self.state_store.claim_effect(
+            effect.id,
+            expected_version=effect.version,
+            lease_guard=guard,
+            effect_fingerprint=effect.content_fingerprint(),
+            workspace_ref=task.repository,
+            policy_version=policy_version,
+            config_version=config_version,
+            policy_decision=decision,
+            configured_rules=rules,
+            current_evaluation=evaluation,
+            expected_input_sequence=input_sequence,
+        )
 
     def build_initial(
         self,
@@ -183,6 +329,13 @@ class ExecutionStateWriter:
         if self.accepted is not None:
             self.accepted.accept_committed(checkpoint)
 
+    def close_step(
+        self, step: AgentStep, checkpoint: RuntimeCheckpoint, *, repair_tail: bool = False
+    ) -> None:
+        self.save_checkpoint(
+            checkpoint.model_copy(update={"closing_step": step, "repair_tail": repair_tail})
+        )
+
     def start_task_checkpoint(self, task: Task, checkpoint: RuntimeCheckpoint) -> None:
         if self.state_store is not None:
             stored = self.state_store.start_task_checkpoint(
@@ -227,9 +380,81 @@ class ExecutionStateWriter:
                 "provider_requests": accounting.provider_requests,
                 "provider_attempts": accounting.provider_attempts,
                 "unknown_usage_attempts": accounting.unknown_usage_attempts,
+                "unknown_model_usage_steps": list(accounting.unknown_model_usage_steps),
                 "cost_status": accounting.cost_status,
                 "reserved_cost_usd": accounting.reserved_cost_usd,
                 "elapsed_seconds": elapsed_seconds,
                 "updated_at": utc_now(),
             }
         )
+
+
+class ContextCommitAdapter:
+    """Merge into the latest advance checkpoint without exposing it to context.
+
+    Runtime supplies its existing checkpoint persistence operation, so lease and
+    publication validation remain inside the same store transaction. A failed
+    save never becomes the next merge base.
+    """
+
+    def __init__(
+        self,
+        base: RuntimeCheckpoint,
+        *,
+        save: Callable[[RuntimeCheckpoint], None],
+        load: Callable[[], RuntimeCheckpoint],
+        accounting: Callable[[], ModelAccountingState],
+        has_new_input: Callable[[int], bool],
+        refresh_execution: Callable[[RuntimeCheckpoint], RuntimeCheckpoint] | None = None,
+    ) -> None:
+        self._base = base.model_copy(deep=True)
+        self._save = save
+        self._load = load
+        self._accounting = accounting
+        self._has_new_input = has_new_input
+        self._refresh_execution = refresh_execution
+
+    def accept_committed(self, checkpoint: RuntimeCheckpoint) -> None:
+        """Called by execution only after its checkpoint commit succeeds."""
+        if checkpoint.task_id != self._base.task_id:
+            raise ValueError("context commit cannot switch tasks")
+        self._base = checkpoint.model_copy(deep=True)
+
+    @property
+    def checkpoint(self) -> RuntimeCheckpoint:
+        """Execution-only view, intentionally absent from ContextCommitPort."""
+        return self._base.model_copy(deep=True)
+
+    def save_context(
+        self,
+        snapshot: ContextRuntimeSnapshot,
+        *,
+        elapsed_seconds: float,
+    ) -> ContextRuntimeSnapshot:
+        base = (
+            self._base
+            if self._refresh_execution is None
+            else self._refresh_execution(self._base.model_copy(deep=True))
+        )
+        updated = RuntimeCheckpoint.model_validate(
+            {
+                **base.model_dump(),
+                **ContextRuntimeSnapshot.from_checkpoint_fields(
+                    snapshot.checkpoint_fields()
+                ).checkpoint_fields(),
+                **self._accounting().checkpoint_fields(),
+                "elapsed_seconds": max(base.elapsed_seconds, elapsed_seconds),
+                "updated_at": utc_now(),
+            }
+        )
+        self._save(updated)
+        self.accept_committed(updated)
+        return ContextRuntimeSnapshot.from_checkpoint_fields(updated.model_dump())
+
+    def load_context(self) -> ContextRuntimeSnapshot:
+        committed = self._load()
+        self.accept_committed(committed)
+        return ContextRuntimeSnapshot.from_checkpoint_fields(committed.model_dump())
+
+    def has_new_input(self, after_sequence: int) -> bool:
+        return self._has_new_input(after_sequence)

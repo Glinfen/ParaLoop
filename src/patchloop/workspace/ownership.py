@@ -28,6 +28,32 @@ class WorkspaceConflict(RuntimeError):
     code = "workspace_conflict"
 
 
+def verify_workspace_identity(handle: WorkspaceHandle, git: GitAdapter) -> None:
+    if handle.active_effect_id is not None or handle.cleanup_status in {"creating", "failed"}:
+        raise WorkspaceConflict("interrupted workspace operation requires reconciliation")
+    info = git.discover(handle.effective_root)
+    if info.identity != handle.repository.identity or info.revision.head != handle.base_revision:
+        raise WorkspaceConflict("workspace repository or HEAD changed")
+    if (
+        handle.mode == WorkspaceMode.DIRECT
+        and info.revision.branch != handle.repository.revision.branch
+    ):
+        raise WorkspaceConflict("workspace branch changed")
+    if handle.managed_worktree:
+        marker = info.git_dir / "patchloop-owner"
+        if (
+            info.git_dir != handle.worktree_git_dir
+            or not marker.is_file()
+            or marker.read_text(encoding="ascii") != handle.owner_nonce
+        ):
+            raise WorkspaceConflict("managed worktree ownership marker mismatch")
+    if (
+        handle.mode == WorkspaceMode.WORKTREE
+        and git.revision(handle.repository.repository_root) != handle.repository.revision
+    ):
+        raise WorkspaceConflict("source repository HEAD or branch changed")
+
+
 def safe_path(root: Path, relative: str) -> Path:
     relative = relative.replace("\\", "/")
     ResourceSelector(kind=ResourceKind.PATH, value=relative)
@@ -152,6 +178,15 @@ class ChangeOwnershipLedger:
         before: FileState,
         after: FileState,
     ) -> None:
+        self.store.save_change(self.prepare_change(effect_id, path, before, after))
+
+    def prepare_change(
+        self,
+        effect_id: str,
+        path: Path,
+        before: FileState,
+        after: FileState,
+    ) -> ChangeRecord:
         self.assert_owned()
         relative = path.relative_to(self.handle.effective_root).as_posix()
         safe_path(self.handle.effective_root, relative)
@@ -165,7 +200,7 @@ class ChangeOwnershipLedger:
             or before.digest != expected
             or (previous is not None and previous.ownership == OwnershipKind.MIXED)
         )
-        record = ChangeRecord(
+        return ChangeRecord(
             workspace_id=self.handle.id,
             path=relative,
             baseline=original,
@@ -175,12 +210,12 @@ class ChangeOwnershipLedger:
             effect_ids=[*(previous.effect_ids if previous else []), effect_id],
             reason="agent touched user/external content" if mixed else "successful agent effect",
         )
-        self.store.save_change(record)
 
     def refresh(self) -> list[ChangeRecord]:
         self.assert_owned()
         records = {item.path: item for item in self.store.list_changes(self.handle.id)}
         status = self.git.status(self.handle.effective_root)
+        unconfirmed = self.store.unconfirmed_edit_paths(self.handle.id)
         paths = set(records) | {item.path for item in status.paths}
         user_paths = {item.path for item in self.baseline.status.paths}
         result: list[ChangeRecord] = []
@@ -219,6 +254,12 @@ class ChangeOwnershipLedger:
             elif record.ownership == OwnershipKind.USER and current.digest != original.digest:
                 record.ownership = OwnershipKind.MIXED
                 record.reason = "user baseline changed outside recorded effects"
+            if os.path.normcase(os.path.normpath(relative)) in unconfirmed:
+                record.ownership = OwnershipKind.UNKNOWN
+                record.agent_expected_digest = None
+                record.accepted = False
+                record.accepted_digest = None
+                record.reason = "file edit has no committed success receipt"
             if current.kind in {"unsafe", "unknown"}:
                 record.ownership = OwnershipKind.UNKNOWN
                 record.reason = "unsafe or unreadable path"

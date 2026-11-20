@@ -10,13 +10,16 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
 from os import fsync, replace
 from pathlib import Path
+from urllib.parse import quote
 from uuid import uuid4
+
+from patchloop.locking import native_absolute_path
 
 BUSY_TIMEOUT_SECONDS = 10.0
 
@@ -144,12 +147,11 @@ def create_migration_backup(
     """Create a consistent snapshot while the caller holds a separate writer lock."""
 
     backup_dir = database.parent / "backups"
-    backup_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
-    backup = backup_dir / (
-        f"{database.stem}.pre-runtime-v{target_runtime_schema}.{stamp}.{uuid4().hex}.sqlite"
-    )
-    with sqlite3.connect(backup) as destination:
+    name = f"{database.stem}.pre-runtime-v{target_runtime_schema}.{stamp}.{uuid4().hex}.sqlite"
+    backup = native_absolute_path(backup_dir / name)
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(backup)) as destination:
         connection.backup(destination)
         if str(destination.execute("PRAGMA integrity_check").fetchone()[0]).lower() != "ok":
             raise SQLiteConfigurationError("migration backup failed integrity_check")
@@ -190,8 +192,8 @@ def restore_migration_backup(
     if not writers_stopped:
         raise ValueError("rollback requires execution and writers to be stopped")
     database = database.resolve()
-    backup = backup.resolve()
-    if database == backup or not database.is_file() or not backup.is_file():
+    backup = native_absolute_path(backup)
+    if native_absolute_path(database) == backup or not database.is_file() or not backup.is_file():
         raise ValueError("rollback database and backup must be distinct existing files")
     manifest_path = backup.with_suffix(backup.suffix + ".json")
     if not manifest_path.is_file():
@@ -199,7 +201,7 @@ def restore_migration_backup(
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if Path(str(manifest.get("database", ""))).resolve() != database:
         raise ValueError("migration backup belongs to another database")
-    if Path(str(manifest.get("backup", ""))).resolve() != backup:
+    if native_absolute_path(Path(str(manifest.get("backup", "")))) != backup:
         raise ValueError("migration backup manifest path does not match")
     restored_schema = int(manifest["source_runtime_schema"])
     current_schema = _database_runtime_schema(database)
@@ -207,7 +209,7 @@ def restore_migration_backup(
         raise ValueError("rollback backup is not older than the current database")
 
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
-    preserved = (
+    preserved = native_absolute_path(
         database.parent
         / "backups"
         / (f"{database.stem}.upgraded-runtime-v{current_schema}.{stamp}.{uuid4().hex}.sqlite")
@@ -217,13 +219,14 @@ def restore_migration_backup(
         current.execute("PRAGMA busy_timeout = 10000")
         current.execute("BEGIN EXCLUSIVE")
         with (
-            sqlite3.connect(database) as snapshot_source,
-            sqlite3.connect(preserved) as destination,
+            closing(sqlite3.connect(database)) as snapshot_source,
+            closing(sqlite3.connect(preserved)) as destination,
         ):
             snapshot_source.backup(destination)
         current.commit()
+    source_uri = f"file:{quote(str(backup), safe='/:')}?mode=ro"
     with (
-        sqlite3.connect(f"file:{backup.as_posix()}?mode=ro", uri=True) as source,
+        closing(sqlite3.connect(source_uri, uri=True)) as source,
         sqlite3.connect(database, timeout=BUSY_TIMEOUT_SECONDS) as destination,
     ):
         source.backup(destination)

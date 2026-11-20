@@ -1,6 +1,6 @@
 """Resource scope for a single run/resume, sharing existing ownership machinery.
 
-execution/acquire/close own lease, heartbeat, command callbacks and deadline.
+execution/acquire/close own process locks, command callbacks and deadline.
 Controls are acknowledged and settled at explicit coordinator boundaries.
 Store methods own their transactions. LeaseLost and SandboxCleanupError escape;
 cleanup failures persist recovery-required and protect the lease from release.
@@ -23,8 +23,8 @@ from patchloop.execution.models import (
 from patchloop.execution.ownership import (
     ExecutionOwnership,
     ExecutionOwnershipManager,
-    LeaseHeartbeat,
     OwnershipStore,
+    bind_command_sandbox,
 )
 from patchloop.persistence import SQLiteStore
 from patchloop.persistence_contracts import (
@@ -35,7 +35,6 @@ from patchloop.providers.base import (
     ControlAction,
 )
 from patchloop.sandbox import (
-    ManagedCommandIdentity,
     ManagedCommandSandbox,
     SandboxCleanupError,
     create_command_sandbox,
@@ -43,6 +42,7 @@ from patchloop.sandbox import (
 from patchloop.session.models import Session
 from patchloop.tools.base import PermissionLevel
 from patchloop.tools.gateway import ToolGateway
+from patchloop.workspace.models import WORKSPACE_IDENTITY_RECOVERY_PREFIX
 
 
 class ScopeStore(OwnershipStore, Protocol):
@@ -51,6 +51,8 @@ class ScopeStore(OwnershipStore, Protocol):
     def get_task(self, task_id: str) -> Task: ...
 
     def get_session(self, session_id: str) -> Session: ...
+
+    def record_execution_interruption(self, guard: LeaseGuard) -> None: ...
 
     def update_task(
         self,
@@ -71,10 +73,6 @@ class ScopeStore(OwnershipStore, Protocol):
         cleanup_info: str | None = None,
     ) -> ControlRequest: ...
 
-    def register_managed_command(
-        self, identity: ManagedCommandIdentity, *, lease_guard: LeaseGuard
-    ) -> ManagedCommandIdentity: ...
-
 
 class RuntimeExecutionScope:
     def __init__(
@@ -94,7 +92,6 @@ class RuntimeExecutionScope:
         self.deadline_monotonic: float | None = None
         self.claimed_task_version: int | None = None
         self._ownership: ExecutionOwnership | None = None
-        self._heartbeat: LeaseHeartbeat | None = None
         self._managed_sandbox: ManagedCommandSandbox | None = None
 
     @contextmanager
@@ -112,6 +109,10 @@ class RuntimeExecutionScope:
             cleanup_error = exc
             self.record_cleanup_failure(str(exc))
             raise
+        except BaseException:
+            with suppress(LeaseLost):
+                self.record_interruption()
+            raise
         finally:
             self.close(cleanup_error)
 
@@ -123,7 +124,9 @@ class RuntimeExecutionScope:
         prepared = self.state_store.prepare_task_execution(task)
         manager = self.manager or ExecutionOwnershipManager(self.state_store)
         permissions = self.gateway.policy.allowed_permissions
-        workspace_writer = bool(permissions & {PermissionLevel.WRITE, PermissionLevel.EXECUTE})
+        workspace_writer = bool(
+            permissions & {PermissionLevel.WRITE, PermissionLevel.EXECUTE}
+        ) or (prepared.error or "").startswith(WORKSPACE_IDENTITY_RECOVERY_PREFIX)
         ownership = manager.acquire(
             session_id=prepared.session_id or "",
             task_id=prepared.id,
@@ -132,34 +135,33 @@ class RuntimeExecutionScope:
             expected_version=prepared.version,
             workspace_writer=workspace_writer,
         )
-        self.claimed_task_version = prepared.version
-        prepared = self.state_store.get_task(prepared.id)
-        self.gateway.context.session_id = prepared.session_id or ""
-        self.gateway.context.task_id = prepared.id
-        self.gateway.context.config_version = self.state_store.get_session(
-            prepared.session_id or ""
-        ).config_version
         self.manager = manager
         self._ownership = ownership
-        self._heartbeat = LeaseHeartbeat(manager, ownership)
-        self.gateway.ownership_assertion = self.assert_tool_ownership
-        if self.gateway.context.sandbox is None:
-            self.gateway.context.sandbox = create_command_sandbox(prepared.execution)
-        managed_sandbox = (
-            self.gateway.context.sandbox
-            if isinstance(self.gateway.context.sandbox, ManagedCommandSandbox)
-            else None
-        )
-        if managed_sandbox is not None:
-            managed_sandbox.bind_execution(
-                ownership.execution.id,
-                command_started=self.register_managed_command,
-                command_finished=self.finish_managed_command,
-                interruption_probe=self.sandbox_interruption_reason,
+        try:
+            self.claimed_task_version = prepared.version
+            prepared = self.state_store.get_task(prepared.id)
+            self.gateway.context.session_id = prepared.session_id or ""
+            self.gateway.context.task_id = prepared.id
+            self.gateway.context.config_version = self.state_store.get_session(
+                prepared.session_id or ""
+            ).config_version
+            self.gateway.ownership_assertion = self.assert_tool_ownership
+            if self.gateway.context.sandbox is None:
+                self.gateway.context.sandbox = create_command_sandbox(prepared.execution)
+            managed_sandbox = (
+                self.gateway.context.sandbox
+                if isinstance(self.gateway.context.sandbox, ManagedCommandSandbox)
+                else None
             )
-        self._heartbeat.start()
-        self._managed_sandbox = managed_sandbox
-        return prepared
+            if managed_sandbox is not None:
+                bind_command_sandbox(
+                    self.state_store, managed_sandbox, ownership, self.sandbox_interruption_reason
+                )
+            self._managed_sandbox = managed_sandbox
+            return prepared
+        except BaseException:
+            self.close()
+            raise
 
     def close(self, cleanup_error: SandboxCleanupError | None = None) -> None:
         if self.state_store is None:
@@ -168,10 +170,6 @@ class RuntimeExecutionScope:
         assert manager is not None
         managed_sandbox = self._managed_sandbox
         self.gateway.ownership_assertion = None
-        heartbeat = self._heartbeat
-        if heartbeat is not None:
-            heartbeat.stop()
-            self._ownership = heartbeat.ownership
         if managed_sandbox is not None:
             try:
                 managed_sandbox.terminate_all("runtime_exit")
@@ -183,7 +181,8 @@ class RuntimeExecutionScope:
         if cleanup_error is None and self._ownership is not None:
             with suppress(LeaseLost):
                 manager.release(self._ownership)
-        self._heartbeat = None
+        if cleanup_error is not None and self._ownership is not None:
+            self._ownership.close_handles()
         self._ownership = None
         if cleanup_error is not None:
             raise cleanup_error
@@ -202,8 +201,6 @@ class RuntimeExecutionScope:
         if not isinstance(self.state_store, SQLiteStore):
             return
         root = Path(task.repository)
-        if not (root / ".git").exists():
-            return  # Existing non-Git tool contexts retain their compatibility path.
         session = self.state_store.get_session(task.session_id or "")
         service = WorkspaceService(self.state_store, manager=manager, ownership=ownership)
         handles = [
@@ -214,9 +211,29 @@ class RuntimeExecutionScope:
         else:
             if session.workspace_mode == "worktree":
                 raise ValueError("open and approve the isolated workspace before starting the task")
+            if not (root / ".git").exists():
+                return
             handle = service.open(session.id, root, mode=WorkspaceMode.DIRECT, legacy_direct=True)
         self.gateway.context.workspace = handle
-        self.gateway.context.ledger = service.ledger(handle.id)
+        try:
+            self.gateway.context.ledger = service.ledger(handle.id)
+        except Exception as exc:
+            if self.state_store.get_workspace(handle.id).status != "recovery_required":
+                raise
+            from patchloop.persistence_contracts import RecoveryRequired
+
+            reason = f"{WORKSPACE_IDENTITY_RECOVERY_PREFIX} {exc}"
+            self.state_store.update_task(
+                task.model_copy(
+                    update={
+                        "runtime_condition": TaskRuntimeCondition.RECOVERY_REQUIRED,
+                        "error": reason,
+                    }
+                ),
+                expected_version=task.version,
+                lease_guard=ownership.lease_guard,
+            )
+            raise RecoveryRequired(task.id, reason=reason) from exc
         self.gateway.context.changes.import_workspace_changes(
             self.state_store.list_changes(handle.id)
         )
@@ -224,9 +241,14 @@ class RuntimeExecutionScope:
     def lease_guard(self) -> LeaseGuard | None:
         return None if self._ownership is None else self._ownership.lease_guard
 
+    def record_interruption(self) -> None:
+        guard = self.lease_guard()
+        if self.state_store is not None and guard is not None:
+            self.state_store.record_execution_interruption(guard)
+
     def assert_owned(self) -> None:
-        if self._heartbeat is not None:
-            self._heartbeat.assert_owned()
+        if self._ownership is not None and self.manager is not None:
+            self.manager.assert_owned(self._ownership)
 
     def assert_tool_ownership(self, permission: PermissionLevel) -> None:
         self.assert_owned()
@@ -236,21 +258,10 @@ class RuntimeExecutionScope:
             task_id = "unknown" if self._ownership is None else self._ownership.execution.task_id
             raise LeaseLost(task_id)
 
-    def register_managed_command(self, identity: ManagedCommandIdentity) -> None:
-        if self.state_store is None:
-            return
-        guard = self.lease_guard()
-        if guard is None:
-            raise LeaseLost(identity.execution_id)
-        self.state_store.register_managed_command(identity, lease_guard=guard)
-
-    def finish_managed_command(self, identity: ManagedCommandIdentity) -> None:
-        if self.state_store is not None:
-            self.state_store.finish_managed_command(identity)
-
     def sandbox_interruption_reason(self) -> str | None:
-        heartbeat = self._heartbeat
-        if heartbeat is not None and heartbeat.failure is not None:
+        try:
+            self.assert_owned()
+        except LeaseLost:
             return "lease_lost"
         if self.state_store is None or self._ownership is None:
             return None
@@ -274,7 +285,10 @@ class RuntimeExecutionScope:
         task = self.state_store.get_task(self._ownership.execution.task_id)
         if task.runtime_condition is not TaskRuntimeCondition.RECOVERY_REQUIRED:
             task = task.model_copy(
-                update={"runtime_condition": TaskRuntimeCondition.RECOVERY_REQUIRED}
+                update={
+                    "runtime_condition": TaskRuntimeCondition.RECOVERY_REQUIRED,
+                    "error": f"physical cleanup required: {cleanup_info[:256]}",
+                }
             )
             self.state_store.update_task(
                 task,
@@ -311,8 +325,9 @@ class RuntimeExecutionScope:
             sandbox.terminate_all(reason)
 
     def provider_control(self) -> ControlAction | None:
-        heartbeat = self._heartbeat
-        if heartbeat is not None and heartbeat.failure is not None:
+        try:
+            self.assert_owned()
+        except LeaseLost:
             return "lease_lost"
         if self.state_store is None or self._ownership is None:
             return None

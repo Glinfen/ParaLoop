@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Sequence
 from copy import deepcopy
 from datetime import UTC, datetime
@@ -12,7 +11,6 @@ from typing import Concatenate, TypeVar
 
 from patchloop.domain import (
     AgentStep,
-    ErrorKind,
     SessionStatus,
     Task,
     TaskOutcome,
@@ -321,6 +319,26 @@ class FakeStore:
             key=lambda approval: (approval.created_at, approval.id),
         )
 
+    def get_step(self, task_id: str, index: int) -> AgentStep | None:
+        return self._copy(self.steps.get((task_id, index)))
+
+    def count_tool_results(self, task_id: str) -> int:
+        return sum(owner == task_id for owner, _ in self.tool_results)
+
+    def effects_for_call(self, task_id: str, call_id: str) -> list[Effect]:
+        return [
+            self._copy(e)
+            for e in self.effects.values()
+            if e.task_id == task_id and e.provider_call_id == call_id
+        ]
+
+    def step_effects(self, task_id: str, step_id: str) -> list[Effect]:
+        return [
+            self._copy(e)
+            for e in self.effects.values()
+            if e.task_id == task_id and e.step_id == step_id
+        ]
+
     def list_steps(self, task_id: str) -> list[AgentStep]:
         return [
             self._copy(step)
@@ -432,7 +450,7 @@ class FakeStore:
         takeover = False
         for active in list(self.executions.values()):
             if active.session_id == execution.session_id and self._execution_is_active(active):
-                if active.lease_expires_at > current_time:
+                if active.lease_expires_at is not None and active.lease_expires_at > current_time:
                     raise LeaseConflict(execution.session_id, active.owner_id)
                 takeover = True
                 self._expire_execution(active, current_time)
@@ -444,7 +462,7 @@ class FakeStore:
             raise RecoveryRequired(task.id)
         for active in list(self.executions.values()):
             if active.task_id == execution.task_id and self._execution_is_active(active):
-                if active.lease_expires_at > current_time:
+                if active.lease_expires_at is not None and active.lease_expires_at > current_time:
                     raise LeaseConflict(execution.task_id, active.owner_id)
                 takeover = True
                 self._expire_execution(active, current_time)
@@ -553,7 +571,11 @@ class FakeStore:
         self, lease: WorkspaceLease, *, lease_guard: LeaseGuard, now: datetime
     ) -> WorkspaceLease:
         existing = self.workspace_leases.get(lease.workspace_id)
-        if existing is not None and existing.lease_expires_at > now:
+        if (
+            existing is not None
+            and existing.lease_expires_at is not None
+            and existing.lease_expires_at > now
+        ):
             raise LeaseConflict(lease.workspace_id, existing.owner_id)
         execution = self._assert_guard(lease_guard, now=now)
         if (
@@ -652,7 +674,6 @@ class FakeStore:
             for command in self.managed_commands.values()
             if (execution := self.executions.get(command.execution_id)) is not None
             and execution.task_id == task_id
-            and execution.lease_expires_at <= now
             and command.status
             in {ManagedCommandStatus.RUNNING, ManagedCommandStatus.CLEANUP_FAILED}
         ]
@@ -661,7 +682,7 @@ class FakeStore:
         self, workspace_id: str, *, now: datetime
     ) -> list[ManagedCommandIdentity]:
         lease = self.workspace_leases.get(workspace_id)
-        if lease is None or lease.lease_expires_at > now:
+        if lease is None:
             return []
         return [
             self._copy(command)
@@ -708,7 +729,7 @@ class FakeStore:
             or existing.lease_token != lease_guard.token
             or existing.generation != lease_guard.generation
             or existing.owner_id != lease_guard.owner_id
-            or existing.lease_expires_at <= now
+            or (existing.lease_expires_at is not None and existing.lease_expires_at <= now)
         ):
             raise LeaseLost(lease_guard.workspace_id)
         return existing
@@ -742,7 +763,10 @@ class FakeStore:
             or execution.lease_token != guard.token
             or execution.generation != guard.generation
             or execution.owner_id != guard.owner_id
-            or execution.lease_expires_at <= current_time
+            or (
+                execution.lease_expires_at is not None
+                and execution.lease_expires_at <= current_time
+            )
             or execution.status
             not in {
                 ExecutionStatus.CLAIMED,
@@ -2221,44 +2245,24 @@ class FakeStore:
                 self._copy(confirmed_call),
                 self._copy(confirmed_result),
             )
-        if retry_effect is not None and retry_approval is not None:
-            if retry_effect.id in self.effects or any(
-                candidate.identity_key() == retry_effect.identity_key()
-                for candidate in self.effects.values()
-            ):
-                raise EffectIdentityConflict(retry_effect.id, retry_effect.identity_key())
-            waiting_retry = retry_effect.model_copy(
-                update={
-                    "status": EffectStatus.WAITING_FOR_APPROVAL,
-                    "approval_id": retry_approval.id,
-                }
-            )
-            self.effects[waiting_retry.id] = self._copy(waiting_retry)
-            self.approvals[retry_approval.id] = self._copy(retry_approval)
-            original_call = ToolCall(
+        if disposition.kind is RecoveryDispositionKind.CREATE_RETRY:
+            from patchloop.session.recovery import missing_tool_result
+
+            _, result = missing_tool_result(unknown)
+            call = ToolCall(
                 id=unknown.provider_call_id,
                 name=unknown.tool_name,
                 arguments=unknown.arguments_summary,
             )
-            original_observation = ToolResult(
-                call_id=original_call.id,
-                tool_name=original_call.name,
-                success=False,
-                error_kind=ErrorKind.PERMISSION_DENIED,
-                output=json.dumps(
-                    {
-                        "backend_result": "unknown",
-                        "effect_status": EffectStatus.UNKNOWN.value,
-                        "next_action": "execute_explicit_retry_after_approval",
-                        "recovery_disposition": disposition.id,
-                        "retry_effect_id": waiting_retry.id,
-                    },
-                    sort_keys=True,
-                ),
-            )
-            self.tool_results[(task.id, original_call.id)] = (
-                self._copy(original_call),
-                self._copy(original_observation),
+            self.tool_results.setdefault((task.id, call.id), (call, result))
+            self.append_turn(
+                Turn(
+                    session_id=task.session_id,
+                    task_id=task.id,
+                    role="user",
+                    client_submission_id=f"recover-retry:{disposition.id}",
+                    content=f"Please reconsider the earlier {unknown.tool_name} call ({call.id}).",
+                )
             )
         self.recoveries[disposition.id] = self._copy(disposition)
         task_updates: dict[str, object] = {

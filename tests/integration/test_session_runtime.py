@@ -628,7 +628,7 @@ class _ManualClock:
         return self.value
 
 
-def test_ordinary_session_resume_stops_at_existing_recovery_requirement(
+def test_ordinary_session_resume_pairs_unknown_then_returns_final_task(
     tmp_path: Path,
 ) -> None:
     repository = tmp_path / "repository"
@@ -663,7 +663,7 @@ def test_ordinary_session_resume_stops_at_existing_recovery_requirement(
             state_store=store,
         ).run(task)
 
-    first_resume_provider = FakeProvider([])
+    first_resume_provider = FakeProvider([ModelResponse(content="I will check the workspace.")])
     recovery = SessionService(
         store,
         AgentRuntime(
@@ -672,21 +672,11 @@ def test_ordinary_session_resume_stops_at_existing_recovery_requirement(
             state_store=store,
         ),
     ).resume(session.id)
-    assert recovery.runtime_condition is TaskRuntimeCondition.RECOVERY_REQUIRED
-    assert first_resume_provider.requests == []
-
-    blocked_provider = FakeProvider([ModelResponse(content="must not execute")])
-    still_blocked = SessionService(
-        store,
-        AgentRuntime(
-            blocked_provider,
-            ToolGateway(ToolContext(repository), [ListFilesTool()]),
-            state_store=store,
-        ),
-    ).resume(session.id)
-
-    assert still_blocked.runtime_condition is TaskRuntimeCondition.RECOVERY_REQUIRED
-    assert blocked_provider.requests == []
+    assert recovery.status is TaskStatus.COMPLETED, recovery.error
+    assert len(first_resume_provider.requests) == 1
+    assert "may already have taken effect" in store.get_tool_result(task.id, "unknown-write").output
+    assert SessionService(store).resume_task(task.id).id == recovery.id
+    assert not (repository / "x").exists()
 
 
 class _CrashAfterClaimGateway(ToolGateway):

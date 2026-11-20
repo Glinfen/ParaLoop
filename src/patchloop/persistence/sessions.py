@@ -121,6 +121,15 @@ def _record_step_tx(
     )
 
 
+def get_step(resources: StoreResources, task_id: str, index: int) -> AgentStep | None:
+    with connect(resources.path) as connection:
+        row = connection.execute(
+            "SELECT payload_json FROM agent_steps WHERE task_id=? AND step_index=?",
+            (task_id, index),
+        ).fetchone()
+    return None if row is None else AgentStep.model_validate_json(row[0])
+
+
 def list_steps(resources: StoreResources, task_id: str) -> list[AgentStep]:
     with connect(resources.path) as connection:
         rows = connection.execute(

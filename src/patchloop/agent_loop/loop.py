@@ -13,15 +13,28 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import replace
 
-from patchloop.agent_loop.contracts import AdvanceFrame, RunReady
+from patchloop.agent_loop.contracts import (
+    AdvanceFrame,
+    PhaseFailure,
+    RunReady,
+    StepProgress,
+    ToolBatchInterrupted,
+)
 from patchloop.agent_loop.lifecycle import RuntimeLifecycle
 from patchloop.agent_loop.model_phase import ModelPhase
+from patchloop.agent_loop.run_policies import (
+    PolicyFacts,
+    RunPolicyState,
+    observe_action,
+    review_final,
+)
 from patchloop.agent_loop.tool_phase import ToolPhase
 from patchloop.context import (
     ContextBudgetError,
     ContextEngine,
     summary_evidence,
 )
+from patchloop.context.bridge import ExecutionContextBridge
 from patchloop.context.compaction import (
     CompressionFailure,
 )
@@ -36,25 +49,14 @@ from patchloop.domain import (
     Task,
     utc_now,
 )
-from patchloop.execution.approvals import ApprovalPending
-from patchloop.execution.checkpointing import ExecutionStateWriter
-from patchloop.execution.context_bridge import ExecutionContextBridge
-from patchloop.execution.context_commit import ContextCommitAdapter
+from patchloop.events import RuntimeEvents
+from patchloop.execution.approvals import ApprovalConditionsChanged, ApprovalPending
 from patchloop.execution.driver import RuntimeAdvance, advance_status_for_task, drive_until_yield
-from patchloop.execution.memory_runtime import RuntimeMemoryAdapter
 from patchloop.execution.model_calls import ModelCallService
 from patchloop.execution.models import EffectStatus
-from patchloop.execution.run_policies import (
-    PolicyFacts,
-    RunPolicyState,
-    observe_action,
-    review_final,
-)
-from patchloop.execution.runtime_contracts import PhaseFailure, StepProgress, ToolBatchInterrupted
-from patchloop.execution.runtime_events import RuntimeEvents
 from patchloop.execution.scope import RuntimeExecutionScope
-from patchloop.execution.session_inputs import SessionInputService
 from patchloop.execution.tool_execution import ToolExecutionService
+from patchloop.memory.runtime import RuntimeMemoryAdapter
 from patchloop.memory.store import MemoryStoreError
 from patchloop.memory.working import (
     MemoryProjectionBudgetError,
@@ -79,6 +81,8 @@ from patchloop.providers.transport import TransportControlError
 from patchloop.sandbox import (
     SandboxCleanupError,
 )
+from patchloop.session.inputs import SessionInputService
+from patchloop.session.writer import ContextCommitAdapter, SessionWriter
 from patchloop.tools.gateway import ToolGateway
 
 
@@ -90,7 +94,7 @@ class AgentLoop:
         store: SQLiteStore | None,
         context: ContextService,
         bridge: ExecutionContextBridge,
-        writer: ExecutionStateWriter,
+        writer: SessionWriter,
         inputs: SessionInputService,
         tools: ToolExecutionService,
         memory: RuntimeMemoryAdapter,
@@ -122,9 +126,11 @@ class AgentLoop:
         self.context_engine = engine
         self._bind_context_preparation = bind_context_preparation
         self._restored_batch = False
+        self._recover_feedback = False
 
     def run_until_yield(self, ready: RunReady) -> RuntimeAdvance:
         self._restored_batch = ready.restored_batch
+        self._recover_feedback = ready.restored_batch or ready.checkpoint.next_step_index > 0
         return drive_until_yield(
             self.advance(ready.task, ready.checkpoint),
             lambda prior: self.advance(prior.task, prior.checkpoint),
@@ -148,10 +154,11 @@ class AgentLoop:
             or not task.execution.legacy_limits_enforced
         ):
             self._tools.restore(state.tool_recovery_state)
-            if self._tools.replay_recovery_results(task):
+            if self._recover_feedback and self._tools.replay_recovery_results(task):
                 return self._lifecycle.fail(
                     task, ErrorKind.NO_PROGRESS, "a tool failure group reached the retry limit"
                 )
+        self._recover_feedback = False
         failure_statistics = (
             None
             if task.execution.legacy_limits_enforced
@@ -256,7 +263,9 @@ class AgentLoop:
                 if controlled is not None:
                     return controlled
 
-                model = self._model.prepare(task, frame, engine=context_engine)
+                model = self._model.prepare(
+                    task, frame, engine=context_engine, restoring=self._restored_batch
+                )
                 assert progress.tool_specifications is not None
                 step = model.prepared.step
                 response = model.prepared.response
@@ -294,7 +303,14 @@ class AgentLoop:
                             in {EffectStatus.PREPARED, EffectStatus.WAITING_FOR_APPROVAL}
                             for effect in effects
                         )
-                        if unclaimed and allowed.isdisjoint(effect.id for effect in effects):
+                        missing_claim = any(
+                            effect.status in {EffectStatus.EXECUTING, EffectStatus.UNKNOWN}
+                            and not effect.result_ref
+                            for effect in effects
+                        )
+                        if missing_claim or (
+                            unclaimed and allowed.isdisjoint(effect.id for effect in effects)
+                        ):
                             return self._lifecycle.supersede_response_for_inputs(
                                 task,
                                 step,
@@ -309,8 +325,6 @@ class AgentLoop:
                                 ),
                                 interrupted=True,
                             )
-                        self._tools.close_interrupted_calls(task, effects, allowed)
-                        model = replace(model, prepared=self._tools.restore_response(step))
                 if not response.tool_calls:
                     if not response.content.strip():
                         return self._lifecycle.fail(
@@ -384,6 +398,24 @@ class AgentLoop:
 
                 try:
                     step = self._tool.execute(task, frame, model, engine=context_engine)
+                except (ApprovalConditionsChanged, PhaseFailure) as exc:
+                    handoff = self._lifecycle.supersede_response_for_inputs(
+                        task,
+                        step,
+                        response.tool_calls,
+                        effects,
+                        [],
+                        replace(
+                            progress,
+                            elapsed_seconds=progress.elapsed_seconds
+                            + self._scope.clock()
+                            - frame.started_monotonic,
+                        ),
+                        cancellation_reason=str(exc),
+                    )
+                    if isinstance(exc, PhaseFailure):
+                        return self._lifecycle.fail(task, exc.kind, str(exc))
+                    return handoff
                 except InputRevisionConflict:
                     return self._lifecycle.supersede_response_for_inputs(
                         task,
@@ -401,17 +433,6 @@ class AgentLoop:
 
                 step.status = StepStatus.COMPLETED
                 step.finished_at = utc_now()
-                self._writer.record_step(step)
-                self._emit(
-                    "step.completed",
-                    task,
-                    {
-                        "step": step_index,
-                        "tool_results": [
-                            result.model_dump(mode="json") for result in step.tool_results
-                        ],
-                    },
-                )
                 if self._memory.initialized:
                     self._memory.observe_checkpoint(
                         task,
@@ -440,7 +461,17 @@ class AgentLoop:
                         pending_provider_request_id=None,
                     ),
                 )
-                self._writer.save_checkpoint(frame.checkpoint)
+                self._writer.close_step(step, frame.checkpoint)
+                self._emit(
+                    "step.completed",
+                    task,
+                    {
+                        "step": step_index,
+                        "tool_results": [
+                            result.model_dump(mode="json") for result in step.tool_results
+                        ],
+                    },
+                )
                 self._writer.persist_task(task)
                 return RuntimeAdvance(
                     status=AdvanceStatus.PROGRESSED,

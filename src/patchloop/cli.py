@@ -71,6 +71,7 @@ from patchloop.intelligence import (
     evaluate_retrieval,
     load_retrieval_tasks,
 )
+from patchloop.locking import occupied, session_path
 from patchloop.memory import MemoryKind, MemoryQuery, MemoryStatus, MemoryStoreError
 from patchloop.observability import TaskMetrics, TaskReplay
 from patchloop.persistence import SQLiteStore
@@ -717,7 +718,11 @@ def _execution_projection(services: WorkspaceServices, task: Task) -> dict[str, 
         "failed",
         "cancelled",
         "released",
-    } and execution.lease_expires_at > datetime.now(UTC)
+    } and (
+        occupied(session_path(services.store.path, execution.session_id))
+        if execution.lease_expires_at is None
+        else execution.lease_expires_at > datetime.now(UTC)
+    )
     return {
         "id": execution.id,
         "status": execution.status.value,
@@ -738,7 +743,9 @@ def _execution_projection(services: WorkspaceServices, task: Task) -> dict[str, 
             else task.execution.context_features.model_dump(mode="json")
         ),
         "owner": lease_owner_summary(execution.owner_id),
-        "lease_expires_at": execution.lease_expires_at.isoformat(),
+        "lease_expires_at": execution.lease_expires_at.isoformat()
+        if execution.lease_expires_at
+        else None,
         "active": active,
         "attempts": len(executions),
     }
@@ -803,7 +810,15 @@ def _next_commands(
         f"{prefix} cancel {session_id}",
         *inspection_commands,
     ]
-    if task.runtime_condition.value in {"paused", "idle", "waiting_for_approval"}:
+    if task.runtime_condition.value in {"paused", "idle", "waiting_for_approval"} or (
+        task.runtime_condition.value == "recovery_required"
+        and (
+            (recoveries and services.store.can_reconcile_reads(task.id))
+            or (task.error or "").startswith(
+                ("physical cleanup required:", "managed command requires cleanup:")
+            )
+        )
+    ):
         commands.insert(0, f"{prefix} resume {session_id}")
     retry = _retry_command(services, task)
     if retry:
@@ -813,15 +828,13 @@ def _next_commands(
         if approval.status.value != "pending":
             continue
         approval_prefix = f"patchloop approval --repo {repository} decide {approval.id}"
-        commands.extend([f"{approval_prefix} --approve", f"{approval_prefix} --deny"])
-    for effect in recoveries:
-        commands.append(f"{prefix} recover {session_id} --effect-id {effect.id}")
+        commands[0:0] = [f"{approval_prefix} --approve", f"{approval_prefix} --deny"]
     return commands
 
 
 def _task_presentation(
     services: WorkspaceServices,
-    session_id: str,
+    session_id: str | None,
     task: Task,
     approvals: list[Approval],
     recoveries: list[Effect],
@@ -867,7 +880,7 @@ def _task_presentation(
             "plan_changes": plan_changes,
             "test_results": test_results,
             "diff": _task_diff_projection(services, task),
-            "next_commands": _next_commands(
+            "next_commands": [] if session_id is None else _next_commands(
                 services,
                 session_id,
                 task,
@@ -881,7 +894,7 @@ def _task_presentation(
 
 def _task_budget_status(task: Task) -> dict[str, object]:
     if task.execution.context_budget_policy == "harness_window_v2":
-        from patchloop.execution.reporting import capacity_configuration
+        from patchloop.agent_loop.reporting import capacity_configuration
 
         return {"context_budget": capacity_configuration(task.budget, task.execution)}
     if task.execution.context_budget_policy != "separated_v2" or task.execution.provider is None:
@@ -1000,7 +1013,7 @@ def _command_payload(
 
 def _echo_task_result(
     services: WorkspaceServices,
-    session_id: str,
+    session_id: str | None,
     task: Task,
     *,
     exit_for_state: bool = False,
@@ -1576,13 +1589,15 @@ def close_session(context: typer.Context, session_id: Annotated[str, typer.Argum
     )
 
 
-@session_app.command("recover")
+@session_app.command("recover", hidden=True)
 def show_session_recovery(
     context: typer.Context,
     session_id: Annotated[str, typer.Argument()],
     effect_id: Optional[str] = typer.Option(None),  # noqa: UP045
     abandon: Annotated[bool, typer.Option()] = False,
-    retry: Annotated[bool, typer.Option()] = False,
+    retry: Annotated[
+        bool, typer.Option(help="Ask the model to reassess the original operation on resume.")
+    ] = False,
     acknowledge_duplicate_risk: Annotated[
         bool,
         typer.Option(
@@ -1596,7 +1611,7 @@ def show_session_recovery(
     evidence: Annotated[str, typer.Option(help="JSON object with operator evidence.")] = "{}",
     source: Annotated[str, typer.Option()] = "cli",
 ) -> None:
-    """Inspect or explicitly resolve an Effect whose result is unknown."""
+    """Legacy operator interface. Use session resume for ordinary interrupted tasks."""
 
     services = _services_from_context(context)
     try:
@@ -1613,8 +1628,8 @@ def show_session_recovery(
                     "retry_may_duplicate_external_side_effect": True,
                     "retry_requires_duplicate_risk_acknowledgement": True,
                     "warning": (
-                        "The original action result is unknown. Retrying may repeat an "
-                        "external side effect."
+                        "The original action result is unknown. A newly proposed action "
+                        "may repeat an external side effect."
                     ),
                     "next_commands": [
                         f"{command_prefix} --effect-id {effect.id} --confirm-success "
@@ -1643,10 +1658,15 @@ def show_session_recovery(
                 )
             )
             return
-        if actions != 1 or effect_id is None or task is None:
-            raise ValueError(
-                "choose exactly one recovery action and provide --effect-id for an active task"
-            )
+        if actions != 1 or effect_id is None:
+            raise ValueError("choose one recovery action and provide --effect-id")
+        if confirm_success or confirm_failure:
+            observed = services.store.get_effect(effect_id)
+            task = services.store.get_task(observed.task_id)
+            if task.session_id != session_id:
+                raise ValueError("the Effect belongs to a different Session")
+        if task is None:
+            raise ValueError("this recovery action requires an active task")
         evidence_value = json.loads(evidence)
         if not isinstance(evidence_value, dict) or not evidence_value:
             raise ValueError("recovery action requires a non-empty JSON evidence object")
@@ -1666,7 +1686,7 @@ def show_session_recovery(
                     )
                 acknowledge_duplicate_risk = typer.confirm(
                     "The original action result is unknown and retry may duplicate an "
-                    "external side effect. Create a new retry Effect?",
+                    "external side effect. Ask the model to reconsider the operation?",
                     default=False,
                 )
             resolution = services.recovery.retry_pending(
@@ -1692,6 +1712,14 @@ def show_session_recovery(
     resolution_data: dict[str, object] = {
         "task": resolution.task.model_dump(mode="json"),
         "disposition": resolution.disposition.model_dump(mode="json"),
+        **(
+            {
+                "next_action": "resume_for_model_decision",
+                "client_submission_id": f"recover-retry:{resolution.disposition.id}",
+            }
+            if retry
+            else {}
+        ),
         "retry_effect": (
             None
             if resolution.retry_effect is None
@@ -3299,6 +3327,9 @@ def resume_task(
     services = _workspace_services(repository)
     try:
         task = services.session.task(task_id)
+        if task.outcome is not TaskOutcome.ACTIVE:
+            _echo_task_result(services, task.session_id, task, exit_for_state=True)
+            return
         load_policy_configuration(services.repository, session_id=task.session_id)
         provider = None
         if legacy_provider is not None:

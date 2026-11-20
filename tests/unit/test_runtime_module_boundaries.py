@@ -17,28 +17,17 @@ AGENT_LOOP_FILES = sorted(
     str(path.relative_to(ROOT)).replace("\\", "/") for path in (ROOT / "agent_loop").rglob("*.py")
 )
 EXECUTION_ADAPTERS = [
-    f"execution/{name}.py"
-    for name in (
-        "bootstrap",
-        "scope",
-        "tool_execution",
-        "approval_flow",
-        "session_inputs",
-        "checkpointing",
-        "context_bridge",
-        "memory_runtime",
-        "reporting",
-        "runtime_events",
-    )
+    "execution/scope.py",
+    "execution/tool_execution.py",
+    "execution/approvals.py",
+    "session/inputs.py",
+    "context/bridge.py",
+    "memory/runtime.py",
+    "events.py",
 ]
-PURE_EXECUTION = [
-    "execution/run_policies.py",
-    "execution/runtime_contracts.py",
-    "intelligence/answer_evidence.py",
-]
+PURE_EXECUTION = ["execution/tool_feedback.py", "intelligence/answer_evidence.py"]
 SERVICE_FILES = [
     "execution/model_calls.py",
-    "execution/model_accounting.py",
     "execution/model_call_contracts.py",
     "context/runtime_contracts.py",
     "context/workflow_contracts.py",
@@ -164,12 +153,14 @@ def test_agent_loop_dependencies_follow_the_directed_graph():
     allowed = {
         "__init__": {"runtime"},
         "runtime": {"assembly", "contracts"},
-        "assembly": {"lifecycle", "loop", "model_phase", "tool_phase", "contracts"},
-        "loop": {"model_phase", "tool_phase", "lifecycle", "contracts"},
-        "model_phase": {"lifecycle", "contracts"},
-        "tool_phase": {"lifecycle", "contracts"},
-        "lifecycle": {"contracts"},
+        "assembly": {"lifecycle", "loop", "model_phase", "tool_phase", "contracts", "run_policies"},
+        "loop": {"model_phase", "tool_phase", "lifecycle", "contracts", "run_policies"},
+        "model_phase": {"lifecycle", "contracts", "run_policies"},
+        "tool_phase": {"lifecycle", "contracts", "run_policies"},
+        "lifecycle": {"contracts", "run_policies", "reporting"},
         "contracts": set(),
+        "reporting": set(),
+        "run_policies": set(),
     }
     for relative in AGENT_LOOP_FILES:
         path = ROOT / relative
@@ -208,9 +199,15 @@ def test_agent_loop_contracts_only_depend_on_value_types():
         "patchloop.context.ContextWindow",
         "patchloop.domain",
         "patchloop.domain.Task",
-        "patchloop.execution.runtime_contracts",
-        "patchloop.execution.runtime_contracts.PreparedStep",
-        "patchloop.execution.runtime_contracts.StepProgress",
+        "__future__",
+        "__future__.annotations",
+        "dataclasses.field",
+        "patchloop.domain.ErrorKind",
+        "patchloop.providers.base",
+        "patchloop.providers.base.ModelMessage",
+        "patchloop.providers.base.ToolSpec",
+        "patchloop.execution.models",
+        "patchloop.execution.models.PreparedStep",
         "patchloop.persistence.checkpoint_models",
         "patchloop.persistence.checkpoint_models.RuntimeCheckpoint",
     }
@@ -223,10 +220,19 @@ def test_agent_loop_contracts_only_depend_on_value_types():
         for node in tree.body
     )
     classes = [node for node in tree.body if isinstance(node, ast.ClassDef)]
-    assert {node.name for node in classes} == {"RunReady", "AdvanceFrame", "ModelPhaseResult"}
+    assert {node.name for node in classes} == {
+        "RunReady",
+        "AdvanceFrame",
+        "ModelPhaseResult",
+        "PhaseFailure",
+        "ToolBatchInterrupted",
+        "StepProgress",
+    }
     assert all(
         isinstance(field, ast.AnnAssign) and field.value is None
-        for node in classes for field in node.body
+        for node in classes
+        if node.name in {"RunReady", "AdvanceFrame", "ModelPhaseResult"}
+        for field in node.body
     )
 
 
@@ -276,7 +282,7 @@ def test_writer_gate_rejects_bypasses_even_when_named_writer(source):
 def test_writer_gate_accepts_typed_writer_injection():
     assert_checkpoint_writer(
         ast.parse(
-            "class Loop:\n def __init__(self, writer: ExecutionStateWriter):\n"
+            "class Loop:\n def __init__(self, writer: SessionWriter):\n"
             "  self._writer = writer\n"
             " def run(self): self._writer.save_checkpoint(state)"
         )

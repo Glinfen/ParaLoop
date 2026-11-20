@@ -209,18 +209,18 @@ class OwnershipContentionRunner:
             session = store.create_session(
                 Session(id="shared-session", workspace_ref=str(repository))
             )
-            claims = []
-            for index in range(self.contenders):
-                task = store.create_task(
-                    Task(
-                        id=f"task-{index}",
-                        session_id=session.id,
-                        goal="Compete for one Session",
-                        repository=str(repository),
-                    )
-                )
-                claims.append((repository, task.id, f"worker-{index}", False))
-            return claims
+            task = store.start_task(
+                session.id,
+                Task(
+                    id="active-task",
+                    goal="Compete for the active Session",
+                    repository=str(repository),
+                ),
+                expected_version=session.version,
+            )
+            return [
+                (repository, task.id, f"worker-{index}", False) for index in range(self.contenders)
+            ]
         if scope is OwnershipScope.TASK:
             task = store.prepare_task_execution(
                 Task(id="shared-task", goal="Compete for one Task", repository=str(repository))

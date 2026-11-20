@@ -150,17 +150,21 @@ def test_edit_diagnostic_delivered_and_replayed_without_rechecking(tmp_path, mon
         result = runtime().run(task)
     assert result.status is TaskStatus.COMPLETED, result.error
     assert checked == ["bad", "fix"]
-    assert store.get_tool_result(task.id, "bad").success
+    bad = store.get_tool_result(task.id, "bad")
+    assert bad.success == (crash != "before")
     if crash == "before":
-        assert store.get_tool_result(task.id, "bad").post_edit_diagnostics is None
+        assert bad.post_edit_diagnostics is None and bad.recovery_source == "interrupted_unknown"
     else:
         assert store.get_tool_result(task.id, "bad").post_edit_diagnostics.status == "invalid"
     assert store.get_tool_result(task.id, "fix").post_edit_diagnostics.status == "clean"
-    assert any(
-        ("not_checked" if crash == "before" else "invalid") in msg.content
-        and "post_edit_diagnostics" in msg.content
-        for msg in provider.requests[1][0]
-    )
+    receipt_message = next(msg for msg in provider.requests[1][0] if msg.tool_call_id == "bad")
+    if crash == "before":
+        assert "may already have taken effect" in receipt_message.content
+    else:
+        assert (
+            "post_edit_diagnostics" in receipt_message.content
+            and "invalid" in receipt_message.content
+        )
     assert result.report.failed_tool_calls == 0 and not result.report.validations
 
 
@@ -169,9 +173,9 @@ def test_edit_diagnostic_delivered_and_replayed_without_rechecking(tmp_path, mon
 def test_environment_cwd_matches_default_execution_directory(
     tmp_path, monkeypatch, backend, preflight_succeeded
 ):
-    from patchloop.execution.environment import WorkspaceObserver
     from patchloop.tools import ReadFileTool
     from patchloop.workspace.git import GitAdapter
+    from patchloop.workspace.observation import WorkspaceObserver
 
     sandbox = backend(DockerSandboxConfig(user="1000:1000"))
 
@@ -233,8 +237,8 @@ def test_environment_cwd_matches_default_execution_directory(
 def test_workspace_observation_refreshes_once_after_write_and_preserves_prefix(
     tmp_path, monkeypatch
 ):
-    from patchloop.execution import environment
     from patchloop.tools import ReadFileTool
+    from patchloop.workspace import observation as environment
 
     (tmp_path / "a.txt").write_text("before")
     samples = []
@@ -345,8 +349,8 @@ def test_checkpoint_capability_mismatch_rejected_before_provider(tmp_path, field
 
 
 def test_pending_request_keeps_environment_until_next_new_request(tmp_path, monkeypatch):
-    from patchloop.execution import environment
     from patchloop.tools import ReadFileTool
+    from patchloop.workspace import observation as environment
 
     class Store(SQLiteStore):
         armed = True

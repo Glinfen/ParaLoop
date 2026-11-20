@@ -12,13 +12,23 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import replace
 
-from patchloop.agent_loop.contracts import AdvanceFrame, ModelPhaseResult
+from patchloop.agent_loop.contracts import AdvanceFrame, ModelPhaseResult, PhaseFailure
 from patchloop.agent_loop.lifecycle import RuntimeLifecycle
+from patchloop.agent_loop.run_policies import (
+    PolicyFacts,
+    RunPolicyDecision,
+    RunPolicyState,
+    after_budget_preview,
+    before_request,
+    exploration_reminders,
+    model_budget_decision,
+)
 from patchloop.context import (
     ContextBudgetError,
     ContextEngine,
     ContextWindow,
 )
+from patchloop.context.bridge import ExecutionContextBridge
 from patchloop.context.service import ContextService
 from patchloop.domain import (
     AgentStep,
@@ -28,26 +38,13 @@ from patchloop.domain import (
     Task,
     utc_now,
 )
-from patchloop.execution.checkpointing import ExecutionStateWriter
-from patchloop.execution.context_bridge import ExecutionContextBridge
-from patchloop.execution.context_commit import ContextCommitAdapter
-from patchloop.execution.memory_runtime import RuntimeMemoryAdapter
+from patchloop.events import RuntimeEvents
 from patchloop.execution.model_call_contracts import ModelCallPolicy, RequestAdmissionPolicy
 from patchloop.execution.model_calls import ModelCallService
-from patchloop.execution.run_policies import (
-    PolicyFacts,
-    RunPolicyDecision,
-    RunPolicyState,
-    after_budget_preview,
-    before_request,
-    exploration_reminders,
-    model_budget_decision,
-)
-from patchloop.execution.runtime_contracts import PhaseFailure, PreparedStep
-from patchloop.execution.runtime_events import RuntimeEvents
+from patchloop.execution.models import PreparedStep
 from patchloop.execution.scope import RuntimeExecutionScope
-from patchloop.execution.session_inputs import SessionInputService
 from patchloop.execution.tool_execution import ToolExecutionService
+from patchloop.memory.runtime import RuntimeMemoryAdapter
 from patchloop.persistence import RuntimeCheckpoint, SQLiteStore
 from patchloop.persistence_contracts import ControlRequested
 from patchloop.providers.base import (
@@ -68,6 +65,8 @@ from patchloop.providers.contracts import (
     ProviderError,
     ProviderErrorKind,
 )
+from patchloop.session.inputs import SessionInputService
+from patchloop.session.writer import ContextCommitAdapter, SessionWriter
 from patchloop.tools.gateway import ToolGateway
 
 
@@ -79,7 +78,7 @@ class ModelPhase:
         store: SQLiteStore | None,
         context: ContextService,
         bridge: ExecutionContextBridge,
-        writer: ExecutionStateWriter,
+        writer: SessionWriter,
         inputs: SessionInputService,
         tools: ToolExecutionService,
         memory: RuntimeMemoryAdapter,
@@ -110,19 +109,16 @@ class ModelPhase:
         self._bind_context_preparation = bind_context_preparation
 
     def prepare(
-        self, task: Task, frame: AdvanceFrame, *, engine: ContextEngine
+        self, task: Task, frame: AdvanceFrame, *, engine: ContextEngine, restoring: bool = False
     ) -> ModelPhaseResult:
         progress = frame.progress
         step_index = progress.next_step_index
         context = self._context_service
         append_only = context.layout is PromptCacheLayout.APPEND_ONLY
         context_engine = engine
-        persisted_step = self._tools.persisted_response_step(task.id, step_index)
-        if persisted_step is None:
-            persisted_step = self._tools.materialize_recovery_retry_step(
-                task,
-                step_index,
-            )
+        persisted_step = (
+            self._tools.persisted_response_step(task.id, step_index) if restoring else None
+        )
         prefix_state = context.append_only_state
         replay_prompt = (
             append_only
@@ -586,8 +582,7 @@ class ModelPhase:
         fresh_request: bool,
     ) -> tuple[RuntimeCheckpoint, RunPolicyDecision]:
         assert self.state_store is not None
-        results = self.state_store.list_tool_results(task.id)
-        count = len({result.call_id for result in results})
+        count = self._tools.logical_count(task)
         decision = before_request(
             PolicyFacts.from_task(task),
             self._policy.snapshot(),
@@ -604,7 +599,9 @@ class ModelPhase:
                 PolicyFacts.from_task(task),
                 decision.state,
                 logical_calls=count,
-                evidence=self._bridge.exploration_evidence(task, results),
+                evidence=self._bridge.exploration_evidence(
+                    task, self.state_store.list_tool_results(task.id)
+                ),
                 finalizing=decision.finalizing,
             )
             for message in decision.messages:
@@ -645,7 +642,6 @@ class ModelPhase:
             self.provider_binding,
             self._context_service.pending_compaction,
         )
-
 
     def _ordinary_output_limit(self, task: Task) -> int | None:
         return self._model_calls.ordinary_output_limit(self._model_call_policy(task))

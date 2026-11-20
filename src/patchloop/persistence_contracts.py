@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -39,9 +39,18 @@ from patchloop.execution.policy import (
     PolicyEvaluation,
     PolicyRule,
 )
-from patchloop.providers.base import ModelResponse, ModelUsage, ProviderRequestPurpose
+from patchloop.providers.base import (
+    ModelResponse,
+    ModelUsage,
+    ProviderRequest,
+    ProviderRequestPurpose,
+)
 from patchloop.session.models import Session, SessionCheckpoint, Turn
 from patchloop.workspace.store import WorkspaceStore as WorkspaceStore
+
+if TYPE_CHECKING:
+    from patchloop.context.mutations import PreparedTaskMutation
+    from patchloop.workspace.models import ChangeRecord
 
 
 class ContractError(RuntimeError):
@@ -139,9 +148,14 @@ class EffectIdentityConflict(ContractError):
 class RecoveryRequired(ContractError):
     code = "recovery_required"
 
-    def __init__(self, task_id: str, effect_id: str | None = None) -> None:
+    def __init__(
+        self, task_id: str, effect_id: str | None = None, *, reason: str | None = None
+    ) -> None:
+        message = f"recovery disposition is required for task {task_id}"
+        if reason is not None:
+            message = f"workspace recovery required for task {task_id}: {reason}"
         super().__init__(
-            f"recovery disposition is required for task {task_id}",
+            message,
             task_id=task_id,
             effect_id=effect_id,
         )
@@ -294,6 +308,7 @@ class ProviderRequestRecord(BaseModel):
 class RequestHistory:
     header: dict[str, object]
     context: dict[str, object]
+    request: ProviderRequest | None = None
 
 
 class ProviderAttemptOutcome(BaseModel):
@@ -726,6 +741,9 @@ class RuntimeStore(ModelCallStore, Protocol):
         lease_guard: LeaseGuard,
         call: ToolCall | None = None,
         result: ToolResult | None = None,
+        mutation: PreparedTaskMutation | None = None,
+        history_capture: tuple[str, bool, int] | None = None,
+        workspace_change: ChangeRecord | None = None,
     ) -> Effect: ...
 
     def settle_unexecuted_effect(

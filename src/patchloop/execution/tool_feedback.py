@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from patchloop.domain import ToolCall, ToolResult
+from patchloop.domain import ErrorKind, ToolCall, ToolResult
+from patchloop.execution.models import PolicyFacts
 
 
 class RecoveryGroupV1(BaseModel):
@@ -231,3 +233,42 @@ def observe_committed_result(
                 )
     next_state.events.extend(emitted)
     return next_state, emitted
+
+
+@dataclass(frozen=True)
+class ResultDecision:
+    failures: int
+    repeated_errors: dict[str, int]
+    error_kind: ErrorKind | None = None
+    error: str | None = None
+
+
+def observe_result(
+    task: PolicyFacts, result: ToolResult, failures: int, repeated_errors: dict[str, int]
+) -> ResultDecision:
+    errors = dict(repeated_errors)
+    failures += 1
+    fingerprint = json.dumps(
+        {"tool": result.tool_name, "kind": result.error_kind, "output": result.output[:1_000]},
+        sort_keys=True,
+    )
+    if task.execution.tool_contract_version != "recovery_v1":
+        errors[fingerprint] = errors.get(fingerprint, 0) + 1
+        if (
+            task.execution.legacy_limits_enforced
+            and errors[fingerprint] >= task.budget.max_repeated_errors
+        ):
+            return ResultDecision(
+                failures,
+                errors,
+                ErrorKind.NO_PROGRESS,
+                f"the same tool error repeated {errors[fingerprint]} times",
+            )
+    if task.execution.legacy_limits_enforced and failures > task.budget.max_tool_failures:
+        return ResultDecision(
+            failures,
+            errors,
+            ErrorKind.BUDGET_EXCEEDED,
+            f"tool failure budget exceeded ({task.budget.max_tool_failures})",
+        )
+    return ResultDecision(failures, errors)

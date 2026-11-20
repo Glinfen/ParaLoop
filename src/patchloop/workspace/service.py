@@ -11,7 +11,11 @@ from patchloop.domain import TaskRuntimeCondition
 from patchloop.events import SessionEvent
 from patchloop.execution.approvals import ApprovalPending, build_approval
 from patchloop.execution.models import Effect, EffectStatus
-from patchloop.execution.ownership import ExecutionOwnership, ExecutionOwnershipManager
+from patchloop.execution.ownership import (
+    ExecutionOwnership,
+    ExecutionOwnershipManager,
+    bind_command_sandbox,
+)
 from patchloop.execution.policy import (
     ActionDescriptor,
     PolicyAction,
@@ -22,7 +26,7 @@ from patchloop.execution.policy import (
     normalize_command,
 )
 from patchloop.execution.policy_config import load_policy_configuration
-from patchloop.sandbox import CommandSandbox, LocalProcessSandbox
+from patchloop.sandbox import CommandSandbox, LocalProcessSandbox, ManagedCommandSandbox
 from patchloop.security import PolicyDecision, RiskLevel, SecretRedactor
 from patchloop.workspace.git import GitAdapter, canonical_path
 from patchloop.workspace.models import (
@@ -40,6 +44,7 @@ from patchloop.workspace.ownership import (
     capture_baseline,
     file_state,
     safe_path,
+    verify_workspace_identity,
 )
 
 if TYPE_CHECKING:
@@ -84,34 +89,8 @@ class WorkspaceService:
             raise WorkspaceConflict(handle.recovery_advice or "workspace is not open")
         self._assert(handle.effective_root, handle.session_id)
         try:
-            if handle.active_effect_id is not None or handle.cleanup_status == "creating":
-                raise WorkspaceConflict("interrupted workspace operation requires reconciliation")
             self.store.get_baseline(handle.id)
-            info = self.git.discover(handle.effective_root)
-            if (
-                info.identity != handle.repository.identity
-                or info.revision.head != handle.base_revision
-            ):
-                raise WorkspaceConflict("workspace repository or HEAD changed")
-            if (
-                handle.mode == WorkspaceMode.DIRECT
-                and info.revision.branch != handle.repository.revision.branch
-            ):
-                raise WorkspaceConflict("workspace branch changed")
-            if handle.managed_worktree:
-                marker = info.git_dir / "patchloop-owner"
-                if (
-                    info.git_dir != handle.worktree_git_dir
-                    or not marker.is_file()
-                    or marker.read_text(encoding="ascii") != handle.owner_nonce
-                ):
-                    raise WorkspaceConflict("managed worktree ownership marker mismatch")
-            if (
-                handle.mode == WorkspaceMode.WORKTREE
-                and self.git.revision(handle.repository.repository_root)
-                != handle.repository.revision
-            ):
-                raise WorkspaceConflict("source repository HEAD or branch changed")
+            verify_workspace_identity(handle, self.git)
         except Exception as exc:
             self._recovery(handle, str(exc))
             raise
@@ -501,9 +480,27 @@ class WorkspaceService:
         state = self.state_digest(handle)
 
         def execute() -> VerificationRecord:
-            output = self.sandbox.execute(
-                result.command, handle.effective_root, timeout_seconds=300, max_output_chars=4000
-            )
+            ownership = self._assert(handle.effective_root, handle.session_id)
+            managed = self.sandbox if isinstance(self.sandbox, ManagedCommandSandbox) else None
+            if managed is not None:
+
+                def probe() -> str | None:
+                    self.manager.assert_owned(ownership)
+                    request = self.store.get_pending_control(ownership.execution.task_id)
+                    return request.kind.value if request is not None else None
+
+                bind_command_sandbox(self.store, managed, ownership, probe)
+            try:
+                output = self.sandbox.execute(
+                    result.command,
+                    handle.effective_root,
+                    timeout_seconds=300,
+                    max_output_chars=4000,
+                )
+            finally:
+                if managed is not None:
+                    managed.terminate_all("workspace_verify")
+                    managed.unbind_execution()
             self._assert(handle.effective_root, handle.session_id)
             if state != self.state_digest(handle):
                 raise WorkspaceConflict("verification changed workspace; rerun on a stable version")

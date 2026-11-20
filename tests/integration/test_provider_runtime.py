@@ -669,19 +669,16 @@ def test_interrupted_step_restores_reported_usage_and_plain_deepseek_history(
             running = cli._session_runtime_service(cli._workspace_services(tmp_path), task)
             assert running.resume(session.id).runtime_condition is TaskRuntimeCondition.PAUSED
             assert not first.requests
+            initial = store.get_checkpoint(task.id)
+            assert (initial.tool_recovery_policy, initial.tool_contract_version) == (
+                "feedback_v1",
+                "recovery_v1",
+            )
             with closing(sqlite3.connect(store.path)) as connection, connection:
-                saved = connection.execute(
-                    "SELECT json_extract(payload_json,'$.tool_recovery_policy'), "
-                    "json_extract(payload_json,'$.tool_contract_version') "
-                    "FROM checkpoints WHERE task_id=?",
-                    (task.id,),
-                ).fetchone()
-                assert saved == ("feedback_v1", "recovery_v1")
-                # Reopen the initial checkpoint as written before these fields were saved.
                 connection.execute(
-                    "UPDATE checkpoints SET payload_json=json_remove(payload_json, "
+                    "UPDATE checkpoints SET payload_json=json_remove(?, "
                     "'$.tool_recovery_policy', '$.tool_contract_version') WHERE task_id=?",
-                    (task.id,),
+                    (initial.model_dump_json(), task.id),
                 )
             assert store.get_checkpoint(task.id).tool_contract_version == "recovery_v1"
             record_step = running.store.record_step
@@ -868,10 +865,10 @@ def test_http_authentication_refusal_can_resume_with_default_budget(tmp_path, le
                 (failed.attempt_id,),
             )
             db.execute(
-                "UPDATE checkpoints SET payload_json=json_set(payload_json,"
+                "UPDATE checkpoints SET payload_json=json_set(?,"
                 "'$.unknown_usage_attempts',1,'$.unknown_model_usage_steps',json('[0]'),"
                 "'$.reserved_cost_usd',?,'$.cost_status','unknown') WHERE task_id=?",
-                (failed.budget_reservation_usd, task.id),
+                (checkpoint.model_dump_json(), failed.budget_reservation_usd, task.id),
             )
     usage = ModelUsage(
         input_tokens=8,

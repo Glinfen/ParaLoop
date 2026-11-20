@@ -5,10 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from patchloop.domain import Task, TaskBudget, TaskExecutionConfig
-from patchloop.execution.checkpointing import ExecutionStateWriter
-from patchloop.execution.model_accounting import ModelAccountingState
-from patchloop.execution.run_policies import (
+from patchloop.agent_loop.run_policies import (
     ExplorationEvidence,
     PolicyFacts,
     RunPolicyState,
@@ -17,9 +14,12 @@ from patchloop.execution.run_policies import (
     model_budget_decision,
     review_final,
 )
+from patchloop.domain import Task, TaskBudget, TaskExecutionConfig
+from patchloop.execution.model_call_contracts import ModelAccountingState
 from patchloop.execution.scope import RuntimeExecutionScope, ScopeStore
 from patchloop.persistence import RuntimeCheckpoint, SQLiteStore
 from patchloop.sandbox import ManagedCommandSandbox, SandboxCleanupError
+from patchloop.session.writer import SessionWriter
 from patchloop.tools import ToolContext, ToolGateway
 
 
@@ -118,7 +118,7 @@ def test_writer_accepts_only_after_real_store_commit(tmp_path):
 
     store = RejectStore(tmp_path / "state.db")
     task = store.create_task(Task(goal="inspect", repository=str(tmp_path)))
-    writer = ExecutionStateWriter(store, Lease())
+    writer = SessionWriter(store, Lease())
     accepted = []
 
     def accept(checkpoint):
@@ -143,7 +143,10 @@ def test_scope_cleanup_order_and_lease_protection(tmp_path, monkeypatch, cleanup
     store.prepare_task_execution.return_value = task
     store.get_task.return_value = task
     store.get_session.return_value = SimpleNamespace(config_version=1)
-    ownership = SimpleNamespace(execution=SimpleNamespace(id="execution"))
+    ownership = SimpleNamespace(
+        execution=SimpleNamespace(id="execution"),
+        close_handles=lambda: order.append("close_handles"),
+    )
     manager = Mock()
     manager.acquire.side_effect = lambda **kw: order.append("acquire") or ownership
     manager.release.side_effect = lambda owned: order.append("release")
@@ -158,17 +161,6 @@ def test_scope_cleanup_order_and_lease_protection(tmp_path, monkeypatch, cleanup
 
     sandbox.terminate_all.side_effect = terminate
 
-    class Heartbeat:
-        def __init__(self, manager, owned):
-            self.ownership = owned
-
-        def start(self):
-            order.append("start")
-
-        def stop(self):
-            order.append("stop")
-
-    monkeypatch.setattr("patchloop.execution.scope.LeaseHeartbeat", Heartbeat)
     gateway = ToolGateway(ToolContext(tmp_path, sandbox=sandbox), [])
     scope = RuntimeExecutionScope(
         gateway, store, manager=manager, owner_id="owner", clock=lambda: 0
@@ -177,16 +169,14 @@ def test_scope_cleanup_order_and_lease_protection(tmp_path, monkeypatch, cleanup
     if cleanup_fails:
         with pytest.raises(SandboxCleanupError), scope.execution(task):
             order.append("action")
-        assert order == ["acquire", "bind", "start", "action", "stop", "terminate", "recovery"]
+        assert order == ["acquire", "bind", "action", "terminate", "recovery", "close_handles"]
     else:
         with scope.execution(task):
             order.append("action")
         assert order == [
             "acquire",
             "bind",
-            "start",
             "action",
-            "stop",
             "terminate",
             "unbind",
             "release",
@@ -293,9 +283,9 @@ def test_policy_snapshot_preserves_reminder_and_review_cursors_after_restore():
 
 def test_tool_receipt_replays_real_committed_result_without_external_action(tmp_path):
     from patchloop.domain import ToolCall, ToolResult
-    from patchloop.execution.memory_runtime import RuntimeMemoryAdapter
-    from patchloop.execution.runtime_events import RuntimeEvents
+    from patchloop.events import RuntimeEvents
     from patchloop.execution.tool_execution import ToolExecutionService
+    from patchloop.memory.runtime import RuntimeMemoryAdapter
     from tests.support.session_faults import AuditedExternalWriteTool, FaultBarrier
 
     store = SQLiteStore(tmp_path / "state.db")
@@ -313,7 +303,15 @@ def test_tool_receipt_replays_real_committed_result_without_external_action(tmp_
     )
     events = RuntimeEvents(None)
     memory = RuntimeMemoryAdapter(store=None, lease_guard=lambda: None, events=events)
-    tools = ToolExecutionService(gateway, store, lease=Lease(), memory=memory, events=events)
+    lease = Lease()
+    tools = ToolExecutionService(
+        gateway,
+        store,
+        lease=lease,
+        memory=memory,
+        events=events,
+        writer=SessionWriter(store, lease),
+    )
     for _ in range(2):
         receipt = tools.execute_or_replay(task, call)
         assert receipt.replayed and receipt.result == saved
@@ -323,8 +321,8 @@ def test_tool_receipt_replays_real_committed_result_without_external_action(tmp_
 
 
 def test_context_trace_counts_deduplicate_replayed_receipts():
+    from patchloop.agent_loop.reporting import context_event_counts
     from patchloop.events import Event
-    from patchloop.execution.reporting import context_event_counts
 
     completed = Event(
         type="context.layered_harness.completed", task_id="task", data={"request_id": "compression"}

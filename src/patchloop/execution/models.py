@@ -2,6 +2,16 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Protocol
+
+from patchloop.domain import AgentStep, Plan, Task, TaskBudget, TaskExecutionConfig, ToolResult
+from patchloop.providers.base import ModelResponse
+
+if TYPE_CHECKING:
+    from patchloop.persistence_contracts import LeaseGuard
+
+
 import hashlib
 import json
 from datetime import UTC, datetime
@@ -82,7 +92,7 @@ class Execution(BaseModel):
     owner_id: str = Field(min_length=1, max_length=256)
     lease_token: str = Field(min_length=1, max_length=512)
     generation: int = Field(default=1, ge=1)
-    lease_expires_at: datetime
+    lease_expires_at: datetime | None = None
     status: ExecutionStatus = ExecutionStatus.CLAIMED
     version: int = Field(default=1, ge=1)
     created_at: datetime = Field(default_factory=_now)
@@ -149,7 +159,7 @@ class WorkspaceLease(BaseModel):
     owner_id: str = Field(min_length=1, max_length=256)
     lease_token: str = Field(min_length=1, max_length=512)
     generation: int = Field(default=1, ge=1)
-    lease_expires_at: datetime
+    lease_expires_at: datetime | None = None
     acquired_at: datetime = Field(default_factory=_now)
     updated_at: datetime = Field(default_factory=_now)
 
@@ -164,6 +174,7 @@ class FileEffectPrecondition(BaseModel):
     original_content: str | None = Field(default=None, repr=False)
     original_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     target_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    byte_exact: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class Effect(BaseModel):
@@ -193,6 +204,9 @@ class Effect(BaseModel):
         default=None, exclude_if=lambda value: value is None
     )
     file_preconditions: list[FileEffectPrecondition] = Field(default_factory=list)
+    edit_snapshot: FileEffectPrecondition | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     credential_bindings: list[CredentialBinding] = Field(default_factory=list)
     redacted_argument_paths: list[str] = Field(default_factory=list)
     status: EffectStatus = EffectStatus.PREPARED
@@ -214,7 +228,7 @@ class Effect(BaseModel):
         return (
             self.builtin_file_read
             and self.action_kind == "read"
-            and self.tool_name in {"list_files", "read_file"}
+            and self.tool_name in {"list_files", "read_file", "search_text"}
         )
 
     @property
@@ -502,6 +516,7 @@ class RecoveryDisposition(BaseModel):
                 TaskRuntimeCondition.ENDED,
             },
             RecoveryDispositionKind.CREATE_RETRY: {
+                TaskRuntimeCondition.IDLE,
                 TaskRuntimeCondition.WAITING_FOR_APPROVAL,
             },
             RecoveryDispositionKind.ABANDON: {TaskRuntimeCondition.ENDED},
@@ -525,3 +540,52 @@ __all__ = [
     "SessionCheckpoint",
     "WorkspaceLease",
 ]
+
+
+class ExecutionLease(Protocol):
+    def lease_guard(self) -> LeaseGuard | None: ...
+    def assert_owned(self) -> None: ...
+
+
+@dataclass(frozen=True)
+class ToolExecutionReceipt:
+    result: ToolResult
+    call_id: str
+    effect_id: str | None
+    replayed: bool = False
+
+
+@dataclass(frozen=True)
+class PreparedStep:
+    """Ordered persisted batch, read before deciding whether to request a model."""
+
+    step: AgentStep
+    response: ModelResponse | None
+    effects: tuple[Effect, ...]
+
+    @property
+    def replayed(self) -> bool:
+        return self.response is not None
+
+
+@dataclass(frozen=True)
+class ExecutionFacts:
+    """Detached tool/task projection read at an explicit checkpoint boundary."""
+
+    plan: Plan | None
+    requires_replan: bool
+    replan_count: int
+    change_snapshot: dict[str, str | None]
+    tool_history: list[ToolResult]
+
+
+@dataclass(frozen=True)
+class PolicyFacts:
+    """Detached configuration; decisions cannot change the live Task."""
+
+    budget: TaskBudget
+    execution: TaskExecutionConfig
+
+    @classmethod
+    def from_task(cls, task: Task) -> PolicyFacts:
+        return cls(task.budget.model_copy(deep=True), task.execution.model_copy(deep=True))

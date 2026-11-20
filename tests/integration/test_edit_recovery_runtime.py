@@ -79,7 +79,7 @@ def task_for(root, **config):
     )
 
 
-def test_edit_observation_restore_file_combined_workflow(tmp_path):
+def test_edit_observation_restore_file_combined_workflow(tmp_path, monkeypatch):
     original = "# User's unsaved change\n" + "\n".join(
         f"def fn{i}(): return {i}" for i in range(100)
     )
@@ -126,7 +126,14 @@ def test_edit_observation_restore_file_combined_workflow(tmp_path):
         tmp_path, edit_recovery_policy="last_edit_v1", post_edit_diagnostics="python_compile_v1"
     )
     runtime = runtime_for(tmp_path, provider, store, sandbox=Sandbox())
-    result = runtime.run(task)
+
+    def full_scan(*args):
+        pytest.fail("looking up one managed edit scanned the entire task")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "list_effects", full_scan)
+        patch.setattr(store, "list_committed_tool_calls", full_scan)
+        result = runtime.run(task)
     assert result.status is TaskStatus.COMPLETED, result.error
     assert source.read_text(encoding="utf-8") == original.replace("return 0", "return 42")
     assert len(executions) == 2
@@ -155,6 +162,7 @@ def test_restore_file_crash_reconciliation_never_writes_twice(tmp_path, monkeypa
 
     source = tmp_path / "a.py"
     source.write_text("# user version\npass\n", encoding="utf-8")
+    source_bytes = source.read_bytes()
     writes = []
     atomic = write._atomic_write
 
@@ -179,8 +187,13 @@ def test_restore_file_crash_reconciliation_never_writes_twice(tmp_path, monkeypa
         store.get_task(task.id), store.get_checkpoint(task.id)
     )
     assert result.status is TaskStatus.COMPLETED, result.error
-    assert writes == ["x=1\n", "# user version\npass\n"]
-    assert store.get_tool_result(task.id, "undo").edit_observation.analysis_status == "checked"
+    assert writes == ["x=1\n", source_bytes.decode("utf-8")]
+    assert source.read_bytes() == source_bytes
+    receipt = store.get_tool_result(task.id, "undo")
+    if crash == "before":
+        assert receipt.edit_observation is None and receipt.recovery_source == "interrupted_unknown"
+    else:
+        assert receipt.edit_observation.analysis_status == "checked"
     assert source.read_text(encoding="utf-8") == "# user version\npass\n"
 
 
@@ -239,6 +252,35 @@ def test_restore_file_refuses_unsafe_sources_without_disk_changes(tmp_path, case
     assert result.status is TaskStatus.COMPLETED, result.error
     receipt = store.get_tool_result(task.id, "rejected")
     assert not receipt.success and receipt.failure.code == code, receipt
+
+
+@pytest.mark.parametrize("external_eol_change", [False, True])
+def test_restore_compares_and_restores_exact_line_endings(tmp_path, external_eol_change):
+    source = tmp_path / "a.py"
+    original = b"a=0\r\nb=0\nc=0\r\n"
+    source.write_bytes(original)
+
+    def replies():
+        yield response("edit", "write_file", path="a.py", content="a=1\r\nb=1\r\n")
+        assert source.read_bytes() == b"a=1\r\nb=1\r\n"
+        if external_eol_change:
+            source.write_bytes(b"a=1\nb=1\n")
+        yield response("undo", "restore_file", path="a.py", source_call_id="edit")
+        yield ModelResponse(content="Done")
+
+    provider = FakeProvider(replies())
+    provider.binding = fixture_binding()
+    store = SQLiteStore(tmp_path / "state.db")
+    task = task_for(tmp_path, edit_recovery_policy="last_edit_v1")
+    result = runtime_for(tmp_path, provider, store).run(task)
+    assert result.status is TaskStatus.COMPLETED
+    receipt = store.get_tool_result(task.id, "undo")
+    if external_eol_change:
+        assert not receipt.success and receipt.failure.code == "restore_conflict"
+        assert source.read_bytes() == b"a=1\nb=1\n"
+    else:
+        assert receipt.success and source.read_bytes() == original
+        assert result.report.changed_files == []
 
 
 def test_restore_file_source_in_same_uncommitted_batch_is_rejected(tmp_path):

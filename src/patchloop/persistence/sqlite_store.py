@@ -38,12 +38,14 @@ from patchloop.execution.approvals import (
 )
 from patchloop.execution.models import (
     Approval,
+    ControlKind,
     ControlRequest,
     ControlStatus,
     Effect,
     EffectStatus,
     Execution,
     RecoveryDisposition,
+    RecoveryDispositionKind,
     WorkspaceLease,
 )
 from patchloop.execution.policy import (
@@ -68,6 +70,7 @@ from patchloop.persistence_contracts import (
 from patchloop.providers.base import (
     ModelResponse,
     ModelUsage,
+    ProviderRequest,
 )
 from patchloop.providers.continuation import (
     ContinuationCodec,
@@ -78,6 +81,7 @@ from patchloop.session.models import Session, SessionCheckpoint, Turn
 from patchloop.sqlite_support import (
     MigrationBackup,
 )
+from patchloop.workspace.models import ChangeRecord
 from patchloop.workspace.store import SQLiteWorkspaceMixin
 
 
@@ -97,6 +101,7 @@ class SQLiteStore(SQLiteWorkspaceMixin):
     @path.setter
     def path(self, value: Path) -> None:
         self._resources.path = value
+        self._resources.checkpoint_cache = self._resources.request_cache = None
 
     @property
     def redactor(self) -> SecretRedactor:
@@ -244,6 +249,23 @@ class SQLiteStore(SQLiteWorkspaceMixin):
     def record_step(self, step: AgentStep, *, lease_guard: LeaseGuard | None = None) -> None:
         return sessions.record_step(self._resources, step, lease_guard=lease_guard)
 
+    def get_step(self, task_id: str, index: int) -> AgentStep | None:
+        return sessions.get_step(self._resources, task_id, index)
+
+    def count_tool_results(self, task_id: str) -> int:
+        return effect_ops.count_tool_results(self._resources, task_id)
+
+    def effects_for_call(self, task_id: str, call_id: str) -> list[Effect]:
+        return effect_ops.effects_for_call(self._resources, task_id, call_id)
+
+    def committed_edit_for_restore(
+        self, task_id: str, call_id: str, path: str
+    ) -> tuple[Effect, bool] | None:
+        return effect_ops.committed_edit_for_restore(self._resources, task_id, call_id, path)
+
+    def step_effects(self, task_id: str, step_id: str) -> list[Effect]:
+        return effect_ops.step_effects(self._resources, task_id, step_id)
+
     def list_steps(self, task_id: str) -> list[AgentStep]:
         return sessions.list_steps(self._resources, task_id)
 
@@ -292,11 +314,28 @@ class SQLiteStore(SQLiteWorkspaceMixin):
         assert started is not None
         return started
 
+    def pair_interrupted_results(
+        self, task_id: str, *, lease_guard: LeaseGuard, defer_step_index: int | None = None
+    ) -> None:
+        recovery.pair_interrupted_results(
+            self._resources, task_id, lease_guard=lease_guard, defer_step_index=defer_step_index
+        )
+
     def can_reconcile_reads(self, task_id: str) -> bool:
         return executions.can_reconcile_reads(self._resources, task_id)
 
     def approval_continuations(self, task_id: str, *, lease_guard: LeaseGuard) -> set[str]:
         return executions.approval_continuations(self._resources, task_id, lease_guard=lease_guard)
+
+    def record_execution_interruption(self, guard: LeaseGuard) -> None:
+        executions.record_execution_interruption(self._resources, guard)
+
+    def resume_checkpoint(
+        self, task_id: str, *, lease_guard: LeaseGuard | None = None
+    ) -> RuntimeCheckpoint:
+        return checkpoints.get_checkpoint(
+            self._resources, task_id, for_resume=True, lease_guard=lease_guard
+        )
 
     def get_checkpoint(self, task_id: str) -> RuntimeCheckpoint:
         return checkpoints.get_checkpoint(self._resources, task_id)
@@ -310,13 +349,21 @@ class SQLiteStore(SQLiteWorkspaceMixin):
         return sessions.list_artifacts(self._resources, task_id)
 
     def cancel_task(self, task_id: str) -> Task:
-        return recovery.cancel_task(self._resources, task_id)
+        task = self.get_task(task_id)
+        if task.outcome.value == "active":
+            self.request_cancel(
+                ControlRequest(task_id=task_id, kind=ControlKind.CANCEL),
+                expected_version=task.version,
+            )
+            return self.get_task(task_id)
+        return task
 
     def is_cancelled(self, task_id: str) -> bool:
         return recovery.is_cancelled(self._resources, task_id)
 
     def delete_task(self, task_id: str) -> None:
-        return sessions.delete_task(self._resources, task_id)
+        sessions.delete_task(self._resources, task_id)
+        self._resources.checkpoint_cache = self._resources.request_cache = None
 
     def create_session(self, session: Session) -> Session:
         return sessions.create_session(self._resources, session)
@@ -369,9 +416,14 @@ class SQLiteStore(SQLiteWorkspaceMixin):
         *,
         expected_version: int | None = None,
         now: datetime | None = None,
+        workspace_token: str | None = None,
     ) -> Execution:
         return executions.claim_execution(
-            self._resources, execution, expected_version=expected_version, now=now
+            self._resources,
+            execution,
+            expected_version=expected_version,
+            now=now,
+            workspace_token=workspace_token,
         )
 
     def renew_execution(
@@ -480,6 +532,13 @@ class SQLiteStore(SQLiteWorkspaceMixin):
             expected_version=expected_version,
             lease_guard=lease_guard,
             provider_request_id=provider_request_id,
+        )
+
+    def project_provider_request(
+        self, request_id: str, *, for_replay: bool = False
+    ) -> ProviderRequest:
+        return provider_requests.project_provider_request(
+            self._resources, request_id, for_replay=for_replay
         )
 
     def begin_provider_request(
@@ -727,6 +786,7 @@ class SQLiteStore(SQLiteWorkspaceMixin):
         result: ToolResult | None = None,
         mutation: PreparedTaskMutation | None = None,
         history_capture: tuple[str, bool, int] | None = None,
+        workspace_change: ChangeRecord | None = None,
     ) -> Effect:
         return effect_ops.commit_effect(
             self._resources,
@@ -739,6 +799,7 @@ class SQLiteStore(SQLiteWorkspaceMixin):
             result=result,
             mutation=mutation,
             history_capture=history_capture,
+            workspace_change=workspace_change,
         )
 
     def mark_effect_unknown(
@@ -802,7 +863,50 @@ class SQLiteStore(SQLiteWorkspaceMixin):
         return recovery.request_pause(self._resources, request, expected_version=expected_version)
 
     def request_cancel(self, request: ControlRequest, *, expected_version: int) -> ControlRequest:
-        return recovery.request_cancel(self._resources, request, expected_version=expected_version)
+        saved = recovery.request_cancel(self._resources, request, expected_version=expected_version)
+        return self._finish_cancel_cleanup(saved)
+
+    def _finish_cancel_cleanup(self, request: ControlRequest) -> ControlRequest:
+        from patchloop.execution.ownership import ExecutionOwnershipManager
+        from patchloop.persistence_contracts import LeaseConflict, RecoveryRequired
+
+        if request.status is ControlStatus.SETTLED:
+            return request
+        task = self.get_task(request.task_id)
+        if (
+            task.session_id is None
+            or task.outcome.value != "active"
+            or not recovery.needs_cancel_cleanup(self._resources, task)
+        ):
+            return request
+        manager = ExecutionOwnershipManager(self)
+        try:
+            ownership = manager.acquire(
+                session_id=task.session_id,
+                task_id=task.id,
+                owner_id="cancel-cleanup",
+                repository=task.repository,
+            )
+        except LeaseConflict:
+            return self.get_control_request(request.id)
+        except RecoveryRequired as exc:
+            current = self.get_control_request(request.id)
+            if (
+                current.status in {ControlStatus.REQUESTED, ControlStatus.ACKNOWLEDGED}
+                and exc.effect_id
+                and exc.task_id == task.id
+            ):
+                return self.settle_control(
+                    current.id,
+                    status=ControlStatus.CLEANUP_FAILED,
+                    expected_version=current.version,
+                    cleanup_info=f"managed command requires cleanup: {exc.effect_id}",
+                )
+            return current
+        try:
+            return recovery.cancel_after_cleanup(self._resources, request, ownership.lease_guard)
+        finally:
+            manager.release(ownership)
 
     def request_control(self, request: ControlRequest, *, expected_version: int) -> ControlRequest:
         return recovery.request_control(self._resources, request, expected_version=expected_version)
@@ -840,7 +944,7 @@ class SQLiteStore(SQLiteWorkspaceMixin):
         retry_effect: Effect | None = None,
         retry_approval: Approval | None = None,
     ) -> Task:
-        return recovery.resolve_recovery(
+        task = recovery.resolve_recovery(
             self._resources,
             disposition,
             task_id=task_id,
@@ -850,6 +954,9 @@ class SQLiteStore(SQLiteWorkspaceMixin):
             retry_effect=retry_effect,
             retry_approval=retry_approval,
         )
+        if disposition.kind is RecoveryDispositionKind.ABANDON and task.outcome.value == "active":
+            return self.cancel_task(task_id)
+        return task
 
     def get_recovery_disposition(self, disposition_id: str) -> RecoveryDisposition:
         return recovery.get_recovery_disposition(self._resources, disposition_id)

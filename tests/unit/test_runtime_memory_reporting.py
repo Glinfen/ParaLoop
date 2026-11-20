@@ -1,12 +1,12 @@
 """Memory and reporting boundaries can be used without constructing Runtime."""
 
+from patchloop.agent_loop.reporting import ReportInputs, build_report, empty_cache_usage
 from patchloop.context.runtime_contracts import ContextExecutionFacts
 from patchloop.domain import Task, TaskExecutionConfig, ToolCall, ToolResult
-from patchloop.execution.memory_runtime import RuntimeMemoryAdapter
-from patchloop.execution.model_accounting import ModelAccountingState
-from patchloop.execution.reporting import ReportInputs, build_report, empty_cache_usage
-from patchloop.execution.runtime_events import RuntimeEvents
-from patchloop.execution.tool_recovery import ToolRecoveryStateV1
+from patchloop.events import RuntimeEvents
+from patchloop.execution.model_call_contracts import ModelAccountingState
+from patchloop.execution.tool_feedback import ToolRecoveryStateV1
+from patchloop.memory.runtime import RuntimeMemoryAdapter
 
 
 def test_memory_snapshot_is_detached_and_second_task_resets():

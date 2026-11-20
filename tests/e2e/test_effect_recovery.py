@@ -18,9 +18,7 @@ from patchloop.domain import (
     ToolCall,
     ToolResult,
 )
-from patchloop.execution.approvals import ApprovalService, build_approval
 from patchloop.execution.effects import (
-    arguments_fingerprint,
     persist_model_response_batch,
     stable_effect_id,
 )
@@ -29,7 +27,6 @@ from patchloop.execution.recovery import RecoveryService
 from patchloop.persistence import SQLiteStore
 from patchloop.providers import FakeProvider, ModelResponse, ModelUsage
 from patchloop.runtime import AgentRuntime
-from patchloop.security import RiskLevel
 from patchloop.session import SessionService
 from patchloop.tools import (
     ListFilesTool,
@@ -225,7 +222,7 @@ def test_interrupted_builtin_read_reports_unavailable_without_rerun(
     assert result.status is TaskStatus.COMPLETED
     assert len(first_provider.requests) == len(resume_provider.requests) == 1
     effect = store.list_effects(task.id)[0]
-    assert effect.status is EffectStatus.FAILED
+    assert effect.status is EffectStatus.UNKNOWN
     assert effect.reconciliation_evidence["source"] == "read_output_unavailable"
     (observation,) = store.list_tool_results(task.id)
     assert "unavailable" in observation.output and not observation.success
@@ -269,7 +266,7 @@ def test_recovery_required_rechecks_all_uncertain_calls_before_acquiring(tmp_pat
     with pytest.raises(KeyboardInterrupt):
         service.resume(session.id)
     assert store.get_task(task.id).runtime_condition is TaskRuntimeCondition.RECOVERY_REQUIRED
-    assert store.can_reconcile_reads(task.id) is read_only
+    assert store.can_reconcile_reads(task.id)
     assert sum(e.type == "effect.recovery_required" for e in store.list_events(session.id)) == 1
     reopened = SQLiteStore(store.path)
     final = FakeProvider([ModelResponse(content="finished")])
@@ -279,22 +276,14 @@ def test_recovery_required_rechecks_all_uncertain_calls_before_acquiring(tmp_pat
         session.id
     )
     assert attempted == []
-    if read_only:
-        assert resumed.status is TaskStatus.COMPLETED
-        assert "unavailable" in reopened.get_tool_result(task.id, "original").output
-        assert len(final.requests) == 1
-    else:
-        # Even a built-in on the new runtime cannot certify what the old plugin did.
-        assert resumed.runtime_condition is TaskRuntimeCondition.RECOVERY_REQUIRED
-        assert final.requests == []
-        service = SessionService(reopened)
-        blocked = service.request_cancel(session.id, request_id="cancel-unknown")
-        assert "unsettled tool" in blocked.cleanup_info
-        assert service.request_cancel(session.id, request_id=blocked.id) == blocked
-        assert reopened.get_session(session.id).active_task_id == task.id
+    assert resumed.status is TaskStatus.COMPLETED
+    marker = "unavailable" if read_only else "may already have taken effect"
+    assert marker in reopened.get_tool_result(task.id, "original").output
+    assert len(final.requests) == 1
+    assert RecoveryService(reopened).pending(task.id) == []
 
 
-def test_ownerless_cancel_preserves_unknown_write_for_operator_disposition(tmp_path):
+def test_ownerless_cancel_pairs_unknown_write_and_closes_task(tmp_path):
     class BeforeReceipt(ToolGateway):
         def execute_claimed(self, task_id, call, *, approval_consumed):
             raise KeyboardInterrupt("after write claim")
@@ -322,11 +311,11 @@ def test_ownerless_cancel_preserves_unknown_write_for_operator_disposition(tmp_p
     assert store.list_effects(task.id)[0].status is EffectStatus.EXECUTING
     service = SessionService(SQLiteStore(store.path))
     control = service.request_cancel(session.id, request_id="stop-write")
-    assert control.status.value == "acknowledged"
-    assert store.get_task(task.id).runtime_condition is TaskRuntimeCondition.RECOVERY_REQUIRED
+    assert control.status.value == "settled"
+    assert store.get_task(task.id).status is TaskStatus.CANCELLED
     assert store.list_effects(task.id)[0].status is EffectStatus.UNKNOWN
-    assert len(RecoveryService(store).pending(task.id)) == 1
-    assert store.get_session(session.id).active_task_id == task.id
+    assert RecoveryService(store).pending(task.id) == []
+    assert store.get_session(session.id).active_task_id is None
     assert target.read_text(encoding="utf-8") == "before"
     assert len(provider.requests) == 1
 
@@ -376,7 +365,7 @@ def _file_responses() -> list[ModelResponse]:
 
 
 @pytest.mark.parametrize("optimization_version", ["baseline_v1", "balanced_v1"])
-def test_resume_confirms_completed_file_effect_from_target_digest(
+def test_resume_pairs_missing_write_receipt_without_inference_or_rewrite(
     tmp_path: Path,
     optimization_version: AppendOnlyOptimizationVersion,
 ) -> None:
@@ -421,13 +410,13 @@ def test_resume_confirms_completed_file_effect_from_target_digest(
     assert result.status is TaskStatus.COMPLETED
     assert len(resume_provider.requests) == 1
     reconciled = store.get_effect(interrupted.id)
-    assert reconciled.status is EffectStatus.SUCCEEDED
-    assert reconciled.reconciliation_evidence["source"] == "file_target_digest"
+    assert reconciled.status is EffectStatus.UNKNOWN
+    assert reconciled.reconciliation_evidence["source"] == "interrupted_unknown"
     assert store.get_tool_result(task.id, "replace-1") is not None
     assert target.read_text(encoding="utf-8") == "# After\n"
 
 
-def test_resume_requires_recovery_when_file_state_cannot_be_proven(tmp_path: Path) -> None:
+def test_resume_preserves_external_edits_and_returns_control_to_model(tmp_path: Path) -> None:
     repository = tmp_path / "repository"
     repository.mkdir()
     target = repository / "README.md"
@@ -444,7 +433,7 @@ def test_resume_requires_recovery_when_file_state_cannot_be_proven(tmp_path: Pat
         ).run(task)
     target.write_text("# User edit\n", encoding="utf-8")
 
-    resume_provider = FakeProvider([])
+    resume_provider = FakeProvider([ModelResponse(content="I will check before editing.")])
     result = AgentRuntime(
         resume_provider,
         _file_gateway(repository),
@@ -452,14 +441,14 @@ def test_resume_requires_recovery_when_file_state_cannot_be_proven(tmp_path: Pat
         owner_id="worker-after-crash",
     ).resume(store.get_task(task.id), store.get_checkpoint(task.id))
 
-    assert result.runtime_condition is TaskRuntimeCondition.RECOVERY_REQUIRED
-    assert resume_provider.requests == []
+    assert result.status is TaskStatus.COMPLETED
+    assert len(resume_provider.requests) == 1
     interrupted = next(
         effect for effect in store.list_effects(task.id) if effect.provider_call_id == "replace-1"
     )
     assert interrupted.status is EffectStatus.UNKNOWN
-    assert interrupted.reconciliation_evidence["source"] == "file_state_unconfirmed"
-    assert store.get_tool_result(task.id, "replace-1") is None
+    assert interrupted.reconciliation_evidence["source"] == "interrupted_unknown"
+    assert "may already have taken effect" in store.get_tool_result(task.id, "replace-1").output
     assert target.read_text(encoding="utf-8") == "# User edit\n"
 
 
@@ -553,7 +542,7 @@ def test_cancelled_prepared_effect_is_paired_without_backend_execution(tmp_path:
     assert calls == []
 
 
-def test_changed_file_cancels_prepared_effect_with_paired_observation(tmp_path: Path) -> None:
+def test_ordinary_edit_validates_the_actual_file_at_invocation(tmp_path: Path) -> None:
     repository = tmp_path / "repository"
     repository.mkdir()
     target = repository / "README.md"
@@ -573,20 +562,17 @@ def test_changed_file_cancels_prepared_effect_with_paired_observation(tmp_path: 
     cancelled = next(
         effect for effect in store.list_effects(task.id) if effect.provider_call_id == "replace-1"
     )
-    assert cancelled.status is EffectStatus.CANCELLED
+    assert cancelled.status is EffectStatus.FAILED
     observation = store.get_tool_result(task.id, "replace-1")
-    assert observation is not None
-    assert json.loads(observation.output) == {
-        "backend_invoked": False,
-        "effect_status": "cancelled",
-        "next_action": "await_updated_requirements",
-        "reason": "file precondition changed: README.md",
-    }
+    assert observation is not None and not observation.success
+    assert cancelled.edit_snapshot is None
     assert target.read_text(encoding="utf-8") == "# Updated requirement\n"
 
 
 @pytest.mark.parametrize("recovery_policy", ["legacy_limits_v1", "feedback_v1"])
-def test_explicit_approved_retry_executes_new_effect_once(tmp_path: Path, recovery_policy) -> None:
+def test_explicit_retry_submits_one_turn_and_runs_only_the_new_model_call(
+    tmp_path: Path, recovery_policy
+) -> None:
     repository = tmp_path / "repository"
     repository.mkdir()
     (repository / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
@@ -613,104 +599,51 @@ def test_explicit_approved_retry_executes_new_effect_once(tmp_path: Path, recove
             owner_id="worker-before-crash",
         ).run(task)
 
-    AgentRuntime(
-        FakeProvider([]),
-        ToolGateway(ToolContext(repository), [plugin]),
-        state_store=store,
-        owner_id="reconciliation-worker",
-    ).resume(store.get_task(task.id), store.get_checkpoint(task.id))
-    recovery_task = store.get_task(task.id)
-    unknown = next(
-        effect
-        for effect in store.list_effects(task.id)
-        if effect.provider_call_id == "original-call"
-    )
-    assert unknown.status is EffectStatus.UNKNOWN
+    from patchloop.execution.ownership import ExecutionOwnershipManager
 
-    retry_policy = ToolPolicy(
-        frozenset({PermissionLevel.READ}),
-        approval_threshold=RiskLevel.LOW,
+    current = store.get_task(task.id)
+    manager = ExecutionOwnershipManager(store)
+    owner = manager.acquire(
+        session_id=current.session_id,
+        task_id=task.id,
+        owner_id="recovery",
+        repository=repository,
+        expected_version=current.version,
     )
-    retry_call = ToolCall(
-        id="retry-call",
-        name=unknown.tool_name,
-        arguments=unknown.arguments_summary,
-    )
-    retry_context = ToolContext(repository)
-    retry_context.session_id = recovery_task.session_id or ""
-    retry_context.tool_recovery_policy = recovery_policy
-    retry_preparation = ToolGateway(
-        retry_context,
-        [ListFilesTool()],
-        policy=retry_policy,
-    ).prepare_call(task.id, retry_call)
-    retry = unknown.model_copy(
-        update={
-            "id": "effect-retry",
-            "step_id": "step-retry",
-            "provider_call_id": retry_call.id,
-            "retry_of_effect_id": unknown.id,
-            "status": EffectStatus.PREPARED,
-            "approval_id": None,
-            "approval_consumed": False,
-            "arguments_summary": retry_preparation.normalized_arguments,
-            "arguments_fingerprint": arguments_fingerprint(retry_preparation.normalized_arguments),
-            "policy_result": retry_preparation.policy_result.model_dump(mode="json"),
-            "policy_evaluation": retry_preparation.policy_evaluation,
-            "action_descriptor": retry_preparation.action_descriptor,
-            "reconciliation_evidence": {},
-            "result_ref": None,
-            "observation_ref": None,
-            "version": 1,
-        }
-    )
-    approval = build_approval(
-        recovery_task,
-        retry,
-        policy_version=retry_policy.version,
-        config_version="1",
-    )
-    resolution = RecoveryService(store).create_retry(
+    try:
+        store.pair_interrupted_results(task.id, lease_guard=owner.lease_guard)
+    finally:
+        manager.release(owner)
+    unknown = store.list_effects(task.id)[0]
+    assert unknown.status is EffectStatus.UNKNOWN
+    service = RecoveryService(store)
+    options = dict(
         task_id=task.id,
         unknown_effect_id=unknown.id,
-        retry_effect=retry,
-        approval=approval,
         duplicate_risk_acknowledged=True,
-        evidence={"duplicate_risk_acknowledged": True},
+        evidence={"operator_note": "checked"},
         decision_source="operator",
-        expected_version=recovery_task.version,
-    )
-    _, authorized, ready_task = ApprovalService(store).decide(
-        approval.id,
-        approved=True,
-        source="operator",
-        expected_version=approval.version,
-        workspace_ref=str(repository),
-        policy_version=retry_policy.version,
+        policy_version="1",
         config_version="1",
     )
-    assert resolution.task.runtime_condition is TaskRuntimeCondition.WAITING_FOR_APPROVAL
-    assert ready_task.runtime_condition is TaskRuntimeCondition.IDLE
-    assert authorized.status is EffectStatus.PREPARED
+    resolution = service.retry_pending(**options)
+    assert service.retry_pending(**options).disposition == resolution.disposition
+    assert not store.list_approvals(task.id)
+    assert len(store.list_effects(task.id)) == 1
 
-    backend_calls: list[str] = []
-    result = AgentRuntime(
-        FakeProvider([ModelResponse(content="Explicit retry completed.")]),
-        _CountingListGateway(repository, retry_policy, backend_calls),
-        state_store=store,
-        owner_id="retry-worker",
-    ).resume(ready_task, store.get_checkpoint(task.id))
-
-    assert result.status is TaskStatus.COMPLETED
-    assert backend_calls == ["retry-call"]
+    backend_calls = []
+    provider = FakeProvider(
+        [
+            ModelResponse(tool_calls=[ToolCall(id="new-model-call", name="list_files")]),
+            ModelResponse(content="Done."),
+        ]
+    )
+    runtime = AgentRuntime(
+        provider, _CountingListGateway(repository, ToolPolicy(), backend_calls), state_store=store
+    )
+    result = SessionService(store, runtime).resume(current.session_id)
+    assert result.status is TaskStatus.COMPLETED, result.error
+    assert backend_calls == ["new-model-call"]
+    assert sum("Please reconsider" in m.content for m in provider.requests[0][0]) == 1
     assert store.get_effect(unknown.id).status is EffectStatus.UNKNOWN
-    assert store.get_effect(retry.id).status is EffectStatus.SUCCEEDED
-    assert store.get_approval(approval.id).status.value == "consumed"
-    assert store.get_recovery_disposition(resolution.disposition.id) == resolution.disposition
-
-    if recovery_policy == "feedback_v1":
-        assert result.report.failed_tool_calls == 0
-        assert result.report.tool_calls == 1
-        checkpoint = store.get_checkpoint(task.id)
-        assert checkpoint.tool_failures == 0
-        assert checkpoint.tool_recovery_state.counted_call_ids == ["retry-call"]
+    assert result.report.failed_tool_calls == 0

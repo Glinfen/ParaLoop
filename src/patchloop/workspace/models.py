@@ -9,6 +9,8 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
+WORKSPACE_IDENTITY_RECOVERY_PREFIX = "workspace identity requires recovery:"
+
 
 class WorkspaceMode(StrEnum):
     DIRECT = "direct"

@@ -11,9 +11,8 @@ from patchloop.context.presentation import (
     timestamp_label,
 )
 from patchloop.domain import Task, ToolAdditionalContext, ToolResult, utc_now
-from patchloop.events import SessionEvent
-from patchloop.execution.runtime_contracts import ExecutionLease
-from patchloop.execution.runtime_events import RuntimeEvents
+from patchloop.events import RuntimeEvents, SessionEvent
+from patchloop.execution.models import ExecutionLease
 from patchloop.persistence import RuntimeCheckpoint
 from patchloop.persistence_contracts import (
     LeaseGuard,
@@ -97,12 +96,14 @@ class SessionInputService:
         events: RuntimeEvents,
         append_messages: Callable[[Task, list[ModelMessage], list[ModelMessage]], None],
         checkpoints: CheckpointSavePort,
+        account_interrupted: Callable[[RuntimeCheckpoint, str], RuntimeCheckpoint],
     ) -> None:
         self.state_store = store
         self._lease = lease
         self._emit = events
         self._append_messages = append_messages
         self._checkpoints = checkpoints
+        self._account_interrupted = account_interrupted
 
     def pending(self, task: Task, after_sequence: int) -> list[Turn]:
         if self.state_store is None or task.session_id is None:
@@ -138,6 +139,8 @@ class SessionInputService:
                     pending_request_id,
                     lease_guard=guard,
                 )
+            if request is not None:
+                state = self._account_interrupted(state, pending_request_id)
         updated_messages = list(messages)
         # A previously submitted prefix is immutable. Ordinarily the just-completed
         # batch is in its suffix and the extra data belongs on that exact tool reply.

@@ -26,6 +26,14 @@ def test_success_publishes_once_and_continues_agent(tmp_path, candidates, attemp
     assert checkpoint.context_publication_state.selected_tier == "small"
     assert "PATCHLOOP_CONTEXT_V1" in provider.requests[-1][0][-1].content
     assert all(not tools for _, tools in provider.requests[1:-1])
+    records = [
+        e.data["request_id"]
+        for e in store.list_events(store.get_task(task.id).session_id)
+        if e.type == "provider.request.started"
+    ]
+    for request_id, (messages, tools) in zip(records, provider.requests, strict=True):
+        projected = store.project_provider_request(request_id, for_replay=True)
+        assert list(projected.messages) == messages and list(projected.tools) == tools
 
 
 @pytest.mark.parametrize(

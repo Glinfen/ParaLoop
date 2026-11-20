@@ -8,6 +8,7 @@ import pytest
 
 import patchloop.persistence.journal as session_journal
 import patchloop.persistence.sessions as session_rows
+from patchloop.context.engine import ContextEngine
 from patchloop.domain import (
     PromptCacheLayout,
     StepStatus,
@@ -23,7 +24,7 @@ from patchloop.execution.models import ControlStatus
 from patchloop.execution.ownership import ExecutionOwnershipManager
 from patchloop.execution.tool_batch import ToolBatchScheduler
 from patchloop.persistence import SQLiteStore
-from patchloop.providers import FakeProvider, ModelResponse
+from patchloop.providers import FakeProvider, ModelResponse, ModelUsage
 from patchloop.runtime import AgentRuntime
 from patchloop.session import SessionService
 from patchloop.session.models import TurnRole
@@ -41,6 +42,132 @@ def _service(store, repository, provider, tools=()):
 
 def _events(store, session_id, kind):
     return [event for event in store.list_events(session_id) if event.type == kind]
+
+
+@pytest.mark.parametrize(
+    "cut, expected_tokens, unknown", [("unsent", 8, 0), ("unknown", 8, 1), ("reported", 88, 0)]
+)
+def test_new_input_after_transport_interruption_accounts_the_previous_attempt(
+    tmp_path, monkeypatch, cut, expected_tokens, unknown
+):
+    def answer(tokens):
+        return ModelResponse(
+            content="answer",
+            usage=ModelUsage(
+                input_tokens=tokens,
+                output_tokens=0,
+                input_tokens_reported=True,
+                output_tokens_reported=True,
+            ),
+        )
+
+    store = SQLiteStore(tmp_path / "accounting.db")
+    service = _service(store, tmp_path, FakeProvider([answer(80)]))
+    session = service.create(str(tmp_path))
+    task = service.start_task(session.id, "answer", budget=TaskBudget(max_cost_usd=None))
+    method = {
+        "unsent": "begin_provider_request",
+        "unknown": "begin_provider_attempt",
+        "reported": "begin_provider_attempt",
+    }[cut]
+    persist = getattr(store, method)
+
+    def interrupt(*args, **kwargs):
+        record = persist(*args, **kwargs)
+        if cut == "reported":
+            store.record_provider_usage(
+                record.attempt_id, answer(80).usage, lease_guard=kwargs["lease_guard"]
+            )
+        raise KeyboardInterrupt("interrupted transport")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, method, interrupt)
+        with pytest.raises(KeyboardInterrupt, match="interrupted transport"):
+            service.resume(session.id)
+    service.append_message(session.id, "revised question", client_submission_id="revised")
+    reopened = SQLiteStore(store.path)
+    provider = FakeProvider([answer(8)])
+    resumed = _service(reopened, tmp_path, provider)
+    result = resumed.resume(session.id)
+    assert result.status is TaskStatus.COMPLETED, result.report
+    assert result.report.input_tokens == expected_tokens
+    assert result.report.unknown_usage_attempts == unknown
+    assert result.report.unknown_model_usage_calls == unknown
+    assert resumed.resume_task(task.id).report == result.report
+    assert len(provider.requests) == 1
+
+
+@pytest.mark.parametrize("operation", ["retry", "abandon"])
+def test_legacy_resolution_during_a_new_tool_call(tmp_path, monkeypatch, operation):
+    from patchloop.session.recovery import RecoveryService
+
+    store = SQLiteStore(tmp_path / "legacy.db")
+
+    def call(call_id):
+        return ModelResponse(tool_calls=[ToolCall(id=call_id, name="list_files", arguments={})])
+
+    service = _service(store, tmp_path, FakeProvider([call("old")]), [ListFilesTool()])
+    session = service.create(str(tmp_path))
+    task = service.start_task(session.id, "inspect")
+
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt("before receipt")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "commit_effect", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            service.resume(session.id)
+    (old,) = store.list_effects(task.id)
+    provider = FakeProvider([call("new"), ModelResponse(content="finished")])
+    runs = []
+
+    class Listing(ListFilesTool):
+        def run(self, arguments, context):
+            runs.append("new")
+            return "new listing"
+
+    service = _service(store, tmp_path, provider, [Listing()])
+    method = "commit_effect" if operation == "retry" else "claim_effect"
+    original = getattr(store, method)
+    decisions = []
+
+    def resolve(arg, **kwargs):
+        effect = arg if method == "commit_effect" else store.get_effect(arg)
+        if effect.provider_call_id == "new" and not decisions:
+            recovery = RecoveryService(store)
+            common = dict(
+                task_id=task.id,
+                unknown_effect_id=old.id,
+                evidence={"reason": "operator reviewed the interruption"},
+                decision_source="cli",
+            )
+            if operation == "retry":
+                decisions.append(
+                    recovery.retry_pending(
+                        **common,
+                        duplicate_risk_acknowledged=True,
+                        policy_version="1",
+                        config_version="1",
+                    )
+                )
+            else:
+                decisions.append(
+                    recovery.abandon(**common, expected_version=store.get_task(task.id).version)
+                )
+        return original(arg, **kwargs)
+
+    monkeypatch.setattr(store, method, resolve)
+    result = service.resume(session.id)
+    assert len(decisions) == 1
+    assert store.get_tool_result(task.id, "old").recovery_source == "read_output_unavailable"
+    if operation == "retry":
+        assert result.status is TaskStatus.COMPLETED, result.report
+        assert runs == ["new"] and store.get_tool_result(task.id, "new").output == "new listing"
+        assert len([t for t in store.list_turns(session.id) if t.role is TurnRole.USER]) == 1
+    else:
+        assert result.status is TaskStatus.CANCELLED, result.report
+        assert not runs and not store.get_tool_result(task.id, "new").success
+        assert store.get_session(session.id).active_task_id is None
 
 
 def test_frozen_epoch_keeps_declared_tools_when_live_registration_changes(tmp_path):
@@ -819,40 +946,442 @@ def test_session_metadata_follows_effective_declarations_and_pins_each_request(t
     assert len(_events(store, session.id, "developer/message")) == 2
 
 
-@pytest.mark.parametrize("layout", [PromptCacheLayout.LEGACY, PromptCacheLayout.APPEND_ONLY])
+@pytest.mark.parametrize(
+    "layout, prime",
+    [
+        *((layout, False) for layout in PromptCacheLayout),
+        (PromptCacheLayout.LEGACY, True),
+        (PromptCacheLayout.STABLE, True),
+    ],
+)
 def test_response_ready_before_a_new_turn_is_paired_without_running_its_tool(
-    tmp_path, monkeypatch, layout
+    tmp_path, monkeypatch, layout, prime
 ):
     store = SQLiteStore(tmp_path / "response.db")
     first = FakeProvider(
-        [ModelResponse(tool_calls=[ToolCall(id="old-read", name="list_files", arguments={})])]
+        [
+            ModelResponse(tool_calls=[ToolCall(id=call_id, name="list_files", arguments={})])
+            for call_id in (["priming", "old-read"] if prime else ["old-read"])
+        ]
     )
     calls = []
-    service = _service(store, tmp_path, first, [_ContextTool(calls)])
+
+    class ExampleTool(_ContextTool):
+        description = "List files. Example password=demo_value_for_test."
+
+    service = _service(store, tmp_path, first, [ExampleTool(calls)])
     session = service.create(str(tmp_path))
     task = service.start_task(
         session.id, "list files", execution=TaskExecutionConfig(prompt_cache_layout=layout)
     )
 
-    def crash(*args, **kwargs):
+    persist = store.prepare_effect_batch
+
+    def crash(step, *args, **kwargs):
+        if step.index < int(prime):
+            return persist(step, *args, **kwargs)
         raise KeyboardInterrupt("response committed before batch")
 
     with monkeypatch.context() as patch:
         patch.setattr(store, "prepare_effect_batch", crash)
         with pytest.raises(KeyboardInterrupt):
             service.resume(session.id)
-    assert store.list_effects(task.id) == [] and not _events(store, session.id, "assistant/message")
+    assert [e.provider_call_id for e in store.list_effects(task.id)] == (
+        ["priming"] if prime else []
+    )
+    assert len(_events(store, session.id, "assistant/message")) == int(prime)
     turn = service.append_message(session.id, "stop listing files", client_submission_id="revised")
     store = SQLiteStore(store.path)
     second = FakeProvider([ModelResponse(content="stopped")])
-    reader = _service(store, tmp_path, second, [_ContextTool(calls)])
+    reader = _service(store, tmp_path, second, [ExampleTool(calls)])
     result = reader.resume(session.id)
     assert result.status is TaskStatus.COMPLETED, result.report
-    assert calls == []
+    assert calls == (["list_files"] if prime else [])
     ((request, _),) = second.requests
+    from patchloop.persistence_contracts import ProviderRequestConflict
+
+    original = _events(store, session.id, "provider.request.started")[int(prime)].data["request_id"]
+    with pytest.raises(ProviderRequestConflict, match="redaction"):
+        store.project_provider_request(original, for_replay=True)
+    for marker in (
+        "PATCHLOOP_LAYERED_MEMORY_V1",
+        "PATCHLOOP_MEMORY_SNAPSHOT_V1",
+    ):
+        assert sum(m.content.count(marker) for m in request) <= 1
+    publications = [
+        m.content
+        for m in request
+        if m.role == "system"
+        and m.content.startswith(("PATCHLOOP_MEMORY_SNAPSHOT_V1", "PATCHLOOP_MEMORY_DELTA_V1"))
+    ]
+    assert len(publications) == len(set(publications))
+    if prime:
+        marker = (
+            "PATCHLOOP_LAYERED_MEMORY_V1"
+            if layout == PromptCacheLayout.LEGACY
+            else "PATCHLOOP_MEMORY_SNAPSHOT_V1"
+        )
+        assert sum(m.content.count(marker) for m in first.requests[-1][0]) == 1
+        assert sum(m.content.count(marker) for m in request) == 1
     previous = next(
         i for i, m in enumerate(request) if m.tool_calls and m.tool_calls[0].id == "old-read"
     )
     assert request[previous + 1].tool_call_id == "old-read"
     assert any(turn.content in m.content for m in request[previous + 2 :])
-    assert len(_events(store, session.id, "tool/result")) == 1
+    assert len(_events(store, session.id, "tool/result")) == 1 + int(prime)
+
+
+@pytest.mark.parametrize("layout", list(PromptCacheLayout))
+def test_session_projects_exact_model_input(tmp_path, layout):
+    store = SQLiteStore(tmp_path / "requests.db")
+    calls = []
+    provider = FakeProvider(
+        [
+            ModelResponse(tool_calls=[ToolCall(id="read", name="list_files", arguments={})]),
+            ModelResponse(content="finished"),
+        ]
+    )
+    service = _service(store, tmp_path, provider, [_ContextTool(calls)])
+    session = service.create(str(tmp_path))
+    task = service.start_task(
+        session.id, "list once", execution=TaskExecutionConfig(prompt_cache_layout=layout)
+    )
+    assert service.resume(session.id).status is TaskStatus.COMPLETED
+    records = [e for e in store.list_events(session.id) if e.type == "provider.request.started"]
+    reopened = SQLiteStore(store.path)
+    assert len(records) == len(provider.requests) == 2
+    from patchloop.sqlite_support import connect
+
+    with connect(reopened.path) as db:
+        boundaries = [
+            json.loads(row[0])
+            for row in db.execute(
+                "SELECT boundary FROM session_request_inputs WHERE task_id=? ORDER BY rowid",
+                (task.id,),
+            )
+        ]
+    assert boundaries[0]["headers"] == boundaries[1]["headers"]
+    assert boundaries[0]["tools"] == boundaries[1]["tools"]
+    for event, (messages, tools) in zip(records, provider.requests, strict=True):
+        projected = reopened.project_provider_request(event.data["request_id"], for_replay=True)
+        assert projected.task_id == task.id
+        assert list(projected.messages) == messages
+        assert list(projected.tools) == tools
+
+
+def test_resume_keeps_latest_submitted_window_before_tool_batch_publication(tmp_path, monkeypatch):
+    store = SQLiteStore(tmp_path / "window.db")
+    calls = []
+    for index in range(4):
+        source = tmp_path / f"{index}.txt"
+        source.write_text(f"history-{index}-line-abcdefghijk1234567890\n" * 70, encoding="utf-8")
+        calls.append(
+            ModelResponse(
+                tool_calls=[
+                    ToolCall(id=f"read-{index}", name="read_file", arguments={"path": source.name})
+                ]
+            )
+        )
+
+    def service(store, provider, max_tokens):
+        return SessionService(
+            store,
+            AgentRuntime(
+                provider,
+                ToolGateway(ToolContext(tmp_path), [ReadFileTool()]),
+                state_store=store,
+                context_engine=ContextEngine(
+                    max_tokens=max_tokens, max_tool_output_chars=20000, recent_steps=1
+                ),
+            ),
+        )
+
+    first = FakeProvider(calls)
+    initial = service(store, first, 1400)
+    session = initial.create(str(tmp_path))
+    initial.start_task(
+        session.id,
+        "Inspect files",
+        execution=TaskExecutionConfig(prompt_cache_layout=PromptCacheLayout.LEGACY),
+    )
+    persist = store.prepare_effect_batch
+
+    def interrupt(step, *args, **kwargs):
+        if step.index == 3:
+            raise KeyboardInterrupt("response durable before tool batch")
+        return persist(step, *args, **kwargs)
+
+    monkeypatch.setattr(store, "prepare_effect_batch", interrupt)
+    with pytest.raises(KeyboardInterrupt, match="response durable"):
+        initial.resume(session.id)
+    assert len(first.requests) == 4
+    assert all(message.tool_call_id != "read-2" for message in first.requests[-1][0])
+    reopened = SQLiteStore(store.path)
+    last = FakeProvider([ModelResponse(content="done")])
+    assert service(reopened, last, 18000).resume(session.id).status is TaskStatus.COMPLETED
+    (request,) = last.requests
+    assert [message.tool_call_id for message in request[0] if message.role == "tool"] == ["read-3"]
+
+
+def test_resume_reconciles_unknown_attempt_with_redacted_request(tmp_path, monkeypatch):
+    class ExampleTool(_ContextTool):
+        description = "List files. Example password=demo_value_for_test."
+
+    store = SQLiteStore(tmp_path / "redacted.db")
+    tools = [ExampleTool([])]
+    session_service = _service(store, tmp_path, FakeProvider([]), tools)
+    session = session_service.create(str(tmp_path))
+    task = session_service.start_task(session.id, "List files")
+    persist = store.begin_provider_attempt
+
+    def interrupt(*args, **kwargs):
+        persist(*args, **kwargs)
+        raise KeyboardInterrupt("transport may have started")
+
+    monkeypatch.setattr(store, "begin_provider_attempt", interrupt)
+    with pytest.raises(KeyboardInterrupt, match="transport may have started"):
+        session_service.resume(session.id)
+    reopened = SQLiteStore(store.path)
+    provider = FakeProvider([ModelResponse(content="done")])
+    resumed = _service(reopened, tmp_path, provider, tools)
+    result = resumed.resume(session.id)
+    assert result.runtime_condition is TaskRuntimeCondition.PAUSED
+    assert "reconciliation required" in result.report.summary
+    assert result.report.unknown_usage_attempts == 1
+    assert resumed.resume(session.id).report.unknown_usage_attempts == 1
+    assert reopened.get_session(session.id).active_task_id == task.id
+    assert not provider.requests
+    resumed.append_message(session.id, "No need to list files", client_submission_id="revision")
+    completed = resumed.resume(session.id)
+    assert completed.status is TaskStatus.COMPLETED
+    assert completed.report.unknown_usage_attempts == 1
+    assert len(provider.requests) == 1
+
+
+def test_quota_failure_pairs_every_call_and_closes_step(tmp_path):
+    store = SQLiteStore(tmp_path / "quota.db")
+    calls = [ToolCall(id=f"list-{i}", name="list_files", arguments={}) for i in range(5)]
+    provider = FakeProvider([ModelResponse(tool_calls=calls)])
+    service = _service(store, tmp_path, provider, [ListFilesTool()])
+    session = service.create(str(tmp_path))
+    task = service.start_task(
+        session.id,
+        "Inspect files",
+        budget=TaskBudget(max_logical_tool_calls=1),
+        execution=TaskExecutionConfig(tool_recovery_policy="legacy_limits_v1"),
+    )
+    result = service.resume(session.id)
+    assert result.status is TaskStatus.FAILED
+    assert [receipt.call_id for receipt in store.list_tool_results(task.id)] == [
+        call.id for call in calls
+    ]
+    assert store.get_tool_result(task.id, calls[-1].id).recovery_source == "not_executed"
+    (step,) = store.list_steps(task.id)
+    assert step.status is StepStatus.COMPLETED
+    assert service.resume_task(task.id).report == result.report
+
+
+@pytest.mark.parametrize("rollback_repair", [False, True])
+def test_missing_write_receipt_followed_by_new_instruction(tmp_path, monkeypatch, rollback_repair):
+    from patchloop.tools import PermissionLevel, ToolPolicy, WriteFileTool, write
+    from patchloop.workspace.git import GitAdapter
+    from patchloop.workspace.ownership import ChangeOwnershipLedger
+    from tests.integration.test_workspace_service import git
+
+    db = tmp_path / "session.db"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    source = repo / "a.txt"
+    source.write_text("before", encoding="utf-8")
+    git(repo, "init")
+    git(repo, "add", "a.txt")
+    git(
+        repo,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-m",
+        "baseline",
+    )
+    first = FakeProvider(
+        [
+            ModelResponse(
+                tool_calls=[
+                    ToolCall(id="read-old", name="read_file", arguments={"path": "a.txt"}),
+                    ToolCall(
+                        id="write-old",
+                        name="write_file",
+                        arguments={"path": "a.txt", "content": "after"},
+                    ),
+                ]
+            )
+        ]
+    )
+    writes = []
+    real_write = write._atomic_write
+
+    def count(path, content, **kwargs):
+        writes.append(content)
+        return real_write(path, content, **kwargs)
+
+    monkeypatch.setattr(write, "_atomic_write", count)
+
+    def open_session(provider):
+        store = SQLiteStore(db)
+        gateway = ToolGateway(
+            ToolContext(repo),
+            [ReadFileTool(), WriteFileTool()],
+            policy=ToolPolicy(
+                frozenset({PermissionLevel.READ, PermissionLevel.WRITE}),
+                require_plan_for_mutations=False,
+                approval_threshold=None,
+            ),
+        )
+        return store, SessionService(store, AgentRuntime(provider, gateway, state_store=store))
+
+    store, service = open_session(first)
+    session = service.create(str(repo))
+    task = service.start_task(session.id, "Read and edit a.txt")
+    commit = store.commit_effect
+
+    def interrupt(effect, **kwargs):
+        if effect.provider_call_id == "write-old":
+            raise KeyboardInterrupt("file replaced")
+        return commit(effect, **kwargs)
+
+    with monkeypatch.context() as patch:
+        if rollback_repair:
+            from patchloop.workspace import store as workspace_store
+
+            publish_change = workspace_store.save_change_tx
+
+            def interrupt_transaction(connection, change):
+                publish_change(connection, change)
+                raise KeyboardInterrupt("file replaced, ownership staged")
+
+            patch.setattr(workspace_store, "save_change_tx", interrupt_transaction)
+        else:
+            patch.setattr(store, "commit_effect", interrupt)
+        with pytest.raises(KeyboardInterrupt, match="file replaced"):
+            service.resume(session.id)
+    (handle,) = store.list_workspaces(session.id)
+    assert store.list_changes(handle.id) == []
+    turn = service.append_message(
+        session.id, "先别改。告诉我做了什么", client_submission_id="stop-editing"
+    )
+    assert turn.task_id == task.id and writes == ["after"]
+    last = FakeProvider([ModelResponse(content="The read completed. The write result is unknown.")])
+    reopened, resumed = open_session(last)
+    if rollback_repair:
+        from patchloop.persistence import sessions
+
+        record = sessions._record_step_tx
+
+        def interrupt_close(resources, connection, step, **kwargs):
+            record(resources, connection, step, **kwargs)
+            if step.index == 0 and step.finished_at is not None:
+                raise KeyboardInterrupt("before step closure commits")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sessions, "_record_step_tx", interrupt_close)
+            with pytest.raises(KeyboardInterrupt, match="before step closure"):
+                resumed.resume(session.id)
+        assert reopened.get_tool_result(task.id, "write-old") is None
+        assert reopened.get_checkpoint(task.id).next_step_index == 0
+        assert reopened.get_checkpoint(task.id).consumed_input_sequence < turn.sequence
+        assert writes == ["after"] and not last.requests
+        reopened, resumed = open_session(last)
+    assert resumed.resume(session.id).status is TaskStatus.COMPLETED
+    assert resumed.resume_task(task.id).status is TaskStatus.COMPLETED
+    ((messages, _),) = last.requests
+    prefix = first.requests[0][0]
+    assert messages[: len(prefix)] == prefix
+    assistant = next(
+        i
+        for i, m in enumerate(messages)
+        if [c.id for c in m.tool_calls] == ["read-old", "write-old"]
+    )
+    assert [m.tool_call_id for m in messages[assistant + 1 : assistant + 3]] == [
+        "read-old",
+        "write-old",
+    ]
+    assert (
+        "before" in messages[assistant + 1].content
+        and "may already have taken effect" in messages[assistant + 2].content
+    )
+    assert [m.content for m in messages[assistant + 3 :] if turn.content in m.content] == [
+        turn.content
+    ]
+    assert [r.call_id for r in reopened.list_tool_results(task.id)] == ["read-old", "write-old"]
+    assert [t.content for t in reopened.list_turns(session.id) if t.role is TurnRole.ASSISTANT] == [
+        resumed.resume_task(task.id).result
+    ]
+    assert writes == ["after"] and source.read_text(encoding="utf-8") == "after"
+    (handle,) = reopened.list_workspaces(session.id)
+    ledger = ChangeOwnershipLedger(handle, reopened, GitAdapter(), lambda: None)
+    assert ledger.diff("agent")["paths"] == []
+    (change,) = ledger.refresh()
+    assert change.path == "a.txt" and change.ownership.value == "unknown"
+
+
+@pytest.mark.parametrize("limit, expected_counts", [(None, 0), (6, 1)])
+def test_normal_steps_use_session_cursor_and_task_quota_once(tmp_path, limit, expected_counts):
+    import sqlite3
+
+    class Store(SQLiteStore):
+        def __init__(self, path):
+            super().__init__(path)
+            self.sizes = []
+            self.counts = 0
+
+        def count_tool_results(self, task_id):
+            self.counts += 1
+            return super().count_tool_results(task_id)
+
+        def list_steps(self, task_id):
+            pytest.fail("normal step scanned previous steps")
+
+        def list_effects(self, task_id):
+            pytest.fail("normal step scanned previous effects")
+
+        def save_checkpoint(self, checkpoint, **kwargs):
+            super().save_checkpoint(checkpoint, **kwargs)
+            if checkpoint.closing_step:
+                with sqlite3.connect(self.path) as conn:
+                    (body,) = conn.execute(
+                        "SELECT payload_json FROM checkpoints WHERE task_id=?",
+                        (checkpoint.task_id,),
+                    ).fetchone()
+                cursor = json.loads(body)
+                assert cursor["schema_version"] == "2.0"
+                assert "messages" not in cursor and "tool_history" not in cursor
+                assert cursor["last_agent_request_id"] and cursor["window"]
+                self.sizes.append(len(body.encode()))
+
+    store = Store(tmp_path / "sizes.db")
+    (tmp_path / "file.txt").write_text("stable-window-line\n" * 120)
+    provider = FakeProvider(
+        [
+            *(
+                ModelResponse(
+                    tool_calls=[
+                        ToolCall(
+                            id=f"read-{i}",
+                            name="read_file",
+                            arguments={"path": "file.txt", "start_line": i + 1, "max_lines": 3},
+                        )
+                    ]
+                )
+                for i in range(3)
+            ),
+            ModelResponse(content="done"),
+        ]
+    )
+    service = _service(store, tmp_path, provider, [ReadFileTool()])
+    session = service.create(str(tmp_path))
+    service.start_task(session.id, "Inspect file", budget=TaskBudget(max_logical_tool_calls=limit))
+    assert service.resume(session.id).status is TaskStatus.COMPLETED
+    assert len(store.sizes) == 3 and max(store.sizes) - min(store.sizes) < 64
+    assert store.counts == expected_counts

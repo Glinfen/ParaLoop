@@ -28,6 +28,7 @@ from patchloop.sandbox import (
     LocalProcessSandbox,
     ManagedCommandStatus,
     SandboxCleanupError,
+    SandboxError,
 )
 from patchloop.sqlite_support import connect
 from patchloop.tools import PermissionLevel, RunTestsTool, ToolContext, ToolGateway, ToolPolicy
@@ -213,6 +214,15 @@ def test_lease_loss_terminates_command_without_result_or_checkpoint_advance(
         ),
     )
 
+    original_assert = manager.assert_owned
+
+    def drop_after_registration(ownership):
+        if store.command_started.is_set():
+            ownership.close_handles()
+        original_assert(ownership)
+
+    manager.assert_owned = drop_after_registration
+
     with pytest.raises(LeaseLost):
         AgentRuntime(
             _provider(),
@@ -316,3 +326,61 @@ def test_runtime_exit_cleanup_failure_requires_recovery_without_control(
     assert task.status is TaskStatus.COMPLETED
     assert task.runtime_condition is TaskRuntimeCondition.RECOVERY_REQUIRED
     assert store.get_execution("execution-1").status is ExecutionStatus.RUNNING
+
+
+@pytest.mark.parametrize("stage", ["spawn", "job", "registration"])
+def test_local_process_clears_reservation_after_failed_launch(tmp_path, monkeypatch, stage):
+    from patchloop import sandbox as sandbox_module
+    from patchloop.locking import command_refs
+
+    if stage == "job" and os.name != "nt":
+        pytest.skip("Windows Job Object failure")
+
+    store = SQLiteStore(tmp_path / "commands.db")
+    task = store.prepare_task_execution(Task(goal="run", repository=str(tmp_path)))
+    manager = ExecutionOwnershipManager(store)
+    owner = manager.acquire(
+        session_id=task.session_id, task_id=task.id, repository=tmp_path, owner_id="runtime"
+    )
+    sandbox = LocalProcessSandbox()
+    from patchloop.execution.ownership import bind_command_sandbox
+
+    bind_command_sandbox(store, sandbox, owner, lambda: None)
+
+    def fail(*args, **kwargs):
+        (registration,) = command_refs(owner.workspace_lease.workspace_id)
+        assert registration[1:3] == (store.path, owner.execution.id)
+        assert store.list_managed_commands(owner.execution.id) == []
+        if stage == "job":
+            raise SandboxCleanupError("injected launch failure")
+        raise OSError("injected launch failure")
+
+    try:
+        with monkeypatch.context() as patch:
+            if stage == "spawn":
+                patch.setattr(sandbox_module.subprocess, "Popen", fail)
+            elif stage == "job":
+                patch.setattr(sandbox_module, "_create_windows_kill_job", fail)
+            else:
+                patch.setattr(store, "register_managed_command", fail)
+            expected = SandboxError if stage == "job" else OSError
+            with pytest.raises(expected, match="injected launch failure") as failure:
+                sandbox.execute(
+                    [sys.executable, "-c", "import time; time.sleep(5)"],
+                    tmp_path,
+                    timeout_seconds=1,
+                    max_output_chars=200,
+                )
+            assert not isinstance(failure.value, SandboxCleanupError)
+        assert list(command_refs(owner.workspace_lease.workspace_id)) == []
+    finally:
+        sandbox.unbind_execution()
+        manager.release(owner)
+
+    other = SQLiteStore(tmp_path / "other.db")
+    task = other.prepare_task_execution(Task(goal="run", repository=str(tmp_path)))
+    manager = ExecutionOwnershipManager(other)
+    owner = manager.acquire(
+        session_id=task.session_id, task_id=task.id, repository=tmp_path, owner_id="next-runtime"
+    )
+    manager.release(owner)

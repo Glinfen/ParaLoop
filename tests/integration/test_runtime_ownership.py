@@ -100,7 +100,7 @@ def _short_policy() -> LeasePolicy:
     )
 
 
-def test_heartbeat_covers_blocked_provider_and_tool(tmp_path: Path) -> None:
+def test_process_lock_covers_blocked_provider_and_tool(tmp_path: Path) -> None:
     repository = tmp_path / "repository"
     repository.mkdir()
     store = SQLiteStore(tmp_path / "state.db")
@@ -160,7 +160,7 @@ def test_acquire_conflict_prevents_provider_call(tmp_path: Path) -> None:
     first_manager.release(first)
 
 
-def test_renew_failure_stops_before_tool_and_terminal_write(tmp_path: Path) -> None:
+def test_handle_loss_stops_before_tool_and_terminal_write(tmp_path: Path) -> None:
     repository = tmp_path / "repository"
     repository.mkdir()
     store = _FailingRenewStore(tmp_path / "state.db")
@@ -169,6 +169,14 @@ def test_renew_failure_stops_before_tool_and_terminal_write(tmp_path: Path) -> N
         on_start=store.fail_renewals.set,
     )
     manager = ExecutionOwnershipManager(store, policy=_short_policy())
+    original_assert = manager.assert_owned
+
+    def drop_handle(ownership):
+        if store.fail_renewals.is_set():
+            ownership.close_handles()
+        original_assert(ownership)
+
+    manager.assert_owned = drop_handle
 
     with pytest.raises(LeaseLost):
         AgentRuntime(

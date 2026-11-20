@@ -9,67 +9,16 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
-from patchloop.domain import ErrorKind, Task, TaskBudget, TaskExecutionConfig, ToolCall, ToolResult
-from patchloop.execution.model_accounting import ModelAccountingState
+from patchloop.context.runtime_contracts import ExplorationEvidence as ExplorationEvidence
+from patchloop.domain import ErrorKind, ToolCall
+from patchloop.execution.model_call_contracts import BudgetDecision as BudgetDecision
+from patchloop.execution.model_call_contracts import ModelAccountingState
+from patchloop.execution.model_call_contracts import model_budget_decision as model_budget_decision
+from patchloop.execution.models import PolicyFacts as PolicyFacts
+from patchloop.execution.tool_feedback import ResultDecision as ResultDecision
+from patchloop.execution.tool_feedback import observe_result as observe_result
 from patchloop.intelligence.answer_evidence import draft_reference_feedback
 from patchloop.providers.base import ModelMessage
-
-
-@dataclass(frozen=True)
-class PolicyFacts:
-    """Detached configuration; decisions cannot change the live Task."""
-
-    budget: TaskBudget
-    execution: TaskExecutionConfig
-
-    @classmethod
-    def from_task(cls, task: Task) -> "PolicyFacts":
-        return cls(task.budget.model_copy(deep=True), task.execution.model_copy(deep=True))
-
-
-@dataclass(frozen=True)
-class BudgetDecision:
-    error: str | None
-    event: dict[str, object] | None
-
-
-def model_budget_decision(task: PolicyFacts, accounting: ModelAccountingState) -> BudgetDecision:
-    checks = (
-        (
-            "input_tokens",
-            accounting.input_tokens,
-            task.budget.max_input_tokens,
-            f"input token budget exceeded ({task.budget.max_input_tokens})",
-        ),
-        (
-            "output_tokens",
-            accounting.output_tokens,
-            task.budget.max_output_tokens,
-            f"output token budget exceeded ({task.budget.max_output_tokens})",
-        ),
-        (
-            "cost_usd",
-            accounting.cost_usd + accounting.reserved_cost_usd,
-            task.budget.max_cost_usd,
-            f"cost budget exceeded (${task.budget.max_cost_usd:.4f})"
-            if task.budget.max_cost_usd is not None
-            else "cost limit disabled",
-        ),
-    )
-    for resource, consumed, limit, message in checks:
-        if limit is not None and consumed > limit:
-            return BudgetDecision(
-                message,
-                {
-                    "resource": resource,
-                    "consumed": consumed,
-                    "limit": limit,
-                    "overage": consumed - limit,
-                    "check_phase": "after_model_usage_accounting",
-                    "measurement": "accounted_usage" if resource != "cost_usd" else "estimated",
-                },
-            )
-    return BudgetDecision(None, None)
 
 
 class RunPolicyState:
@@ -91,13 +40,6 @@ class RunPolicyState:
     def mark_finalization_attempt(self, request_id: str) -> None:
         self._values["finalization_attempted"] = True
         self._values["finalization_request_id"] = request_id
-
-
-@dataclass(frozen=True)
-class ExplorationEvidence:
-    read_paths: tuple[object, ...] = ()
-    references: tuple[str, ...] = ()
-    recent_identities: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -416,42 +358,3 @@ def observe_action(
         else None
     )
     return ActionDecision(fingerprint, repeated, error)
-
-
-@dataclass(frozen=True)
-class ResultDecision:
-    failures: int
-    repeated_errors: dict[str, int]
-    error_kind: ErrorKind | None = None
-    error: str | None = None
-
-
-def observe_result(
-    task: PolicyFacts, result: ToolResult, failures: int, repeated_errors: dict[str, int]
-) -> ResultDecision:
-    errors = dict(repeated_errors)
-    failures += 1
-    fingerprint = json.dumps(
-        {"tool": result.tool_name, "kind": result.error_kind, "output": result.output[:1_000]},
-        sort_keys=True,
-    )
-    if task.execution.tool_contract_version != "recovery_v1":
-        errors[fingerprint] = errors.get(fingerprint, 0) + 1
-        if (
-            task.execution.legacy_limits_enforced
-            and errors[fingerprint] >= task.budget.max_repeated_errors
-        ):
-            return ResultDecision(
-                failures,
-                errors,
-                ErrorKind.NO_PROGRESS,
-                f"the same tool error repeated {errors[fingerprint]} times",
-            )
-    if task.execution.legacy_limits_enforced and failures > task.budget.max_tool_failures:
-        return ResultDecision(
-            failures,
-            errors,
-            ErrorKind.BUDGET_EXCEEDED,
-            f"tool failure budget exceeded ({task.budget.max_tool_failures})",
-        )
-    return ResultDecision(failures, errors)

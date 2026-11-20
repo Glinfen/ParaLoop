@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+import re
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -14,11 +14,12 @@ from patchloop.domain import EditMatchDetails, FileFailureDetails, ToolFailureV1
 from patchloop.tools.base import PermissionLevel, Tool, ToolContext, ToolInputModel
 from patchloop.tools.contracts import ToolContractError
 
-_UNSET_FILE_CONTENT = object()
-
 if TYPE_CHECKING:
     from patchloop.execution.models import FileEffectPrecondition
     from patchloop.execution.policy import ActionDescriptor
+
+
+_LINE_ENDING = re.compile(r"\r\n|[\r\n]")
 
 
 def _file_error(code: str, raw_path: str, context: ToolContext) -> ToolContractError:
@@ -40,7 +41,6 @@ def _match_error(
     *,
     path: Path,
     original: str,
-    baseline: str | None,
     projected: str,
     old_text: str,
     expected: int,
@@ -60,20 +60,19 @@ def _match_error(
                 break
             offsets.append(projected.count("\n", 0, at) + 1)
             start = at + len(old_text)
+    original_hash = hashlib.sha256(original.encode("utf-8")).hexdigest()
     details = EditMatchDetails(
         path=relative,
-        file_sha256=(
-            None if baseline is None else hashlib.sha256(baseline.encode("utf-8")).hexdigest()
+        file_sha256=original_hash,
+        projected_sha256=(
+            original_hash
+            if projected == original
+            else hashlib.sha256(projected.encode()).hexdigest()
         ),
-        projected_sha256=hashlib.sha256(projected.encode("utf-8")).hexdigest(),
         expected_occurrences=expected,
         actual_occurrences=actual,
         edit_index=edit_index,
-        coordinate_space=(
-            "original"
-            if baseline is not None and projected == baseline
-            else "projected_after_edits"
-        ),
+        coordinate_space="original" if projected == original else "projected_after_edits",
         positions=offsets,
         excerpt=old_text[:160] if can_disclose and actual == 0 else "",
     )
@@ -90,22 +89,10 @@ def _match_error(
     )
 
 
-def supports_file_mutation_preview(tool_name: str) -> bool:
-    """Return whether a WRITE tool has a deterministic repository-file preview."""
-
-    return tool_name in {
-        CreateFileTool.name,
-        WriteFileTool.name,
-        ReplaceTextTool.name,
-        ApplyPatchTool.name,
-        RestoreFileTool.name,
-    }
-
-
-def _atomic_write(path: Path, content: str, *, exact_utf8: bool = False) -> None:
+def _atomic_write(path: Path, content: str) -> None:
     temporary = path.with_name(f".{path.name}.patchloop-{uuid4().hex}.tmp")
     try:
-        temporary.write_text(content, encoding="utf-8", newline="" if exact_utf8 else None)
+        temporary.write_bytes(content.encode("utf-8"))
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -116,33 +103,57 @@ def _write_with_ownership(
     path: Path,
     content: str,
     *,
-    changed: bool = True,
-    original_content: str | None = None,
+    original_content: str | None,
 ) -> None:
     from patchloop.workspace.ownership import file_state, safe_path
 
+    changed = original_content != content
+    context.changes.capture_original(path, original_content)
     ledger = context.ledger
     if ledger is None:
-        _atomic_write(
-            path, content, exact_utf8=context.post_edit_diagnostics == "python_compile_v1"
-        )
+        _atomic_write(path, content)
     else:
         ledger.assert_owned()
         safe_path(context.repository, path.relative_to(context.repository).as_posix())
         before = file_state(path)
-        _atomic_write(
-            path, content, exact_utf8=context.post_edit_diagnostics == "python_compile_v1"
-        )
-        ledger.record_effect(context.effect_id or uuid4().hex, path, before, file_state(path))
+        _atomic_write(path, content)
+        after = file_state(path)
+        if context.effect_id is not None and context.state_store is not None:
+            context.workspace_change = ledger.prepare_change(context.effect_id, path, before, after)
+        else:
+            ledger.record_effect(context.effect_id or uuid4().hex, path, before, after)
     if context.edit_recovery_policy == "last_edit_v1":
         from patchloop.tools.edit_observation import observe_edit
 
-        context.diagnostics["edit_observation"] = observe_edit(
+        observation = observe_edit(
             context.call_id or "unknown",
             path.relative_to(context.repository).as_posix(),
             original_content,
             content,
-        ).model_dump(mode="json")
+        )
+        context.diagnostics["edit_observation"] = observation.model_dump(mode="json")
+        before_hash, after_hash = observation.before_sha256, observation.after_sha256
+    elif context.state_store is not None or (changed and context.structured_failures):
+        from patchloop.tools.edit_observation import content_sha256
+
+        before_hash = None if original_content is None else content_sha256(original_content)
+        after_hash = content_sha256(content)
+    else:
+        before_hash = after_hash = None
+    if after_hash is not None:
+        if changed and context.structured_failures:
+            context.diagnostics["resource_version"] = after_hash
+        if context.state_store is not None:
+            from patchloop.execution.models import FileEffectPrecondition
+
+            context.edit_snapshot = FileEffectPrecondition(
+                path=path.relative_to(context.repository).as_posix(),
+                existed=original_content is not None,
+                original_content=original_content,
+                original_sha256=before_hash,
+                target_sha256=after_hash,
+                byte_exact=True,
+            )
     if context.post_edit_diagnostics == "python_compile_v1":
         from patchloop.tools.syntax import check_python_edit
 
@@ -154,181 +165,58 @@ def _write_with_ownership(
         )
 
 
-@dataclass(frozen=True)
-class FileMutationPreview:
-    path: Path
-    relative_path: str
-    original_content: str | None
-    target_content: str
-
-
-def preview_file_mutation(
-    tool_name: str,
-    arguments: BaseModel | dict[str, object],
-    context: ToolContext,
-    *,
-    current_content: str | object | None = _UNSET_FILE_CONTENT,
-    baseline_content: str | object | None = _UNSET_FILE_CONTENT,
-) -> FileMutationPreview:
-    """Validate a file mutation and calculate its result without writing it."""
-
-    if tool_name == RestoreFileTool.name:
-        request = RestoreFileInput.model_validate(arguments)
-        source = restore_source(request, context)
-        path = context.resolve_path(request.path)
-        original = (
-            path.read_text(encoding="utf-8")
-            if current_content is _UNSET_FILE_CONTENT
-            else cast(str | None, current_content)
-        )
-        from patchloop.tools.edit_observation import content_sha256
-
-        if original is None or content_sha256(original) != source.target_sha256:
-            raise _restore_error("restore_conflict", request.path)
-        assert source.original_content is not None
-        target = source.original_content
-    elif tool_name == CreateFileTool.name:
-        create_request = CreateFileInput.model_validate(arguments)
-        path = context.resolve_path(create_request.path, must_exist=False)
-        exists = (
-            path.exists() if current_content is _UNSET_FILE_CONTENT else current_content is not None
-        )
-        if exists:
-            if context.structured_failures:
-                raise _file_error("file_exists", create_request.path, context)
-            raise ValueError(f"file already exists: {create_request.path}")
-        if not path.parent.is_dir():
-            if context.structured_failures:
-                raise _file_error("file_not_found", create_request.path, context)
-            raise ValueError(f"parent directory does not exist: {create_request.path}")
-        original = None
-        target = create_request.content
-    elif tool_name == WriteFileTool.name:
-        write_request = WriteFileInput.model_validate(arguments)
-        path = context.resolve_path(
-            write_request.path,
-            must_exist=current_content is _UNSET_FILE_CONTENT and not context.structured_failures,
-        )
-        if current_content is _UNSET_FILE_CONTENT:
-            if not path.is_file():
-                if context.structured_failures:
-                    raise _file_error(
-                        "file_not_found" if not path.exists() else "not_a_file",
-                        write_request.path,
-                        context,
-                    )
-                raise ValueError(f"not a file: {write_request.path}")
-            original = path.read_text(encoding="utf-8")
-        elif current_content is None:
-            if context.structured_failures:
-                raise _file_error("file_not_found", write_request.path, context)
-            raise ValueError(f"not a file: {write_request.path}")
-        else:
-            original = cast(str, current_content)
-        target = write_request.content
-    elif tool_name == ReplaceTextTool.name:
-        replace_request = ReplaceTextInput.model_validate(arguments)
-        path = context.resolve_path(
-            replace_request.path,
-            must_exist=current_content is _UNSET_FILE_CONTENT and not context.structured_failures,
-        )
-        if current_content is _UNSET_FILE_CONTENT:
-            if not path.is_file():
-                if context.structured_failures:
-                    raise _file_error(
-                        "file_not_found" if not path.exists() else "not_a_file",
-                        replace_request.path,
-                        context,
-                    )
-                raise ValueError(f"not a file: {replace_request.path}")
-            original = path.read_text(encoding="utf-8")
-        elif current_content is None:
-            if context.structured_failures:
-                raise _file_error("file_not_found", replace_request.path, context)
-            raise ValueError(f"not a file: {replace_request.path}")
-        else:
-            original = cast(str, current_content)
-        occurrences = original.count(replace_request.old_text)
-        if occurrences != replace_request.expected_occurrences:
-            if context.structured_failures:
-                raise _match_error(
-                    path=path,
-                    original=original,
-                    baseline=(
-                        original
-                        if baseline_content is _UNSET_FILE_CONTENT
-                        else cast(str | None, baseline_content)
-                    ),
-                    projected=original,
-                    old_text=replace_request.old_text,
-                    expected=replace_request.expected_occurrences,
-                    actual=occurrences,
-                    edit_index=0,
-                    context=context,
-                )
-            raise ValueError(
-                f"expected {replace_request.expected_occurrences} occurrences, found {occurrences}"
+def _read_edit_target(context: ToolContext, relative: str) -> tuple[Path, str]:
+    path = context.resolve_path(relative, must_exist=not context.structured_failures)
+    if not path.is_file():
+        if context.structured_failures:
+            raise _file_error(
+                "file_not_found" if not path.exists() else "not_a_file", relative, context
             )
-        target = original.replace(
-            replace_request.old_text,
-            replace_request.new_text,
-            replace_request.expected_occurrences,
-        )
-    elif tool_name == ApplyPatchTool.name:
-        patch_request = ApplyPatchInput.model_validate(arguments)
-        path = context.resolve_path(
-            patch_request.path,
-            must_exist=current_content is _UNSET_FILE_CONTENT and not context.structured_failures,
-        )
-        if current_content is _UNSET_FILE_CONTENT:
-            if not path.is_file():
-                if context.structured_failures:
-                    raise _file_error(
-                        "file_not_found" if not path.exists() else "not_a_file",
-                        patch_request.path,
-                        context,
-                    )
-                raise ValueError(f"not a file: {patch_request.path}")
-            original = path.read_text(encoding="utf-8")
-        elif current_content is None:
-            if context.structured_failures:
-                raise _file_error("file_not_found", patch_request.path, context)
-            raise ValueError(f"not a file: {patch_request.path}")
-        else:
-            original = cast(str, current_content)
-        target = original
-        for index, edit in enumerate(patch_request.edits):
-            occurrences = target.count(edit.old_text)
-            if occurrences != edit.expected_occurrences:
-                if context.structured_failures:
-                    raise _match_error(
-                        path=path,
-                        original=original,
-                        baseline=(
-                            original
-                            if baseline_content is _UNSET_FILE_CONTENT
-                            else cast(str | None, baseline_content)
-                        ),
-                        projected=target,
-                        old_text=edit.old_text,
-                        expected=edit.expected_occurrences,
-                        actual=occurrences,
-                        edit_index=index,
-                        context=context,
-                    )
-                raise ValueError(
-                    f"edit {index}: expected {edit.expected_occurrences} occurrences, "
-                    f"found {occurrences}"
-                )
-            target = target.replace(edit.old_text, edit.new_text, edit.expected_occurrences)
-    else:
-        raise ValueError(f"not a file mutation tool: {tool_name}")
-    return FileMutationPreview(
-        path=path,
-        relative_path=path.relative_to(context.repository).as_posix(),
-        original_content=original,
-        target_content=target,
+        raise ValueError(f"not a file: {relative}")
+    return path, path.read_bytes().decode("utf-8")
+
+
+def _replace_fragment(
+    context: ToolContext,
+    path: Path,
+    original: str,
+    current: str,
+    edit: ReplaceTextInput | TextEditInput,
+    index: int | None = None,
+) -> str:
+    old, new = edit.old_text, edit.new_text
+    flexible = "\r" in current and "\r" not in old and ("\n" in old or "\n" in new)
+    pattern = (
+        re.compile(r"(?:\r\n|\r|\n)".join(map(re.escape, old.split("\n")))) if flexible else None
     )
+    occurrences = sum(1 for _ in pattern.finditer(current)) if pattern else current.count(old)
+    if occurrences != edit.expected_occurrences:
+        if context.structured_failures:
+            raise _match_error(
+                path=path,
+                original=original,
+                projected=current,
+                old_text=old,
+                expected=edit.expected_occurrences,
+                actual=occurrences,
+                edit_index=0 if index is None else index,
+                context=context,
+            )
+        prefix = "" if index is None else f"edit {index}: "
+        raise ValueError(
+            f"{prefix}expected {edit.expected_occurrences} occurrences, found {occurrences}"
+        )
+    if pattern is None:
+        return current.replace(old, new, occurrences)
+
+    def replace_match(match: re.Match[str]) -> str:
+        if "\r" in new or "\n" not in new:
+            return new
+        local = _LINE_ENDING.search(match.group()) or _LINE_ENDING.search(current, match.end())
+        ending = local.group() if local else _LINE_ENDING.findall(current)[-1]
+        return new.replace("\n", ending)
+
+    return pattern.sub(replace_match, current)
 
 
 class CreateFileInput(ToolInputModel):
@@ -344,15 +232,16 @@ class CreateFileTool(Tool):
 
     def run(self, arguments: BaseModel, context: ToolContext) -> str:
         request = CreateFileInput.model_validate(arguments)
-        preview = preview_file_mutation(self.name, request, context)
-        context.changes.capture_original(preview.path, preview.original_content)
-        _write_with_ownership(
-            context,
-            preview.path,
-            preview.target_content,
-            changed=preview.original_content != preview.target_content,
-            original_content=preview.original_content,
-        )
+        path = context.resolve_path(request.path, must_exist=False)
+        if path.exists():
+            if context.structured_failures:
+                raise _file_error("file_exists", request.path, context)
+            raise ValueError(f"file already exists: {request.path}")
+        if not path.parent.is_dir():
+            if context.structured_failures:
+                raise _file_error("file_not_found", request.path, context)
+            raise ValueError(f"parent directory does not exist: {request.path}")
+        _write_with_ownership(context, path, request.content, original_content=None)
         return f"created {request.path} ({len(request.content)} characters)"
 
 
@@ -372,15 +261,8 @@ class WriteFileTool(Tool):
 
     def run(self, arguments: BaseModel, context: ToolContext) -> str:
         request = WriteFileInput.model_validate(arguments)
-        preview = preview_file_mutation(self.name, request, context)
-        context.changes.capture_original(preview.path, preview.original_content)
-        _write_with_ownership(
-            context,
-            preview.path,
-            preview.target_content,
-            changed=preview.original_content != preview.target_content,
-            original_content=preview.original_content,
-        )
+        path, original = _read_edit_target(context, request.path)
+        _write_with_ownership(context, path, request.content, original_content=original)
         return f"wrote {request.path} ({len(request.content)} characters)"
 
 
@@ -399,19 +281,10 @@ class ReplaceTextTool(Tool):
 
     def run(self, arguments: BaseModel, context: ToolContext) -> str:
         request = ReplaceTextInput.model_validate(arguments)
-        preview = preview_file_mutation(self.name, request, context)
-        if preview.original_content is None:
-            raise ValueError(f"file does not exist: {request.path}")
-        occurrences = preview.original_content.count(request.old_text)
-        context.changes.capture_original(preview.path, preview.original_content)
-        _write_with_ownership(
-            context,
-            preview.path,
-            preview.target_content,
-            changed=preview.original_content != preview.target_content,
-            original_content=preview.original_content,
-        )
-        return f"updated {request.path} ({occurrences} replacement(s))"
+        path, original = _read_edit_target(context, request.path)
+        target = _replace_fragment(context, path, original, original, request)
+        _write_with_ownership(context, path, target, original_content=original)
+        return f"updated {request.path} ({request.expected_occurrences} replacement(s))"
 
 
 class TextEditInput(ToolInputModel):
@@ -436,16 +309,12 @@ class ApplyPatchTool(Tool):
 
     def run(self, arguments: BaseModel, context: ToolContext) -> str:
         request = ApplyPatchInput.model_validate(arguments)
-        preview = preview_file_mutation(self.name, request, context)
+        path, original = _read_edit_target(context, request.path)
+        target = original
+        for index, edit in enumerate(request.edits):
+            target = _replace_fragment(context, path, original, target, edit, index)
+        _write_with_ownership(context, path, target, original_content=original)
         replacement_count = sum(edit.expected_occurrences for edit in request.edits)
-        context.changes.capture_original(preview.path, preview.original_content)
-        _write_with_ownership(
-            context,
-            preview.path,
-            preview.target_content,
-            changed=preview.original_content != preview.target_content,
-            original_content=preview.original_content,
-        )
         return (
             f"patched {request.path} ({len(request.edits)} edit(s), "
             f"{replacement_count} replacement(s))"
@@ -469,8 +338,14 @@ def _restore_error(code: str, path: str) -> ToolContractError:
 
 
 def restore_source(request: RestoreFileInput, context: ToolContext) -> FileEffectPrecondition:
-    """Verify a durable source and the current file, without changing either."""
-    from patchloop.execution.models import EffectStatus
+    """Return the verified source snapshot for an explicit restore or a context hint."""
+    _, _, snapshot = _verified_restore(request, context)
+    return snapshot
+
+
+def _verified_restore(
+    request: RestoreFileInput, context: ToolContext
+) -> tuple[Path, str, FileEffectPrecondition]:
     from patchloop.tools.edit_observation import content_sha256
     from patchloop.workspace.ownership import WorkspaceConflict, safe_path
 
@@ -484,38 +359,18 @@ def restore_source(request: RestoreFileInput, context: ToolContext) -> FileEffec
     store = context.state_store
     if store is None:
         raise _restore_error("snapshot_unavailable", request.path)
-    effects = {effect.provider_call_id: effect for effect in store.list_effects(context.task_id)}
-    committed = store.list_committed_tool_calls(context.task_id)
-    source = effects.get(request.source_call_id)
-    receipt = next(
-        (result for call, result in committed if call.id == request.source_call_id), None
-    )
-    if (
-        source is None
-        or source.status != EffectStatus.SUCCEEDED
-        or receipt is None
-        or not receipt.success
-    ):
+    candidate = store.committed_edit_for_restore(context.task_id, request.source_call_id, relative)
+    if candidate is None:
         raise _restore_error("source_not_committed", request.path)
-    if (
-        source.tool_name not in {"write_file", "replace_text", "apply_patch"}
-        or len(source.file_preconditions) != 1
+    source, superseded = candidate
+    if source.tool_name not in {"write_file", "replace_text", "apply_patch"} or (
+        source.edit_snapshot is None and len(source.file_preconditions) != 1
     ):
         raise _restore_error("unsupported_restore", request.path)
-    snapshot = source.file_preconditions[0]
+    snapshot = source.edit_snapshot or source.file_preconditions[0]
     if snapshot.path != relative or not snapshot.existed:
         raise _restore_error("unsupported_restore", request.path)
-    latest = next(
-        (
-            call.id
-            for call, result in reversed(committed)
-            if result.success
-            and call.id in effects
-            and any(item.path == relative for item in effects[call.id].file_preconditions)
-        ),
-        None,
-    )
-    if latest != request.source_call_id:
+    if superseded:
         raise _restore_error("restore_conflict", request.path)
     content = snapshot.original_content
     if (
@@ -525,15 +380,19 @@ def restore_source(request: RestoreFileInput, context: ToolContext) -> FileEffec
     ):
         raise _restore_error("snapshot_unavailable", request.path)
     try:
-        current_matches = (
-            path.is_file()
-            and content_sha256(path.read_text(encoding="utf-8")) == snapshot.target_sha256
+        current = path.read_bytes().decode("utf-8") if path.is_file() else None
+    except (OSError, UnicodeError) as exc:
+        raise _restore_error("restore_conflict", request.path) from exc
+    if current is None or (
+        content_sha256(current) != snapshot.target_sha256
+        and (
+            snapshot.byte_exact
+            or content_sha256(current.replace("\r\n", "\n").replace("\r", "\n"))
+            != snapshot.target_sha256
         )
-    except (OSError, UnicodeError):
-        current_matches = False
-    if not current_matches:
+    ):
         raise _restore_error("restore_conflict", request.path)
-    return snapshot
+    return path, current, snapshot
 
 
 class RestoreFileTool(Tool):
@@ -572,15 +431,9 @@ class RestoreFileTool(Tool):
 
     def run(self, arguments: BaseModel, context: ToolContext) -> str:
         request = RestoreFileInput.model_validate(arguments)
-        preview = preview_file_mutation(self.name, request, context)
-        context.changes.capture_original(preview.path, preview.original_content)
-        _write_with_ownership(
-            context,
-            preview.path,
-            preview.target_content,
-            changed=preview.original_content != preview.target_content,
-            original_content=preview.original_content,
-        )
+        path, current, snapshot = _verified_restore(request, context)
+        assert snapshot.original_content is not None
+        _write_with_ownership(context, path, snapshot.original_content, original_content=current)
         return (
             f"restored {request.path} to text before {request.source_call_id}; "
             "verification needs recheck"

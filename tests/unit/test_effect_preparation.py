@@ -38,7 +38,7 @@ def _write_gateway(repository: Path, *, policy: ToolPolicy | None = None) -> Too
     )
 
 
-def test_prepare_normalizes_arguments_and_captures_file_baseline(tmp_path: Path) -> None:
+def test_prepare_normalizes_arguments_without_previewing_files(tmp_path: Path) -> None:
     repository = tmp_path / "repository"
     repository.mkdir()
     readme = repository / "README.md"
@@ -68,14 +68,8 @@ def test_prepare_normalizes_arguments_and_captures_file_baseline(tmp_path: Path)
     assert effect.preparation_error is None
     assert effect.policy_result["allowed"] is True
     assert effect.policy_result["decision"] == PolicyDecision.ALLOW.value
-    assert len(effect.file_preconditions) == 1
-    precondition = effect.file_preconditions[0]
-    assert precondition.path == "README.md"
-    assert precondition.existed is True
-    assert precondition.original_content == original
-    assert precondition.original_sha256 == hashlib.sha256(original.encode()).hexdigest()
-    assert precondition.target_sha256 == hashlib.sha256(b"# After\n").hexdigest()
-    assert gateway.context.changes.snapshot() == {"README.md": original}
+    assert effect.file_preconditions == []
+    assert effect.edit_snapshot is None and gateway.context.changes.snapshot() == {}
     assert readme.read_text(encoding="utf-8") == original
 
 
@@ -95,18 +89,31 @@ def test_prepare_records_missing_file_marker_and_restores_diff_baseline(tmp_path
     )
 
     _, effects = persist_model_response_batch(task, _step(task), response, gateway)
-    precondition = effects[0].file_preconditions[0]
-    assert precondition.existed is False
-    assert precondition.original_content is None
-    assert precondition.original_sha256 is None
+    assert not effects[0].file_preconditions
+    assert not (repository / "notes.txt").exists()
 
+    # A saved V1 Effect can still restore the original diff for an actual creation.
+    from patchloop.execution.models import EffectStatus, FileEffectPrecondition
+
+    legacy = effects[0].model_copy(
+        update={
+            "status": EffectStatus.SUCCEEDED,
+            "file_preconditions": [
+                FileEffectPrecondition(
+                    path="notes.txt",
+                    existed=False,
+                    target_sha256=hashlib.sha256(b"created\n").hexdigest(),
+                )
+            ]
+        }
+    )
     (repository / "notes.txt").write_text("created\n", encoding="utf-8")
     recovered_gateway = _write_gateway(repository)
-    restore_file_preconditions(recovered_gateway, effects)
+    restore_file_preconditions(recovered_gateway, [legacy])
     assert "+++ b/notes.txt" in recovered_gateway.context.changes.diff()
 
 
-def test_prepare_projects_prior_mutations_within_one_batch(tmp_path: Path) -> None:
+def test_same_file_tools_see_the_previous_real_write(tmp_path: Path) -> None:
     repository = tmp_path / "repository"
     repository.mkdir()
     task = Task(id="task-1", goal="Create and update notes", repository=str(repository))
@@ -133,10 +140,11 @@ def test_prepare_projects_prior_mutations_within_one_batch(tmp_path: Path) -> No
     _, effects = persist_model_response_batch(task, _step(task), response, gateway)
 
     assert [effect.preparation_error for effect in effects] == [None, None]
-    assert effects[0].file_preconditions[0].existed is False
-    assert effects[1].file_preconditions[0].original_content == "draft\n"
-    assert effects[1].file_preconditions[0].target_sha256 == hashlib.sha256(b"final\n").hexdigest()
-    assert gateway.context.changes.snapshot() == {"notes.txt": None}
+    assert all(not effect.file_preconditions for effect in effects)
+    assert gateway.context.changes.snapshot() == {}
+    for call in response.tool_calls:
+        assert gateway.execute(task.id, call).success
+    assert (repository / "notes.txt").read_text(encoding="utf-8") == "final\n"
 
 
 def test_prepare_captures_validation_and_plan_failures_without_writing(tmp_path: Path) -> None:
@@ -240,11 +248,7 @@ def test_sqlite_round_trip_preserves_preparation_and_recovery_data(tmp_path: Pat
     assert persisted.arguments_summary["expected_occurrences"] == 1
     assert persisted.policy_result == effects[0].policy_result
     assert persisted.preparation_error is None
-    assert persisted.file_preconditions[0].original_content == original
-    assert (
-        persisted.file_preconditions[0].target_sha256
-        == effects[0].file_preconditions[0].target_sha256
-    )
+    assert persisted.file_preconditions == [] and persisted.edit_snapshot is None
 
 
 def test_execution_rechecks_normalized_input_and_file_baseline(tmp_path: Path) -> None:
@@ -289,5 +293,6 @@ def test_execution_rechecks_normalized_input_and_file_baseline(tmp_path: Path) -
         )
 
     target.write_text("# User edit\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="file precondition changed"):
-        assert_file_preconditions(effect, gateway)
+    assert_file_preconditions(effect, gateway)
+    result = gateway.execute(task.id, executable)
+    assert not result.success and target.read_text(encoding="utf-8") == "# User edit\n"

@@ -24,12 +24,11 @@ from patchloop.domain import (
     ToolFailureV1,
     ToolResult,
 )
-from patchloop.execution.effects import assert_file_preconditions, persist_model_response_batch
+from patchloop.execution.effects import persist_model_response_batch, revalidate_effect_call
 from patchloop.providers import ModelResponse
 from patchloop.providers.base import ModelMessage
 from patchloop.tools import PermissionLevel, ReplaceTextTool, ToolContext, ToolGateway, ToolPolicy
-from patchloop.tools.contracts import ToolContractError
-from patchloop.tools.write import preview_file_mutation
+from patchloop.tools.write import ApplyPatchTool
 
 
 def failure_result() -> ToolResult:
@@ -103,24 +102,33 @@ def test_minimum_envelope_too_large_raises_instead_of_breaking_json(tmp_path: Pa
         )
 
 
+def run_failing_edit(root: Path, call: ToolCall, *, allow_read: bool = True) -> ToolFailureV1:
+    context = ToolContext(root)
+    context.tool_contract_version = "recovery_v1"
+    permissions = {PermissionLevel.WRITE}
+    if allow_read:
+        permissions.add(PermissionLevel.READ)
+    gateway = ToolGateway(
+        context,
+        [ApplyPatchTool(), ReplaceTextTool()],
+        policy=ToolPolicy(frozenset(permissions), require_plan_for_mutations=False),
+    )
+    result = gateway.execute("editing", call)
+    assert not result.success and result.failure is not None
+    return result.failure
+
+
 def test_ambiguous_edit_records_bounded_original_positions_without_write(tmp_path: Path) -> None:
     target = tmp_path / "a.txt"
     original = "\u03b1\r\nneedle\r\n\u03b2\r\nneedle\r\n"
     target.write_text(original, encoding="utf-8", newline="")
-    context = ToolContext(tmp_path)
-    context.tool_contract_version = "recovery_v1"
-    context.diagnostic_read_allowed = True
-    with pytest.raises(ToolContractError) as caught:
-        preview_file_mutation(
-            "replace_text",
-            {
-                "path": "a.txt",
-                "old_text": "needle",
-                "new_text": "done",
-            },
-            context,
-        )
-    failure = caught.value.failure
+    failure = run_failing_edit(
+        tmp_path,
+        ToolCall(
+            name="replace_text",
+            arguments={"path": "a.txt", "old_text": "needle", "new_text": "done"},
+        ),
+    )
     assert failure.code == "edit_match_ambiguous"
     assert failure.details.kind == "edit_match"
     assert failure.details.positions == [2, 4]
@@ -131,66 +139,44 @@ def test_ambiguous_edit_records_bounded_original_positions_without_write(tmp_pat
 def test_projected_edit_has_disk_baseline_and_virtual_coordinates(tmp_path: Path) -> None:
     target = tmp_path / "a.txt"
     target.write_text("one\n", encoding="utf-8")
-    context = ToolContext(tmp_path)
-    context.tool_contract_version = "recovery_v1"
-    context.diagnostic_read_allowed = True
-    with pytest.raises(ToolContractError) as caught:
-        preview_file_mutation(
-            "apply_patch",
-            {
+    failure = run_failing_edit(
+        tmp_path,
+        ToolCall(
+            name="apply_patch",
+            arguments={
                 "path": "a.txt",
                 "edits": [
                     {"old_text": "one", "new_text": "one\ntwo"},
                     {"old_text": "two", "new_text": "three", "expected_occurrences": 2},
                 ],
             },
-            context,
-        )
-    details = caught.value.failure.details
+        ),
+    )
+    details = failure.details
     assert details.kind == "edit_match"
     assert details.edit_index == 1
     assert details.coordinate_space == "projected_after_edits"
     assert details.positions == [2]
+    assert details.file_sha256 != details.projected_sha256
     assert target.read_text(encoding="utf-8") == "one\n"
-
-    with pytest.raises(ToolContractError) as projected:
-        preview_file_mutation(
-            "replace_text",
-            {
-                "path": "a.txt",
-                "old_text": "missing",
-                "new_text": "three",
-            },
-            context,
-            current_content="one\ntwo\n",
-            baseline_content="one\n",
-        )
-    projected_details = projected.value.failure.details
-    assert projected_details.kind == "edit_match"
-    assert projected_details.coordinate_space == "projected_after_edits"
-    assert projected_details.file_sha256 != projected_details.projected_sha256
 
 
 def test_write_only_diagnostic_omits_match_positions(tmp_path: Path) -> None:
     (tmp_path / "a.txt").write_text("secret\nsecret\n", encoding="utf-8")
-    context = ToolContext(tmp_path)
-    context.tool_contract_version = "recovery_v1"
-    with pytest.raises(ToolContractError) as caught:
-        preview_file_mutation(
-            "replace_text",
-            {
-                "path": "a.txt",
-                "old_text": "secret",
-                "new_text": "new",
-            },
-            context,
-        )
-    assert caught.value.failure.details.kind == "edit_match"
-    assert caught.value.failure.details.positions == []
-    assert caught.value.failure.details.excerpt == ""
+    failure = run_failing_edit(
+        tmp_path,
+        ToolCall(
+            name="replace_text",
+            arguments={"path": "a.txt", "old_text": "secret", "new_text": "new"},
+        ),
+        allow_read=False,
+    )
+    assert failure.details.kind == "edit_match"
+    assert failure.details.positions == []
+    assert failure.details.excerpt == ""
 
 
-def test_file_change_cancels_prepared_candidate_and_changes_descriptor(tmp_path: Path) -> None:
+def test_direct_edit_checks_current_text_at_execution(tmp_path: Path) -> None:
     target = tmp_path / "a.txt"
     target.write_text("before\n", encoding="utf-8")
     context = ToolContext(tmp_path)
@@ -224,22 +210,11 @@ def test_file_change_cancels_prepared_candidate_and_changes_descriptor(tmp_path:
     prepared = effects[0]
     assert prepared.preparation_failure is None
     target.write_text("external\n", encoding="utf-8")
-    with pytest.raises(ToolContractError) as caught:
-        assert_file_preconditions(prepared, gateway)
-    assert caught.value.failure.code == "file_precondition_changed"
-    assert caught.value.failure.backend_invoked is False
-    replacement = gateway.prepare_call(
-        task.id,
-        ToolCall(
-            id="new",
-            name="replace_text",
-            arguments={
-                "path": "a.txt",
-                "old_text": "external",
-                "new_text": "after",
-            },
-        ),
-    )
-    assert replacement.action_descriptor is not None
-    assert replacement.action_descriptor != prepared.action_descriptor
+    assert prepared.file_preconditions == []
+    assert prepared.action_descriptor is not None
+    assert prepared.action_descriptor.resource_state_fingerprint == ""
+    normalized = revalidate_effect_call(prepared, call, gateway)
+    result = gateway.execute(task.id, normalized)
+    assert not result.success and result.failure is not None
+    assert result.failure.code == "edit_match_missing"
     assert target.read_text(encoding="utf-8") == "external\n"

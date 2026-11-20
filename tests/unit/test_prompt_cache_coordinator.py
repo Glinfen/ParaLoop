@@ -189,7 +189,7 @@ def _compression_decision(
 
 
 def test_harness_budget_has_independent_publication_cap_and_simple_prompt():
-    from patchloop.execution.bootstrap import binding_for_provider
+    from patchloop.execution.model_calls import binding_for_provider
 
     binding = binding_for_provider(None, None)
     budget = compute_prefix_budget(

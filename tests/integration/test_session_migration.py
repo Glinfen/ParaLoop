@@ -288,3 +288,68 @@ def test_runtime_v1_database_receives_the_v2_legacy_session_mapping(tmp_path: Pa
     assert store.get_task("legacy-running-task").runtime_condition is (
         TaskRuntimeCondition.RECOVERY_REQUIRED
     )
+
+
+def test_first_owned_read_upgrades_legacy_checkpoint_atomically(tmp_path, monkeypatch):
+    from patchloop.execution.ownership import ExecutionOwnershipManager
+    from patchloop.persistence import RuntimeCheckpoint
+    from patchloop.persistence.projection import SessionArchive
+    from patchloop.providers.base import ModelMessage
+    from patchloop.sqlite_support import connect_write
+
+    store = SQLiteStore(tmp_path / "v1-checkpoint.db")
+    task = store.prepare_task_execution(Task(goal="continue", repository=str(tmp_path)))
+    legacy = RuntimeCheckpoint(
+        task_id=task.id,
+        session_id=task.session_id,
+        next_step_index=3,
+        elapsed_seconds=21.5,
+        messages=[ModelMessage(role="user", content="continue")],
+    )
+    with connect_write(store.path) as db:
+        db.execute(
+            "INSERT INTO checkpoints(task_id,payload_json,updated_at) VALUES(?,?,?)",
+            (task.id, legacy.model_dump_json(), legacy.updated_at.isoformat()),
+        )
+    owner = ExecutionOwnershipManager(store)
+    lease = owner.acquire(
+        session_id=task.session_id,
+        task_id=task.id,
+        owner_id="upgrade",
+        repository=tmp_path,
+        workspace_writer=False,
+    )
+
+    def raw():
+        with closing(sqlite3.connect(store.path)) as db:
+            return json.loads(
+                db.execute(
+                    "SELECT payload_json FROM checkpoints WHERE task_id=?", (task.id,)
+                ).fetchone()[0]
+            )
+
+    try:
+        old = raw()
+        expected = store.get_checkpoint(task.id)
+        with monkeypatch.context() as patch:
+
+            def fail(*args, **kwargs):
+                raise RuntimeError("failed to archive window")
+
+            patch.setattr(SessionArchive, "window", fail)
+            with pytest.raises(RuntimeError, match="failed to archive window"):
+                store.resume_checkpoint(task.id, lease_guard=lease.lease_guard)
+        assert raw() == old
+        assert store.resume_checkpoint(task.id, lease_guard=lease.lease_guard) == expected
+        cursor = raw()
+        assert cursor["schema_version"] == "2.0" and cursor["legacy_base"]
+        with closing(sqlite3.connect(store.path)) as db:
+            source = db.execute(
+                "SELECT body FROM session_content WHERE task_id=? AND id=?",
+                (task.id, cursor["legacy_base"]),
+            ).fetchone()
+        assert json.loads(source[0]) == old
+        assert store.resume_checkpoint(task.id, lease_guard=lease.lease_guard) == expected
+        assert raw() == cursor
+    finally:
+        owner.release(lease)

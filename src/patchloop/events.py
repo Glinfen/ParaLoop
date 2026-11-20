@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from patchloop.domain import Task
+
+
 import hashlib
 import json
 import os
@@ -198,3 +204,15 @@ class EventLogger:
             for line in self.path.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
+
+
+class RuntimeEvents:
+    def __init__(self, logger: EventLogger | None) -> None:
+        self.logger = logger
+
+    def __call__(self, event_type: str, task: Task, data: dict[str, object]) -> None:
+        if self.logger is not None:
+            config = task.execution.tiered_compaction
+            if config is not None and config.prompt_version == "fragment_compaction_v1":
+                data = {**data, "prompt_version": config.prompt_version}
+            self.logger.emit(Event(type=event_type, task_id=task.id, data=data))
