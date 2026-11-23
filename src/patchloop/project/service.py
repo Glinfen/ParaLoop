@@ -340,6 +340,61 @@ class ProjectService:
             "--approve",
         ]
 
+    def result(
+        self, project_id: str, session_ids: list[str], branch: str | None = None
+    ) -> dict[str, Any]:
+        """Hand off one confirmed snapshot containing every requested original session."""
+        project, jobs = self.projects.snapshot(project_id)
+        requests = {job.session_id: job for job in jobs if not job.repair_for}
+        unknown = set(session_ids) - requests.keys()
+        if unknown:
+            raise ValueError(f"unknown project session: {', '.join(sorted(unknown))}")
+        selected = (
+            [requests[key] for key in dict.fromkeys(session_ids)]
+            if session_ids
+            else [job for job in requests.values() if job.status != JobStatus.CANCELLED]
+        )
+        unfinished = [job for job in selected if job.status != JobStatus.DELIVERED]
+        stopped = {
+            JobStatus.ATTENTION,
+            JobStatus.FAILED,
+            JobStatus.ENVIRONMENT_ERROR,
+            JobStatus.CANCELLED,
+        }
+        status = "empty"
+        commit = None
+        if any(job.status in stopped for job in unfinished):
+            status = "needs_attention"
+        elif unfinished:
+            status = "in_progress"
+        elif selected:
+            # The queue may advance between the SQLite snapshot and the Git read. Export
+            # only the exact, confirmed commit that our task selection describes.
+            commit = self.accepted_head(project.id, WorkspaceService(self.store))
+            if commit != project.accepted_sha:
+                raise ProjectConflict("another delivery advanced the project; retry result")
+            if branch is not None:
+                self.git.export_branch(project.repository, branch, commit)
+            status = "delivered"
+        return {
+            "project_id": project.id,
+            "status": status,
+            "commit": commit,
+            "branch": branch if commit else None,
+            "ref": project.ref,
+            "sessions": [
+                {
+                    "session_id": job.session_id,
+                    "request_id": job.request_id,
+                    "status": job.status,
+                    "reason": job.reason,
+                    "delivery_sha": job.delivery_sha,
+                    "next_command": self._approval_command(job.approval_id),
+                }
+                for job in selected
+            ],
+        }
+
     def task_status(self, job: ProjectTask) -> dict[str, Any]:
         project = self.projects.get(job.project_id)
         legacy_ready = job.status == JobStatus.READY and job.artifact_sha is None

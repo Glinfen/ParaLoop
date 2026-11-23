@@ -9,6 +9,38 @@ PatchLoop 是一个运行在本地代码仓库中的命令行 Coding Agent。你
 PatchLoop 默认以只读权限启动。文件写入和命令执行必须显式授权，命令可在受限 Docker 容器中
 运行；任务状态、检查点、记忆和事件保存在目标仓库的 `.patchloop/` 目录中，进程中断后可以继续。
 
+## 在同一仓库从多个会话提交任务
+
+一个任务还在改代码时，可以另开终端提交下一个任务。每次 `session launch` 都会创建独立会话并立即返回 `session_id`。当前每个仓库最多同时开发两个任务，其余任务排队。开发在独立的 Git worktree 中进行，用户工作目录里未提交的改动保留在原处。
+
+**第一次使用**，在本功能分支的检出目录用 `python -m pip install -e .` 安装 PatchLoop，按下文准备沙箱和模型配置。进入已有提交的目标仓库，登记一条已经能通过的回归命令，再启动调度器。Git 需要支持 `merge-tree --write-tree`。下面以 Python 项目为例，`providers.toml` 和 `.env` 也可以使用绝对路径。
+
+```bash
+patchloop project init --provider-config providers.toml --env-file .env -- python -m pytest -q
+patchloop project run --review
+```
+
+`init` 返回 `waiting_for_approval` 时，接着执行第二条命令。这个终端会显示操作、参数和工作区，由你逐项确认。看到 `Project ready` 后就可以发任务。调度器退出后，在同一仓库重新运行 `patchloop project run --review` 即可继续处理队列。
+
+**开发时**，在两个终端分别运行下面的一条命令。两个终端可以在同一目录，也可以在该仓库的不同 worktree。示例中的测试路径应换成目标项目已有的验收用例。省略 `--` 及后面的命令会沿用项目回归检查。
+
+```bash
+patchloop session launch "为导出命令增加 CSV 格式" -- python -m pytest -q tests/test_export.py
+patchloop session launch "修复空结果分页" -- python -m pytest -q tests/test_pagination.py
+```
+
+**取交付结果时**，下面的命令会把包含这批任务的已验证提交保存为普通本地分支。之后可以用熟悉的 Git 工具审查、合并或提 PR。
+
+```bash
+patchloop project status
+patchloop project result --branch delivery/batch-1
+git show --stat delivery/batch-1
+```
+
+`result` 默认检查调用时队列中所有未取消的任务。要取其中一批，可以重复传 `--session SESSION_ID`。仍在处理时返回 `in_progress`，需要人工处理时返回 `needs_attention`，只有全部选定任务都已交付才会创建分支。已经存在的同名分支只有在指向同一提交时才能复用。脚本在提交任务前可自定 `--request-id`，网络中断后用同一标识和相同输入重试，会取回原会话。
+
+提交按队列逐个集成。每个候选版本都基于最新已交付提交，重跑项目回归，以及本任务和此前已交付任务的验收检查。遇到文本冲突或可复现的联合检查失败时，调度器最多派发一次定向修复。修复仍未通过，上一版已验证提交继续可用，`project status` 给出失败原因。隔离和集成分别沿用 [Git worktree](https://git-scm.com/docs/git-worktree) 和 [GitHub 合并队列](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue) 的做法。
+
 ## 功能
 
 - 自然语言驱动的“检索 → 规划 → 修改 → 测试 → 修复 → 汇报”执行闭环。

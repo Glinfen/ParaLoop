@@ -89,23 +89,19 @@ def command(repo: Path, *args: str, expected: tuple[int, ...] = (0,)) -> dict[st
 
 
 def initialization(
-    repo: Path, argv: list[str] | None = None, *, coordination: str | None = None
+    repo: Path,
+    argv: list[str] | None = None,
+    *,
+    coordination: str | None = None,
+    inline: bool = False,
 ) -> tuple[dict[str, Any], list[str]]:
     checks = repo.parent / "checks.json"
-    checks.write_text(
-        json.dumps({"checks": [argv or [sys.executable, "check.py"]]}), encoding="utf-8"
-    )
-    args = [
-        "init",
-        "--base",
-        "HEAD",
-        "--checks",
-        str(checks),
-        "--sandbox",
-        "local",
-    ]
+    command_argv = argv or [sys.executable, "check.py"]
+    checks.write_text(json.dumps({"checks": [command_argv]}), encoding="utf-8")
+    args = ["init", "--base", "HEAD", "--sandbox", "local"]
     if coordination:
         args.extend(["--coordination", coordination])
+    args.extend(["--", *command_argv] if inline else ["--checks", str(checks)])
     result = command(repo, *args, expected=(10,))
     store = SQLiteStore(repo / ".patchloop" / "patchloop.db")
     approvals = []
@@ -186,6 +182,40 @@ def test_project_verified_base_dirty_checkout_and_idempotent_queue(repo: Path) -
         command(repo, "init", "--checks", checks, "--sandbox", "docker", expected=(12,))["status"]
         == "conflict"
     )
+    launch = ["session", "--repo", str(repo), "launch", "fix pagination"]
+    submitted = CliRunner().invoke(app, launch)
+    assert submitted.exit_code == 0, submitted.output
+    first_session = json.loads(submitted.stdout)
+    assert first_session["checks"] == [[sys.executable, "check.py"]]
+    retry = CliRunner().invoke(app, [*launch, "--request-id", first_session["request_id"]])
+    assert (
+        retry.exit_code == 0
+        and json.loads(retry.stdout)["session_id"] == first_session["session_id"]
+    )
+    assert len(command(repo, "status")["tasks"]) == 2
+    missing = command(
+        repo, "result", "--session", "unknown", "--branch", "delivery/bad", expected=(1,)
+    )
+    assert "unknown project session" in missing["reason"] and not git(
+        repo, "branch", "--list", "delivery/bad"
+    )
+
+
+def test_foreground_review_records_approval_and_denial(repo: Path) -> None:
+    project = command(
+        repo, "init", "--sandbox", "local", "--", sys.executable, "check.py", expected=(10,)
+    )
+    review = CliRunner().invoke(
+        app, ["project", "--repo", str(repo), "run", "--review"], input="y\nn\n"
+    )
+    assert review.exit_code == 12, (review.output, review.exception)
+    assert "workspace.open_worktree" in review.output and "workspace.verify" in review.output
+    store = SQLiteStore(repo / ".patchloop" / "patchloop.db")
+    opened = store.get_approval(project["approval_id"])
+    (denied,) = store.list_approvals(project["verification_task_id"])
+    assert opened.status == "consumed" and denied.status == "denied"
+    assert opened.decision_source == denied.decision_source == "project-cli"
+    assert GitAdapter().project_head(repo, project["project_id"]) is None
 
 
 def test_failed_base_check_never_creates_ref(repo: Path) -> None:
@@ -200,7 +230,7 @@ def test_failed_base_check_never_creates_ref(repo: Path) -> None:
 def test_second_cli_submits_while_first_worker_holds_writer(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    projection, _ = initialization(repo)
+    projection, _ = initialization(repo, inline=True)
     assert projection["status"] == "active", projection
     p = projection["project_id"]
     store = SQLiteStore(repo / ".patchloop" / "patchloop.db")
@@ -263,7 +293,35 @@ def test_second_cli_submits_while_first_worker_holds_writer(
 
     monkeypatch.setattr(ProjectRunner, "run", foreground)
 
+    linked = repo.parent / "second checkout"
+    git(repo, "worktree", "add", "-q", "--detach", str(linked), "HEAD")
+
     def external_submit(label: str) -> dict[str, Any]:
+        if label in {"A", "B"}:
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "patchloop",
+                    "session",
+                    "--repo",
+                    str(linked if label == "B" else repo),
+                    "launch",
+                    "--request-id",
+                    label,
+                    label,
+                    "--",
+                    sys.executable,
+                    "verify-answer.py",
+                    label,
+                    f"answer-{label}.txt",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=30,
+            )
+            return json.loads(result.stdout)
         spec = repo.parent / f"{label}.json"
         spec.write_text(
             json.dumps(
@@ -336,9 +394,12 @@ def test_second_cli_submits_while_first_worker_holds_writer(
             time.sleep(0.05)
 
     a = external_submit("A")
+    show = CliRunner().invoke(app, ["session", "--repo", str(linked), "show", a["session_id"]])
+    assert show.exit_code == 0 and json.loads(show.stdout)["status"] == "queued"
+    assert command(repo, "result", "--branch", "demo/combined", expected=(11,))["commit"] is None
     with ThreadPoolExecutor(max_workers=1) as executor:
         dispatch = executor.submit(
-            app, args=["project", "--repo", str(repo), "run", p], standalone_mode=False
+            app, args=["project", "--repo", str(repo), "run"], standalone_mode=False
         )
         try:
             wait_until(entered["A"].is_set)
@@ -382,6 +443,14 @@ def test_second_cli_submits_while_first_worker_holds_writer(
             wait_until(
                 lambda: store.projects.task(p, b["project_task_id"]).status == JobStatus.DELIVERED
             )
+            assert a["session_id"] != b["session_id"]
+            partial = command(linked, "result", "--session", b["session_id"])
+            assert partial["commit"] == git(repo, "rev-parse", projection["ref"])
+            assert (
+                command(repo, "result", "--branch", "demo/combined", expected=(11,))["commit"]
+                is None
+            )
+            assert "demo/combined" not in git(repo, "branch", "--list", "demo/combined")
             jobs = [j for j in command(repo, "status", p)["tasks"] if j["request_id"] in {"A", "B"}]
             assert jobs[0]["status"] == "developing" and jobs[1]["runtime_status"] == "completed"
             assert jobs[1]["delivery_sequence"] == jobs[1]["ready_sequence"] == 1
@@ -520,6 +589,22 @@ def test_second_cli_submits_while_first_worker_holds_writer(
                 and r["sandbox_backend"] == "local"
                 for r in combined["results"]
             )
+            handed_off = command(linked, "result", "--branch", "demo/combined")
+            assert (
+                handed_off["status"] == "delivered"
+                and handed_off["commit"] == status["accepted_sha"]
+            )
+            assert {s["session_id"] for s in handed_off["sessions"]} == {
+                a["session_id"],
+                b["session_id"],
+            }
+            assert command(repo, "result", "--branch", "demo/combined") == handed_off
+            assert git(repo, "rev-parse", "refs/heads/demo/combined") == status["accepted_sha"]
+            current_branch = git(repo, "branch", "--show-current")
+            assert (
+                command(repo, "result", "--branch", current_branch, expected=(1,))["status"]
+                == "error"
+            )
             checkout = repo.parent / "independent-review"
             git(
                 repo,
@@ -528,7 +613,7 @@ def test_second_cli_submits_while_first_worker_holds_writer(
                 "--quiet",
                 "--detach",
                 str(checkout),
-                status["accepted_sha"],
+                "demo/combined",
             )
             assert (checkout / "tracked.txt").read_bytes() == b"initial\n"
             for name in ("A", "B"):
@@ -1008,13 +1093,30 @@ def test_text_repair_from_accepted_head_checks_later_deliveries_and_stops_once(
     ]
     assert len(service.projects.tasks(project.id)) == 3
     assert service.projects.claim(lease, set()) is None and service.deliveries.claim(lease) is None
+    export = (
+        "result",
+        "--session",
+        b.session_id,
+        "--session",
+        a.session_id,
+        "--branch",
+        "delivery/pair",
+    )
     if repair_content == "only A":
         assert a.status == JobStatus.ATTENTION and a.repair_job_id == repair.id
         assert last.failure_kind == "check_failed" and last.failed_command == b.spec.checks[0]
         assert latest.delivery_sequence == 2 and latest.accepted_sha == other.delivery_sha
+        receipt = command(repo, *export, expected=(13,))
+        assert receipt["status"] == "needs_attention" and receipt["commit"] is None
+        assert not git(repo, "branch", "--list", "delivery/pair")
     else:
         assert a.status == JobStatus.DELIVERED and latest.delivery_sequence == 3, a.reason
         assert latest.accepted_sha == a.delivery_sha
+        assert (
+            command(repo, *export)["commit"]
+            == git(repo, "rev-parse", "delivery/pair")
+            == a.delivery_sha
+        )
         assert git(repo, "show", project.ref + ":answer.txt") == (
             "B" if repair_content == "keep accepted" else "B+A"
         )

@@ -720,6 +720,19 @@ class GitAdapter:
     def project_head(self, repository: Path, project_id: str) -> str | None:
         return self._private_head(repository, self._project_ref(project_id))
 
+    def export_branch(self, repository: Path, name: str, commit: str) -> None:
+        """Create a normal local branch. A retry at the same commit is idempotent."""
+        literal = (
+            self._run(repository, ["check-ref-format", "--branch", name]).decode().rstrip("\r\n")
+        )
+        if literal != name or name.startswith("refs/") or name == "@":
+            raise GitError("supply a literal local branch name")
+        try:
+            self._run(repository, ["branch", "--no-track", "--", name, commit])
+        except GitCommandError:
+            if self._private_head(repository, f"refs/heads/{name}") != commit:
+                raise
+
     def project_input_head(self, repository: Path, project_id: str, job_id: str) -> str | None:
         return self._private_head(repository, self._project_ref(project_id, job_id))
 

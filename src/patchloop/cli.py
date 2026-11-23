@@ -83,8 +83,8 @@ from patchloop.persistence_contracts import (
     SubmissionConflict,
     can_retry_provider_request,
 )
-from patchloop.project.cli import project_app
-from patchloop.project.models import Project
+from patchloop.project.cli import launch_session, project_app, project_checkout, project_errors
+from patchloop.project.models import Project, ProjectTask
 from patchloop.providers import (
     CredentialResolver,
     DeepSeekProvider,
@@ -1183,6 +1183,52 @@ def create_session(
     )
 
 
+@session_app.command("launch")
+def launch_project_task(
+    context: typer.Context,
+    goal: Annotated[str, typer.Argument(help="Goal for a new, isolated project session.")],
+    command: Annotated[
+        list[str] | None,
+        typer.Argument(help="Task acceptance command after --. Defaults to the project's checks."),
+    ] = None,
+    request_id: Annotated[
+        str | None, typer.Option("--request-id", help="Reuse this key when retrying a submission.")
+    ] = None,
+) -> None:
+    """Queue a fresh session in the repository's running project and return immediately."""
+    with project_errors():
+        checkout = project_checkout(_services_from_context(context).repository)
+        job = launch_session(checkout, goal, command, request_id)
+        owner = WorkspaceServices(checkout.service.store.path.parent.parent)
+        _echo_json(
+            _command_payload(
+                owner,
+                session_id=job.session_id,
+                status=job.status.value,
+                data={
+                    "project_id": job.project_id,
+                    "project_task_id": job.id,
+                    "runtime_task_id": job.runtime_id,
+                    "request_id": job.request_id,
+                    "checks": job.spec.checks,
+                },
+                next_commands=[f"patchloop project status {job.project_id}"],
+            )
+        )
+
+
+def _project_session_owner(
+    services: WorkspaceServices, session_id: str
+) -> tuple[WorkspaceServices, ProjectTask | None]:
+    if not session_id.startswith("project-worker-"):
+        return services, None
+    checkout = project_checkout(services.repository)
+    job = checkout.service.projects.task_for_session(session_id)
+    if job is None or job.session_id != session_id:
+        return services, None
+    return WorkspaceServices(checkout.service.store.path.parent.parent, services.json_output), job
+
+
 @session_app.command("list")
 def list_sessions(context: typer.Context) -> None:
     """List Sessions belonging to this workspace."""
@@ -1204,14 +1250,34 @@ def show_session(
 ) -> None:
     """Show persisted conversation and current execution state."""
 
-    services = _services_from_context(context)
     try:
-        session = services.session.get(session_id)
+        services, job = _project_session_owner(_services_from_context(context), session_id)
+        project_data = (
+            {"project_id": job.project_id, "project_task_id": job.id, "project_status": job.status}
+            if job is not None
+            else {}
+        )
+        try:
+            session = services.session.get(session_id)
+        except KeyError:
+            if job is None:
+                raise
+            # Admission reserves the session ID. Its Git base is chosen later when claimed.
+            _echo_json(
+                _command_payload(
+                    services,
+                    session_id=session_id,
+                    status=job.status.value,
+                    data={**project_data, "goal": job.spec.goal, "turns": [], "active_task": None},
+                    next_commands=[f"patchloop project status {job.project_id}"],
+                )
+            )
+            return
         turns = services.session.turns(session_id)
         task = services.session.active_task(session_id)
         approvals = [] if task is None else services.approval.list(task.id)
         recoveries = [] if task is None else services.recovery.pending(task.id)
-    except (ContractError, KeyError, TaskNotFoundError, ValueError) as exc:
+    except (RuntimeError, KeyError, OSError, TaskNotFoundError, ValueError) as exc:
         _command_error(exc)
     presentation = (
         None
@@ -1219,6 +1285,7 @@ def show_session(
         else _task_presentation(services, session_id, task, approvals, recoveries)
     )
     data: dict[str, object] = {
+        **project_data,
         "session": session.model_dump(mode="json"),
         "workspace": str(services.repository),
         "turns": [turn.model_dump(mode="json") for turn in turns],
@@ -1234,6 +1301,8 @@ def show_session(
             session_open=session.status.value == "open",
         ),
     }
+    if job is not None and task is None:
+        data["next_commands"] = [f"patchloop project status {job.project_id}"]
     _echo_json(
         _command_payload(
             services,
@@ -1463,8 +1532,8 @@ def send_session_message(
 ) -> None:
     """Persist a message for the active Task."""
 
-    services = _services_from_context(context)
     try:
+        services, _ = _project_session_owner(_services_from_context(context), session_id)
         if services.session.active_task(session_id) is None:
             raise ValueError(f"session {session_id} has no active task")
         turn = services.session.append_message(
@@ -1472,7 +1541,7 @@ def send_session_message(
             message,
             client_submission_id=client_submission_id,
         )
-    except (ContractError, KeyError, TaskNotFoundError, ValueError) as exc:
+    except (RuntimeError, KeyError, OSError, TaskNotFoundError, ValueError) as exc:
         _command_error(exc)
     task = services.session.active_task(session_id)
     _echo_json(
