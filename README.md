@@ -41,7 +41,7 @@ git show --stat delivery/batch-1
 
 提交按队列逐个集成。每个候选版本都基于最新已交付提交，重跑项目回归，以及本任务和此前已交付任务的验收检查。遇到文本冲突或可复现的联合检查失败时，调度器最多派发一次定向修复。修复仍未通过，上一版已验证提交继续可用，`project status` 给出失败原因。隔离和集成分别沿用 [Git worktree](https://git-scm.com/docs/git-worktree) 和 [GitHub 合并队列](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue) 的做法。
 
-下一版拟接入 Foremerge 的事前提醒，并将各会话里的用户补充和联用检查带入交付流程。[并行任务协调开发方案](src/patchloop/project/COORDINATION_PLAN.md)
+下一版计划在 PatchLoop 协调层内比较两个任务对同一接口或符号声明的操作，提前提醒潜在冲突，并将各会话里的用户补充和联用检查带入交付流程。[并行任务协调开发方案](src/patchloop/project/COORDINATION_PLAN.md)
 
 ## 功能
 
