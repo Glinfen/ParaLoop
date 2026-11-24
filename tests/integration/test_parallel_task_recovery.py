@@ -58,7 +58,7 @@ def test_concurrent_ids_fifo_and_takeover_with_live_worker(tmp_path: Path) -> No
     assert len({j.id for j in retried}) == 1
     b = db.submit(project.id, "B", spec)
     c = db.submit(project.id, "C", spec)
-    old = db.acquire(project.id, "old", 30)
+    old = db.acquire(project.id, "old", 30, max_workers=2)
     a = db.claim(old, set())
     assert a and a.sequence == 1
     second = db.claim(old, {a.id})
@@ -75,6 +75,7 @@ def test_concurrent_ids_fifo_and_takeover_with_live_worker(tmp_path: Path) -> No
         with connect_write(store.path) as conn:
             conn.execute("UPDATE project_dispatchers SET expires_at=0")
         new = db.acquire(project.id, "new", 30)
+        assert db.get(project.id).max_workers == 2
         assert new.generation > old.generation
         with pytest.raises(ProjectConflict, match=r"expired|replaced"):
             db.transition(old, second, status=JobStatus.READY)
@@ -85,7 +86,7 @@ def test_concurrent_ids_fifo_and_takeover_with_live_worker(tmp_path: Path) -> No
         with pytest.raises(ProjectConflict, match="no eligible freeze"):
             db.transition(new, adopted, status=JobStatus.READY)
         db.transition(new, adopted, status=JobStatus.FREEZING, phase="freeze")
-        db.update_project(project, accepted_sha="b" * 40)
+        db.update_project(db.get(project.id), accepted_sha="b" * 40)
         third = db.claim(new, set())
         assert third and third.id == c.id and third.start_sha == "b" * 40
         assert db.task(project.id, a.id).start_sha == "a" * 40
@@ -102,6 +103,65 @@ def test_concurrent_ids_fifo_and_takeover_with_live_worker(tmp_path: Path) -> No
         assert db.task(project.id, a.id).status == JobStatus.DEVELOPING
     finally:
         manager.release(ownership)
+
+
+def test_dispatcher_resize_counts_old_workers_and_keeps_legacy_inputs(tmp_path: Path) -> None:
+    store = SQLiteStore(tmp_path / "state.db")
+    db = store.projects
+    project = active(store, tmp_path)
+    # Existing projects carry their frozen input digest and no capacity field.
+    with connect_write(store.path) as conn:
+        conn.execute("UPDATE projects SET payload_json=json_remove(payload_json,'$.max_workers')")
+    assert db.get(project.id).max_workers == 8
+    spec = TaskSpec(goal="change", checks=project.checks.checks)
+    jobs = [db.submit(project.id, str(n), spec) for n in range(10)]
+    original = db.acquire(project.id, "original", 30)
+    claimed = set()
+    for job in jobs[:8]:
+        worker = db.claim(original, claimed)
+        assert worker and worker.id == job.id
+        claimed.add(worker.id)
+    assert db.claim(original, claimed) is None
+
+    sessions = SessionService(store)
+    first = jobs[0]
+    sessions.create(str(tmp_path), session_id=first.session_id)
+    task = sessions.start_task(first.session_id, spec.goal, task_id=first.runtime_id)
+    manager = ExecutionOwnershipManager(store)
+    owner = manager.acquire(
+        session_id=first.session_id,
+        task_id=task.id,
+        owner_id="old-worker",
+        repository=task.repository,
+    )
+    try:
+        db.release(original)
+        reduced = db.acquire(project.id, "replacement", 30, max_workers=2)
+        with pytest.raises(ProjectConflict, match="another dispatcher"):
+            db.acquire(project.id, "rival", 30, max_workers=1)
+        # One old execution and one resumed reservation fill the new limit.
+        adopted = db.claim(reduced, set())
+        assert adopted and adopted.id == jobs[1].id
+        assert db.claim(reduced, {adopted.id}) is None
+    finally:
+        manager.release(owner)
+    resumed = db.claim(reduced, {adopted.id})
+    assert resumed and resumed.id == first.id
+    assert db.claim(reduced, {adopted.id, resumed.id}) is None
+    db.release(reduced)
+    with pytest.raises(ValueError):
+        db.acquire(project.id, "invalid", 30, max_workers=0)
+    assert db.get(project.id).max_workers == 2
+
+    expanded = db.acquire(project.id, "expanded", 30, max_workers=10)
+    claimed.clear()
+    for job in jobs:
+        worker = db.claim(expanded, claimed)
+        assert worker and worker.id == job.id and worker.start_sha == project.accepted_sha
+        claimed.add(worker.id)
+    persisted = ProjectService(SQLiteStore(store.path)).projects.get(project.id)
+    assert persisted.max_workers == 10 and persisted.config_digest == project.config_digest
+    db.release(expanded)
 
 
 def test_v11_upgrade_keeps_existing_session_and_task(tmp_path: Path) -> None:

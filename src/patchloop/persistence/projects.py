@@ -25,6 +25,7 @@ from patchloop.project.models import (
     ScopeDeclarations,
     TaskSpec,
     UserTurnRef,
+    WorkerLimit,
     check_snapshot,
     effective_declarations,
     now,
@@ -82,6 +83,17 @@ def _project(db: sqlite3.Connection, project_id: str) -> Project:
     if row is None:
         raise KeyError(f"unknown project: {project_id}")
     return Project.model_validate_json(row[0])
+
+
+def _save_project(db: sqlite3.Connection, project: Project, **changes: Any) -> Project:
+    updated = project.model_copy(update={**changes, "version": project.version + 1})
+    result = db.execute(
+        "UPDATE projects SET version=?,payload_json=? WHERE id=? AND version=?",
+        (updated.version, updated.model_dump_json(), project.id, project.version),
+    )
+    if result.rowcount != 1:
+        raise ProjectConflict("project changed concurrently")
+    return updated
 
 
 def _tasks(db: sqlite3.Connection, project_id: str) -> list[ProjectTask]:
@@ -347,15 +359,8 @@ class ProjectStore:
             "reason",
         }:
             raise ProjectConflict("project inputs are immutable")
-        updated = project.model_copy(update={**changes, "version": project.version + 1})
         with connect_write(self.path) as db:
-            result = db.execute(
-                "UPDATE projects SET version=?,payload_json=? WHERE id=? AND version=?",
-                (updated.version, updated.model_dump_json(), project.id, project.version),
-            )
-            if result.rowcount != 1:
-                raise ProjectConflict("project changed concurrently")
-        return updated
+            return _save_project(db, project, **changes)
 
     def submit(self, project_id: str, request_id: str, spec: TaskSpec) -> ProjectTask:
         if not re.fullmatch(r"[\w.:-]{1,128}", request_id):
@@ -539,15 +544,21 @@ class ProjectStore:
         with connect(self.path) as db:
             return _unsettled(db, ids)
 
-    def acquire(self, project_id: str, owner: str, ttl: float) -> Dispatcher:
+    def acquire(
+        self, project_id: str, owner: str, ttl: float, *, max_workers: int | None = None
+    ) -> Dispatcher:
         with connect_write(self.path) as db:
-            _project(db, project_id)
+            project = _project(db, project_id)
             row = db.execute(
                 "SELECT generation,expires_at FROM project_dispatchers WHERE project_id=?",
                 (project_id,),
             ).fetchone()
             if row and row[1] > time.time():
                 raise ProjectConflict("another dispatcher holds this project")
+            if max_workers is not None:
+                limit = TypeAdapter(WorkerLimit).validate_python(max_workers)
+                if limit != project.max_workers:
+                    _save_project(db, project, max_workers=limit)
             generation = row[0] + 1 if row else 1
             db.execute(
                 "INSERT OR REPLACE INTO project_dispatchers VALUES(?,?,?,?)",
@@ -596,16 +607,22 @@ class ProjectStore:
                 raise ProjectConflict("project has no active verified base")
             row = db.execute(
                 """
-                WITH live AS (
-                    SELECT DISTINCT e.session_id FROM executions e JOIN project_tasks j
+                WITH excluded(id) AS (SELECT value FROM json_each(:excluded)),
+                live AS (
+                    SELECT DISTINCT j.id FROM executions e JOIN project_tasks j
                       ON j.session_id=e.session_id
                     WHERE j.project_id=:project AND e.lease_expires_at>:now
                       AND e.task_id IN ('project-dev-'||j.id,'workspace-maintenance-'||j.id)
                       AND e.status IN ('claimed','running','waiting_for_approval','paused')
                 ), occupied AS (
-                    SELECT session_id FROM live UNION
-                    SELECT session_id FROM project_tasks
+                    SELECT id FROM live UNION
+                    SELECT id FROM project_tasks
                     WHERE project_id=:project AND status='developing'
+                ), running AS (
+                    -- During takeover some old reservations have no live worker. Resume them
+                    -- only as live executions and this dispatcher's in-flight work leave room.
+                    SELECT id FROM live UNION
+                    SELECT id FROM occupied WHERE id IN (SELECT id FROM excluded)
                 )
                 SELECT j.payload_json FROM project_tasks j
                 LEFT JOIN approvals a ON a.id=j.approval_id
@@ -614,15 +631,17 @@ class ProjectStore:
                        OR (j.status='waiting_for_approval' AND a.status!='pending'
                            AND json_extract(j.payload_json,'$.phase')
                                NOT IN ('freeze','integration','rework')))
-                  AND j.id NOT IN (SELECT value FROM json_each(:excluded))
-                  AND j.session_id NOT IN (SELECT session_id FROM live)
-                  AND (j.status='developing' OR (SELECT COUNT(*) FROM occupied)<2)
+                  AND j.id NOT IN (SELECT id FROM excluded)
+                  AND j.id NOT IN (SELECT id FROM live)
+                  AND ((SELECT COUNT(*) FROM occupied) < :max_workers OR
+                       (j.status='developing' AND (SELECT COUNT(*) FROM running) < :max_workers))
                 ORDER BY j.sequence LIMIT 1
                 """,
                 {
                     "project": project.id,
                     "now": now().isoformat(),
                     "excluded": json.dumps(sorted(excluded)),
+                    "max_workers": project.max_workers,
                 },
             ).fetchone()
             if row is None:

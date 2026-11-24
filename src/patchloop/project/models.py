@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -165,6 +166,7 @@ class JobStatus(StrEnum):
 
 RECEIPT_MODES = ("receipt_optional_v1", "receipt_required_v1")
 WORK_SHARING_MODES = ("shared_work_v1", *RECEIPT_MODES)
+WorkerLimit = Annotated[int, Field(strict=True, ge=1, le=sys.maxsize)]
 CoordinationMode = Literal[
     "off",
     "intent_advisory_v1",
@@ -186,6 +188,7 @@ class Project(FrozenModel):
     checks: Checks
     execution: TaskExecutionConfig
     coordination: CoordinationMode = "off"
+    max_workers: WorkerLimit = 8
     env_file: Path | None
     policy_fingerprint: str
     config_digest: str

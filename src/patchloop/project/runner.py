@@ -43,6 +43,7 @@ class ProjectRunner:
         *,
         interval: float = 0.5,
         ttl: float = 30.0,
+        max_workers: int | None = None,
     ):
         self.service = service
         self.store = service.store
@@ -50,10 +51,13 @@ class ProjectRunner:
         self.runtime = runtime
         self.interval = interval
         self.ttl = ttl
+        self.max_workers = max_workers
 
     def run(self, project_id: str, stop: Event | None = None) -> None:
         stop = stop if stop is not None else Event()
-        lease = self.projects.acquire(project_id, uuid4().hex, self.ttl)
+        lease = self.projects.acquire(
+            project_id, uuid4().hex, self.ttl, max_workers=self.max_workers
+        )
         done = Event()
         lost = Event()
 
@@ -71,7 +75,11 @@ class ProjectRunner:
         freeze: tuple[str, Future[None]] | None = None
         delivery: tuple[str, Future[None]] | None = None
         try:
-            with ThreadPoolExecutor(max_workers=4, thread_name_prefix="project-worker") as pool:
+            development_slots = self.projects.get(project_id).max_workers
+            # One freeze and one integration can progress even when every developer is busy.
+            with ThreadPoolExecutor(
+                max_workers=development_slots + 2, thread_name_prefix="project-worker"
+            ) as pool:
                 try:
                     while not stop.is_set():
                         if lost.is_set():
@@ -110,7 +118,7 @@ class ProjectRunner:
                                         self._record_result(
                                             lease, job, self.store.get_task(job.runtime_id)
                                         )
-                            while not stop.is_set() and len(futures) < 2:
+                            while not stop.is_set() and len(futures) < development_slots:
                                 claimed = self.projects.claim(lease, set(futures))
                                 if claimed is None:
                                     break

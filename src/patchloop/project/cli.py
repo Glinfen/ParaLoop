@@ -240,6 +240,14 @@ def result(
 def run(
     ctx: typer.Context,
     project_id: Annotated[str | None, typer.Argument()] = None,
+    max_workers: Annotated[
+        int | None,
+        typer.Option(
+            "--max-workers",
+            min=1,
+            help="Concurrent development tasks. Saved per project, initially 8.",
+        ),
+    ] = None,
     review: Annotated[
         bool, typer.Option("--review", help="Present pending approvals in this terminal.")
     ] = False,
@@ -251,7 +259,9 @@ def run(
         service = checkout.service
         project_id = checkout.project(project_id).id
         workspace = WorkspaceServices(service.store.path.parent.parent)
-        runner = ProjectRunner(service, lambda task: _session_runtime_service(workspace, task))
+        runner = ProjectRunner(
+            service, lambda task: _session_runtime_service(workspace, task), max_workers=max_workers
+        )
         if review:
             run_with_review(runner, project_id)
         else:

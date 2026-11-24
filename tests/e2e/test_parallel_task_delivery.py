@@ -27,6 +27,7 @@ from patchloop.project.delivery import ProjectIntegrator
 from patchloop.project.models import (
     ArtifactManifest,
     Dispatcher,
+    IntentScope,
     JobStatus,
     Project,
     ProjectConflict,
@@ -227,6 +228,135 @@ def test_failed_base_check_never_creates_ref(repo: Path) -> None:
     assert GitAdapter().project_head(repo, project["project_id"]) is None
 
 
+def test_default_eight_workers_queue_the_ninth_and_deliver_while_full(repo: Path) -> None:
+    initial, _ = initialization(repo, coordination="intent_advisory_v1")
+    assert initial["max_workers"] == 8
+    store = SQLiteStore(repo / ".patchloop" / "patchloop.db")
+    service = ProjectService(store)
+    project = service.projects.get(initial["project_id"])
+    entered = {n: Event() for n in range(1, 10)}
+    calls = dict.fromkeys(entered, 0)
+    release_first, release_others, stop = Event(), Event(), Event()
+    related = {3, 6, 8}
+    usage = ModelUsage(
+        input_tokens=40,
+        output_tokens=10,
+        cost_status="estimated",
+        input_tokens_reported=True,
+        output_tokens_reported=True,
+    )
+
+    def submit(n: int) -> ProjectTask:
+        scopes = ()
+        if n == 1 or n in related:
+            scopes = (
+                IntentScope(
+                    kind="api", key="GET /reports", operation="rename" if n == 1 else "extend"
+                ),
+            )
+        return service.projects.submit(
+            project.id, str(n), TaskSpec(goal=str(n), checks=project.checks.checks, scopes=scopes)
+        )
+
+    def environment(task: Task) -> SessionService:
+        n = int(task.goal.splitlines()[0])
+
+        class Worker:
+            name = "concurrency-test"
+            binding = task.execution.provider
+
+            def complete(
+                self, messages: list[ModelMessage], tools: list[ToolSpec]
+            ) -> ModelResponse:
+                calls[n] += 1
+                entered[n].set()
+                if not (release_first if n == 1 else release_others).wait(480):
+                    raise RuntimeError("worker barrier timed out")
+                if n == 1 and calls[n] <= 2:
+                    path = ("tracked.txt", "check.py")[calls[n] - 1]
+                    return ModelResponse(
+                        tool_calls=[ToolCall(name="read_file", arguments={"path": path})],
+                        usage=usage,
+                    )
+                return ModelResponse(content="Done", usage=usage)
+
+        return cli._session_runtime_service(cli.WorkspaceServices(repo), task, provider=Worker())
+
+    jobs = {n: submit(n) for n in range(1, 9)}
+    runner = ProjectRunner(service, environment, interval=0.1)
+    approvals = ApprovalService(store)
+
+    def wait_for(predicate: Callable[[], bool], *, hold_first_freeze: bool = False) -> None:
+        deadline = time.monotonic() + 240
+        while not predicate():
+            if dispatch.done():
+                dispatch.result()
+                pytest.fail("dispatcher stopped before the worker barrier")
+            tasks = service.projects.tasks(project.id)
+            for job in tasks:
+                assert job.status not in (
+                    JobStatus.ATTENTION,
+                    JobStatus.ENVIRONMENT_ERROR,
+                    JobStatus.FAILED,
+                ), (job.request_id, job.reason)
+                if (
+                    hold_first_freeze
+                    and job.id == jobs[1].id
+                    and job.phase in ("freeze", "integration")
+                ):
+                    continue
+                if job.approval_id and store.get_approval(job.approval_id).status == "pending":
+                    approvals.decide_current(job.approval_id, approved=True, source="test")
+            assert time.monotonic() < deadline, [
+                (j.request_id, j.status, j.phase, j.reason) for j in tasks
+            ]
+            time.sleep(0.1)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        dispatch = pool.submit(runner.run, project.id, stop)
+        try:
+            wait_for(lambda: all(entered[n].is_set() for n in jobs))
+            jobs[9] = submit(9)
+            queued = service.projects.task(project.id, jobs[9].id)
+            assert queued.status == JobStatus.QUEUED and queued.start_sha is None
+            with connect(store.path) as db:
+                writers = db.execute(
+                    "SELECT task_id,repository_path FROM workspace_leases WHERE lease_expires_at>? "
+                    "AND task_id IN (SELECT value FROM json_each(?))",
+                    (now().isoformat(), json.dumps([j.runtime_id for j in jobs.values()])),
+                ).fetchall()
+            assert {row[0] for row in writers} == {jobs[n].runtime_id for n in range(1, 9)}
+            assert len({row[1] for row in writers}) == 8
+            assert not entered[9].is_set()
+            release_first.set()
+            wait_for(entered[9].is_set, hold_first_freeze=True)
+            wait_for(
+                lambda: service.projects.task(project.id, jobs[1].id).status == JobStatus.DELIVERED
+            )
+            assert (
+                sum(j.status == JobStatus.DEVELOPING for j in service.projects.tasks(project.id))
+                == 8
+            )
+            assert service.result(project.id, [jobs[1].session_id])["commit"] == git(
+                repo, "rev-parse", project.ref
+            )
+            events = store.list_events(jobs[1].session_id)
+            admitted = {e.data.get("event_id") for e in events if e.type == "input/admitted"}
+            peers = [
+                d["task"]
+                for e in events
+                if e.type == "project/intent_advisory" and e.id in admitted
+                for d in e.data["declarations"]
+                if d["task"] != jobs[1].id
+            ]
+            assert sorted(peers) == sorted(jobs[n].id for n in related)
+        finally:
+            stop.set()
+            release_first.set()
+            release_others.set()
+            dispatch.result(timeout=120)
+
+
 def test_second_cli_submits_while_first_worker_holds_writer(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -399,12 +529,25 @@ def test_second_cli_submits_while_first_worker_holds_writer(
     assert command(repo, "result", "--branch", "demo/combined", expected=(11,))["commit"] is None
     with ThreadPoolExecutor(max_workers=1) as executor:
         dispatch = executor.submit(
-            app, args=["project", "--repo", str(repo), "run"], standalone_mode=False
+            app,
+            args=["project", "--repo", str(repo), "run", "--max-workers", "2"],
+            standalone_mode=False,
         )
         try:
             wait_until(entered["A"].is_set)
             rival = subprocess.run(
-                [sys.executable, "-m", "patchloop", "project", "--repo", str(repo), "run", p],
+                [
+                    sys.executable,
+                    "-m",
+                    "patchloop",
+                    "project",
+                    "--repo",
+                    str(repo),
+                    "run",
+                    p,
+                    "--max-workers",
+                    "1",
+                ],
                 capture_output=True,
                 text=True,
                 timeout=25,
@@ -418,6 +561,7 @@ def test_second_cli_submits_while_first_worker_holds_writer(
                 repo, "init", "--checks", str(repo.parent / "checks.json"), "--sandbox", "local"
             )
             assert resumed["accepted_sha"] == projection["accepted_sha"]
+            assert resumed["max_workers"] == 2
             q = external_submit("Q")
             wait_until(
                 lambda: store.projects.task(p, q["project_task_id"]).status == JobStatus.WAITING
@@ -792,8 +936,8 @@ def test_directed_handoff_on_fresh_requests_across_approval_resumes(repo: Path) 
     project = store.projects.get(projection["project_id"])
     service = ProjectService(store)
     lease = store.projects.acquire(project.id, "handoff-test", 600)
-    received: dict[str, list[list[dict]]] = {"A": [], "B": []}
-    channels = {"A": "received_propose", "B": "conflict"}
+    received: dict[str, list[list[dict]]] = {label: [] for label in ("A", "B", "C", "D")}
+    channels = {"A": "project/received_propose", "B": "project/conflict"}
     jobs = {}
 
     def environment(task: Task) -> SessionService:
@@ -814,10 +958,10 @@ def test_directed_handoff_on_fresh_requests_across_approval_resumes(repo: Path) 
                 ]
                 received[label].append(notices)
                 turn = len(received[label])
-                signal = next(
-                    (n for n in notices if n["kind"] == "project/" + channels[label]), None
-                )
-                if turn == 1:
+                signal = next((n for n in notices if n["kind"] == channels.get(label)), None)
+                if label == "D" and turn == 1:
+                    call = ToolCall(name="read_file", arguments={"path": "check.py"})
+                elif turn == 1:
                     call = ToolCall(
                         name="replace_text",
                         arguments={"path": "tracked.txt", "old_text": "initial", "new_text": label},
@@ -931,6 +1075,19 @@ def test_directed_handoff_on_fresh_requests_across_approval_resumes(repo: Path) 
     )
     assert "no longer current" in channel.send(args)
     assert not channel.next_messages()
+
+    # D has three older siblings. Admit two briefs first and carry the third to its next turn.
+    for label, before in (("C", "replace_text"), ("D", "create_file")):
+        jobs[label] = store.projects.submit(
+            project.id, label, TaskSpec(goal=label, checks=project.checks.checks)
+        )
+        until_wait(label, before)
+    first, second = received["D"]
+    assert [n["peer"] for n in first if n["kind"] == "project/brief"] == [
+        jobs["A"].id,
+        jobs["B"].id,
+    ]
+    assert any(n["kind"] == "project/brief" and n["peer"] == jobs["C"].id for n in second)
 
 
 @pytest.mark.parametrize("mode", ["peer_notes_v1", "shared_work_v1"])

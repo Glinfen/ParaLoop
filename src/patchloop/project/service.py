@@ -310,6 +310,7 @@ class ProjectService:
         return {
             "project_id": project.id,
             "coordination": project.coordination,
+            "max_workers": project.max_workers,
             "status": project.status,
             "phase": project.phase,
             "reason": project.reason,

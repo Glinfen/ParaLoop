@@ -1,4 +1,4 @@
-"""A bounded, advisory exchange between two live development tasks on the same base."""
+"""Pairwise observations and short exchanges among a project's live development tasks."""
 
 from __future__ import annotations
 
@@ -197,6 +197,8 @@ class DirectedCoordination:
                         )
                     if not self._admitted(brief):
                         messages.append(brief)
+                        if len(messages) >= 2:
+                            return messages
                 for conflict in self._conflicts(own, peer):
                     incoming = self._inbox(conflict)
                     if incoming:

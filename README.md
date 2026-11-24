@@ -11,7 +11,7 @@ PatchLoop 默认以只读权限启动。文件写入和命令执行必须显式�
 
 ## 在同一仓库从多个会话提交任务
 
-一个任务还在改代码时，可以另开终端提交下一个任务。每次 `session launch` 都会创建独立会话并立即返回 `session_id`。当前每个仓库最多同时开发两个任务，其余任务排队。开发在独立的 Git worktree 中进行，用户工作目录里未提交的改动保留在原处。
+一个任务还在改代码时，可以另开终端提交下一个任务。每次 `session launch` 都会创建独立会话并立即返回 `session_id`。每个项目默认最多同时开发 **8 个任务**。名额用满后，新任务按提交顺序排队。每个开发任务都有独立的 Git worktree，用户工作目录里未提交的改动保留在原处。
 
 **第一次使用**，在本功能分支的检出目录用 `python -m pip install -e .` 安装 PatchLoop，按下文准备沙箱和模型配置。进入已有提交的目标仓库，登记一条已经能通过的回归命令，再启动调度器。Git 需要支持 `merge-tree --write-tree`。下面以 Python 项目为例，`providers.toml` 和 `.env` 也可以使用绝对路径。
 
@@ -21,6 +21,8 @@ patchloop project run --review
 ```
 
 `init` 返回 `waiting_for_approval` 时，接着执行第二条命令。这个终端会显示操作、参数和工作区，由你逐项确认。看到 `Project ready` 后就可以发任务。调度器退出后，在同一仓库重新运行 `patchloop project run --review` 即可继续处理队列。
+
+要调整并发数，可以在启动调度器时运行 `patchloop project run --review --max-workers 4`。这个正整数设置按项目保存，重启后沿用，可用 `patchloop project status` 的 `max_workers` 查看。冻结和集成各有一个独立名额，开发名额用满时也能继续验收、逐个发布已经就绪的任务。
 
 **开发时**，在两个终端分别运行下面的一条命令。两个终端可以在同一目录，也可以在该仓库的不同 worktree。示例中的测试路径应换成目标项目已有的验收用例。省略 `--` 及后面的命令会沿用项目回归检查。
 
