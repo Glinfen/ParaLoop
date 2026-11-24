@@ -27,9 +27,11 @@ from patchloop.execution.models import (
     ControlStatus,
 )
 from patchloop.memory.notes import TaskNoteContentV1
+from patchloop.persistence.projects import expired_project_observation
 from patchloop.persistence.resources import StoreResources
 from patchloop.persistence_contracts import (
     ControlRequested,
+    ExpiredObservation,
     LeaseGuard,
     ProviderRequestStatus,
     StateConsistencyError,
@@ -459,6 +461,10 @@ def _admit_inputs_tx(
     if task.session_id is None:
         return
     for event_id in checkpoint.admitting_event_ids:
+        if task.id.startswith("project-dev-") and expired_project_observation(
+            connection, task.id, event_id
+        ):
+            raise ExpiredObservation(event_id)
         journal.append_once_tx(
             resources,
             connection,

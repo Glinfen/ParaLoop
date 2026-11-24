@@ -162,6 +162,14 @@ class SubmissionConflict(ContractError):
         self.client_submission_id = client_submission_id
 
 
+class ExpiredObservation(ContractError):
+    code = "expired_observation"
+
+    def __init__(self, event_id: str) -> None:
+        super().__init__("advisory expired before input admission", event_id=event_id)
+        self.event_id = event_id
+
+
 class InputRevisionConflict(ContractError):
     code = "input_revision_conflict"
 
@@ -436,7 +444,13 @@ class SessionStore(Protocol):
 
     def get_session(self, session_id: str) -> Session: ...
 
-    def append_turn(self, turn: Turn, *, expected_version: int | None = None) -> Turn: ...
+    def append_turn(
+        self,
+        turn: Turn,
+        *,
+        expected_version: int | None = None,
+        expected_task_id: str | None = None,
+    ) -> Turn: ...
 
     def list_turns(self, session_id: str, *, after_sequence: int = 0) -> list[Turn]: ...
 

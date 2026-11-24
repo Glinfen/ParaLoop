@@ -41,7 +41,15 @@ git show --stat delivery/batch-1
 
 提交按队列逐个集成。每个候选版本都基于最新已交付提交，重跑项目回归，以及本任务和此前已交付任务的验收检查。遇到文本冲突或可复现的联合检查失败时，调度器最多派发一次定向修复。修复仍未通过，上一版已验证提交继续可用，`project status` 给出失败原因。隔离和集成分别沿用 [Git worktree](https://git-scm.com/docs/git-worktree) 和 [GitHub 合并队列](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue) 的做法。
 
-下一版计划在 PatchLoop 协调层内比较两个任务对同一接口或符号声明的操作，提前提醒潜在冲突，并将各会话里的用户补充和联用检查带入交付流程。[并行任务协调开发方案](src/patchloop/project/COORDINATION_PLAN.md)
+要在开发期间收到提醒，新建项目时加 `--coordination intent_advisory_v1`。例如 A 提交时传 `--scope 'api:GET /reports=rename'`，B 传 `--scope 'api:GET /reports=extend'`。两者同时开发时，各自在下一次模型请求中看到这处潜在冲突，可以继续工作。工作者也可以在更新计划时声明范围。没有声明的任务照常运行。提醒默认关闭，已初始化项目沿用创建时的配置。
+
+要验证组合行为，给后提交的任务传 `--joint-checks joint.json`。下面的文件把 B 和 A 的会话关联起来。脚本应已存在于提交 B 时的已接受版本中，并能用断言验证两项功能一起工作。
+
+```json
+[{"with_session": "<A 的 session_id>", "command": ["python", "checks/pagination_and_export.py"]}]
+```
+
+先就绪的一项仍可单独交付。两项改动首次出现在同一候选提交时开始执行联用检查，此后每个包含二者的候选提交都继承它。`project result` 的 `accepted_checks` 给出已接受提交的 SHA、检查命令和回执。`joint_status` 为 `not_registered` 表示用户尚未登记专项联用检查，`passed` 表示相应断言在该提交确实通过。用户通过 `session send` 补充的要求随产物冻结，返工时可以按任务和消息 ID 找回原话。[协调与交付细节](src/patchloop/project/COORDINATION_PLAN.md)
 
 ## 功能
 

@@ -5,15 +5,28 @@ from __future__ import annotations
 import json
 import subprocess
 from collections.abc import Iterator
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 from patchloop.events import SessionEvent, journal_event_id
+from patchloop.execution.policy import digest
 from patchloop.project.conflict_probe import Conflict, ConflictProbe, WorkerEdits
-from patchloop.project.models import JobStatus, Project, ProjectConflict, ProjectTask
+from patchloop.project.models import (
+    IntentScope,
+    Project,
+    ProjectConflict,
+    ProjectTask,
+    ScopeDeclarations,
+)
 from patchloop.project.service import ProjectService
 from patchloop.tools.base import PermissionLevel, Tool, ToolContext, ToolInputModel
+from patchloop.tools.plan import (
+    RewriteTodoListInput,
+    RewriteTodoListTool,
+    UpdatePlanInput,
+    UpdatePlanTool,
+)
 from patchloop.workspace.git import GitError
 from patchloop.workspace.ownership import WorkspaceConflict
 
@@ -26,13 +39,36 @@ class HandoffInput(ToolInputModel):
 
 
 def is_live(job: ProjectTask) -> bool:
-    return (
-        not job.repair_for
-        and not job.cancel_requested
-        and job.start_sha is not None
-        and job.phase == "development"
-        and job.status in {JobStatus.DEVELOPING, JobStatus.WAITING}
-    )
+    return job.live_development
+
+
+_SCOPES_HELP = (
+    "Optional complete list of changes to shared targets. Omit to retain, use [] to withdraw."
+)
+
+
+class ScopedPlanInput(UpdatePlanInput):
+    scopes: ScopeDeclarations | None = Field(default=None, description=_SCOPES_HELP)
+
+
+class ScopedTodoInput(RewriteTodoListInput):
+    scopes: ScopeDeclarations | None = Field(default=None, description=_SCOPES_HELP)
+
+
+def enable_scope_schemas(tools: list[Tool]) -> None:
+    for tool in tools:
+        if isinstance(tool, UpdatePlanTool):
+            tool.input_model = ScopedPlanInput
+        elif isinstance(tool, RewriteTodoListTool):
+            tool.input_model = ScopedTodoInput
+
+
+def intent_conflict(left: IntentScope, right: IntentScope) -> str | None:
+    if left.target != right.target:
+        return None
+    destructive = {"remove", "rename", "replace", "migrate"}
+    count = int(left.operation in destructive) + int(right.operation in destructive)
+    return (None, "may_break_existing_use", "divergent_rewrite")[count]
 
 
 class DirectedCoordination:
@@ -69,7 +105,7 @@ class DirectedCoordination:
             journal_event_id("project/" + event, job.runtime_id, issue)
         )
 
-    def _record(self, event: str, issue: str, data: dict) -> SessionEvent:
+    def _record(self, event: str, issue: str, data: dict[str, Any]) -> SessionEvent:
         event_type = "project/" + event
         return self.store.append_event(
             SessionEvent(
@@ -220,6 +256,77 @@ class DirectedCoordination:
         return "The peer or these edits are no longer current. Continue independently."
 
 
+class IntentAdvisory(DirectedCoordination):
+    def next_messages(self) -> list[SessionEvent]:
+        by_job = self.store.projects.live_intents(self.project.id, self.job.id)
+        if not by_job:
+            return []
+        own = by_job[self.job.id]
+        messages: list[SessionEvent] = []
+
+        def offer(kind: str, payload: dict[str, Any]) -> None:
+            key = digest({"project": self.project.id, **payload})
+            event = self._stored(self.job, kind, key) or self._record(
+                kind, key, {"recipient_task": self.job.id, **payload}
+            )
+            if not self._admitted(event):
+                messages.append(event)
+
+        for peer, other in by_job.items():
+            if peer == self.job.id:
+                continue
+            for target in sorted(own.keys() & other.keys()):
+                rule = intent_conflict(own[target].scope, other[target].scope)
+                if rule:
+                    offer(
+                        "intent_advisory",
+                        {
+                            "target_kind": target[0],
+                            "key": target[1],
+                            "rule": rule,
+                            "declarations": [
+                                {
+                                    "task": job_id,
+                                    "operation": entry.scope.operation,
+                                    "source": entry.source,
+                                    "revision": entry.revision,
+                                }
+                                for job_id, entry in sorted(
+                                    ((self.job.id, own[target]), (peer, other[target]))
+                                )
+                            ],
+                        },
+                    )
+                    if len(messages) >= 2:
+                        return messages
+        try:
+            for local, sibling in self._peers():
+                for c in self._conflicts(local, sibling):
+                    offer(
+                        "text_advisory",
+                        {
+                            "first": c.first.id,
+                            "later": c.later.id,
+                            "path": c.path,
+                            "version": c.version,
+                            "excerpt": c.excerpt,
+                        },
+                    )
+                    if len(messages) >= 2:
+                        return messages
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            GitError,
+            WorkspaceConflict,
+            ProjectConflict,
+            subprocess.TimeoutExpired,
+        ):
+            pass  # Edits can move during the probe. Delivery verifies the actual candidate.
+        return messages
+
+
 class CoordinateTaskTool(Tool):
     name = "coordinate_task"
     description = (
@@ -232,13 +339,13 @@ class CoordinateTaskTool(Tool):
     def __init__(self, channel: DirectedCoordination):
         self.channel = channel
 
-    def run(self, arguments: HandoffInput, context: ToolContext) -> str:
+    def run(self, arguments: BaseModel, context: ToolContext) -> str:
         if (
             context.task_id != self.channel.job.runtime_id
             or context.session_id != self.channel.job.session_id
         ):
             raise PermissionError("project worker identity mismatch")
-        return self.channel.send(arguments)
+        return self.channel.send(HandoffInput.model_validate(arguments))
 
 
 def present(event: SessionEvent) -> str:

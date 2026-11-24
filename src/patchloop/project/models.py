@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
 
 from patchloop.domain import TaskExecutionConfig
 from patchloop.execution.policy import ResourceKind, ResourceSelector, digest, normalize_command
@@ -54,9 +56,57 @@ class Checks(FrozenModel):
         return value
 
 
+class JointCheck(FrozenModel):
+    with_session: str = Field(min_length=1, max_length=160)
+    command: tuple[str, ...]
+    check_paths: tuple[str, ...] = Field(default=(), max_length=128, exclude_if=lambda v: not v)
+
+    @field_validator("command")
+    @classmethod
+    def validate_command(cls, argv: tuple[str, ...]) -> tuple[str, ...]:
+        return Checks.validate_commands((argv,))[0]
+
+    @field_validator("check_paths")
+    @classmethod
+    def validate_paths(cls, paths: tuple[str, ...]) -> tuple[str, ...]:
+        return Checks.validate_paths(paths)
+
+
+class IntentScope(FrozenModel):
+    kind: Literal["symbol", "api", "schema", "contract"]
+    key: str = Field(min_length=1, max_length=512)
+    operation: Literal["add", "extend", "modify", "remove", "rename", "replace", "migrate"]
+
+    @field_validator("key")
+    @classmethod
+    def qualified_key(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("scope key is empty")
+        return value.strip()
+
+    @property
+    def target(self) -> tuple[str, str]:
+        return self.kind, self.key
+
+
+def _unique_scopes(scopes: tuple[IntentScope, ...]) -> tuple[IntentScope, ...]:
+    if len({s.target for s in scopes}) != len(scopes):
+        raise ValueError("declare each scope target once")
+    return tuple(sorted(scopes, key=lambda s: s.target))
+
+
+ScopeDeclarations = Annotated[
+    tuple[IntentScope, ...], Field(max_length=16), AfterValidator(_unique_scopes)
+]
+
+
 class TaskSpec(Checks):
     goal: str = Field(min_length=1, max_length=16000)
     plan_text: str | None = Field(default=None, max_length=64000)
+    joint_checks: tuple[JointCheck, ...] = Field(
+        default=(), max_length=16, exclude_if=lambda v: not v
+    )
+    scopes: ScopeDeclarations = Field(default=(), exclude_if=lambda v: not v)
 
     @field_validator("goal")
     @classmethod
@@ -70,6 +120,16 @@ class TaskSpec(Checks):
         if self.plan_text:
             sections.append(self.plan_text)
         sections.append("Requested checks (argv)\n" + json.dumps(self.checks, ensure_ascii=False))
+        if self.scopes:
+            sections.append(
+                "User-declared targets\n"
+                + json.dumps([s.model_dump() for s in self.scopes], ensure_ascii=False)
+            )
+        if self.joint_checks:
+            sections.append(
+                "Acceptance on the integrated candidate once both sessions are present\n"
+                + json.dumps([c.model_dump() for c in self.joint_checks], ensure_ascii=False)
+            )
         return "\n\n".join(sections)
 
 
@@ -107,6 +167,7 @@ RECEIPT_MODES = ("receipt_optional_v1", "receipt_required_v1")
 WORK_SHARING_MODES = ("shared_work_v1", *RECEIPT_MODES)
 CoordinationMode = Literal[
     "off",
+    "intent_advisory_v1",
     "directed_v1",
     "peer_notes_v1",
     "shared_work_v1",
@@ -157,6 +218,18 @@ class Project(FrozenModel):
         return "workspace-maintenance-init-" + self.id
 
 
+class UserTurnRef(FrozenModel):
+    id: str
+    sequence: int
+    content_digest: str
+
+
+class FrozenUserInput(FrozenModel):
+    input_digest: str
+    consumed_sequence: int
+    turns: tuple[UserTurnRef, ...]
+
+
 class ArtifactManifest(FrozenModel):
     """The approved inputs to freezing, independent of the worker's moving HEAD."""
 
@@ -165,6 +238,7 @@ class ArtifactManifest(FrozenModel):
     excluded_paths: tuple[str, ...] = ()
     verification_ids: tuple[str, ...] = ()
     plan_id: str | None = None
+    user_input: FrozenUserInput | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class ProjectTask(FrozenModel):
@@ -195,6 +269,16 @@ class ProjectTask(FrozenModel):
     started_at: datetime | None = None
     updated_at: datetime = Field(default_factory=now)
     finished_at: datetime | None = None
+
+    @property
+    def live_development(self) -> bool:
+        return (
+            not self.repair_for
+            and not self.cancel_requested
+            and self.start_sha is not None
+            and self.phase == "development"
+            and self.status in (JobStatus.DEVELOPING, JobStatus.WAITING)
+        )
 
     @property
     def session_id(self) -> str:
@@ -253,11 +337,53 @@ class Dispatcher(FrozenModel):
     generation: int
 
 
+@dataclass(frozen=True)
+class Declaration:
+    scope: IntentScope
+    source: str
+    revision: str
+
+
+def effective_declarations(
+    job: ProjectTask, updates: Iterable[tuple[str, tuple[IntentScope, ...]]]
+) -> dict[tuple[str, str], Declaration]:
+    current: dict[tuple[str, str], Declaration] = {}
+    for call_id, scopes in updates:
+        # A replacement only changes the revision of targets that actually changed.
+        previous, current = current, {}
+        for scope in scopes:
+            prior = previous.get(scope.target)
+            current[scope.target] = (
+                prior if prior and prior.scope == scope else Declaration(scope, "worker", call_id)
+            )
+    current.update({s.target: Declaration(s, "user", job.input_digest) for s in job.spec.scopes})
+    return current
+
+
 class CheckSource(FrozenModel):
     owner: str
     revision: str
     commands: tuple[tuple[str, ...], ...]
     paths: tuple[str, ...] = ()
+    joint_checks: tuple[JointCheck, ...] = Field(default=(), exclude_if=lambda v: not v)
+    single_commands: tuple[tuple[str, ...], ...] = Field(default=(), exclude_if=lambda v: not v)
+
+    @classmethod
+    def for_candidate(cls, job: ProjectTask, sessions: set[str], initial_sha: str) -> CheckSource:
+        due = tuple(check for check in job.spec.joint_checks if check.with_session in sessions)
+        commands = job.spec.checks
+        paths = job.spec.check_paths
+        if due:
+            commands = tuple(dict.fromkeys((*commands, *(c.command for c in due))))
+            paths = tuple(dict.fromkeys((*paths, *(p for c in due for p in c.check_paths))))
+        return cls(
+            owner=job.id,
+            revision=job.checks_source_sha or job.start_sha or initial_sha,
+            commands=commands,
+            paths=paths,
+            joint_checks=due,
+            single_commands=job.spec.checks if due else (),
+        )
 
 
 class IntegrationAttempt(FrozenModel):
@@ -299,7 +425,9 @@ class IntegrationAttempt(FrozenModel):
 
     @property
     def commands(self) -> tuple[tuple[str, ...], ...]:
-        return tuple(dict.fromkeys(argv for source in self.sources for argv in source.commands))
+        single = (argv for s in self.sources for argv in (s.single_commands or s.commands))
+        joint = (check.command for s in self.sources for check in s.joint_checks)
+        return tuple(dict.fromkeys((*single, *joint)))
 
     def publication(self, project: Project) -> dict[str, object]:
         prefix = project.ref.rsplit("/", 1)[0]

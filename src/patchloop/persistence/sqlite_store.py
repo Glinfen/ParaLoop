@@ -341,8 +341,19 @@ class SQLiteStore(SQLiteWorkspaceMixin):
             self._resources, session_id, expected_version=expected_version
         )
 
-    def append_turn(self, turn: Turn, *, expected_version: int | None = None) -> Turn:
-        return sessions.append_turn(self._resources, turn, expected_version=expected_version)
+    def append_turn(
+        self,
+        turn: Turn,
+        *,
+        expected_version: int | None = None,
+        expected_task_id: str | None = None,
+    ) -> Turn:
+        return sessions.append_turn(
+            self._resources,
+            turn,
+            expected_version=expected_version,
+            expected_task_id=expected_task_id,
+        )
 
     def list_turns(self, session_id: str, *, after_sequence: int = 0) -> list[Turn]:
         return sessions.list_turns(self._resources, session_id, after_sequence=after_sequence)

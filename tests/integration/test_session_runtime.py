@@ -258,6 +258,39 @@ def test_session_service_close_rejects_active_session(tmp_path: Path) -> None:
         service.close(session.id)
 
 
+def test_expected_worker_input_committed_before_completion_is_consumed(tmp_path, monkeypatch):
+    store = SQLiteStore(tmp_path / "state.db")
+    provider = FakeProvider(
+        [ModelResponse(content="Original conclusion"), ModelResponse(content="Revised conclusion")]
+    )
+    service = SessionService(
+        store, AgentRuntime(provider, ToolGateway(ToolContext(tmp_path), []), state_store=store)
+    )
+    session = service.create(str(tmp_path))
+    task = service.start_task(session.id, "Review", task_id="original")
+    complete = store.complete_task
+    received = []
+
+    def finish(proposed, step, summary, **kwargs):
+        if not received:
+            received.append(
+                service.append_message(
+                    session.id, "Keep both entry points.", expected_task_id=task.id
+                )
+            )
+        return complete(proposed, step, summary, **kwargs)
+
+    monkeypatch.setattr(store, "complete_task", finish)
+    assert service.resume(session.id).status == TaskStatus.COMPLETED
+    assert len(provider.requests) == 2 and any(
+        m.content == received[0].content for m in provider.requests[1][0]
+    )
+    assert store.get_checkpoint(task.id).consumed_input_sequence == received[0].sequence
+    assert [t.content for t in store.list_turns(session.id) if t.role == TurnRole.ASSISTANT] == [
+        "Revised conclusion"
+    ]
+
+
 def test_new_input_during_provider_call_cancels_stale_write(tmp_path: Path) -> None:
     repository = tmp_path / "repository"
     repository.mkdir()

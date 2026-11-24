@@ -108,7 +108,7 @@ from patchloop.sandbox import (
     create_command_sandbox,
 )
 from patchloop.security import RiskLevel, SecretRedactor
-from patchloop.session import SessionService
+from patchloop.session import SessionService, Turn
 from patchloop.storage import ArtifactStore, TaskNotFoundError
 from patchloop.tools import (
     ApplyPatchTool,
@@ -511,15 +511,25 @@ def _session_runtime_service(
         jedi_navigation=task.execution.python_navigation == "jedi_v1",
         python_index=task.execution.python_code_intelligence,
     )
-    channel = None
-    if project and project.coordination != "off":
-        from patchloop.project.coordination import CoordinateTaskTool, DirectedCoordination, present
+    channel: DirectedCoordination | None = None
+    shared: SharedWork | None = None
+    interface: InterfaceCoordination | None = None
+    if project and project.coordination != "off" and task.id.startswith("project-dev-"):
+        from patchloop.project.coordination import (
+            CoordinateTaskTool,
+            DirectedCoordination,
+            IntentAdvisory,
+            enable_scope_schemas,
+            present,
+        )
         from patchloop.project.models import RECEIPT_MODES, WORK_SHARING_MODES
         from patchloop.project.service import ProjectService
 
         job = services.store.projects.task(project.id, task.id.removeprefix("project-dev-"))
-        shared = None
-        if not job.repair_for and project.coordination == "directed_v1":
+        if not job.repair_for and project.coordination == "intent_advisory_v1":
+            enable_scope_schemas(tools)
+            channel = IntentAdvisory(ProjectService(services.store), project, job)
+        elif not job.repair_for and project.coordination == "directed_v1":
             channel = DirectedCoordination(ProjectService(services.store), project, job)
             tools.append(CoordinateTaskTool(channel))
         elif not job.repair_for:
@@ -538,8 +548,9 @@ def _session_runtime_service(
                     RespondInterface,
                 )
 
-                shared = InterfaceCoordination(ProjectService(services.store), project, job)
-                tools.append(RespondInterface(shared))
+                interface = InterfaceCoordination(ProjectService(services.store), project, job)
+                tools.append(RespondInterface(interface))
+                shared = interface
             else:
                 shared = SharedWork(ProjectService(services.store), project, job)
             channel = shared
@@ -556,10 +567,10 @@ def _session_runtime_service(
     gateway = ToolGateway(ToolContext(Path(task.repository), sandbox), tools, trace, policy)
     if channel is not None:
         gateway.step_observations = lambda: [(e, present(e)) for e in channel.next_messages()]
-        if shared is not None and project.coordination in WORK_SHARING_MODES:
+        if shared is not None and project and project.coordination in WORK_SHARING_MODES:
             gateway.context.shared_work_target = shared.target
-        if shared is not None and project.coordination in RECEIPT_MODES:
-            gateway.context.review_interface_write = shared.before_write
+        if interface is not None:
+            gateway.context.review_interface_write = interface.before_write
     runtime = AgentRuntime(
         provider,
         gateway,
@@ -1231,11 +1242,23 @@ def launch_project_task(
     request_id: Annotated[
         str | None, typer.Option("--request-id", help="Reuse this key when retrying a submission.")
     ] = None,
+    joint_checks: Annotated[
+        Path | None,
+        typer.Option(
+            "--joint-checks", help="JSON list of checks for this and an earlier session together."
+        ),
+    ] = None,
+    scope: Annotated[
+        list[str] | None,
+        typer.Option("--scope", help="Declare KIND:KEY=OPERATION; repeat for further targets."),
+    ] = None,
 ) -> None:
     """Queue a fresh session in the repository's running project and return immediately."""
     with project_errors():
         checkout = project_checkout(_services_from_context(context).repository)
-        job = launch_session(checkout, goal, command, request_id)
+        job = launch_session(
+            checkout, goal, command, request_id, joint_checks=joint_checks, scopes=scope
+        )
         owner = WorkspaceServices(checkout.service.store.path.parent.parent)
         _echo_json(
             _command_payload(
@@ -1560,6 +1583,23 @@ def start_session_task(
         _echo_task_result(services, session_id, result, exit_for_state=True)
 
 
+def _append_active_message(
+    services: WorkspaceServices,
+    job: ProjectTask | None,
+    session_id: str,
+    message: str,
+    submission_id: str | None = None,
+) -> Turn:
+    if job is None and services.session.active_task(session_id) is None:
+        raise ValueError(f"session {session_id} has no active task")
+    return services.session.append_message(
+        session_id,
+        message,
+        client_submission_id=submission_id,
+        expected_task_id=job.runtime_id if job else None,
+    )
+
+
 @session_app.command("send")
 def send_session_message(
     context: typer.Context,
@@ -1570,17 +1610,15 @@ def send_session_message(
     """Persist a message for the active Task."""
 
     try:
-        services, _ = _project_session_owner(_services_from_context(context), session_id)
-        if services.session.active_task(session_id) is None:
-            raise ValueError(f"session {session_id} has no active task")
-        turn = services.session.append_message(
-            session_id,
-            message,
-            client_submission_id=client_submission_id,
-        )
+        services, job = _project_session_owner(_services_from_context(context), session_id)
+        turn = _append_active_message(services, job, session_id, message, client_submission_id)
     except (RuntimeError, KeyError, OSError, TaskNotFoundError, ValueError) as exc:
         _command_error(exc)
-    task = services.session.active_task(session_id)
+    task = (
+        services.store.get_task(turn.task_id)
+        if job and turn.task_id
+        else services.session.active_task(session_id)
+    )
     _echo_json(
         _command_payload(
             services,
@@ -1884,10 +1922,10 @@ def enter_session(
 ) -> None:
     """Enter a lightweight persistent-message loop; use /exit to leave it."""
 
-    services = _services_from_context(context)
     try:
+        services, job = _project_session_owner(_services_from_context(context), session_id)
         services.session.get(session_id)
-    except (ContractError, KeyError, ValueError) as exc:
+    except (RuntimeError, KeyError, OSError, ValueError) as exc:
         _command_error(exc)
     if not services.json_output:
         typer.echo(f"Entered session {session_id}. Use /exit to leave without cancelling.")
@@ -1910,16 +1948,14 @@ def enter_session(
         if not message.strip():
             continue
         try:
-            if services.session.active_task(session_id) is None:
-                raise ValueError(f"session {session_id} has no active task")
-            turn = services.session.append_message(session_id, message)
+            turn = _append_active_message(services, job, session_id, message)
         except (ContractError, KeyError, TaskNotFoundError, ValueError) as exc:
             _command_error(exc)
         turn_payload = _command_payload(
             services,
             data=turn.model_dump(mode="json"),
             session_id=session_id,
-            task=services.session.active_task(session_id),
+            task=services.store.get_task(turn.task_id) if turn.task_id else None,
         )
         (_echo_json_line if services.json_output else _echo_json)(turn_payload)
 

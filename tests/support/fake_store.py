@@ -212,9 +212,15 @@ class FakeStore:
             raise ValueError("cancel request must use the cancel control kind")
         return self.request_control(request, expected_version=expected_version)
 
-    def append_turn(self, turn: Turn, *, expected_version: int | None = None) -> Turn:
+    def append_turn(
+        self,
+        turn: Turn,
+        *,
+        expected_version: int | None = None,
+        expected_task_id: str | None = None,
+    ) -> Turn:
         session = self.get_session(turn.session_id)
-        if session.status is SessionStatus.CLOSED:
+        if session.status is SessionStatus.CLOSED and expected_task_id is None:
             raise ValueError("cannot append a turn to a closed session")
         turns = self.turns.setdefault(session.id, [])
         if turn.client_submission_id is not None:
@@ -226,9 +232,18 @@ class FakeStore:
                     and existing.role is turn.role
                     and existing.resource_refs == turn.resource_refs
                     and (turn.task_id is None or existing.task_id == turn.task_id)
+                    and expected_task_id in (None, existing.task_id)
                 ):
                     return self._copy(existing)
                 raise SubmissionConflict(session.id, turn.client_submission_id)
+        if expected_task_id is not None and (
+            session.status is SessionStatus.CLOSED
+            or session.active_task_id != expected_task_id
+            or turn.task_id not in (None, expected_task_id)
+        ):
+            raise ValueError(
+                "session has no active task for this delivery; launch a follow-up task"
+            )
         self._check_version(session.id, session.version, expected_version)
         if turn.task_id is not None:
             task = self.get_task(turn.task_id)

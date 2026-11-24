@@ -211,17 +211,12 @@ class DeliveryStore:
                         paths=project.checks.check_paths,
                     )
                 ]
-                for covered in [*delivered, job]:
-                    sources.append(
-                        CheckSource(
-                            owner=covered.id,
-                            revision=covered.checks_source_sha
-                            or covered.start_sha
-                            or project.initial_sha,
-                            commands=covered.spec.checks,
-                            paths=covered.spec.check_paths,
-                        )
-                    )
+                coverage = [*delivered, job]
+                sessions = {member.session_id for member in coverage}
+                sources.extend(
+                    CheckSource.for_candidate(member, sessions, project.initial_sha)
+                    for member in coverage
+                )
                 assert job.artifact_sha
                 attempt = IntegrationAttempt(
                     job_id=job.id,

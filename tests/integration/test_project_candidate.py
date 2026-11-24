@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from patchloop.project.checks import CheckFailure, bind_check_sources, check_result
-from patchloop.project.models import CheckSource, identifier
+from patchloop.project.models import CheckSource, JointCheck, ProjectTask, TaskSpec, identifier
 from patchloop.project.rework import same_failure
 from patchloop.workspace.git import GitAdapter, GitCommandError, GitError, MergeConflict
 from patchloop.workspace.models import VerificationRecord
@@ -114,6 +114,41 @@ def test_task_needs_an_independent_executable_check(
     with pytest.raises(CheckFailure) as failure:
         bind_check_sources(GitAdapter(), root, base, (probe, task))
     assert failure.value.kind == "unbound_check"
+
+
+def test_joint_and_individual_checks_keep_separate_trust_requirements(
+    baseline: tuple[Path, str],
+) -> None:
+    root, base = baseline
+    git = GitAdapter()
+    valid = (sys.executable, "accept.py")
+    probe = (sys.executable, "--version")
+    project = CheckSource(owner="project", revision=base, commands=(probe,))
+
+    def source(single: tuple[str, ...], joint: tuple[str, ...]) -> CheckSource:
+        spec = TaskSpec(
+            goal="joint",
+            checks=(single,),
+            joint_checks=(JointCheck(with_session="peer", command=joint, check_paths=("oracle",)),),
+        )
+        job = ProjectTask(
+            project_id="p",
+            input_digest="d",
+            sequence=2,
+            request_id="b",
+            spec=spec,
+            checks_source_sha=base,
+        )
+        return CheckSource.for_candidate(job, {job.session_id, "peer"}, base)
+
+    for single, joint in ((valid, probe), (probe, valid)):
+        with pytest.raises(CheckFailure) as exc:
+            bind_check_sources(git, root, base, (project, source(single, joint)))
+        assert exc.value.kind == "unbound_check"
+    changed = git.build_commit(root, base, "change joint fixture", {"oracle": (b"other", 0o100644)})
+    with pytest.raises(CheckFailure, match="oracle") as exc:
+        bind_check_sources(git, root, changed, (project, source(valid, valid)))
+    assert exc.value.kind == "check_source_changed"
 
 
 @pytest.mark.parametrize(

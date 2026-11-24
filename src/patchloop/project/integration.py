@@ -169,6 +169,7 @@ class ArtifactFreezer:
                     checked_base=handle.base_revision if paths else self._no_change_base(workspace),
                     paths=paths,
                     excluded_paths=outputs,
+                    user_input=self.projects.freeze_user_input(job) if not job.repair_for else None,
                 )
             )
         elif job.manifest.paths != paths:

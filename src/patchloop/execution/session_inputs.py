@@ -18,6 +18,7 @@ from patchloop.execution.runtime_contracts import ExecutionLease
 from patchloop.execution.runtime_events import RuntimeEvents
 from patchloop.persistence import RuntimeCheckpoint
 from patchloop.persistence_contracts import (
+    ExpiredObservation,
     LeaseGuard,
     LeaseLost,
     ProviderRequestRecord,
@@ -145,7 +146,15 @@ class SessionInputService:
                 "pending_provider_request_id": None,
             }
         )
-        self._checkpoints.save_checkpoint(updated)
+        try:
+            self._checkpoints.save_checkpoint(updated)
+        except ExpiredObservation as exc:
+            remaining = [(e, body) for e, body in observations if e.id != exc.event_id]
+            if len(remaining) == len(observations):
+                raise
+            # The transaction rolled back all admissions. Rebuild from the original
+            # messages so a withdrawn advisory cannot leak into a provider request.
+            return self.consume(task, state, messages, observations=remaining)
         self._emit(
             "input.consumed",
             task,

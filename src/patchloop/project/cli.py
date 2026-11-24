@@ -13,6 +13,7 @@ from typing import Annotated
 from uuid import uuid4
 
 import typer
+from pydantic import TypeAdapter
 
 from patchloop.domain import TaskExecutionConfig
 from patchloop.execution.approvals import ApprovalService
@@ -22,6 +23,8 @@ from patchloop.persistence_contracts import ApprovalConflict, StaleVersion
 from patchloop.project.models import (
     Checks,
     CoordinationMode,
+    IntentScope,
+    JointCheck,
     Project,
     ProjectConflict,
     ProjectStatus,
@@ -111,7 +114,7 @@ def initialize(
     model: Annotated[str | None, typer.Option("--model")] = None,
     provider_config: Annotated[Path | None, typer.Option("--provider-config")] = None,
     env_file: Annotated[Path | None, typer.Option("--env-file")] = None,
-    coordination: Annotated[CoordinationMode, typer.Option("--coordination")] = "off",
+    coordination: Annotated[CoordinationMode | None, typer.Option("--coordination")] = None,
 ) -> None:
     with project_errors():
         checkout: ProjectCheckout = ctx.obj
@@ -163,11 +166,34 @@ def submit(
 
 
 def launch_session(
-    checkout: ProjectCheckout, goal: str, command: list[str] | None, request_id: str | None
+    checkout: ProjectCheckout,
+    goal: str,
+    command: list[str] | None,
+    request_id: str | None,
+    *,
+    joint_checks: Path | None = None,
+    scopes: list[str] | None = None,
 ) -> ProjectTask:
     project = checkout.project()
     checks = Checks(checks=(tuple(command),)) if command else project.checks
-    spec = TaskSpec(goal=goal, checks=checks.checks, check_paths=checks.check_paths)
+    declarations = []
+    for raw in scopes or ():
+        kind, sep, rest = raw.partition(":")
+        key, eq, operation = rest.rpartition("=")
+        if not sep or not eq:
+            raise ValueError("expected --scope KIND:KEY=OPERATION")
+        declarations.append(
+            IntentScope.model_validate(dict(kind=kind, key=key, operation=operation))
+        )
+    spec = TaskSpec(
+        goal=goal,
+        checks=checks.checks,
+        check_paths=checks.check_paths,
+        scopes=tuple(declarations),
+        joint_checks=TypeAdapter(tuple[JointCheck, ...]).validate_json(joint_checks.read_bytes())
+        if joint_checks is not None
+        else (),
+    )
     return checkout.service.projects.submit(
         project.id, uuid4().hex if request_id is None else request_id, spec
     )

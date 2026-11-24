@@ -9,19 +9,72 @@ import time
 from pathlib import Path
 from typing import Any
 
+from pydantic import TypeAdapter
+
 from patchloop.execution.policy import digest
 from patchloop.project.models import (
+    Declaration,
     Dispatcher,
+    FrozenUserInput,
+    IntentScope,
     JobStatus,
     Project,
     ProjectConflict,
     ProjectStatus,
     ProjectTask,
+    ScopeDeclarations,
     TaskSpec,
+    UserTurnRef,
     check_snapshot,
+    effective_declarations,
     now,
 )
 from patchloop.sqlite_support import connect, connect_write
+
+_scope_list: TypeAdapter[tuple[IntentScope, ...]] = TypeAdapter(ScopeDeclarations)
+
+
+def _job_intents(db: sqlite3.Connection, job: ProjectTask) -> dict[tuple[str, str], Declaration]:
+    rows = db.execute(
+        "SELECT call_id,json_extract(call_json,'$.arguments.scopes') FROM tool_calls "
+        "WHERE task_id=? AND json_extract(call_json,'$.name') "
+        "IN ('rewrite_todo_list','update_plan') AND json_type(call_json,'$.arguments.scopes') "
+        "= 'array' "
+        "AND json_extract(result_json,'$.success')=1 "
+        "ORDER BY rowid",
+        (job.runtime_id,),
+    )
+    return effective_declarations(
+        job, ((key, _scope_list.validate_json(scopes)) for key, scopes in rows)
+    )
+
+
+def expired_project_observation(db: sqlite3.Connection, task_id: str, event_id: str) -> bool:
+    """Revalidate advisory input inside the same transaction that admits it to the checkpoint."""
+    row = db.execute(
+        "SELECT type,json_extract(payload_json,'$.data') FROM session_events "
+        "WHERE id=? AND task_id=? "
+        "AND type IN ('project/intent_advisory','project/text_advisory')",
+        (event_id, task_id),
+    ).fetchone()
+    if row is None:
+        return False
+    data = json.loads(row[1])
+    if row[0] == "project/text_advisory":
+        return not all(_job(db, data[side]).live_development for side in ("first", "later"))
+    target = data["target_kind"], data["key"]
+    for frozen in data["declarations"]:
+        job = _job(db, frozen["task"])
+        if not job.live_development:
+            return True
+        current = _job_intents(db, job).get(target)
+        if not current or (current.scope.operation, current.source, current.revision) != (
+            frozen["operation"],
+            frozen["source"],
+            frozen["revision"],
+        ):
+            return True
+    return False
 
 
 def _project(db: sqlite3.Connection, project_id: str) -> Project:
@@ -322,6 +375,15 @@ class ProjectStore:
                 return job
             if project.status != ProjectStatus.ACTIVE:
                 raise ProjectConflict("project has no active verified base")
+            for peer in {check.with_session for check in spec.joint_checks}:
+                if not db.execute(
+                    "SELECT 1 FROM project_tasks "
+                    "WHERE project_id=? AND session_id=? AND sequence>0",
+                    (project_id, peer),
+                ).fetchone():
+                    raise ValueError(
+                        f"joint check requires an earlier original session in this project: {peer}"
+                    )
             seq = db.execute(
                 "SELECT COALESCE(MAX(sequence),0)+1 FROM project_tasks WHERE project_id=?",
                 (project_id,),
@@ -340,6 +402,50 @@ class ProjectStore:
     def tasks(self, project_id: str) -> list[ProjectTask]:
         with connect(self.path) as db:
             return _tasks(db, project_id)
+
+    def freeze_user_input(self, job: ProjectTask) -> FrozenUserInput:
+        with connect(self.path) as db:
+            db.execute("BEGIN")
+            checkpoint = db.execute(
+                "SELECT json_extract(payload_json,'$.consumed_input_sequence') "
+                "FROM checkpoints WHERE task_id=?",
+                (job.runtime_id,),
+            ).fetchone()
+            consumed = int(checkpoint[0] or 0) if checkpoint else 0
+            turns = tuple(
+                UserTurnRef(id=turn_id, sequence=sequence, content_digest=digest(content))
+                for turn_id, sequence, content in db.execute(
+                    "SELECT id,sequence,json_extract(payload_json,'$.content') FROM turns "
+                    "WHERE task_id=? AND session_id=? "
+                    "AND json_extract(payload_json,'$.role')='user' "
+                    "ORDER BY sequence",
+                    (job.runtime_id, job.session_id),
+                )
+            )
+        unseen = [turn.id for turn in turns if turn.sequence > consumed]
+        if unseen:
+            raise ValueError("accepted user input has no consumption receipt: " + ", ".join(unseen))
+        return FrozenUserInput(
+            input_digest=job.input_digest, consumed_sequence=consumed, turns=turns
+        )
+
+    def live_intents(
+        self, project_id: str, receiver: str
+    ) -> dict[str, dict[tuple[str, str], Declaration]]:
+        """Only committed successful plan replacements and original, live workers participate."""
+        with connect(self.path) as db:
+            db.execute("BEGIN")
+            rows = db.execute(
+                "SELECT payload_json FROM project_tasks WHERE project_id=? AND sequence>0 "
+                "AND cancel_requested=0 AND status IN (?,?) ORDER BY id",
+                (project_id, JobStatus.DEVELOPING, JobStatus.WAITING),
+            )
+            jobs = [
+                j for row in rows if (j := ProjectTask.model_validate_json(row[0])).live_development
+            ]
+            if len(jobs) < 2 or not any(j.id == receiver for j in jobs):
+                return {}
+            return {job.id: _job_intents(db, job) for job in jobs}
 
     def snapshot(self, project_id: str) -> tuple[Project, list[ProjectTask]]:
         with connect(self.path) as db:

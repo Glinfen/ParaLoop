@@ -232,11 +232,21 @@ def close_session(resources: StoreResources, session_id: str, *, expected_versio
 
 
 def append_turn(
-    resources: StoreResources, turn: Turn, *, expected_version: int | None = None
+    resources: StoreResources,
+    turn: Turn,
+    *,
+    expected_version: int | None = None,
+    expected_task_id: str | None = None,
 ) -> Turn:
     safe = codec.redacted_turn(resources, turn)
     with connect_write(resources.path) as connection:
-        return _append_turn_tx(resources, connection, safe, expected_version=expected_version)
+        return _append_turn_tx(
+            resources,
+            connection,
+            safe,
+            expected_version=expected_version,
+            expected_task_id=expected_task_id,
+        )
 
 
 def _append_turn_tx(
@@ -245,18 +255,28 @@ def _append_turn_tx(
     safe: Turn,
     *,
     expected_version: int | None,
+    expected_task_id: str | None = None,
 ) -> Turn:
     session = db_rows.require_session(resources, connection, safe.session_id)
-    if session.status is SessionStatus.CLOSED:
+    if session.status is SessionStatus.CLOSED and expected_task_id is None:
         raise ValueError("cannot append a turn to a closed session")
     if safe.client_submission_id is not None:
         existing = db_rows.turn_by_submission(
             connection, safe.session_id, safe.client_submission_id
         )
         if existing is not None:
-            if db_rows.same_turn_submission(existing, safe):
+            if db_rows.same_turn_submission(existing, safe) and expected_task_id in (
+                None,
+                existing.task_id,
+            ):
                 return existing
             raise SubmissionConflict(session.id, safe.client_submission_id)
+    if expected_task_id is not None and (
+        session.status is SessionStatus.CLOSED
+        or session.active_task_id != expected_task_id
+        or safe.task_id not in (None, expected_task_id)
+    ):
+        raise ValueError("session has no active task for this delivery; launch a follow-up task")
     if expected_version is not None and session.version != expected_version:
         raise StaleVersion(session.id, expected_version, session.version)
     if safe.task_id is not None:

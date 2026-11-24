@@ -138,6 +138,7 @@ class SessionService:
         *,
         client_submission_id: str | None = None,
         resource_refs: builtins.list[str] | None = None,
+        expected_task_id: str | None = None,
     ) -> Turn:
         """Persist a user message and return only the committed Turn."""
 
@@ -145,10 +146,12 @@ class SessionService:
             Turn(
                 session_id=session_id,
                 role=TurnRole.USER,
+                task_id=expected_task_id,
                 content=content,
                 resource_refs=list(resource_refs or ()),
                 client_submission_id=client_submission_id,
-            )
+            ),
+            expected_task_id=expected_task_id,
         )
 
     def start_task(

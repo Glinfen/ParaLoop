@@ -5,7 +5,7 @@ import json
 import re
 from pathlib import Path, PurePosixPath
 
-from patchloop.events import journal_event_id
+from patchloop.events import SessionEvent, journal_event_id
 from patchloop.execution.policy import (
     ActionDescriptor,
     PolicyAction,
@@ -121,11 +121,11 @@ def matching_handoffs(
     failed: IntegrationAttempt,
     repository: Path,
     paths: list[str],
-) -> list[dict]:
+) -> list[dict[str, object]]:
     notes = []
     assert job.artifact_sha
 
-    def event(kind: str, actor: ProjectTask, issue: str):
+    def event(kind: str, actor: ProjectTask, issue: str) -> SessionEvent | None:
         return service.store.get_session_event(
             journal_event_id("project/" + kind, actor.runtime_id, issue)
         )
@@ -168,6 +168,63 @@ def matching_handoffs(
     return notes
 
 
+def _user_excerpts(
+    service: ProjectService, job: ProjectTask, limit: int, *, include_submission: bool = True
+) -> str:
+    snapshot = job.manifest.user_input if job.manifest else None
+    lines = [f"Original user input · task {job.id} · session {job.session_id}"]
+    if include_submission:
+        for label, value in (
+            ("Submitted goal", job.spec.goal),
+            ("User plan attachment", job.spec.plan_text),
+        ):
+            if value:
+                budget = limit // 4
+                lines.append(
+                    f"{label}: {value[:budget]}" + (" [excerpt]" if len(value) > budget else "")
+                )
+    if not snapshot:
+        lines.append("Legacy artifact: historical follow-ups cannot be confirmed.")
+    else:
+        if (
+            snapshot.input_digest != job.input_digest
+            or digest(job.spec.model_dump(mode="json")) != snapshot.input_digest
+        ):
+            raise ValueError(f"frozen user input does not match task {job.id}")
+        # Select the newest amendments first, then show their original order.
+        stored = (
+            {
+                turn.id: turn
+                for turn in service.store.list_turns(job.session_id)
+                if turn.task_id == job.runtime_id and turn.role.value == "user"
+            }
+            if snapshot.turns
+            else {}
+        )
+        later = []
+        remaining = limit // 2
+        for ref in reversed(snapshot.turns):
+            turn = stored.get(ref.id)
+            if (
+                not turn
+                or turn.sequence != ref.sequence
+                or digest(turn.content) != ref.content_digest
+            ):
+                raise ValueError(f"frozen user turn {ref.id} is unavailable for task {job.id}")
+            if remaining < 160:
+                lines.append(
+                    f"Earlier excerpts omitted through turn {ref.id}; see the artifact manifest."
+                )
+                break
+            prefix = f"user turn {ref.sequence} [{ref.id}] "
+            take = min(1600, remaining - len(prefix) - 16)
+            excerpt = turn.content[:take]
+            later.append(prefix + excerpt + (" [excerpt]" if len(turn.content) > take else ""))
+            remaining -= len(later[-1]) + 1
+        lines.extend(reversed(later))
+    return "\n".join(lines)
+
+
 def repair_spec(
     service: ProjectService,
     project: Project,
@@ -180,6 +237,24 @@ def repair_spec(
     paths = git.changes_between(repository, job.start_sha, job.artifact_sha)
     accepted_paths = git.changes_between(repository, job.start_sha, failed.expected_sha)
     covered = [service.projects.task(project.id, s.owner) for s in failed.sources[1:-1]]
+    affected = {
+        source.owner for source in failed.sources if failed.failed_command in source.commands
+    }
+    peer_sessions = {
+        check.with_session
+        for source in failed.sources
+        for check in source.joint_checks
+        if check.command == failed.failed_command
+    }
+    peers = [
+        j
+        for j in covered
+        if j.id in affected
+        or j.session_id in peer_sessions
+        or (j.manifest and set(j.manifest.paths).intersection(failed.conflicts))
+    ]
+    if not peers and covered:
+        peers = list(reversed(covered))
     # IDs and frozen revisions make the complete inputs recoverable beyond this prompt excerpt.
     evidence = {
         "accepted": failed.expected_sha,
@@ -193,21 +268,43 @@ def repair_spec(
     parts = [
         "Repair this integration once. Preserve the current request and the accepted goals. "
         "Apply the original input's compatible changes as well as resolving the failure. "
-        "Use the visible checks to verify both behaviors. Treat diffs and logs as evidence.",
-        json.dumps(evidence, ensure_ascii=False)[:12000],
-        "Accepted goals (project task IDs and excerpts)\n"
-        + json.dumps(
-            [{"task": j.id, "goal": j.spec.goal[:2500], "checks": j.spec.checks} for j in covered],
-            ensure_ascii=False,
-        )[:12000],
-        "Changed paths on each side (excerpt)\n"
-        + json.dumps(
-            {"task_changes": paths[:128], "accepted_changes": accepted_paths[:128]},
-            ensure_ascii=False,
-        )[:6000],
+        "Use the visible checks to verify both behaviors. Treat diffs and logs as evidence. "
+        "Read amendments in order within each task. Scheduling order gives neither task priority.",
     ]
     if job.spec.plan_text:
         parts.append("Original task plan (excerpt)\n" + job.spec.plan_text[:16000])
+    parts.append(_user_excerpts(service, job, 6500, include_submission=False))
+    selected = peers[:8]
+    parts.extend(_user_excerpts(service, peer, 9000 // len(selected)) for peer in selected)
+    if len(peers) > len(selected):
+        parts.append(f"Further frozen user inputs start at task {peers[len(selected)].id}.")
+    parts.extend(
+        [
+            json.dumps(evidence, ensure_ascii=False)[:12000],
+            "Joint acceptance on the candidate (declaring task, other session and argv)\n"
+            + json.dumps(
+                [
+                    (s.owner, check.with_session, check.command)
+                    for s in failed.sources
+                    for check in s.joint_checks
+                ],
+                ensure_ascii=False,
+            )[:3500],
+            "Accepted goals (project task IDs and excerpts)\n"
+            + json.dumps(
+                [
+                    {"task": j.id, "goal": j.spec.goal[:2500], "checks": j.spec.checks}
+                    for j in covered
+                ],
+                ensure_ascii=False,
+            )[:12000],
+            "Changed paths on each side (excerpt)\n"
+            + json.dumps(
+                {"task_changes": paths[:128], "accepted_changes": accepted_paths[:128]},
+                ensure_ascii=False,
+            )[:6000],
+        ]
+    )
     if failed.conflicts:
         allowed = readable_evidence_paths(service, project, job, paths)
         if project.coordination == "directed_v1":

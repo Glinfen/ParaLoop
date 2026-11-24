@@ -583,6 +583,22 @@ def test_append_turn_assigns_sequence_and_binds_active_task(session_store: objec
     assert second.task_id == "task-1"
 
 
+def test_expected_worker_rejects_input_while_an_internal_task_owns_session(session_store) -> None:
+    store = session_store
+    session = store.create_session(Session(id="owned", workspace_ref="workspace"))
+    store.start_task(
+        "owned",
+        Task(id="maintenance", goal="Freeze", repository="workspace"),
+        expected_version=session.version,
+    )
+    with pytest.raises(ValueError, match="follow-up"):
+        store.append_turn(
+            Turn(session_id="owned", role=TurnRole.USER, content="keep the old API"),
+            expected_task_id="original",
+        )
+    assert store.list_turns("owned") == []
+
+
 def test_append_turn_requires_existing_session(session_store: object) -> None:
     with pytest.raises(KeyError):
         session_store.append_turn(

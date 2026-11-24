@@ -2,9 +2,86 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from patchloop.project.conflict_probe import conflict_excerpt
+from patchloop.project.coordination import enable_scope_schemas, intent_conflict
+from patchloop.project.models import (
+    IntentScope,
+    JointCheck,
+    ProjectTask,
+    TaskSpec,
+    effective_declarations,
+)
+from patchloop.tools.plan import RewriteTodoListTool, UpdatePlanTool
 from patchloop.workspace.git import GitAdapter
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "key", "rule"),
+    [
+        ("rename", "extend", "billing.Report::render", "may_break_existing_use"),
+        ("remove", "migrate", "billing.Report::render", "divergent_rewrite"),
+        ("modify", "add", "billing.Report::render", None),
+        ("remove", "replace", "admin.Report::render", None),
+        ("remove", "modify", "billing.Report::Render", None),
+    ],
+)
+def test_intent_rules_match_exact_qualified_targets_symmetrically(left, right, key, rule) -> None:
+    a = IntentScope(kind="symbol", key=" billing.Report::render ", operation=left)
+    b = IntentScope(kind="symbol", key=key, operation=right)
+    assert intent_conflict(a, b) == intent_conflict(b, a) == rule
+    assert intent_conflict(a, b.model_copy(update={"kind": "contract"})) is None
+    with pytest.raises(ValidationError):
+        IntentScope.model_validate({"kind": "file", "key": "same.py", "operation": "remove"})
+
+
+def test_legacy_spec_and_opt_in_plan_contracts_keep_their_boundaries() -> None:
+    spec = TaskSpec(goal="target", checks=(("pytest",),))
+    assert spec.model_dump(mode="json") == {
+        "goal": "target",
+        "checks": [["pytest"]],
+        "plan_text": None,
+    }
+    for tool_class in (UpdatePlanTool, RewriteTodoListTool):
+        scoped = tool_class()
+        enable_scope_schemas([scoped])
+        assert "scopes" in scoped.specification().parameters["properties"]
+        assert "scopes" not in tool_class().specification().parameters["properties"]
+
+    a = IntentScope(kind="api", key="GET /reports", operation="rename")
+    combined = spec.model_copy(
+        update={
+            "scopes": (a,),
+            "joint_checks": (JointCheck(with_session="peer-A", command=("python", "combined.py")),),
+        }
+    )
+    assert spec.prompt() == 'target\n\nRequested checks (argv)\n[["pytest"]]'
+    assert all(
+        s in combined.prompt()
+        for s in ("GET /reports", "once both sessions", "peer-A", "combined.py")
+    )
+    b = IntentScope(kind="symbol", key="m.Report", operation="modify")
+    with pytest.raises(ValidationError, match="once"):
+        TaskSpec(goal="target", checks=spec.checks, scopes=(a, a))
+    job = ProjectTask(
+        project_id="p",
+        sequence=1,
+        request_id="r",
+        input_digest="input",
+        spec=spec.model_copy(update={"scopes": (a,)}),
+    )
+    updates = [("first", (a.model_copy(update={"operation": "remove"}), b)), ("unrelated", (b,))]
+    effective = effective_declarations(job, updates)
+    assert effective[a.target].scope == a and effective[a.target].source == "user"
+    assert effective[b.target].revision == "first" and effective[b.target].source == "worker"
+    assert b.target not in effective_declarations(job, [*updates, ("withdraw", ())])
+    assert (
+        effective_declarations(job, [*updates, ("withdraw", ()), ("restore", (b,))])[
+            b.target
+        ].revision
+        == "restore"
+    )
 
 
 def test_conflict_probe_distinguishes_shared_path_from_text_conflict() -> None:

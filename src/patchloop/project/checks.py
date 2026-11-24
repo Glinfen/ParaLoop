@@ -192,6 +192,10 @@ def bind_check_sources(
         has_assertion = False
         for argv in source.commands:
             if _probe(argv):
+                if any(check.command == argv for check in source.joint_checks):
+                    raise CheckFailure(
+                        "unbound_check", f"joint acceptance requires an assertion: {list(argv)}"
+                    )
                 continue
             runner = _runner(argv)
             suite = runner in {"pytest", "py.test", "unittest"}
@@ -225,7 +229,8 @@ def bind_check_sources(
                     "unbound_check",
                     f"no independent executable assertion for {list(argv)} at {source.revision}",
                 )
-            has_assertion = True
+            if argv in (source.single_commands or source.commands):
+                has_assertion = True
         if index and not has_assertion:
             raise CheckFailure(
                 "unbound_check", "task acceptance has only probes or collection commands"

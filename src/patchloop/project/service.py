@@ -15,9 +15,11 @@ from patchloop.execution.policy import digest
 from patchloop.execution.policy_config import load_policy_configuration
 from patchloop.persistence import SQLiteStore
 from patchloop.persistence_contracts import LeaseConflict, StaleVersion
+from patchloop.project.checks import CheckFailure, check_result
 from patchloop.project.models import (
     Checks,
     CoordinationMode,
+    IntegrationAttempt,
     JobStatus,
     Project,
     ProjectConflict,
@@ -87,12 +89,14 @@ class ProjectService:
         execution: TaskExecutionConfig,
         env_file: Path | None = None,
         *,
-        coordination: CoordinationMode = "off",
+        coordination: CoordinationMode | None = None,
     ) -> Project:
         check_snapshot(checks)
         info = self.git.discover(root)
         self.git.require_merge_tree(info.repository_root)
         existing = self.projects.for_repository(info.identity)
+        if coordination is None:
+            coordination = existing.coordination if existing else "off"
         sha = (
             existing.initial_sha
             if existing and existing.base_selector == base
@@ -373,15 +377,29 @@ class ProjectService:
             commit = self.accepted_head(project.id, WorkspaceService(self.store))
             if commit != project.accepted_sha:
                 raise ProjectConflict("another delivery advanced the project; retry result")
-            if branch is not None:
-                self.git.export_branch(project.repository, branch, commit)
             status = "delivered"
-        return {
+        latest = next(
+            (
+                j
+                for j in jobs
+                if j.delivery_sequence == project.delivery_sequence and j.integration_id
+            ),
+            None,
+        )
+        accepted = (
+            self.deliveries.attempt(latest.integration_id)
+            if latest and latest.integration_id
+            else None
+        )
+        if accepted and accepted.candidate_sha != project.accepted_sha:
+            raise ProjectConflict("accepted commit and candidate evidence disagree")
+        result = {
             "project_id": project.id,
             "status": status,
             "commit": commit,
             "branch": branch if commit else None,
             "ref": project.ref,
+            "accepted_checks": self._candidate_checks(accepted, jobs),
             "sessions": [
                 {
                     "session_id": job.session_id,
@@ -389,10 +407,106 @@ class ProjectService:
                     "status": job.status,
                     "reason": job.reason,
                     "delivery_sha": job.delivery_sha,
+                    "candidate_checks": self._candidate_checks(
+                        self.deliveries.attempt(job.integration_id), jobs
+                    )
+                    if job.integration_id and job.status != JobStatus.DELIVERED
+                    else None,
                     "next_command": self._approval_command(job.approval_id),
                 }
                 for job in selected
             ],
+        }
+        if branch is not None and commit:
+            self.git.export_branch(project.repository, branch, commit)
+        return result
+
+    def _candidate_checks(
+        self,
+        attempt: IntegrationAttempt | None,
+        jobs: list[ProjectTask],
+        records: dict[str, VerificationRecord] | None = None,
+    ) -> dict[str, Any]:
+        sha = attempt.candidate_sha if attempt else None
+        if attempt and records is None:
+            handles = self.store.list_workspaces(attempt.session_id)
+            records = (
+                {r.id: r for r in self.store.list_verifications(handles[0].id)} if handles else {}
+            )
+        by_command = {
+            tuple(r.command): r
+            for key in (attempt.verification_ids if attempt else ())
+            if (r := (records or {}).get(key)) and r.head == sha
+        }
+
+        def receipt(command: tuple[str, ...]) -> dict[str, Any]:
+            found = by_command.get(command)
+            status = "not_run"
+            if found:
+                try:
+                    check_result(found)
+                    status = "passed"
+                except CheckFailure:
+                    status = "failed"
+            return {
+                "command": list(command),
+                "verification_id": found.id if found else None,
+                "returncode": found.returncode if found else None,
+                "status": status,
+            }
+
+        sources = {s.owner: s for s in attempt.sources} if attempt else {}
+        single = [
+            {"owner": source.owner, **receipt(argv)}
+            for source in sources.values()
+            for argv in (source.single_commands or source.commands)
+        ]
+        joint = []
+        cancelled = {j.session_id for j in jobs if j.status == JobStatus.CANCELLED}
+        for job in jobs:
+            for check in job.spec.joint_checks:
+                source = sources.get(job.id)
+                due = source and check in source.joint_checks
+                result = (
+                    receipt(check.command)
+                    if due
+                    else {
+                        "command": list(check.command),
+                        "status": "not_applicable"
+                        if cancelled.intersection((job.session_id, check.with_session))
+                        else "pending",
+                        "verification_id": None,
+                        "returncode": None,
+                    }
+                )
+                joint.append(
+                    {
+                        "owner": job.id,
+                        "session_id": job.session_id,
+                        "with_session": check.with_session,
+                        "source_sha": job.checks_source_sha,
+                        **result,
+                    }
+                )
+        states = {r["status"] for r in joint}
+        status = "pending"
+        if not states:
+            status = "not_registered"
+        elif "failed" in states:
+            status = "failed"
+        elif states == {"not_applicable"}:
+            status = "not_applicable"
+        elif states <= {"passed", "not_applicable"}:
+            status = "passed"
+        elif "not_run" in states and attempt and attempt.failure_kind:
+            status = "unverified"
+        return {
+            "candidate_sha": sha,
+            "attempt_id": attempt.id if attempt else None,
+            "failure_kind": attempt.failure_kind if attempt else None,
+            "single": single,
+            "joint": joint,
+            "joint_status": status,
         }
 
     def task_status(self, job: ProjectTask) -> dict[str, Any]:
@@ -439,6 +553,7 @@ class ProjectService:
                 str(self.store.path.parent.parent),
             ]
         history = self.deliveries.history(job.id) if job.integration_id else []
+        members = self.projects.tasks(project.id) if history else []
         attempts = []
         for attempt in history:
             worktrees = self.store.list_workspaces(attempt.session_id)
@@ -454,6 +569,7 @@ class ProjectService:
                     "open_task_id": attempt.open_id,
                     "verification_task_id": attempt.task_id,
                     "workspace_id": worktrees[0].id if worktrees else None,
+                    "candidate_checks": self._candidate_checks(attempt, members, checks),
                     "publication_intent": attempt.publication(project)
                     if attempt.publication_id
                     else None,
@@ -514,6 +630,7 @@ class ProjectService:
             ),
             "cleanup_status": handles[0].cleanup_status if handles else None,
             "input_digest": job.input_digest,
+            "registered_joint_checks": [c.model_dump(mode="json") for c in job.spec.joint_checks],
             "start_sha": job.start_sha,
             "freeze_task_id": job.freeze_id,
             "check_session_id": job.check_session_id
