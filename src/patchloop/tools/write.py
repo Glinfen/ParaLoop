@@ -99,6 +99,7 @@ def supports_file_mutation_preview(tool_name: str) -> bool:
         ReplaceTextTool.name,
         ApplyPatchTool.name,
         RestoreFileTool.name,
+        "apply_shared_work",
     }
 
 
@@ -121,6 +122,13 @@ def _write_with_ownership(
 ) -> None:
     from patchloop.workspace.ownership import file_state, safe_path
 
+    if context.review_interface_write is not None and content != original_content:
+        context.review_interface_write(
+            path.relative_to(context.repository).as_posix(),
+            original_content,
+            content,
+            context.call_id or context.effect_id or "unknown",
+        )
     ledger = context.ledger
     if ledger is None:
         _atomic_write(
@@ -172,7 +180,25 @@ def preview_file_mutation(
 ) -> FileMutationPreview:
     """Validate a file mutation and calculate its result without writing it."""
 
-    if tool_name == RestoreFileTool.name:
+    if tool_name == "apply_shared_work":
+        request = SharedWorkInput.model_validate(arguments)
+        if context.shared_work_target is None:
+            raise ValueError("shared work is unavailable for this task")
+        from patchloop.workspace.ownership import WorkspaceConflict, safe_path
+
+        try:
+            path = safe_path(context.repository, request.path)
+        except WorkspaceConflict as exc:
+            raise ValueError(str(exc)) from exc
+        if not path.parent.is_dir() or (path.exists() and not path.is_file()):
+            raise ValueError("shared work requires a regular file or an existing parent directory")
+        original = (
+            (path.read_text(encoding="utf-8") if path.exists() else None)
+            if current_content is _UNSET_FILE_CONTENT
+            else cast(str | None, current_content)
+        )
+        target = context.shared_work_target(request.peer, request.artifact, request.path, original)
+    elif tool_name == RestoreFileTool.name:
         request = RestoreFileInput.model_validate(arguments)
         source = restore_source(request, context)
         path = context.resolve_path(request.path)
@@ -329,6 +355,33 @@ def preview_file_mutation(
         original_content=original,
         target_content=target,
     )
+
+
+class SharedWorkInput(ToolInputModel):
+    peer: str = Field(pattern=r"^[a-f0-9]{32}$")
+    artifact: int = Field(ge=1, le=3)
+    path: str = Field(min_length=1)
+
+
+class ApplySharedWorkTool(Tool):
+    name = "apply_shared_work"
+    description = (
+        "Reuse an accepted peer contribution in your own worktree. Use the peer, artifact "
+        "number and exact path from its notice. Compatible local edits are preserved. "
+        "A conflicting edit is refused. Verify the combined behavior."
+    )
+    input_model = SharedWorkInput
+    permission = PermissionLevel.WRITE
+
+    def run(self, arguments: BaseModel, context: ToolContext) -> str:
+        preview = preview_file_mutation(self.name, arguments, context)
+        if preview.original_content == preview.target_content:
+            return f"contribution already present in {preview.relative_path}"
+        context.changes.capture_original(preview.path, preview.original_content)
+        _write_with_ownership(
+            context, preview.path, preview.target_content, original_content=preview.original_content
+        )
+        return f"applied peer contribution to {preview.relative_path}"
 
 
 class CreateFileInput(ToolInputModel):

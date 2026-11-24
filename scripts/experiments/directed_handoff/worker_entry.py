@@ -8,6 +8,7 @@ import worker
 
 from patchloop.project.conflict_probe import ConflictProbe
 from patchloop.project.coordination import is_live
+from patchloop.project.models import RECEIPT_MODES, WORK_SHARING_MODES
 
 
 def observe(project, stop):
@@ -36,10 +37,23 @@ def observe(project, stop):
 
 
 def main(mode):
-    if mode not in ("off", "directed_v1"):
+    if mode in ("serial", "free", "split", "sense", "refs"):
+        from slice_worker import Admission
+
+        Admission(worker, mode).install()
+        mode = "shared_work_v1"
+    if mode not in ("off", "directed_v1", "peer_notes_v1", *WORK_SHARING_MODES):
         raise ValueError(mode)
     worker.svc.initialize = partial(worker.svc.initialize, coordination=mode)
     worker.allowed.add("coordinate_task")
+    if mode in ("peer_notes_v1", *WORK_SHARING_MODES):
+        worker.allowed.add("send_peer_note")
+    if mode in WORK_SHARING_MODES:
+        worker.allowed.update(
+            ("offer_work_part", "accept_work_part", "publish_work_part", "apply_shared_work")
+        )
+    if mode in RECEIPT_MODES:
+        worker.allowed.add("respond_interface")
     stop = threading.Event()
     setup = worker.setup
 

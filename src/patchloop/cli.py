@@ -512,17 +512,54 @@ def _session_runtime_service(
         python_index=task.execution.python_code_intelligence,
     )
     channel = None
-    if project and project.coordination == "directed_v1":
+    if project and project.coordination != "off":
         from patchloop.project.coordination import CoordinateTaskTool, DirectedCoordination, present
+        from patchloop.project.models import RECEIPT_MODES, WORK_SHARING_MODES
         from patchloop.project.service import ProjectService
 
         job = services.store.projects.task(project.id, task.id.removeprefix("project-dev-"))
-        if not job.repair_for:
+        shared = None
+        if not job.repair_for and project.coordination == "directed_v1":
             channel = DirectedCoordination(ProjectService(services.store), project, job)
             tools.append(CoordinateTaskTool(channel))
+        elif not job.repair_for:
+            from patchloop.project.shared_work import (
+                AcceptWork,
+                OfferWork,
+                PublishWork,
+                SendPeerNote,
+                SharedWork,
+            )
+            from patchloop.tools.write import ApplySharedWorkTool
+
+            if project.coordination in RECEIPT_MODES:
+                from patchloop.project.interface_coordination import (
+                    InterfaceCoordination,
+                    RespondInterface,
+                )
+
+                shared = InterfaceCoordination(ProjectService(services.store), project, job)
+                tools.append(RespondInterface(shared))
+            else:
+                shared = SharedWork(ProjectService(services.store), project, job)
+            channel = shared
+            tools.append(SendPeerNote(shared))
+            if project.coordination in WORK_SHARING_MODES:
+                tools.extend(
+                    [
+                        OfferWork(shared),
+                        AcceptWork(shared),
+                        PublishWork(shared),
+                        ApplySharedWorkTool(),
+                    ]
+                )
     gateway = ToolGateway(ToolContext(Path(task.repository), sandbox), tools, trace, policy)
     if channel is not None:
         gateway.step_observations = lambda: [(e, present(e)) for e in channel.next_messages()]
+        if shared is not None and project.coordination in WORK_SHARING_MODES:
+            gateway.context.shared_work_target = shared.target
+        if shared is not None and project.coordination in RECEIPT_MODES:
+            gateway.context.review_interface_write = shared.before_write
     runtime = AgentRuntime(
         provider,
         gateway,

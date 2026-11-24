@@ -20,6 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from patchloop.evaluation.retrieval_cny import offpeak_window
+from patchloop.project.models import RECEIPT_MODES, WORK_SHARING_MODES
 
 DATA = Path("/data/PatchLoop")
 CLICK = DATA / "parallel-click-20261113"
@@ -28,6 +29,13 @@ NAT = DATA / "parallel-natural-20261114"
 PREVIOUS = DATA / "parallel-delivery-20261114"
 HERE = Path(__file__).resolve().parent
 MODES = ("off", "directed_v1")
+SLICE_MODES = ("serial", "free", "split", "sense", "refs")
+
+
+def coordination(mode):
+    return "shared_work_v1" if mode in SLICE_MODES else mode
+
+
 CASES = {
     "click": ("click", 60, "8300f4c60d37c1fe7205179c27196e93f14c9282"),
     "bits": ("boltons", 20, "197d26a8ad13df6292b3741f1e5796150e5826c4"),
@@ -110,6 +118,20 @@ def prepare(root):
                     dest / (label + ".json"),
                     {"goal": goal, "checks": [["python", "pilot_check.py", label]]},
                 )
+            if root.name.startswith("parallel-sense-"):
+                # Same public contract and checks. Users need not name the shared callable.
+                spec = read(dest / "B.json")
+                spec["goal"] = (
+                    "When opening an external editor from Click, let callers optionally set the "
+                    "CPU priority of the editor process using a process_priority keyword on the "
+                    "existing public editing entry point and internal Editor constructor. Accept "
+                    "None, low, below_normal, normal, above_normal and high. Invalid values, "
+                    "unsupported platforms or OS errors must fall back gracefully. Support "
+                    "Windows, macOS and Linux. Defaults and existing editing behavior must "
+                    "remain compatible. "
+                    "Relevant modules are src/click/_termui_impl.py and src/click/termui.py."
+                )
+                save(dest / "B.json", spec)
             save(dest / "reg.json", {"checks": [["python", "pilot_check.py", "regression"]]})
             for label in ("A", "B", "regression"):
                 shutil.copyfile(CLICK / f"scripts/{label}.py", dest / (label + ".py"))
@@ -156,6 +178,25 @@ def prepare(root):
             "primary": (
                 "time from A arrival to both original jobs delivered "
                 "at an independently passing published revision"
+            ),
+            "first_task": "A arrival to its own delivered SHA passing A and original regression",
+            "first_task_time_includes_independent_scoring": False,
+            "comparison": (
+                "Same frozen worker, tool schema, release, acceptance, trajectories and grader. "
+                "Serial admits B after A; free admits B on arrival; split checks named shared "
+                "callables and only for a match drafts new B files privately during A. The B "
+                "wiring phase reads A's delivered version and may adopt those exact private bytes. "
+                "A late draft never delays B. Sense adds a blinded semantic decision only on a "
+                "structural miss. Draft and classifier calls count toward the same arm."
+                if all(m in SLICE_MODES for m in MODES)
+                else "identical notices, receipt schema, prompts, sharing tools and joint grading; "
+                "a relevant managed write after notice admission may skip the response in the "
+                "optional arm and must have a versioned response in the required arm"
+                if MODES == RECEIPT_MODES
+                else "identical peer briefs and short messages; optional work ownership agreement "
+                "and immutable, consent-based code/test transfer in treatment only"
+                if "shared_work_v1" in MODES
+                else "independent versus directed coordination"
             ),
             "secondary": [
                 "repair jobs",
@@ -212,6 +253,12 @@ def make(root, case, mode):
         inputs / "reg.json",
     ):
         shutil.copyfile(source, paths["public"] / source.name)
+    if mode in SLICE_MODES:
+        from slice_worker import adapt_driver
+
+        driver = paths["public"] / "worker.py"
+        driver.write_text(adapt_driver(driver.read_text()))
+        shutil.copyfile(HERE / "slice_worker.py", paths["public"] / "slice_worker.py")
     shutil.copyfile(inputs / "regression.py", paths["visible"] / "regression.py")
     socket_dir = root / "sockets" / arm
     socket_dir.mkdir(parents=True, exist_ok=True)
@@ -232,10 +279,18 @@ def make(root, case, mode):
             ),
             (REPLAY / "taskenv" if case == "click" else NAT / "taskenv", "/pilot/taskenv", "ro"),
             (REPLAY / "runtimeenv", "/pilot/runtime", "ro"),
-            (root / "code", "/pilot/code", "ro"),
             (socket_dir, "/pilot/socket", "ro"),
         ]
     )
+    if coordination(mode) in ("peer_notes_v1", *WORK_SHARING_MODES):
+        mounts.extend(
+            [
+                (root / "code/src", "/pilot/code/src", "ro"),
+                (root / "code/providers.toml", "/pilot/code/providers.toml", "ro"),
+            ]
+        )
+    else:
+        mounts.append((root / "code", "/pilot/code", "ro"))
     container = name(root, arm)
     command = [
         "docker",
@@ -364,7 +419,7 @@ def run_arm(root, case, mode, barrier):
     ):
         source.backup(dest)
         project = json.loads(source.execute("SELECT payload_json FROM projects").fetchone()[0])
-        assert project["coordination"] == mode
+        assert project["coordination"] == coordination(mode)
         journal = [
             json.loads(row[0])
             for row in source.execute(
@@ -398,6 +453,32 @@ def run_arm(root, case, mode, barrier):
     if mode == "off" and notes:
         raise RuntimeError("control received coordination data")
     save(folder / "handoffs.json", notes)
+    if coordination(mode) in ("peer_notes_v1", *WORK_SHARING_MODES):
+        frozen = folder / "frozen-inputs"
+        frozen.mkdir(exist_ok=True)
+        for j in jobs:
+            if j["artifact_sha"]:
+                pinned = f"refs/patchloop/projects/{project['id']}/inputs/{j['id']}"
+                assert output("git", "-C", repo, "rev-parse", pinned) == j["artifact_sha"]
+                (frozen / (j["id"] + ".diff")).write_bytes(
+                    subprocess.check_output(
+                        ["git", "-C", repo, "diff", "--binary", j["start_sha"], j["artifact_sha"]]
+                    )
+                )
+                save(
+                    frozen / (j["id"] + ".json"),
+                    {
+                        k: j[k]
+                        for k in (
+                            "id",
+                            "request_id",
+                            "start_sha",
+                            "artifact_sha",
+                            "delivery_sha",
+                            "finished_at",
+                        )
+                    },
+                )
     wire = []
     for meta in sorted((root / "results/wire" / arm).glob("*/meta.json")):
         m = read(meta)
@@ -515,6 +596,34 @@ def score(root, case, mode):
         "independent_scoring_seconds": round(time.monotonic() - start, 3),
         "joint_delivery_seconds": execution["submission_seconds"] if true_joint else None,
     }
+    if coordination(mode) in ("peer_notes_v1", *WORK_SHARING_MODES):
+        with sqlite3.connect(folder / "coordination.sqlite") as db:
+            job = json.loads(
+                db.execute(
+                    "SELECT payload_json FROM project_tasks WHERE request_id='A'"
+                ).fetchone()[0]
+            )
+        first_sha = job["delivery_sha"]
+        first_ok = False
+        if first_sha == execution["accepted_sha"] and first_sha:
+            first_ok = checks["A"] and checks["regression"]
+        elif first_sha and case == "click":
+            first = grade.grade(
+                arm + "-first-A", "click-codex", repo, first_sha, ("A", "regression")
+            )
+            first_ok = all(v["exit"] == 0 for v in first["checks"].values())
+        elif first_sha:
+            first = fixtures.grade(case, repo, first_sha, folder / "first-A-grading")
+            first_ok = first["A"] and first["regression"]
+        arrival = read(folder / "arrivals.json")["A"]
+        result["first_A"] = {
+            "revision": first_sha,
+            "passed": first_ok,
+            "requested": arrival,
+            "seconds": round(datetime.fromisoformat(job["finished_at"]).timestamp() - arrival, 3)
+            if first_sha and first_ok
+            else None,
+        }
     save(folder / "result.json", result)
     print(arm, true_joint, result["joint_delivery_seconds"], checks, flush=True)
 
@@ -578,12 +687,38 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("action", choices=("preflight", "run", "score", "check-grader"))
     p.add_argument("root", type=Path)
-    p.add_argument("case", nargs="?", choices=CASES)
-    p.add_argument("mode", nargs="?", choices=MODES)
+    p.add_argument("case", nargs="?")
+    p.add_argument("mode", nargs="?")
     args = p.parse_args()
     root = args.root.resolve(strict=True)
-    if root.parent != DATA or not root.name.startswith("parallel-handoff-"):
-        raise ValueError("expected dedicated /data/PatchLoop/parallel-handoff-* run directory")
+    global MODES, CASES
+    if root.parent != DATA or not root.name.startswith(
+        (
+            "parallel-handoff-", "parallel-workshare-", "parallel-receipt-",
+            "parallel-slice-", "parallel-sense-",
+        )
+    ):
+        raise ValueError("expected a dedicated handoff or work-sharing run under /data/PatchLoop")
+    if root.name.startswith(("parallel-slice-", "parallel-sense-")):
+        MODES = (
+            ("split", "sense")
+            if root.name.startswith("parallel-sense-")
+            else ("serial", "free", "split")
+        )
+        CASES = {name: CASES[name] for name in ("click", "bits")}
+        if root.name.endswith("-refs"):
+            MODES = ("refs",)
+    elif root.name.startswith(("parallel-workshare-", "parallel-receipt-")):
+        MODES = (
+            RECEIPT_MODES
+            if root.name.startswith("parallel-receipt-")
+            else ("peer_notes_v1", "shared_work_v1")
+        )
+        CASES = {name: CASES[name] for name in ("click", "bits")}
+    if args.action in {"score", "check-grader"} and args.case not in CASES:
+        p.error("unknown case")
+    if args.action == "score" and args.mode not in MODES:
+        p.error("unknown arm")
     if args.action == "score":
         score(root, args.case, args.mode)
         return
@@ -605,9 +740,13 @@ def main():
                         stop_container(root, case + "-" + mode)
             save(
                 root / "results/preflight.json",
-                {"containers": 6, "model_calls": 0, "at": datetime.now(UTC).isoformat()},
+                {
+                    "containers": len(MODES) * len(CASES),
+                    "model_calls": 0,
+                    "at": datetime.now(UTC).isoformat(),
+                },
             )
-            print("six isolated environments ready; no provider calls")
+            print(f"{len(MODES) * len(CASES)} isolated environments ready; no provider calls")
         else:
             (root / "results/stop-broker").unlink(missing_ok=True)
             run(root)

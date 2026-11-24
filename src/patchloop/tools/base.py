@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from contextvars import ContextVar
 from enum import StrEnum
 from functools import wraps
@@ -89,6 +90,8 @@ class ToolContext:
         self.effect_id: str | None = None
         self.task_id: str = ""
         self.state_store: SQLiteStore | None = None
+        self.shared_work_target: Callable[[str, int, str, str | None], str] | None = None
+        self.review_interface_write: Callable[[str, str | None, str, str], None] | None = None
         self.layered_context = False
         self.exploration_policy = "legacy_v1"
         self.tool_output_policy = "legacy_v1"

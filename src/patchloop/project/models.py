@@ -103,7 +103,16 @@ class JobStatus(StrEnum):
     ATTENTION = "needs_attention"
 
 
-CoordinationMode = Literal["off", "directed_v1"]
+RECEIPT_MODES = ("receipt_optional_v1", "receipt_required_v1")
+WORK_SHARING_MODES = ("shared_work_v1", *RECEIPT_MODES)
+CoordinationMode = Literal[
+    "off",
+    "directed_v1",
+    "peer_notes_v1",
+    "shared_work_v1",
+    "receipt_optional_v1",
+    "receipt_required_v1",
+]
 
 
 class Project(FrozenModel):

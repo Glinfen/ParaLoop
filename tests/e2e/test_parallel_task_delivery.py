@@ -789,6 +789,231 @@ def test_directed_handoff_on_fresh_requests_across_approval_resumes(repo: Path) 
     assert not channel.next_messages()
 
 
+@pytest.mark.parametrize("mode", ["peer_notes_v1", "shared_work_v1"])
+def test_workers_choose_and_transfer_a_part_through_approved_calls(repo: Path, mode: str) -> None:
+    projection, _ = initialization(repo, coordination=mode)
+    store = SQLiteStore(repo / ".patchloop" / "patchloop.db")
+    project = store.projects.get(projection["project_id"])
+    service = ProjectService(store)
+    lease = store.projects.acquire(project.id, "work-part-test", 600)
+    jobs, turns = {}, {"A": 0, "B": 0}
+    notices = {"A": set(), "B": set()}
+    shared = mode == "shared_work_v1"
+    usage = ModelUsage(
+        input_tokens=20,
+        output_tokens=8,
+        cost_status="estimated",
+        input_tokens_reported=True,
+        output_tokens_reported=True,
+    )
+
+    def environment(task: Task) -> SessionService:
+        label = task.goal.splitlines()[0]
+        other = "B" if label == "A" else "A"
+
+        class Model:
+            name = "work-part-script"
+            binding = project.execution.provider
+
+            def complete(self, messages, tools):
+                specs = {t.name for t in tools}
+                assert "send_peer_note" in specs
+                assert ("apply_shared_work" in specs) == shared
+                seen = [
+                    json.loads(m.content.split("\n", 1)[1])
+                    for m in messages
+                    if m.role == "user" and m.content.startswith("[Parallel project observation")
+                ]
+                notices[label].update(m["kind"] for m in seen)
+                turn = turns[label]
+                turns[label] += 1
+                if turn == 0:
+                    name, args = "create_file", {"path": f"start-{label}", "content": label}
+                elif turn == 1:
+                    name, args = (
+                        "send_peer_note",
+                        {"peer": jobs[other].id, "message": "shared idea"},
+                    )
+                    if shared:
+                        if label == "B":
+                            name, args = "offer_work_part", {**args, "owner": "peer"}
+                        else:
+                            name, args = "accept_work_part", {"peer": jobs[other].id}
+                elif label == "A" and turn == 2:
+                    name, args = "create_file", {"path": "part.txt", "content": "owned by A\n"}
+                elif shared and turn == 3:
+                    name = "publish_work_part" if label == "A" else "apply_shared_work"
+                    args = {"peer": jobs[other].id, "path": "part.txt"}
+                    if label == "B":
+                        part = next(m for m in seen if m["kind"] == "project/heard_part")
+                        args["artifact"] = part["artifact"]
+                        assert "content" not in part and "base_text" not in part
+                else:
+                    name, args = "create_file", {"path": f"wait-{label}-{turn}", "content": label}
+                return ModelResponse(usage=usage, tool_calls=[ToolCall(name=name, arguments=args)])
+
+        return cli._session_runtime_service(cli.WorkspaceServices(repo), task, provider=Model())
+
+    runner = ProjectRunner(service, environment)
+
+    def advance(label):
+        j = store.projects.task(project.id, jobs[label].id)
+        if j.approval_id:
+            ApprovalService(store).decide_current(j.approval_id, approved=True, source="test")
+        claimed = store.projects.claim(lease, {other.id for k, other in jobs.items() if k != label})
+        assert claimed and claimed.id == j.id
+        runner._drive(lease, project, claimed)
+        j = store.projects.task(project.id, j.id)
+        assert j.status == JobStatus.WAITING, (label, j.status, j.reason)
+        return store.get_effect(store.get_approval(j.approval_id).effect_id).tool_name
+
+    for label in ("A", "B"):
+        jobs[label] = store.projects.submit(
+            project.id,
+            label,
+            TaskSpec(goal=label, checks=((sys.executable, "verify-answer.py", label),)),
+        )
+        for _ in range(4):
+            if advance(label) == "create_file":
+                break
+        else:
+            pytest.fail("worker did not reach first edit")
+    assert advance("B") == ("offer_work_part" if shared else "send_peer_note")
+    assert advance("B") == "create_file"
+    assert advance("A") == ("accept_work_part" if shared else "send_peer_note")
+    assert advance("A") == "create_file"
+    if shared:
+        assert advance("A") == "publish_work_part"
+        assert advance("A") == "create_file"
+        assert advance("B") == "apply_shared_work"
+        assert advance("B") == "create_file"
+        recipient = store.list_workspaces(jobs["B"].session_id)[0]
+        assert (recipient.effective_root / "part.txt").read_text() == "owned by A\n"
+        record = next(c for c in store.list_changes(recipient.id) if c.path == "part.txt")
+        effect = store.get_effect(record.effect_ids[-1])
+        assert effect.tool_name == "apply_shared_work" and effect.file_preconditions
+        assert effect.status == "succeeded"
+    else:
+        assert "project/heard_note" in notices["A"]
+    assert all("project/peer_brief" in v for v in notices.values())
+
+
+@pytest.mark.parametrize("mode", ["receipt_optional_v1", "receipt_required_v1"])
+def test_interface_receipt_scopes_write_gate_across_approvals(repo: Path, mode: str) -> None:
+    source = "class Editor:\n    def edit_file(self, path):\n        return path\n"
+    (repo / "api.py").write_text(source)
+    git(repo, "add", "api.py")
+    git(repo, "commit", "-qm", "interface fixture", "--", "api.py")
+    projection, _ = initialization(repo, coordination=mode)
+    store = SQLiteStore(repo / ".patchloop" / "patchloop.db")
+    project = store.projects.get(projection["project_id"])
+    service = ProjectService(store)
+    lease = store.projects.acquire(project.id, "receipt-test", 600)
+    jobs, requests = {}, {"A": 0, "B": 0}
+    held = mode == "receipt_required_v1"
+    usage = ModelUsage(
+        input_tokens=20,
+        output_tokens=8,
+        cost_status="estimated",
+        input_tokens_reported=True,
+        output_tokens_reported=True,
+    )
+
+    def environment(task: Task) -> SessionService:
+        label = task.goal.splitlines()[0]
+
+        class Model:
+            name = "receipt-script"
+            binding = project.execution.provider
+
+            def complete(self, messages, tools):
+                assert "respond_interface" in {tool.name for tool in tools}
+                turn = requests[label]
+                requests[label] += 1
+                if label == "A" and turn == 0:
+                    name, args = (
+                        "replace_text",
+                        {
+                            "path": "api.py",
+                            "old_text": "def edit_file(",
+                            "new_text": "def edit_files(",
+                        },
+                    )
+                elif label == "B" and turn == 0:
+                    name, args = "read_file", {"path": "api.py"}
+                elif label == "B" and turn in (1, 4):
+                    name, args = (
+                        "replace_text",
+                        {
+                            "path": "api.py",
+                            "old_text": "return path",
+                            "new_text": "return str(path)",
+                        },
+                    )
+                elif label == "B" and turn == 3:
+                    notices = [
+                        json.loads(m.content.split("\n", 1)[1])
+                        for m in messages
+                        if m.role == "user"
+                        and m.content.startswith("[Parallel project observation")
+                    ]
+                    notice = next(n for n in notices if n["kind"] == "project/interface_notice")
+                    name, args = (
+                        "respond_interface",
+                        {
+                            "interface_id": notice["interface_id"],
+                            "depends_on": "path is passed to editor",
+                            "plan": "retain the conversion at the shared entry",
+                            "joint_check": "multiple paths converted once",
+                        },
+                    )
+                else:
+                    name, args = "create_file", {"path": f"marker-{label}{turn}", "content": label}
+                return ModelResponse(usage=usage, tool_calls=[ToolCall(name=name, arguments=args)])
+
+        return cli._session_runtime_service(cli.WorkspaceServices(repo), task, provider=Model())
+
+    runner = ProjectRunner(service, environment)
+
+    def advance(label):
+        j = store.projects.task(project.id, jobs[label].id)
+        if j.approval_id:
+            ApprovalService(store).decide_current(j.approval_id, approved=True, source="test")
+        claimed = store.projects.claim(lease, {other.id for k, other in jobs.items() if k != label})
+        assert claimed and claimed.id == j.id
+        runner._drive(lease, project, claimed)
+        j = store.projects.task(project.id, j.id)
+        assert j.status == JobStatus.WAITING, (j.reason, label, requests)
+        return store.get_effect(store.get_approval(j.approval_id).effect_id).tool_name
+
+    for label in ("A", "B"):
+        jobs[label] = store.projects.submit(
+            project.id,
+            label,
+            TaskSpec(goal=label, checks=((sys.executable, "verify-answer.py", label),)),
+        )
+        for _ in range(5):
+            if advance(label) == "replace_text":
+                break
+        else:
+            pytest.fail("did not reach a proposed edit")
+        assert advance(label) == "create_file"
+    target = store.list_workspaces(jobs["B"].session_id)[0].effective_root / "api.py"
+    assert ("return str(path)" in target.read_text()) == (not held)
+    events = store.list_events(jobs["B"].session_id)
+    writes = [e.data["outcome"] for e in events if e.type == "project/interface_write"]
+    assert writes == (["receipt_required"] if held else ["allowed_without_receipt"])
+    if held:
+        assert advance("B") == "respond_interface"
+        assert advance("B") == "replace_text"
+        assert advance("B") == "create_file"
+        assert "return str(path)" in target.read_text()
+        assert any(
+            e.type == "project/interface_peer_receipt"
+            for e in store.list_events(jobs["A"].session_id)
+        )
+
+
 def finish_worker(
     service: ProjectService,
     lease: Dispatcher,

@@ -45,7 +45,14 @@ def environment_scope(environment: dict[str, Any] | None) -> dict[str, Any] | No
 LIMITATION = "未校验测试自身写入、外部并发修改及完整依赖状态"
 REVIEW_NOTE = "如修改了测试或共享数据，请核对相关回归；命令结果只描述执行时使用的测试"  # noqa: RUF001
 WRITE_TOOLS = frozenset(
-    {"apply_patch", "create_file", "replace_text", "write_file", "restore_file"}
+    {
+        "apply_patch",
+        "create_file",
+        "replace_text",
+        "write_file",
+        "restore_file",
+        "apply_shared_work",
+    }
 )
 METADATA_KEY = "_validation_execution"
 
