@@ -446,7 +446,7 @@ def insert_execution_row(
             execution.owner_id,
             execution.lease_token,
             execution.generation,
-            execution.lease_expires_at.isoformat(),
+            None if execution.lease_expires_at is None else execution.lease_expires_at.isoformat(),
             execution.status.value,
             execution.version,
             execution.created_at.isoformat(),
@@ -470,7 +470,7 @@ def write_execution_row(
             execution.owner_id,
             execution.lease_token,
             execution.generation,
-            execution.lease_expires_at.isoformat(),
+            None if execution.lease_expires_at is None else execution.lease_expires_at.isoformat(),
             execution.status.value,
             execution.version,
             execution.updated_at.isoformat(),
@@ -515,7 +515,9 @@ def workspace_lease_from_row(row: sqlite3.Row) -> WorkspaceLease:
         owner_id=str(row["owner_id"]),
         lease_token=str(row["token"]),
         generation=int(row["generation"]),
-        lease_expires_at=datetime.fromisoformat(str(row["lease_expires_at"])),
+        lease_expires_at=datetime.fromisoformat(row["lease_expires_at"])
+        if row["lease_expires_at"]
+        else None,
         acquired_at=datetime.fromisoformat(str(row["acquired_at"])),
         updated_at=datetime.fromisoformat(str(row["updated_at"])),
     )
@@ -532,7 +534,7 @@ def write_workspace_lease_row(
             AND token = ? AND generation = ?
         """,
         (
-            lease.lease_expires_at.isoformat(),
+            None if lease.lease_expires_at is None else lease.lease_expires_at.isoformat(),
             lease.updated_at.isoformat(),
             lease.workspace_id,
             lease.execution_id,

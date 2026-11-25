@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Literal, Self
+from typing import Literal, NotRequired, Self, TypedDict
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -79,8 +79,44 @@ class Turn(BaseModel):
     created_at: datetime = Field(default_factory=_now)
 
 
+class RequestBoundary(TypedDict):
+    messages: str
+    tools: str
+    headers: str
+    identity: NotRequired[dict[str, str | int | float]]
+    working: NotRequired[str]
+
+
+class SessionCursor(BaseModel):
+    """Version-two SQLite checkpoint. Referenced Session records are immutable."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    schema_version: Literal["2.0"]
+    task_id: str
+    session_id: str | None = None
+    turn_id: str | None = None
+    next_step_index: int = Field(ge=0)
+    consumed_input_sequence: int = Field(default=0, ge=0)
+    event_sequence: int = Field(default=0, ge=0)
+    pending_effect_ids: list[str] = Field(default_factory=list)
+    pending_model_request_step: int | None = None
+    pending_provider_request_id: str | None = None
+    last_agent_request_id: str | None = None
+    window: str
+    receipt_window: str
+    tool_catalog: str | None = None
+    state: str
+    legacy_base: str | None = None
+    has_harness_publication: bool = False
+    requires_replan: bool = False
+    plan_ref: str | None = None
+    updated_at: datetime
+
+
 class SessionCheckpoint(BaseModel):
     """Session-aware checkpoint that keeps the legacy runtime projections."""
+
+    next_step_index: int = Field(default=0, ge=0)
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -132,8 +168,10 @@ Checkpoint = SessionCheckpoint
 __all__ = [
     "SESSION_SCHEMA_VERSION",
     "Checkpoint",
+    "RequestBoundary",
     "Session",
     "SessionCheckpoint",
+    "SessionCursor",
     "SessionStatus",
     "Turn",
     "TurnRole",

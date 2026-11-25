@@ -295,7 +295,8 @@ def test_recovery_preserves_request_publication_tools_and_usage(
     result = resumed_runtime.resume(store.get_task(task.id), saved)
     assert result.status is TaskStatus.COMPLETED, result.error
     assert resumed_runtime.retrievals == 1  # Only the new, final request retrieves memory.
-    assert calls == [0, 1]
+    expected_calls = {"before_request": [0, 1], "tool": [0], "response_ready": [], "usage": []}
+    assert calls == expected_calls[boundary]
     final_messages = resumed_provider.requests[-1][0]
     assert final_messages[: len(original_request)] == original_request
     assert [m.tool_call_id for m in final_messages if m.role == "tool"] == ["call-0", "call-1"]

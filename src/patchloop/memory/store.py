@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
+import patchloop.locking as locks
 from patchloop.memory.models import (
     CompressionReport,
     MemoryBundle,
@@ -317,8 +318,8 @@ class SQLiteMemoryStore:
             lease_guard=lease_guard,
         )
 
-    @staticmethod
     def _assert_memory_guard(
+        self,
         connection: sqlite3.Connection,
         task_id: str,
         lease_guard: MemoryLeaseGuard | None,
@@ -344,7 +345,16 @@ class SQLiteMemoryStore:
             or str(row["lease_token"]) != lease_guard.token
             or int(row["generation"]) != lease_guard.generation
             or str(row["status"]) not in {"claimed", "running", "waiting_for_approval", "paused"}
-            or datetime.fromisoformat(str(row["lease_expires_at"])) <= datetime.now(UTC)
+            or (
+                row["lease_expires_at"] is None
+                and not locks.holds(
+                    locks.session_path(self.path, task["session_id"]), lease_guard.token
+                )
+            )
+            or (
+                row["lease_expires_at"] is not None
+                and datetime.fromisoformat(row["lease_expires_at"]) <= datetime.now(UTC)
+            )
         ):
             from patchloop.persistence_contracts import LeaseLost
 

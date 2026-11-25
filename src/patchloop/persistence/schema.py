@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-RUNTIME_SCHEMA_VERSION = 12
+RUNTIME_SCHEMA_VERSION = 14
 
-_RUNTIME_MIGRATION_V12 = (
+_RUNTIME_MIGRATION_V14 = (
     """CREATE TABLE IF NOT EXISTS projects (
         id TEXT PRIMARY KEY, identity TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL UNIQUE,
         version INTEGER NOT NULL, payload_json TEXT NOT NULL)""",
@@ -52,6 +52,9 @@ _RUNTIME_TABLES = {
     "task_history",
     "task_note_revisions",
     "task_tool_sequences",
+    "session_content",
+    "session_window_nodes",
+    "session_request_inputs",
 }
 
 
@@ -189,6 +192,10 @@ _RUNTIME_MIGRATION_V1 = (
         FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
         FOREIGN KEY (retry_of_effect_id) REFERENCES effects(id) ON DELETE SET NULL
     )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_effects_supersedes
+    ON effects(task_id, json_extract(payload_json, '$.supersedes_effect_id'))
     """,
     """
     CREATE TABLE IF NOT EXISTS approvals (
@@ -432,5 +439,23 @@ _RUNTIME_MIGRATION_V10 = (
         PRIMARY KEY (task_id, call_id),
         UNIQUE (task_id, sequence),
         FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+    )""",
+)
+
+
+_RUNTIME_MIGRATION_V12 = (
+    """CREATE TABLE IF NOT EXISTS session_content (
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(task_id, id)
+    ) WITHOUT ROWID""",
+    """CREATE TABLE IF NOT EXISTS session_window_nodes (
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        id TEXT NOT NULL, parent TEXT NOT NULL, item TEXT NOT NULL,
+        PRIMARY KEY(task_id, id)
+    ) WITHOUT ROWID""",
+    """CREATE TABLE IF NOT EXISTS session_request_inputs (
+        request_id TEXT PRIMARY KEY REFERENCES provider_requests(id) ON DELETE CASCADE,
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        boundary TEXT NOT NULL, replayable INTEGER NOT NULL
     )""",
 )

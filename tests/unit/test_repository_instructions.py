@@ -2,9 +2,9 @@ import json
 
 import pytest
 
+from patchloop.agent_loop.lifecycle import repository_instruction_message
 from patchloop.context.engine import ContextEngine
 from patchloop.domain import Task, TaskExecutionConfig
-from patchloop.execution.bootstrap import repository_instruction_message
 from patchloop.execution.policy import PolicyRule
 from patchloop.intelligence.instructions import load_repository_instructions
 from patchloop.security import SecretRedactor

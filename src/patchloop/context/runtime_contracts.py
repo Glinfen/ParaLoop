@@ -293,3 +293,10 @@ class ContextInputBoundary:
 class PreparedContext:
     state: ContextPreparationState
     window: ContextWindow
+
+
+@dataclass(frozen=True)
+class ExplorationEvidence:
+    read_paths: tuple[object, ...] = ()
+    references: tuple[str, ...] = ()
+    recent_identities: tuple[str, ...] = ()

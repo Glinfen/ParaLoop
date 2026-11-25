@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -39,9 +39,18 @@ from patchloop.execution.policy import (
     PolicyEvaluation,
     PolicyRule,
 )
-from patchloop.providers.base import ModelResponse, ModelUsage, ProviderRequestPurpose
+from patchloop.providers.base import (
+    ModelResponse,
+    ModelUsage,
+    ProviderRequest,
+    ProviderRequestPurpose,
+)
 from patchloop.session.models import Session, SessionCheckpoint, Turn
 from patchloop.workspace.store import WorkspaceStore as WorkspaceStore
+
+if TYPE_CHECKING:
+    from patchloop.context.mutations import PreparedTaskMutation
+    from patchloop.workspace.models import ChangeRecord
 
 
 class ContractError(RuntimeError):
@@ -139,9 +148,14 @@ class EffectIdentityConflict(ContractError):
 class RecoveryRequired(ContractError):
     code = "recovery_required"
 
-    def __init__(self, task_id: str, effect_id: str | None = None) -> None:
+    def __init__(
+        self, task_id: str, effect_id: str | None = None, *, reason: str | None = None
+    ) -> None:
+        message = f"recovery disposition is required for task {task_id}"
+        if reason is not None:
+            message = f"workspace recovery required for task {task_id}: {reason}"
         super().__init__(
-            f"recovery disposition is required for task {task_id}",
+            message,
             task_id=task_id,
             effect_id=effect_id,
         )
@@ -298,6 +312,13 @@ class ProviderRequestRecord(BaseModel):
         return self
 
 
+@dataclass(frozen=True)
+class RequestHistory:
+    header: dict[str, object]
+    context: dict[str, object]
+    request: ProviderRequest | None = None
+
+
 class ProviderAttemptOutcome(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -369,6 +390,33 @@ class ProviderAttemptRecord(BaseModel):
         default=None, ge=0, exclude_if=lambda value: value is None
     )
 
+    @property
+    def rejected_credentials(self) -> bool:
+        return (
+            self.status is ProviderAttemptStatus.FAILED
+            and self.error_kind == "authentication"
+            and self.usage is None
+            and not self.usage_conflict
+            and (
+                self.usage_status is ProviderUsageStatus.UNREPORTED
+                or self.safe_message == "provider rejected the configured credentials"
+            )
+        )
+
+    @property
+    def usage_resolved(self) -> bool:
+        return (
+            self.request_sent is False
+            or self.rejected_credentials
+            or (
+                self.usage is not None
+                and self.usage.input_tokens_reported is True
+                and self.usage.output_tokens_reported is True
+                and self.usage.usage_consistent
+                and self.usage.cost_status != "unknown"
+            )
+        )
+
     @model_validator(mode="after")
     def validate_terminal_state(self) -> ProviderAttemptRecord:
         if self.status is ProviderAttemptStatus.RUNNING and self.finished_at is not None:
@@ -376,6 +424,27 @@ class ProviderAttemptRecord(BaseModel):
         if self.status is not ProviderAttemptStatus.RUNNING and self.finished_at is None:
             raise ValueError("terminal provider attempt requires a finish time")
         return self
+
+
+def has_accounted_interruption(
+    status: ProviderRequestStatus,
+    attempts: Sequence[ProviderAttemptRecord],
+    checkpoint: SessionCheckpoint,
+) -> bool:
+    return (
+        status is ProviderRequestStatus.INVALIDATED
+        and bool(attempts)
+        and attempts[-1].user_interrupted
+        and attempts[-1].attempt_id in checkpoint.accounted_provider_attempt_ids
+    )
+
+
+def requires_provider_reconciliation(attempt: ProviderAttemptRecord) -> bool:
+    return attempt.request_sent is not False and attempt.error_kind not in {
+        "authentication",
+        "configuration",
+        "rate_limit",
+    }
 
 
 def can_retry_provider_request(
@@ -392,19 +461,25 @@ def can_retry_provider_request(
         or request.status is not ProviderRequestStatus.PENDING
         or request.response is not None
         or not attempts
+        or attempts[-1].user_interrupted
         or any(
             a.status is ProviderAttemptStatus.RUNNING and a.execution_id == active_execution_id
             for a in attempts
         )
     ):
         return False
-    last = attempts[-1]
-    if last.status is ProviderAttemptStatus.RUNNING:
-        return last.execution_id != active_execution_id
-    return (
-        last.status in {ProviderAttemptStatus.FAILED, ProviderAttemptStatus.INTERRUPTED}
-        and last.request_sent is not False
-        and last.error_kind in {"timeout", "connection", "truncated"}
+    ambiguous = [a for a in attempts if requires_provider_reconciliation(a)]
+    return bool(ambiguous) and all(
+        a.status is ProviderAttemptStatus.RUNNING
+        or (
+            a.status in {ProviderAttemptStatus.FAILED, ProviderAttemptStatus.INTERRUPTED}
+            and not a.user_interrupted
+            and (
+                a.error_kind in {"timeout", "connection", "truncated"}
+                or (a.status is ProviderAttemptStatus.INTERRUPTED and a.error_kind is None)
+            )
+        )
+        for a in ambiguous
     )
 
 
@@ -477,7 +552,12 @@ class ModelCallStore(Protocol):
     """Request/attempt transactions, without task or effect mutation."""
 
     def begin_provider_request(
-        self, record: ProviderRequestRecord, *, lease_guard: LeaseGuard
+        self,
+        record: ProviderRequestRecord,
+        *,
+        lease_guard: LeaseGuard,
+        request_history: RequestHistory | None = None,
+        explicit_retry: bool = False,
     ) -> ProviderRequestRecord: ...
 
     def begin_provider_attempt(
@@ -675,6 +755,9 @@ class RuntimeStore(ModelCallStore, Protocol):
         lease_guard: LeaseGuard,
         call: ToolCall | None = None,
         result: ToolResult | None = None,
+        mutation: PreparedTaskMutation | None = None,
+        history_capture: tuple[str, bool, int] | None = None,
+        workspace_change: ChangeRecord | None = None,
     ) -> Effect: ...
 
     def settle_unexecuted_effect(

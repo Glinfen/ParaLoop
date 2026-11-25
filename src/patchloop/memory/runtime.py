@@ -12,8 +12,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from patchloop.domain import Plan, Task, ToolCall, ToolResult
-from patchloop.execution.context_memory import ContextMemoryAdapter
-from patchloop.execution.runtime_events import RuntimeEvents
+from patchloop.events import RuntimeEvents
+from patchloop.memory.context_adapter import ContextMemoryAdapter
 from patchloop.memory.episodic import EpisodeWrite
 from patchloop.memory.manager import (
     MemoryManager,

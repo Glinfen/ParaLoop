@@ -9,11 +9,12 @@ from pydantic import BaseModel, Field, model_validator
 
 from patchloop.context.models import ContextCompactionIntent, ContextPublicationSnapshot
 from patchloop.domain import (
+    AgentStep,
     Plan,
     ToolContractVersion,
     ToolResult,
 )
-from patchloop.execution.tool_recovery import ToolRecoveryStateV1
+from patchloop.execution.tool_feedback import ToolRecoveryStateV1
 from patchloop.memory.episodic import EpisodicMemorySnapshot
 from patchloop.memory.manager import MemoryManagerSnapshot
 from patchloop.memory.working import WorkingMemorySnapshot
@@ -31,6 +32,8 @@ from patchloop.providers.base import (
 
 class RuntimeCheckpoint(BaseModel):
     # Transaction inputs only. Their durable identities live in the Session journal.
+    repair_tail: bool = Field(default=False, exclude=True)
+    closing_step: AgentStep | None = Field(default=None, exclude=True)
     admitting_event_ids: tuple[str, ...] = Field(default=(), exclude=True)
     capabilities: dict[str, str] = Field(
         default_factory=dict, frozen=True, exclude_if=lambda v: not v

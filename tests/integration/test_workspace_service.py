@@ -54,6 +54,39 @@ def open_direct(service: WorkspaceService) -> str:
     return service.open(task.session_id or "", Path(task.repository)).id
 
 
+def test_committed_tool_receipt_publishes_workspace_ownership(service: WorkspaceService):
+    from patchloop.domain import TaskStatus, ToolCall
+    from patchloop.providers import FakeProvider, ModelResponse
+    from patchloop.runtime import AgentRuntime
+    from patchloop.session import SessionService
+    from patchloop.tools import PermissionLevel, ToolContext, ToolGateway, ToolPolicy, WriteFileTool
+
+    task = service.store.get_task(service.ownership.execution.task_id)
+    workspace_id = open_direct(service)
+    service.manager.release(service.ownership)
+    call = ToolCall(
+        id="edited", name="write_file", arguments={"path": "agent.txt", "content": "after"}
+    )
+    provider = FakeProvider([ModelResponse(tool_calls=[call]), ModelResponse(content="done")])
+    policy = ToolPolicy(
+        frozenset({PermissionLevel.WRITE}),
+        require_plan_for_mutations=False,
+        approval_threshold=None,
+    )
+    gateway = ToolGateway(ToolContext(Path(task.repository)), [WriteFileTool()], policy=policy)
+    runtime = AgentRuntime(provider, gateway, state_store=service.store)
+    assert (
+        SessionService(service.store, runtime).resume(task.session_id).status
+        is TaskStatus.COMPLETED
+    )
+    reopened = SQLiteStore(service.store.path)
+    (effect,) = reopened.effects_for_call(task.id, call.id)
+    (change,) = reopened.list_changes(workspace_id)
+    assert reopened.get_tool_result(task.id, call.id).success
+    assert change.path == effect.edit_snapshot.path == "agent.txt"
+    assert change.ownership is OwnershipKind.AGENT and change.effect_ids == [effect.id]
+
+
 def edit(service: WorkspaceService, workspace_id: str, path: str, content: bytes | None) -> None:
     ledger = service.ledger(workspace_id)
     target = ledger.handle.effective_root / path
@@ -381,6 +414,61 @@ def test_binary_tracked_file_restored_from_git_blob(service: WorkspaceService) -
     edit(service, workspace_id, "binary", b"\x00\xffchanged")
     service.ledger(workspace_id).revert(["binary"])
     assert (root / "binary").read_bytes() == b"\x00\xffbaseline"
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_registered_worktree_is_rechecked_on_resume_and_cancel(service: WorkspaceService, cancel):
+    from patchloop.domain import TaskRuntimeCondition
+    from patchloop.providers import FakeProvider, ModelResponse
+    from patchloop.runtime import AgentRuntime
+    from patchloop.session import SessionService
+    from patchloop.tools import PermissionLevel, ToolContext, ToolGateway, ToolPolicy, WriteFileTool
+    from patchloop.workspace.models import WorkspaceMode
+
+    task = service.store.get_task(service.ownership.execution.task_id)
+    root = Path(task.repository)
+    with pytest.raises(ApprovalPending) as pending:
+        service.open(task.session_id, root, mode=WorkspaceMode.WORKTREE)
+    approve_pending(service, pending.value)
+    handle = service.open(task.session_id, root, mode=WorkspaceMode.WORKTREE)
+    task = service.store.get_task(task.id)
+    service.store.update_task(
+        task.model_copy(update={"repository": str(handle.effective_root)}),
+        expected_version=task.version,
+        lease_guard=service.ownership.lease_guard,
+    )
+    service.manager.release(service.ownership)
+    marker = handle.effective_root / ".git"
+    hidden_marker = marker.rename(handle.effective_root / "saved-git-marker")
+    provider = FakeProvider([ModelResponse(content="done")])
+    gateway = ToolGateway(
+        ToolContext(handle.effective_root),
+        [WriteFileTool()],
+        policy=ToolPolicy(frozenset({PermissionLevel.READ, PermissionLevel.WRITE})),
+    )
+    runtime = AgentRuntime(provider, gateway, state_store=service.store)
+    session = SessionService(service.store, runtime)
+    result = session.resume(task.session_id)
+    assert result.runtime_condition is TaskRuntimeCondition.RECOVERY_REQUIRED
+    assert service.store.get_workspace(handle.id).status == "recovery_required"
+    assert not provider.requests
+    if cancel:
+        request = session.request_cancel(task.session_id)
+        blocked = service.store.get_task(task.id)
+        assert blocked.runtime_condition is TaskRuntimeCondition.RECOVERY_REQUIRED
+        assert blocked.error == result.error
+        assert service.store.get_session(task.session_id).active_task_id == task.id
+        hidden_marker.rename(marker)
+        settled = session.request_cancel(task.session_id, request_id=request.id)
+        assert settled.status.value == "settled"
+        assert service.store.get_task(task.id).outcome.value == "cancelled"
+        assert not provider.requests
+    else:
+        hidden_marker.rename(marker)
+        assert session.resume(task.session_id).result == "done"
+        assert len(provider.requests) == 1
+    assert service.store.get_session(task.session_id).active_task_id is None
+    assert service.store.get_workspace(handle.id).status == "open"
 
 
 def test_dirty_worktree_cleanup_failure_preserves_directory(service: WorkspaceService) -> None:

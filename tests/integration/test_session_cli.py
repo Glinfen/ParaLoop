@@ -16,7 +16,7 @@ from patchloop.cli import CliExitCode, WorkspaceServices, _task_exit_code, _work
 from patchloop.domain import Task, TaskRuntimeCondition, ToolCall
 from patchloop.execution.approvals import ApprovalService
 from patchloop.execution.effects import arguments_fingerprint
-from patchloop.execution.models import ApprovalStatus, ControlKind, Effect, EffectStatus, Execution
+from patchloop.execution.models import ApprovalStatus, ControlKind, Effect, Execution
 from patchloop.persistence import SQLiteStore
 from patchloop.persistence_contracts import LeaseGuard
 from patchloop.providers import FakeProvider, ModelResponse
@@ -26,6 +26,28 @@ from patchloop.session import SessionService
 from patchloop.tools import ListFilesTool, ToolContext, ToolGateway
 
 runner = CliRunner()
+
+
+def test_resume_by_task_id_returns_saved_result_without_runtime(tmp_path, monkeypatch):
+    services = _workspace_services(tmp_path)
+    provider = FakeProvider([ModelResponse(content="Saved answer")])
+    runtime = AgentRuntime(
+        provider, ToolGateway(ToolContext(tmp_path), []), state_store=services.store
+    )
+    service = SessionService(services.store, runtime)
+    session = service.create(str(tmp_path))
+    task = service.start_task(session.id, "Answer")
+    assert service.resume(session.id).result == "Saved answer"
+
+    def unexpected_runtime(*args, **kwargs):
+        pytest.fail("terminal resume initialized a model runtime")
+
+    monkeypatch.setattr(cli_module, "_session_runtime_service", unexpected_runtime)
+    result = runner.invoke(app, ["resume", task.id, "--repo", str(tmp_path)])
+    assert result.exit_code == CliExitCode.SUCCESS, result.output
+    payload = json.loads(result.stdout)
+    assert payload["result"] == "Saved answer" and payload["status"] == "completed"
+    assert len(provider.requests) == 1
 
 
 def test_session_start_freezes_capability_flags(tmp_path, monkeypatch):
@@ -388,7 +410,12 @@ def test_session_cli_sends_messages_and_requests_controls(tmp_path: Path) -> Non
     cancelled = runner.invoke(app, [*prefix, "cancel", second.id])
 
     assert cancelled.exit_code == 0, cancelled.output
-    assert json.loads(cancelled.stdout)["kind"] == ControlKind.CANCEL.value
+    payload = json.loads(cancelled.stdout)
+    assert payload["kind"] == ControlKind.CANCEL.value
+    assert payload["task_id"] == "task-cancel" and payload["status"] == "cancelled"
+    assert payload["control_status"] == "settled"
+    assert any(f"start {second.id}" in cmd for cmd in payload["next_commands"])
+    assert store.get_control_request(payload["id"]).status.value == "settled"
 
 
 def test_session_enter_persists_messages_and_exit_does_not_cancel(tmp_path: Path) -> None:
@@ -603,6 +630,7 @@ def test_session_start_and_approval_commands_use_persisted_services(
     assert task["recovery_items"] == []
     assert task["error_category"] is None
     assert task["next_command"] == task["next_commands"][0]
+    assert "approval" in task["next_command"] and "--approve" in task["next_command"]
     assert task["workspace"] == str(tmp_path.resolve())
     assert task["execution"]["owner"].startswith("sha256:")
     assert "lease_token" not in started.stdout
@@ -699,6 +727,10 @@ def test_session_recover_requires_separate_duplicate_risk_acknowledgement(
     monkeypatch.setattr("patchloop.cli._provider_from_env", lambda: FakeProvider([]))
     prefix = ["session", "--repo", str(tmp_path)]
 
+    status = runner.invoke(app, ["status", task.id, "--repo", str(tmp_path)])
+    assert status.exit_code == 0, status.output
+    commands = json.loads(status.stdout)["next_commands"]
+    assert "resume" in commands[0] and all("--effect-id" not in cmd for cmd in commands)
     shown = runner.invoke(app, [*prefix, "recover", session.id])
 
     assert shown.exit_code == 0, shown.output
@@ -715,7 +747,6 @@ def test_session_recover_requires_separate_duplicate_risk_acknowledgement(
         app,
         ["approval", "--repo", str(tmp_path), "decide", unknown.id, "--approve"],
     )
-    ordinary_resume = runner.invoke(app, [*prefix, "resume", session.id])
     rejected_retry = runner.invoke(
         app,
         [
@@ -734,7 +765,6 @@ def test_session_recover_requires_separate_duplicate_risk_acknowledgement(
     assert json.loads(approvals_before.stdout)["items"] == []
     assert ordinary_approval.exit_code == int(CliExitCode.EXECUTION_FAILED)
     assert json.loads(ordinary_approval.stdout)["error_category"] == "not_found"
-    assert ordinary_resume.exit_code == int(CliExitCode.RECOVERY_REQUIRED)
     assert rejected_retry.exit_code == int(CliExitCode.EXECUTION_FAILED)
     assert "--acknowledge-duplicate-risk" in rejected_retry.stdout
     assert store.list_effects(task.id) == [unknown]
@@ -754,14 +784,13 @@ def test_session_recover_requires_separate_duplicate_risk_acknowledgement(
         ],
     )
 
-    assert retried.exit_code == int(CliExitCode.WAITING_FOR_APPROVAL), retried.output
+    assert retried.exit_code == 0, retried.output
     payload = json.loads(retried.stdout)
-    assert payload["status"] == "waiting_for_approval"
+    assert payload["recovery_resolution"]["retry_approval"] is None
     assert (
         payload["recovery_resolution"]["disposition"]["evidence"]["duplicate_risk_acknowledged"]
         is True
     )
     retry_effects = [effect for effect in store.list_effects(task.id) if effect.id != unknown.id]
-    assert len(retry_effects) == 1
-    assert retry_effects[0].status is EffectStatus.WAITING_FOR_APPROVAL
-    assert retry_effects[0].retry_of_effect_id == unknown.id
+    assert retry_effects == []
+    assert store.list_turns(session.id)[-1].client_submission_id.startswith("recover-retry:")

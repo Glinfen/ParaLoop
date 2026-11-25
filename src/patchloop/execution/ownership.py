@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import os
-import threading
+import sqlite3
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
@@ -19,6 +20,7 @@ from patchloop.events import (
     lease_owner_summary,
 )
 from patchloop.execution.models import Execution, WorkspaceLease
+from patchloop.locking import ProcessLock, register_command_ref, session_path, workspace_path
 from patchloop.persistence_contracts import (
     LeaseConflict,
     LeaseGuard,
@@ -27,7 +29,10 @@ from patchloop.persistence_contracts import (
     WorkspaceLeaseGuard,
 )
 from patchloop.sandbox import (
+    InterruptionProbe,
+    LocalProcessSandbox,
     ManagedCommandIdentity,
+    ManagedCommandSandbox,
     ManagedCommandStatus,
     reconcile_managed_command,
 )
@@ -103,6 +108,12 @@ class OwnershipStore(Protocol):
         self, lease_guard: WorkspaceLeaseGuard, *, now: datetime
     ) -> WorkspaceLease: ...
 
+    def register_managed_command(
+        self, identity: ManagedCommandIdentity, *, lease_guard: LeaseGuard
+    ) -> ManagedCommandIdentity: ...
+
+    def list_managed_commands(self, execution_id: str) -> list[ManagedCommandIdentity]: ...
+
     def recovery_commands_for_task(
         self, task_id: str, *, now: datetime
     ) -> list[ManagedCommandIdentity]: ...
@@ -128,6 +139,28 @@ class OwnershipStore(Protocol):
 class ExecutionOwnership:
     execution: Execution
     workspace_lease: WorkspaceLease | None = None
+    session_lock: ProcessLock | None = None
+    workspace_lock: ProcessLock | None = None
+
+    def assert_held(self) -> None:
+        if (
+            self.session_lock is None
+            or not self.session_lock.held
+            or self.session_lock.token != self.execution.lease_token
+        ):
+            raise LeaseLost(self.execution.task_id)
+        if self.workspace_lease is not None and (
+            self.workspace_lock is None
+            or not self.workspace_lock.held
+            or self.workspace_lock.token != self.workspace_lease.lease_token
+        ):
+            raise LeaseLost(self.workspace_lease.workspace_id)
+
+    def close_handles(self) -> None:
+        if self.workspace_lock is not None:
+            self.workspace_lock.close()
+        if self.session_lock is not None:
+            self.session_lock.close()
 
     @property
     def lease_guard(self) -> LeaseGuard:
@@ -150,6 +183,42 @@ class ExecutionOwnership:
             generation=self.workspace_lease.generation,
             owner_id=self.workspace_lease.owner_id,
         )
+
+
+def bind_command_sandbox(
+    store: OwnershipStore,
+    sandbox: ManagedCommandSandbox,
+    ownership: ExecutionOwnership,
+    probe: InterruptionProbe,
+) -> None:
+    def started(identity: ManagedCommandIdentity) -> None:
+        store.register_managed_command(identity, lease_guard=ownership.lease_guard)
+
+    def finished(identity: ManagedCommandIdentity) -> None:
+        store.finish_managed_command(identity)
+
+    sandbox.bind_execution(
+        ownership.execution.id,
+        command_started=started,
+        command_finished=finished,
+        interruption_probe=probe,
+    )
+    database = getattr(store, "path", None)
+    if isinstance(sandbox, LocalProcessSandbox) and database is not None:
+
+        def reserve(command_id: str) -> Callable[[], None]:
+            ownership.assert_held()
+            if ownership.workspace_lease is None:
+                raise LeaseLost(command_id)
+            marker = register_command_ref(
+                ownership.workspace_lease.workspace_id,
+                database,
+                ownership.execution.id,
+                command_id,
+            )
+            return partial(marker.unlink, missing_ok=True)
+
+        sandbox.reserve_launch = reserve
 
 
 class ExecutionOwnershipManager:
@@ -194,85 +263,144 @@ class ExecutionOwnershipManager:
     ) -> ExecutionOwnership:
         canonical = canonical_workspace_path(repository) if workspace_writer else None
         now = self._now()
-        self._reconcile_commands(self.store.recovery_commands_for_task(task_id, now=now))
+        database = getattr(self.store, "path", Path(f"in-memory-{id(self.store)}"))
         execution_token = self._token()
+        session_lock = None
+        workspace_lock = None
+        execution = None
+        workspace_id = workspace_id_for(canonical) if canonical is not None else None
         candidate = Execution(
             id=self.id_factory(),
             session_id=session_id,
             task_id=task_id,
             owner_id=owner_id,
             lease_token=execution_token,
-            lease_expires_at=now + self.policy.ttl,
         )
         try:
-            execution = self.store.claim_execution(
-                candidate,
-                expected_version=expected_version,
-                now=now,
-            )
-        except LeaseConflict as exc:
-            with suppress(Exception):
-                self._record_lease_event(
-                    candidate,
-                    event_type="lease.contended",
-                    scope="session" if exc.resource_id == session_id else "task",
-                    resource_id=exc.resource_id,
-                    generation=candidate.generation,
-                    now=now,
-                    recovery_advice="wait for the current owner or retry after lease expiry",
-                    holder_id=exc.owner_id,
+            try:
+                session_lock = ProcessLock.acquire(
+                    session_path(database, session_id), execution_token
                 )
-            raise
-        ownership = ExecutionOwnership(execution=execution)
-        if not workspace_writer:
-            return ownership
-        assert canonical is not None
-        try:
-            workspace_id = workspace_id_for(canonical)
-            self._reconcile_commands(
-                self.store.recovery_commands_for_workspace(workspace_id, now=now)
-            )
-            workspace_lease = self.store.acquire_workspace_writer(
-                WorkspaceLease(
-                    workspace_id=workspace_id,
-                    repository_path=str(canonical),
-                    session_id=session_id,
-                    task_id=task_id,
-                    execution_id=execution.id,
-                    owner_id=owner_id,
-                    lease_token=self._token(different_from=execution_token),
-                    generation=1,
-                    lease_expires_at=execution.lease_expires_at,
-                    acquired_at=now,
-                    updated_at=now,
-                ),
-                lease_guard=ownership.lease_guard,
-                now=now,
-            )
-        except BaseException as exc:
-            if isinstance(exc, LeaseConflict):
-                with suppress(Exception):
-                    self._record_lease_event(
-                        execution,
-                        event_type="lease.contended",
-                        scope="workspace",
-                        resource_id=exc.resource_id,
-                        generation=execution.generation,
-                        now=now,
-                        recovery_advice=(
-                            "wait for the writer or retry after verified process cleanup"
-                        ),
-                        holder_id=exc.owner_id,
+            except FileExistsError as exc:
+                raise LeaseConflict(session_id) from exc
+            if workspace_id is not None:
+                try:
+                    workspace_lock = ProcessLock.acquire(
+                        workspace_path(workspace_id), self._token(different_from=execution_token)
                     )
-            self.store.release_execution(ownership.lease_guard, now=now)
-            raise
-        return ExecutionOwnership(execution=execution, workspace_lease=workspace_lease)
+                except FileExistsError as exc:
+                    raise LeaseConflict(workspace_id) from exc
+            self._reconcile_commands(self.store.recovery_commands_for_task(task_id, now=now))
+            if workspace_id is not None:
+                self._reconcile_workspace_refs(candidate, workspace_id)
+                self._reconcile_commands(
+                    self.store.recovery_commands_for_workspace(workspace_id, now=now)
+                )
+            from patchloop.persistence import SQLiteStore
 
-    def _reconcile_commands(self, commands: list[ManagedCommandIdentity]) -> None:
+            if workspace_lock is not None and isinstance(self.store, SQLiteStore):
+                execution = self.store.claim_execution(
+                    candidate,
+                    expected_version=expected_version,
+                    now=now,
+                    workspace_token=workspace_lock.token,
+                )
+            else:
+                execution = self.store.claim_execution(
+                    candidate, expected_version=expected_version, now=now
+                )
+            workspace_lease = None
+            if workspace_lock is not None and workspace_id is not None:
+                workspace_lease = self.store.acquire_workspace_writer(
+                    WorkspaceLease(
+                        workspace_id=workspace_id,
+                        repository_path=str(canonical),
+                        session_id=session_id,
+                        task_id=task_id,
+                        execution_id=execution.id,
+                        owner_id=owner_id,
+                        lease_token=workspace_lock.token,
+                        generation=1,
+                        acquired_at=now,
+                        updated_at=now,
+                    ),
+                    lease_guard=ExecutionOwnership(execution).lease_guard,
+                    now=now,
+                )
+            return ExecutionOwnership(execution, workspace_lease, session_lock, workspace_lock)
+        except BaseException as exc:
+            try:
+                if execution is not None:
+                    self.store.release_execution(ExecutionOwnership(execution).lease_guard, now=now)
+                if isinstance(exc, LeaseConflict):
+                    with suppress(Exception):
+                        self._record_lease_event(
+                            candidate,
+                            event_type="lease.contended",
+                            scope="workspace" if exc.resource_id == workspace_id else "session",
+                            resource_id=exc.resource_id,
+                            generation=candidate.generation,
+                            now=now,
+                            recovery_advice="wait for the current writer to exit",
+                            holder_id=exc.owner_id,
+                        )
+            finally:
+                if workspace_lock is not None:
+                    workspace_lock.close()
+                if session_lock is not None:
+                    session_lock.close()
+            raise
+
+    def _reconcile_workspace_refs(self, candidate: Execution, workspace_id: str) -> None:
+        from patchloop.locking import command_refs
+        from patchloop.persistence import SQLiteStore
+
+        try:
+            for marker, database, execution_id, command_id in command_refs(workspace_id):
+                owner = (
+                    self.store
+                    if getattr(self.store, "path", None) == database
+                    else SQLiteStore(database)
+                )
+                records = owner.list_managed_commands(execution_id)
+                identity = next((item for item in records if item.id == command_id), None)
+                if identity is None:
+                    raise ValueError("managed command registration is incomplete")
+                if identity.status in {
+                    ManagedCommandStatus.RUNNING,
+                    ManagedCommandStatus.CLEANUP_FAILED,
+                }:
+                    if identity not in owner.recovery_commands_for_workspace(
+                        workspace_id, now=self._now()
+                    ):
+                        raise ValueError("managed command workspace identity changed")
+                    self._reconcile_commands([identity], store=owner)
+                marker.unlink(missing_ok=True)
+        except RecoveryRequired:
+            raise
+        except (OSError, ValueError, KeyError, sqlite3.DatabaseError) as exc:
+            reason = f"managed command reference: {exc}"[:320]
+            self.store.append_event(
+                SessionEvent(
+                    id=journal_event_id(
+                        "workspace.recovery_required", candidate.task_id, candidate.id
+                    ),
+                    type="workspace.recovery_required",
+                    session_id=candidate.session_id,
+                    task_id=candidate.task_id,
+                    data={"workspace_id": workspace_id, "reason": reason},
+                )
+            )
+            raise RecoveryRequired(candidate.task_id, reason=reason) from exc
+
+    def _reconcile_commands(
+        self, commands: list[ManagedCommandIdentity], *, store: OwnershipStore | None = None
+    ) -> None:
+        owner = store or self.store
         for identity in commands:
             try:
                 reconciled = reconcile_managed_command(identity)
-                self.store.finish_managed_command(reconciled)
+                owner.finish_managed_command(reconciled)
             except Exception as exc:
                 failed = identity.model_copy(
                     update={
@@ -281,90 +409,34 @@ class ExecutionOwnershipManager:
                         "updated_at": self._now(),
                     }
                 )
-                recorded = self.store.finish_managed_command(failed)
+                recorded = owner.finish_managed_command(failed)
                 if recorded.status in {
                     ManagedCommandStatus.EXITED,
                     ManagedCommandStatus.TERMINATED,
                 }:
                     continue
-                task_id = self.store.mark_command_recovery_required(
-                    failed, cleanup_info=str(exc)[:256]
-                )
-                raise RecoveryRequired(task_id, identity.id) from exc
+                task_id = owner.mark_command_recovery_required(failed, cleanup_info=str(exc)[:256])
+                raise RecoveryRequired(
+                    task_id, identity.id, reason=f"{identity.id}: {str(exc)[:256]}"
+                ) from exc
 
     def renew(self, ownership: ExecutionOwnership) -> ExecutionOwnership:
-        now = self._now()
-        expires_at = now + self.policy.ttl
-        try:
-            execution = self.store.renew_execution(
-                ownership.lease_guard,
-                now=now,
-                lease_expires_at=expires_at,
-            )
-            workspace_lease = ownership.workspace_lease
-            workspace_guard = ownership.workspace_guard
-            if workspace_lease is not None and workspace_guard is not None:
-                workspace_lease = self.store.renew_workspace_writer(
-                    workspace_guard,
-                    now=now,
-                    lease_expires_at=expires_at,
-                )
-        except BaseException as exc:
-            with suppress(Exception):
-                self._record_lease_event(
-                    ownership.execution,
-                    event_type="lease.renew_failed",
-                    scope="execution",
-                    resource_id=ownership.execution.task_id,
-                    generation=ownership.execution.generation,
-                    now=now,
-                    recovery_advice="stop new actions and verify current ownership",
-                    error_type=type(exc).__name__,
-                )
-                if isinstance(exc, LeaseLost):
-                    self._record_lease_event(
-                        ownership.execution,
-                        event_type="lease.lost",
-                        scope="execution",
-                        resource_id=exc.resource_id,
-                        generation=ownership.execution.generation,
-                        now=now,
-                        recovery_advice="clean managed commands before attempting takeover",
-                    )
-            raise
-        return ExecutionOwnership(execution=execution, workspace_lease=workspace_lease)
+        """Compatibility entry. A live kernel lock needs no periodic write."""
+        self.assert_owned(ownership)
+        return ownership
 
     def assert_owned(self, ownership: ExecutionOwnership) -> None:
-        now = self._now()
-        try:
-            self.store.assert_execution(ownership.lease_guard, now=now)
-            workspace_guard = ownership.workspace_guard
-            if workspace_guard is not None:
-                self.store.assert_workspace_writer(workspace_guard, now=now)
-        except LeaseLost as exc:
-            with suppress(Exception):
-                self._record_lease_event(
-                    ownership.execution,
-                    event_type="lease.lost",
-                    scope=(
-                        "workspace"
-                        if ownership.workspace_guard is not None
-                        and exc.resource_id == ownership.workspace_guard.workspace_id
-                        else "execution"
-                    ),
-                    resource_id=exc.resource_id,
-                    generation=ownership.execution.generation,
-                    now=now,
-                    recovery_advice="clean managed commands before attempting takeover",
-                )
-            raise
+        ownership.assert_held()
 
     def release(self, ownership: ExecutionOwnership) -> None:
+        self.assert_owned(ownership)
         now = self._now()
-        workspace_guard = ownership.workspace_guard
-        if workspace_guard is not None:
-            self.store.release_workspace_writer(workspace_guard, now=now)
-        self.store.release_execution(ownership.lease_guard, now=now)
+        try:
+            if ownership.workspace_guard is not None:
+                self.store.release_workspace_writer(ownership.workspace_guard, now=now)
+            self.store.release_execution(ownership.lease_guard, now=now)
+        finally:
+            ownership.close_handles()
 
     def _record_lease_event(
         self,
@@ -407,69 +479,11 @@ class ExecutionOwnershipManager:
         )
 
 
-class LeaseHeartbeat:
-    """Renew one ownership claim while synchronous provider/tool work is blocked."""
-
-    def __init__(self, manager: ExecutionOwnershipManager, ownership: ExecutionOwnership) -> None:
-        self.manager = manager
-        self._ownership = ownership
-        self._failure: BaseException | None = None
-        self._lock = threading.Lock()
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-
-    @property
-    def ownership(self) -> ExecutionOwnership:
-        with self._lock:
-            return self._ownership
-
-    @property
-    def failure(self) -> BaseException | None:
-        with self._lock:
-            return self._failure
-
-    def start(self) -> None:
-        if self._thread is not None:
-            raise RuntimeError("lease heartbeat was already started")
-        self._thread = threading.Thread(
-            target=self._run,
-            name=f"patchloop-lease-{self._ownership.execution.id}",
-            daemon=True,
-        )
-        self._thread.start()
-
-    def stop(self) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join()
-
-    def assert_owned(self) -> None:
-        with self._lock:
-            failure = self._failure
-            ownership = self._ownership
-        if failure is not None:
-            raise failure
-        self.manager.assert_owned(ownership)
-
-    def _run(self) -> None:
-        interval = self.manager.policy.heartbeat_interval.total_seconds()
-        while not self._stop.wait(interval):
-            try:
-                renewed = self.manager.renew(self.ownership)
-            except BaseException as exc:
-                with self._lock:
-                    self._failure = exc
-                return
-            with self._lock:
-                self._ownership = renewed
-
-
 __all__ = [
     "DEFAULT_HEARTBEAT_INTERVAL",
     "DEFAULT_LEASE_TTL",
     "ExecutionOwnership",
     "ExecutionOwnershipManager",
-    "LeaseHeartbeat",
     "LeasePolicy",
     "OwnershipStore",
     "canonical_workspace_path",

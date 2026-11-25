@@ -17,7 +17,7 @@ from patchloop.domain import (
 from patchloop.events import SessionEvent
 from patchloop.execution.models import ControlKind, ControlRequest, ControlStatus, Execution
 from patchloop.session.models import Session, Turn, TurnRole
-from patchloop.workspace.models import WorkspaceStatus
+from patchloop.workspace.models import WORKSPACE_IDENTITY_RECOVERY_PREFIX, WorkspaceStatus
 from patchloop.workspace.store import WorkspaceStore
 
 if TYPE_CHECKING:
@@ -247,7 +247,7 @@ class SessionService:
                     or (execution_id is not None and existing.execution_id != execution_id)
                 ):
                     raise ValueError("cancel request identity conflict")
-                if existing.status not in {ControlStatus.REQUESTED, ControlStatus.ACKNOWLEDGED}:
+                if existing.status is ControlStatus.SETTLED:
                     return existing
         request = self._request_control(
             session_id,
@@ -265,30 +265,67 @@ class SessionService:
     def _resume_active_task(self, task: Task, retry_provider_request_id: str | None) -> Task:
         if self.runtime is None:
             raise RuntimeError("Session runtime is not configured")
+        from patchloop.locking import occupied, session_path
+
+        database = getattr(self.store, "path", None)
+        if (
+            task.runtime_condition is TaskRuntimeCondition.RUNNING
+            and database is not None
+            and task.session_id
+            and occupied(session_path(database, task.session_id))
+        ):
+            return self.store.get_task(task.id)
         if (
             task.runtime_condition is TaskRuntimeCondition.RECOVERY_REQUIRED
+            and not (task.error or "").startswith(
+                (
+                    "physical cleanup required:",
+                    "managed command requires cleanup:",
+                    WORKSPACE_IDENTITY_RECOVERY_PREFIX,
+                )
+            )
             and not self.store.can_reconcile_reads(task.id)
         ):
             return task
-        if task.status is TaskStatus.CREATED:
+        from patchloop.persistence_contracts import LeaseConflict, RecoveryRequired
+
+        try:
+            if task.status is TaskStatus.CREATED:
+                if retry_provider_request_id is not None:
+                    raise ValueError("explicit retry requires an existing request")
+                return self.runtime.run(task)
+            checkpoint = self._load_runtime_checkpoint(task.id)
             if retry_provider_request_id is not None:
-                raise ValueError("explicit retry requires an existing request")
-            return self.runtime.run(task)
-        checkpoint = self._load_runtime_checkpoint(task.id)
-        if retry_provider_request_id is not None:
-            return self.runtime.resume(
-                task, checkpoint, retry_provider_request_id=retry_provider_request_id
-            )
-        return self.runtime.resume(task, checkpoint)
+                return self.runtime.resume(
+                    task, checkpoint, retry_provider_request_id=retry_provider_request_id
+                )
+            return self.runtime.resume(task, checkpoint)
+        except LeaseConflict as exc:
+            if (
+                database is not None
+                and task.session_id
+                and exc.resource_id in {task.id, task.session_id}
+                and occupied(session_path(database, task.session_id))
+            ):
+                return self.store.get_task(task.id)
+            raise
+        except RecoveryRequired as exc:
+            current = self.store.get_task(task.id)
+            if (
+                exc.task_id == task.id
+                and current.runtime_condition is TaskRuntimeCondition.RECOVERY_REQUIRED
+            ):
+                return current
+            raise
 
     def resume_task(self, task_id: str, *, retry_provider_request_id: str | None = None) -> Task:
         """Resume either a Session Task or a legacy Task through one service."""
 
         task = self.store.get_task(task_id)
+        if task.outcome is not TaskOutcome.ACTIVE:
+            return task
         if task.session_id is not None:
             if self.store.get_session(task.session_id).active_task_id != task.id:
-                if task.outcome is not TaskOutcome.ACTIVE:
-                    return task
                 raise ValueError("task is no longer active in this session")
             return self._resume_active_task(task, retry_provider_request_id)
         if self.runtime is None:
@@ -322,10 +359,11 @@ class SessionService:
         for handle in self.store.list_workspaces(session_id):
             if not handle.managed_worktree or handle.status == WorkspaceStatus.CLOSED:
                 continue
-            if handle.cleanup_status == "approval_required":
+            if handle.cleanup_status in {"approval_required", "failed", "creating"}:
                 continue
             handle.cleanup_status = "approval_required"
-            handle.recovery_advice = f"review and approve workspace close {handle.id}"
+            if handle.status == WorkspaceStatus.OPEN:
+                handle.recovery_advice = f"review and approve workspace close {handle.id}"
             self.store.update_workspace(handle)
             self.store.append_event(
                 SessionEvent(

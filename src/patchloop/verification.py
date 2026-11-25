@@ -6,12 +6,15 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from patchloop.context.history import history_id
 from patchloop.domain import ToolResult, ValidationRecord
 
 if TYPE_CHECKING:
+    from patchloop.context.history import HistoryPage
     from patchloop.tools.base import ToolContext
+    from patchloop.tools.gateway import ToolGateway
 
 
 def workspace_observation(context: ToolContext) -> dict[str, str]:
@@ -336,3 +339,31 @@ def verification_summary(
         "limitation": LIMITATION,
         "review_note": REVIEW_NOTE,
     }
+
+
+class VerificationStore(Protocol):
+    def read_history(
+        self, task_id: str, ref: str, *, offset: int = 0, limit: int = 4_000
+    ) -> HistoryPage: ...
+
+
+def collect_verification(gateway: ToolGateway, store: VerificationStore | None) -> dict[str, Any]:
+    summary = verification_summary(
+        gateway.history,
+        restored_call_ids=gateway.context.restored_validation_call_ids,
+        current_workspace=workspace_observation(gateway.context),
+    )
+    if store is not None:
+        for entry in summary["observations"]:
+            source_key = "tool-result:" + entry["call_id"]
+            ref = f"history:{history_id(gateway.context.task_id, source_key)}"
+            try:
+                page = store.read_history(gateway.context.task_id, ref, limit=1)
+            except (KeyError, ValueError):
+                entry["output_scope"] = "bounded_output"
+            else:
+                entry["result_ref"] = entry["output_ref"]
+                entry["output_ref"] = page.ref
+                entry["capture_incomplete"] = page.capture_incomplete
+                entry["output_scope"] = "archived_result_or_capture"
+    return summary

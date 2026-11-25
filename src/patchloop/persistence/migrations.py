@@ -200,9 +200,40 @@ def initialize_runtime_schema(connection: sqlite3.Connection) -> None:
             for statement in schema._RUNTIME_MIGRATION_V12:
                 connection.execute(statement)
             connection.execute(
-                "UPDATE patchloop_schema_migrations SET version = 12, updated_at = ? "
-                "WHERE component = 'runtime'",
-                (datetime.now(UTC).isoformat(),),
+                "UPDATE patchloop_schema_migrations SET version=?,updated_at=? "
+                "WHERE component='runtime'",
+                (12, datetime.now(UTC).isoformat()),
+            )
+        if version < 13:
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_effects_call ON effects(task_id, provider_call_id)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_effects_supersedes "
+                "ON effects(task_id,json_extract(payload_json,'$.supersedes_effect_id'))"
+            )
+            # Other tables reference execution identities. Change just the expiry
+            # columns in-place so their foreign keys, indexes and history survive.
+            for table in ("executions", "workspace_leases"):
+                connection.execute(
+                    f"ALTER TABLE {table} RENAME COLUMN lease_expires_at TO legacy_expiry"
+                )
+                connection.execute(f"ALTER TABLE {table} ADD COLUMN lease_expires_at TEXT")
+                connection.execute(f"UPDATE {table} SET lease_expires_at=legacy_expiry")
+                connection.execute(f"ALTER TABLE {table} DROP COLUMN legacy_expiry")
+            connection.execute(
+                "UPDATE patchloop_schema_migrations SET version=?,updated_at=? "
+                "WHERE component='runtime'",
+                (13, datetime.now(UTC).isoformat()),
+            )
+        if version < 14:
+            # Both branches shipped a v12. Old parallel databases lack the session
+            # projection tables, ordinary v12/v13 databases lack the project tables.
+            for statement in (*schema._RUNTIME_MIGRATION_V12, *schema._RUNTIME_MIGRATION_V14):
+                connection.execute(statement)
+            connection.execute(
+                "UPDATE patchloop_schema_migrations SET version=?,updated_at=? WHERE component='runtime'",
+                (14, datetime.now(UTC).isoformat()),
             )
         tables = {
             str(table[0])

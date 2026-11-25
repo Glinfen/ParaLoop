@@ -32,6 +32,15 @@ from patchloop.project.models import (
 )
 from patchloop.sqlite_support import connect, connect_write
 
+from patchloop import locking
+
+
+def register_session_locks(db: sqlite3.Connection, database: Path) -> None:
+    db.create_function(
+        "session_locked", 1, lambda session: locking.occupied(locking.session_path(database, session))
+    )
+
+
 _scope_list: TypeAdapter[tuple[IntentScope, ...]] = TypeAdapter(ScopeDeclarations)
 
 
@@ -601,6 +610,7 @@ class ProjectStore:
 
     def claim(self, lease: Dispatcher, excluded: set[str]) -> ProjectTask | None:
         with connect_write(self.path) as db:
+            register_session_locks(db, self.path)
             _fence(db, lease)
             project = _project(db, lease.project_id)
             if project.status != ProjectStatus.ACTIVE or not project.accepted_sha:
@@ -611,7 +621,8 @@ class ProjectStore:
                 live AS (
                     SELECT DISTINCT j.id FROM executions e JOIN project_tasks j
                       ON j.session_id=e.session_id
-                    WHERE j.project_id=:project AND e.lease_expires_at>:now
+                    WHERE j.project_id=:project AND (e.lease_expires_at>:now OR
+                        (e.lease_expires_at IS NULL AND session_locked(e.session_id)))
                       AND e.task_id IN ('project-dev-'||j.id,'workspace-maintenance-'||j.id)
                       AND e.status IN ('claimed','running','waiting_for_approval','paused')
                 ), occupied AS (
@@ -658,6 +669,7 @@ class ProjectStore:
 
     def claim_freeze(self, lease: Dispatcher) -> ProjectTask | None:
         with connect_write(self.path) as db:
+            register_session_locks(db, self.path)
             _fence(db, lease)
             row = db.execute(
                 """
@@ -672,7 +684,8 @@ class ProjectStore:
                         AND a.status!='pending'))
                   AND NOT EXISTS (SELECT 1 FROM executions e
                         WHERE e.session_id IN (j.session_id,'project-check-'||j.id)
-                          AND e.lease_expires_at>?
+                          AND (e.lease_expires_at>? OR
+                               (e.lease_expires_at IS NULL AND session_locked(e.session_id)))
                           AND e.status IN ('claimed','running','waiting_for_approval','paused'))
                 ORDER BY j.sequence LIMIT 1
                 """,

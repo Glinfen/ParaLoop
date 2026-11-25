@@ -49,7 +49,10 @@ class ChatCompletionsAdapter(ProviderAdapter):
         output_tokens = request.max_output_tokens or binding.generation.max_output_tokens
         payload: dict[str, Any] = {
             "model": binding.model,
-            "messages": [_message_payload(message, self.dialect) for message in request.messages],
+            "messages": [
+                _message_payload(message.wire_message(), self.dialect)
+                for message in request.messages
+            ],
             binding.generation.token_limit_field: output_tokens,
             "stream": streaming,
         }
@@ -522,7 +525,7 @@ def _message_payload(message: Any, dialect: ChatDialect) -> dict[str, Any]:
 
 def _validate_deepseek_history(request: ProviderRequest) -> None:
     for message in request.messages:
-        if message.role != "assistant":
+        if message.role != "assistant" or not message.tool_calls:
             continue
         continuation = message.continuation
         if continuation is None or continuation.deepseek_reasoning_content is None:

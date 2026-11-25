@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import UTC, datetime
 
+import patchloop.locking as locks
 import patchloop.persistence.rows as db_rows
 from patchloop.domain import (
     Task,
@@ -82,23 +83,24 @@ def cleanup_blocker(connection: sqlite3.Connection, task_id: str) -> str | None:
     return f"control cleanup failed: {control[0]}" if control else None
 
 
-def only_missing_file_reads(connection: sqlite3.Connection, task_id: str) -> bool:
-    if cleanup_blocker(connection, task_id):
+def can_repair_tool_tail(connection: sqlite3.Connection, task_id: str) -> bool:
+    if (
+        cleanup_blocker(connection, task_id)
+        or connection.execute(
+            "SELECT 1 FROM tasks t WHERE t.id=? AND "
+            "(json_extract(t.payload_json,'$.error') LIKE 'physical cleanup required:%' OR "
+            "EXISTS (SELECT 1 FROM workspaces w WHERE w.session_id=t.session_id "
+            "AND w.status='recovery_required'))",
+            (task_id,),
+        ).fetchone()
+    ):
         return False
-    rows = connection.execute(
-        "SELECT e.payload_json FROM effects e "
-        "LEFT JOIN recovery_dispositions d ON d.unknown_effect_id=e.id "
-        "WHERE e.task_id=? AND e.status IN ('unknown','executing') AND d.id IS NULL",
-        (task_id,),
-    ).fetchall()
-    from patchloop.execution.models import Effect
-
-    effects = [Effect.model_validate_json(row[0]) for row in rows]
-    return bool(effects) and all(
-        e.builtin_file_read
-        and e.action_kind == "read"
-        and e.tool_name in {"list_files", "read_file"}
-        for e in effects
+    return (
+        connection.execute(
+            "SELECT 1 FROM effects WHERE task_id=? AND status IN ('unknown','executing') LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        is not None
     )
 
 
@@ -158,8 +160,11 @@ def assert_guard(
     connection: sqlite3.Connection,
     guard: LeaseGuard,
     *,
+    task_id: str | None = None,
     now: datetime | None = None,
 ) -> Execution:
+    if task_id is not None and guard.task_id != task_id:
+        raise LeaseLost(task_id)
     row = connection.execute(
         "SELECT payload_json FROM executions WHERE id = ?", (guard.execution_id,)
     ).fetchone()
@@ -171,7 +176,16 @@ def assert_guard(
         or execution.lease_token != guard.token
         or execution.generation != guard.generation
         or execution.owner_id != guard.owner_id
-        or execution.lease_expires_at <= (datetime.now(UTC) if now is None else now)
+        or (
+            execution.lease_expires_at is None
+            and not locks.holds(
+                locks.session_path(resources.path, execution.session_id), guard.token
+            )
+        )
+        or (
+            execution.lease_expires_at is not None
+            and execution.lease_expires_at <= (datetime.now(UTC) if now is None else now)
+        )
         or execution.status
         not in {
             ExecutionStatus.CLAIMED,
@@ -216,7 +230,11 @@ def assert_workspace_guard(
         or lease.owner_id != guard.owner_id
         or lease.lease_token != guard.token
         or lease.generation != guard.generation
-        or lease.lease_expires_at <= now
+        or (
+            lease.lease_expires_at is None
+            and not locks.holds(locks.workspace_path(lease.workspace_id), guard.token)
+        )
+        or (lease.lease_expires_at is not None and lease.lease_expires_at <= now)
     ):
         raise LeaseLost(guard.workspace_id)
     return lease

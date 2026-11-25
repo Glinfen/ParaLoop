@@ -78,7 +78,7 @@ def assert_checkpoint_writer(tree: ast.AST):
             if (
                 isinstance(node, ast.arg)
                 and isinstance(node.annotation, ast.Name)
-                and node.annotation.id == "ExecutionStateWriter"
+                and node.annotation.id == "SessionWriter"
             ):
                 parameters.add(node.arg)
         for node in ast.walk(owner):
@@ -88,7 +88,7 @@ def assert_checkpoint_writer(tree: ast.AST):
             is_writer = (isinstance(value, ast.Name) and value.id in parameters) or (
                 isinstance(value, ast.Call)
                 and isinstance(value.func, ast.Name)
-                and value.func.id == "ExecutionStateWriter"
+                and value.func.id == "SessionWriter"
             )
             if is_writer:
                 writers.update(ast.unparse(target) for target in node.targets)

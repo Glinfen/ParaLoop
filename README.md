@@ -570,7 +570,7 @@ patchloop session --repo /path/to/repository resume <session-id>
 CI 也必须执行相同的显式 `list → decide → resume` 流程。旧 `run --non-interactive` 和默认的
 `non_interactive=true` 不再自动批准写入或执行；该选项仅保留兼容性，不能作为授权。
 
-### 4. 重启和 unknown Effect 恢复
+### 4. 中断后继续任务
 
 终端或 PatchLoop 进程退出后，重新运行以下命令即可读取 workspace-local SQLite 中的状态：
 
@@ -579,32 +579,11 @@ patchloop session --repo /path/to/repository show <session-id>
 patchloop session --repo /path/to/repository resume <session-id>
 ```
 
-普通暂停或审批等待可直接恢复。如果状态为 `recovery_required`，先查看证据：
+任务停在审批时，可以先用 `approval decide` 作出决定，再用 `session resume` 继续。提前运行 `resume` 会保持等待，同批的后续操作继续排队。
 
-```bash
-patchloop session --repo /path/to/repository recover <session-id>
-```
+若执行被中断，可以直接继续，也可以先用 `session send` 追加要求。模型会看到哪些操作已完成、哪些尚未执行、哪些写入可能已生效，再根据当前要求决定下一步。要取消整个任务，使用 `session cancel`。
 
-此状态表示原动作结果未知。普通 `resume` 或 `approval decide` 不会重试它。应根据外部证据选择确认
-成功、确认失败、放弃或创建全新的重试 Effect：
-
-```bash
-patchloop session --repo /path/to/repository recover <session-id> \
-  --effect-id <effect-id> \
-  --confirm-success \
-  --result "verified result" \
-  --evidence '{"verified_by":"operator"}'
-
-patchloop session --repo /path/to/repository recover <session-id> \
-  --effect-id <effect-id> \
-  --retry \
-  --acknowledge-duplicate-risk \
-  --evidence '{"reviewed_by":"operator"}'
-```
-
-原动作可能已经产生外部副作用，因此重试可能重复执行。JSON 模式必须显式传入
-`--acknowledge-duplicate-risk`；`--human` 模式可以进行交互确认。新重试仍会生成独立 Approval，
-需要批准后再 `resume`。
+若后台命令可能仍在运行，PatchLoop 会先核实并清理。进程或工作目录身份仍无法确认时，`session show` 会显示阻塞原因。
 
 ### 5. 查看 diff、报告和轨迹
 
@@ -648,7 +627,7 @@ patchloop session --repo /path/to/repository list
 ```
 
 升级不会重复创建映射。旧的已完成 Task 会映射为只读 Session；无法证明安全恢复的旧活动 Task
-会进入 `recovery_required`，必须通过 `session recover` 核验，不能直接重跑。
+会在恢复时核实遗留资源；若仍无法确认身份，任务会保留 `recovery_required` 并显示原因。
 
 需要回退时：
 
@@ -717,10 +696,8 @@ patchloop memory <task-id> \
 - 默认只读；写入与执行必须由命令行参数显式开启。
 - 文件工具限制在目标仓库内，并检查路径穿越和符号链接边界。
 - Docker 沙箱默认关闭网络，并限制挂载、CPU、内存、进程数、Linux capabilities 和运行时间。
-- Workspace writer 使用数据库租约和 fencing generation，旧执行者不能提交新结果或释放新 owner
-  的租约。
-- 租约过期后仍会核验受管进程树或容器；无法确认已停止时，任务进入
-  `recovery_required`，不会直接开放新的写执行。
+- 执行者持有会话及工作目录的操作系统锁。SQLite 在提交时校验执行身份和代次。
+- 接管工作目录前核验遗留的受管进程或容器。无法确认已停止时，任务保留 `recovery_required`。
 - 本地沙箱不提供系统级隔离。对不可信仓库或命令，应使用 Docker 后端。
 
 ## 测试命令与验证结论
@@ -756,7 +733,6 @@ SWE-bench runner 可接收 `--public-checks <json>`：顶层为 `schema_version:
 | `patchloop session create/start` | 创建 Session 并启动活动 Task |
 | `patchloop session show/send` | 查看 Session 或追加持久化约束 |
 | `patchloop session pause/cancel/resume/close` | 控制 Session 生命周期 |
-| `patchloop session recover` | 检查并显式处置 unknown Effect |
 | `patchloop approval list/decide` | 查看请求，选择 once/session/resource 精确审批 |
 | `patchloop approval grant list/revoke` | 查看或撤销可复用范围授权 |
 | `patchloop policy list/explain` | 查看持久化规则及 Effect 的规范化资源和评估证据 |
@@ -795,8 +771,7 @@ Session 授权绑定当前 Session 和 workspace；resource 授权允许同一 w
 
 查看 `approval list` 和 `policy explain` 的实际资源后再批准；审批后仍需使用原 Session 的
 `resume` 命令继续。`--human` 放在 `approval` 或 `policy` 命令组之后可查看人类输出，默认输出
-带 `schema_version` 的 JSON。未知执行结果仍须先通过 `session recover` 显式处置；范围授权不会
-自动批准 unknown Effect 的 retry。
+带 `schema_version` 的 JSON。中断后由模型根据已保存的结果重新决策，新的写入仍须满足当前审批策略。
 
 在仓库的 `.patchloop/policy.json` 中显式启用扩展规则。例如：
 

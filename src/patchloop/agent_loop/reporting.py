@@ -10,18 +10,15 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol
+from typing import Any, Literal
 
-from patchloop.context.history import HistoryPage, history_id
 from patchloop.context.runtime_contracts import ContextExecutionFacts
 from patchloop.domain import TaskBudget, TaskExecutionConfig, TaskReport, ValidationRecord
 from patchloop.events import Event
-from patchloop.execution.memory_runtime import MemoryRuntimeSnapshot
-from patchloop.execution.model_accounting import ModelAccountingState
-from patchloop.execution.tool_recovery import ToolRecoveryStateV1
+from patchloop.execution.model_call_contracts import ModelAccountingState
+from patchloop.execution.tool_feedback import ToolRecoveryStateV1
+from patchloop.memory.runtime import MemoryRuntimeSnapshot
 from patchloop.prompt_cache.usage import CacheUsageReportFields
-from patchloop.tools.gateway import ToolGateway
-from patchloop.verification import verification_summary, workspace_observation
 
 
 def capacity_configuration(budget: TaskBudget, execution: TaskExecutionConfig) -> dict[str, Any]:
@@ -161,12 +158,6 @@ def context_event_counts(events: list[Event], task_id: str) -> dict[str, int]:
     return {key: len(values) for key, values in seen.items()}
 
 
-class VerificationStore(Protocol):
-    def read_history(
-        self, task_id: str, ref: str, *, offset: int = 0, limit: int = 4_000
-    ) -> HistoryPage: ...
-
-
 def empty_cache_usage() -> CacheUsageReportFields:
     return {
         "cache_hit_tokens": None,
@@ -198,31 +189,10 @@ class ReportInputs:
     context_diagnostics: dict[str, int] = field(default_factory=dict)
 
 
-def collect_verification(gateway: ToolGateway, store: VerificationStore | None) -> dict[str, Any]:
-    summary = verification_summary(
-        gateway.history,
-        restored_call_ids=gateway.context.restored_validation_call_ids,
-        current_workspace=workspace_observation(gateway.context),
-    )
-    if store is not None:
-        for entry in summary["observations"]:
-            source_key = "tool-result:" + entry["call_id"]
-            ref = f"history:{history_id(gateway.context.task_id, source_key)}"
-            try:
-                page = store.read_history(gateway.context.task_id, ref, limit=1)
-            except (KeyError, ValueError):
-                entry["output_scope"] = "bounded_output"
-            else:
-                entry["result_ref"] = entry["output_ref"]
-                entry["output_ref"] = page.ref
-                entry["capture_incomplete"] = page.capture_incomplete
-                entry["output_scope"] = "archived_result_or_capture"
-    return summary
-
-
 def build_report(inputs: ReportInputs) -> TaskReport:
+    results = [r for r in inputs.facts.tool_results if r.recovery_source is None]
     validations: list[ValidationRecord] = []
-    for result in inputs.facts.tool_results:
+    for result in results:
         if result.tool_name not in {"run_tests", "run_command"}:
             continue
         if result.validation is not None:
@@ -250,23 +220,16 @@ def build_report(inputs: ReportInputs) -> TaskReport:
                 details=details,
             )
         )
-    successful_calls = sum(result.success for result in inputs.facts.tool_results)
+    successful_calls = sum(result.success for result in results)
     memory_snapshot = inputs.memory.manager
     working_snapshot = None if memory_snapshot is None else memory_snapshot.working_memory
     episodic_snapshot = None if memory_snapshot is None else memory_snapshot.episodic_memory
     cache_usage = inputs.cache_usage
     recovery_enabled = inputs.recovery_enabled
     failure_codes = {
-        code: sum(
-            result.failure is not None and result.failure.code == code
-            for result in inputs.facts.tool_results
-        )
+        code: sum(result.failure is not None and result.failure.code == code for result in results)
         for code in sorted(
-            {
-                result.failure.code
-                for result in inputs.facts.tool_results
-                if result.failure is not None
-            }
+            {result.failure.code for result in results if result.failure is not None}
         )
     }
     recovery_counts = {
@@ -287,7 +250,7 @@ def build_report(inputs: ReportInputs) -> TaskReport:
         verification_summary=inputs.verification,
         tool_calls=len(inputs.facts.tool_results),
         successful_tool_calls=successful_calls,
-        failed_tool_calls=len(inputs.facts.tool_results) - successful_calls,
+        failed_tool_calls=len(results) - successful_calls,
         tool_failure_codes=failure_codes if recovery_enabled else None,
         tool_recovery=recovery_counts if recovery_enabled else None,
         diagnostic_presentation_tokens=(
@@ -324,9 +287,7 @@ def build_report(inputs: ReportInputs) -> TaskReport:
         context_reductions=inputs.context_counters["context_reductions"],
         max_context_tokens_used=inputs.context_counters["max_context_tokens_used"],
         truncated_tool_outputs=inputs.context_counters["truncated_tool_outputs"],
-        working_memory_updates=(
-            len(inputs.facts.tool_results) if working_snapshot is not None else 0
-        ),
+        working_memory_updates=(len(results) if working_snapshot is not None else 0),
         working_memory_evictions=(
             working_snapshot.evicted_count if working_snapshot is not None else 0
         ),

@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import UTC, datetime
 
+import patchloop.locking as locks
 import patchloop.persistence.codec as codec
 import patchloop.persistence.guards as guards
 import patchloop.persistence.journal as journal
+import patchloop.persistence.recovery as recovery
 import patchloop.persistence.rows as db_rows
 from patchloop.domain import (
+    Task,
+    TaskOutcome,
     TaskRuntimeCondition,
 )
 from patchloop.events import (
@@ -16,6 +21,7 @@ from patchloop.events import (
     lease_owner_summary,
 )
 from patchloop.execution.models import (
+    ControlRequest,
     Execution,
     ExecutionStatus,
     WorkspaceLease,
@@ -33,6 +39,57 @@ from patchloop.sqlite_support import (
     connect,
     connect_write,
 )
+from patchloop.workspace.models import (
+    WORKSPACE_IDENTITY_RECOVERY_PREFIX,
+    WorkspaceHandle,
+    WorkspaceStatus,
+)
+
+
+def _restore_workspace_identity(
+    resources: StoreResources, connection: sqlite3.Connection, task: Task, workspace_token: str
+) -> None:
+    from patchloop.execution.ownership import workspace_id_for
+    from patchloop.workspace.git import GitAdapter, GitError
+    from patchloop.workspace.ownership import WorkspaceConflict, verify_workspace_identity
+
+    row = connection.execute(
+        "SELECT payload_json,baseline_json FROM workspaces WHERE session_id=? AND status!='closed'",
+        (task.session_id,),
+    ).fetchone()
+    if row is None or row[1] is None or guards.cleanup_blocker(connection, task.id):
+        raise RecoveryRequired(task.id, reason=task.error)
+    handle = WorkspaceHandle.model_validate_json(row[0])
+    try:
+        workspace_id = workspace_id_for(task.repository)
+        if workspace_id_for(handle.effective_root) != workspace_id or not locks.holds(
+            locks.workspace_path(workspace_id), workspace_token
+        ):
+            raise WorkspaceConflict("workspace writer lock does not match the registered root")
+        verify_workspace_identity(handle, GitAdapter())
+    except (GitError, OSError, ValueError, WorkspaceConflict) as exc:
+        raise RecoveryRequired(task.id, reason=task.error) from exc
+    if handle.status is WorkspaceStatus.RECOVERY_REQUIRED:
+        handle.status = WorkspaceStatus.OPEN
+        handle.recovery_advice = (
+            f"review and approve workspace close {handle.id}"
+            if handle.cleanup_status == "approval_required"
+            else None
+        )
+        handle.version += 1
+        handle.updated_at = datetime.now(UTC)
+        connection.execute(
+            "UPDATE workspaces SET status=?,version=?,payload_json=? WHERE id=?",
+            (handle.status, handle.version, handle.model_dump_json(), handle.id),
+        )
+        journal.append_once_tx(
+            resources,
+            connection,
+            task,
+            "workspace.identity_restored",
+            f"{handle.id}:{handle.version}",
+            {"workspace_id": handle.id},
+        )
 
 
 def claim_execution(
@@ -41,10 +98,15 @@ def claim_execution(
     *,
     expected_version: int | None = None,
     now: datetime | None = None,
+    workspace_token: str | None = None,
 ) -> Execution:
     safe = codec.redacted_model(resources, execution, Execution)
     current_time = datetime.now(UTC) if now is None else now
-    if safe.lease_expires_at <= current_time:
+    if safe.lease_expires_at is None and not locks.holds(
+        locks.session_path(resources.path, safe.session_id), safe.lease_token
+    ):
+        raise LeaseLost(safe.task_id)
+    if safe.lease_expires_at is not None and safe.lease_expires_at <= current_time:
         raise ValueError("execution lease must expire in the future")
     with connect_write(resources.path) as connection:
         session = db_rows.require_session(resources, connection, safe.session_id)
@@ -65,7 +127,9 @@ def claim_execution(
         ).fetchall()
         for active_row in active_rows:
             active = Execution.model_validate_json(active_row["payload_json"])
-            if active.lease_expires_at > current_time:
+            if (active.lease_expires_at is not None and active.lease_expires_at > current_time) or (
+                safe.lease_expires_at is not None and active.lease_expires_at is None
+            ):
                 raise LeaseConflict(safe.session_id, active.owner_id)
             takeover = True
             db_rows.expire_execution_row(resources, connection, active, current_time)
@@ -75,11 +139,40 @@ def claim_execution(
             raise LeaseConflict(safe.task_id)
         if task.session_id != safe.session_id:
             raise ValueError("execution session does not own its task")
-        if (
-            task.runtime_condition is TaskRuntimeCondition.RECOVERY_REQUIRED
-            and not guards.only_missing_file_reads(connection, task.id)
-        ):
-            raise RecoveryRequired(task.id)
+        cleared_command = False
+        cleared_workspace = False
+        if safe.lease_expires_at is None:
+            from patchloop.persistence.recovery import reopen_verified_controls
+
+            reopen_verified_controls(resources, connection, task.id)
+        if task.runtime_condition is TaskRuntimeCondition.RECOVERY_REQUIRED:
+            if (
+                (task.error or "").startswith(WORKSPACE_IDENTITY_RECOVERY_PREFIX)
+                and safe.lease_expires_at is None
+                and workspace_token is not None
+            ):
+                _restore_workspace_identity(resources, connection, task, workspace_token)
+                cleared_workspace = True
+            if (task.error or "").startswith(
+                ("physical cleanup required:", "managed command requires cleanup:")
+            ) and safe.lease_expires_at is None:
+                cleared_command = (
+                    guards.cleanup_blocker(connection, task.id) is None
+                    and connection.execute(
+                        "SELECT 1 FROM managed_commands c JOIN executions x ON x.id=c.execution_id "
+                        "WHERE x.task_id=? AND c.status IN ('exited','terminated') AND "
+                        "(?='managed command requires cleanup: '||c.id OR "
+                        "instr(?,'physical cleanup required: '||c.id||':')=1) LIMIT 1",
+                        (task.id, task.error, task.error),
+                    ).fetchone()
+                    is not None
+                )
+            if not (
+                cleared_command
+                or cleared_workspace
+                or guards.can_repair_tool_tail(connection, task.id)
+            ):
+                raise RecoveryRequired(task.id)
         active_rows = connection.execute(
             """
             SELECT payload_json FROM executions
@@ -96,7 +189,9 @@ def claim_execution(
         ).fetchall()
         for active_row in active_rows:
             active = Execution.model_validate_json(active_row["payload_json"])
-            if active.lease_expires_at > current_time:
+            if (active.lease_expires_at is not None and active.lease_expires_at > current_time) or (
+                safe.lease_expires_at is not None and active.lease_expires_at is None
+            ):
                 raise LeaseConflict(safe.task_id, active.owner_id)
             takeover = True
             db_rows.expire_execution_row(resources, connection, active, current_time)
@@ -122,6 +217,7 @@ def claim_execution(
         running_task = task.model_copy(
             update={
                 "runtime_condition": TaskRuntimeCondition.RUNNING,
+                "error": None if cleared_command or cleared_workspace else task.error,
                 "version": task.version + 1,
                 "updated_at": current_time,
             }
@@ -131,7 +227,7 @@ def claim_execution(
         journal.journal(
             resources,
             connection,
-            session,
+            db_rows.require_session(resources, connection, safe.session_id),
             event_id=journal_event_id(event_type, claimed.id, claimed.generation),
             event_type=event_type,
             task_id=task.id,
@@ -145,7 +241,7 @@ def claim_execution(
                 "recovery_advice": (
                     "verify prior managed commands before writes"
                     if takeover
-                    else "renew before lease expiry"
+                    else "held until the executing process releases its lock"
                 ),
             },
         )
@@ -154,7 +250,21 @@ def claim_execution(
 
 def can_reconcile_reads(resources: StoreResources, task_id: str) -> bool:
     with connect(resources.path) as connection:
-        return guards.only_missing_file_reads(connection, task_id)
+        return guards.can_repair_tool_tail(connection, task_id)
+
+
+def record_execution_interruption(resources: StoreResources, guard: LeaseGuard) -> None:
+    with connect_write(resources.path) as connection:
+        execution = guards.assert_guard(resources, connection, guard)
+        task = db_rows.require_task(resources, connection, execution.task_id)
+        journal.append_once_tx(
+            resources,
+            connection,
+            task,
+            "execution.interrupted",
+            execution.id,
+            {"execution_id": execution.id},
+        )
 
 
 def approval_continuations(
@@ -173,7 +283,8 @@ def approval_continuations(
             "WHERE e.task_id=? AND a.status IN ('approved','pending','denied') AND NOT EXISTS ("
             "SELECT 1 FROM session_events interruption WHERE interruption.task_id=e.task_id "
             "AND interruption.sequence>requested.sequence "
-            "AND interruption.type IN ('control.requested','lease.takeover'))",
+            "AND interruption.type IN "
+            "('control.requested','lease.takeover','execution.interrupted'))",
             (task_id,),
         ).fetchall()
         return {row[0] for row in rows}
@@ -186,6 +297,8 @@ def renew_execution(
         raise ValueError("renewed execution lease must expire in the future")
     with connect_write(resources.path) as connection:
         execution = guards.assert_guard(resources, connection, lease_guard, now=now)
+        if execution.lease_expires_at is None:
+            return execution
         renewed = execution.model_copy(
             update={
                 "lease_expires_at": lease_expires_at,
@@ -210,14 +323,14 @@ def release_execution(resources: StoreResources, lease_guard: LeaseGuard, *, now
         db_rows.write_execution_row(resources, connection, released)
         task = db_rows.require_task(resources, connection, released.task_id)
         if task.runtime_condition is TaskRuntimeCondition.RUNNING:
-            idle_task = task.model_copy(
+            task = task.model_copy(
                 update={
                     "runtime_condition": TaskRuntimeCondition.IDLE,
                     "version": task.version + 1,
                     "updated_at": now,
                 }
             )
-            db_rows.write_task_row(resources, connection, idle_task)
+            db_rows.write_task_row(resources, connection, task)
         if task.session_id is not None:
             journal.journal(
                 resources,
@@ -235,6 +348,16 @@ def release_execution(resources: StoreResources, lease_guard: LeaseGuard, *, now
                     "recovery_advice": "safe to acquire a new execution lease",
                 },
             )
+        if task.outcome is TaskOutcome.ACTIVE:
+            pending = connection.execute(
+                "SELECT payload_json FROM control_requests WHERE task_id=? AND kind='cancel' "
+                "AND status IN ('requested','acknowledged') ORDER BY requested_at LIMIT 1",
+                (task.id,),
+            ).fetchone()
+            if pending:
+                recovery._cancel_tx(
+                    resources, connection, task, ControlRequest.model_validate_json(pending[0])
+                )
 
 
 def assert_execution(
@@ -248,7 +371,11 @@ def acquire_workspace_writer(
     resources: StoreResources, lease: WorkspaceLease, *, lease_guard: LeaseGuard, now: datetime
 ) -> WorkspaceLease:
     safe = codec.redacted_model(resources, lease, WorkspaceLease)
-    if safe.lease_expires_at <= now:
+    if safe.lease_expires_at is None and not locks.holds(
+        locks.workspace_path(safe.workspace_id), safe.lease_token
+    ):
+        raise LeaseLost(safe.workspace_id)
+    if safe.lease_expires_at is not None and safe.lease_expires_at <= now:
         raise ValueError("workspace lease must expire in the future")
     with connect_write(resources.path) as connection:
         execution = guards.assert_guard(resources, connection, lease_guard, now=now)
@@ -264,7 +391,10 @@ def acquire_workspace_writer(
             (safe.workspace_id,),
         ).fetchone()
         existing = None if existing_row is None else db_rows.workspace_lease_from_row(existing_row)
-        if existing is not None and existing.lease_expires_at > now:
+        if existing is not None and (
+            (existing.lease_expires_at is not None and existing.lease_expires_at > now)
+            or (safe.lease_expires_at is not None and existing.lease_expires_at is None)
+        ):
             raise LeaseConflict(safe.workspace_id, existing.owner_id)
         if existing is not None and existing.lease_token == safe.lease_token:
             raise ValueError("workspace lease token was already used")
@@ -316,7 +446,9 @@ def acquire_workspace_writer(
                 acquired.owner_id,
                 acquired.lease_token,
                 acquired.generation,
-                acquired.lease_expires_at.isoformat(),
+                None
+                if acquired.lease_expires_at is None
+                else acquired.lease_expires_at.isoformat(),
                 acquired.acquired_at.isoformat(),
                 acquired.updated_at.isoformat(),
             ),
@@ -356,6 +488,8 @@ def renew_workspace_writer(
         raise ValueError("renewed workspace lease must expire in the future")
     with connect_write(resources.path) as connection:
         existing = guards.assert_workspace_guard(resources, connection, lease_guard, now=now)
+        if existing.lease_expires_at is None:
+            return existing
         renewed = existing.model_copy(
             update={"lease_expires_at": lease_expires_at, "updated_at": now}
         )
@@ -425,6 +559,14 @@ def register_managed_command(
         execution = guards.assert_guard(resources, connection, lease_guard)
         if safe.execution_id != execution.id:
             raise LeaseLost(execution.task_id)
+        writer = connection.execute(
+            "SELECT workspace_id,token FROM workspace_leases WHERE execution_id=?",
+            (execution.id,),
+        ).fetchone()
+        if writer is not None and execution.lease_expires_at is None:
+            if not locks.holds(locks.workspace_path(writer[0]), writer[1]):
+                raise LeaseLost(execution.task_id)
+            locks.register_command_ref(writer[0], resources.path, execution.id, safe.id)
         connection.execute(
             """
             INSERT INTO managed_commands (
@@ -504,6 +646,16 @@ def finish_managed_command(
                 ManagedCommandStatus.CLEANUP_FAILED.value,
             ),
         )
+        writer = connection.execute(
+            "SELECT workspace_id FROM workspace_leases WHERE execution_id=?", (safe.execution_id,)
+        ).fetchone()
+    if writer is not None and safe.status in {
+        ManagedCommandStatus.EXITED,
+        ManagedCommandStatus.TERMINATED,
+    }:
+        locks.command_marker(writer[0], resources.path, safe.execution_id, safe.id).unlink(
+            missing_ok=True
+        )
     return safe
 
 
@@ -530,13 +682,12 @@ def recovery_commands_for_task(
             SELECT managed_commands.payload_json
             FROM managed_commands
             JOIN executions ON executions.id = managed_commands.execution_id
-            WHERE executions.task_id = ? AND executions.lease_expires_at <= ?
+            WHERE executions.task_id = ?
                 AND managed_commands.status IN (?, ?)
             ORDER BY managed_commands.started_at, managed_commands.id
             """,
             (
                 task_id,
-                now.isoformat(),
                 ManagedCommandStatus.RUNNING.value,
                 ManagedCommandStatus.CLEANUP_FAILED.value,
             ),
@@ -555,13 +706,11 @@ def recovery_commands_for_workspace(
             JOIN managed_commands
                 ON managed_commands.execution_id = workspace_leases.execution_id
             WHERE workspace_leases.workspace_id = ?
-                AND workspace_leases.lease_expires_at <= ?
                 AND managed_commands.status IN (?, ?)
             ORDER BY managed_commands.started_at, managed_commands.id
             """,
             (
                 workspace_id,
-                now.isoformat(),
                 ManagedCommandStatus.RUNNING.value,
                 ManagedCommandStatus.CLEANUP_FAILED.value,
             ),
@@ -591,6 +740,7 @@ def mark_command_recovery_required(
         recovery_task = task.model_copy(
             update={
                 "runtime_condition": TaskRuntimeCondition.RECOVERY_REQUIRED,
+                "error": f"physical cleanup required: {identity.id}: {cleanup_info[:256]}",
                 "version": task.version + 1,
                 "updated_at": datetime.now(UTC),
             }

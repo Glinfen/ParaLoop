@@ -247,7 +247,7 @@ def append_history(
         if task.session_id is not None:
             if lease_guard is None:
                 raise LeaseLost(task_id)
-            guards.assert_guard(resources, connection, lease_guard)
+            guards.assert_guard(resources, connection, lease_guard, task_id=task_id)
         return append_history_tx(
             resources,
             connection,
@@ -298,7 +298,7 @@ def store_evidence_catalog(
         if task.session_id is not None:
             if lease_guard is None:
                 raise LeaseLost(task_id)
-            guards.assert_guard(resources, connection, lease_guard)
+            guards.assert_guard(resources, connection, lease_guard, task_id=task_id)
         records = []
         for fragment in fragments:
             if fragment.identity not in source_refs or (

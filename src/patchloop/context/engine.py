@@ -6,7 +6,7 @@ import json
 import math
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from patchloop.context.models import (
@@ -144,6 +144,7 @@ class ContextEngine:
         runtime_memory_message: ModelMessage | None = None,
         task_memory_role: str = "system",
         task_memory_in_system: bool = True,
+        required_inputs: Sequence[ModelMessage] = (),
     ) -> ContextWindow:
         if stable_prefix_message_count < 2:
             raise ValueError("stable prompt prefix must contain system and user messages")
@@ -191,30 +192,59 @@ class ContextEngine:
         history_budget = (
             available if history_token_budget is None else min(available, history_token_budget)
         )
+        # Required inputs may exceed the window, but still undergo ordinary redaction and filtering.
+        safe_inputs = [self._normalize_message(m, truncate=False)[0] for m in required_inputs]
+        required, missing = self._locate_inputs(groups, safe_inputs)
+        required_tokens = {
+            g.step_index: min(g.estimated_tokens, self.estimate_messages(required[g.step_index]))
+            for g in groups
+            if g.step_index in required
+        }
+        minimum = sum(required_tokens.values()) + self.estimate_messages(missing)
+        if minimum > available:
+            raise ContextBudgetError(
+                f"admitted session inputs require {minimum} tokens, only {available} are available",
+            )
+        history_budget = max(history_budget, minimum)
         needs_compaction = sum(group.estimated_tokens for group in groups) > history_budget
         reserve = (
             min(768, max(96, history_budget // 3))
             if enable_task_memory and needs_compaction and history_budget >= 96
             else 0
         )
-        group_budget = max(0, history_budget - reserve)
+        reserve = min(reserve, history_budget - minimum)
+        group_budget = history_budget - reserve - minimum
         ranked = sorted(
             groups,
             key=lambda group: (
+                group.step_index not in required,
                 not group.recent,
                 -group.relevance,
                 -group.step_index,
             ),
         )
-        selected_indices: set[int] = set()
+        selected_groups: dict[int, _MessageGroup] = {}
         remaining = group_budget
         for group in ranked:
-            if group.estimated_tokens <= remaining:
-                selected_indices.add(group.step_index)
-                remaining -= group.estimated_tokens
+            budget = remaining + required_tokens.get(group.step_index, 0)
+            if group.estimated_tokens > budget and group.step_index in required:
+                shorter = self._shorten_tool_outputs(group.messages)
+                tokens = self.estimate_messages(shorter)
+                if tokens > budget:
+                    shorter = required[group.step_index]
+                    tokens = self.estimate_messages(shorter)
+                truncated_messages += sum(
+                    m.role == "tool" for m in group.messages if m not in shorter
+                )
+                group = replace(group, messages=shorter, estimated_tokens=tokens)
+            if group.estimated_tokens <= budget:
+                selected_groups[group.step_index] = group
+                remaining = budget - group.estimated_tokens
 
-        selected = [group for group in groups if group.step_index in selected_indices]
-        dropped = [group for group in groups if group.step_index not in selected_indices]
+        selected = [
+            selected_groups[g.step_index] for g in groups if g.step_index in selected_groups
+        ]
+        dropped = [group for group in groups if group.step_index not in selected_groups]
         memory_budget = reserve + remaining
         memory, memory_message = (
             self._build_memory(
@@ -244,6 +274,7 @@ class ContextEngine:
             )
         for group in selected:
             output.extend(group.messages)
+        output.extend(missing)
 
         message_tokens = self.estimate_messages(output)
         estimated_tokens = message_tokens + tool_spec_tokens
@@ -283,11 +314,67 @@ class ContextEngine:
                 history_budget_tokens=history_budget,
                 history_tokens=(
                     sum(group.estimated_tokens for group in selected)
+                    + self.estimate_messages(missing)
                     + runtime_memory_tokens
                     + task_memory_tokens
                 ),
             ),
         )
+
+    @staticmethod
+    def _input_key(message: ModelMessage) -> tuple[str, str]:
+        if message.role in {"tool", "tool_context"}:
+            try:
+                data = json.loads(message.content)
+            except ValueError:
+                data = None
+            if isinstance(data, dict) and data.get("additional_contexts"):
+                # A paired reply and a detached data block deliver the same inbox items.
+                return "tool_context", json.dumps(
+                    [data.get("call_id"), data["additional_contexts"]], sort_keys=True
+                )
+        return message.role, message.content
+
+    def _locate_inputs(
+        self, groups: list[_MessageGroup], inputs: Sequence[ModelMessage]
+    ) -> tuple[dict[int, list[ModelMessage]], list[ModelMessage]]:
+        if not inputs:
+            return {}, []
+        pending: dict[tuple[str, str], list[int]] = {}
+        for index, message in enumerate(inputs):
+            pending.setdefault(self._input_key(message), []).append(index)
+        matched: set[int] = set()
+        required: dict[int, list[ModelMessage]] = {}
+        for group in reversed(groups):
+            group_inputs = []
+            for message in reversed(group.messages):
+                indices = pending.get(self._input_key(message))
+                if indices:
+                    index = indices.pop()
+                    matched.add(index)
+                    group_inputs.append(inputs[index])
+            if group_inputs:
+                required[group.step_index] = list(reversed(group_inputs))
+        return required, [message for index, message in enumerate(inputs) if index not in matched]
+
+    def _shorten_tool_outputs(self, messages: list[ModelMessage]) -> list[ModelMessage]:
+        shortened = []
+        for message in messages:
+            if message.role == "tool":
+                # Keep the receipt, call ID, additional contexts and continuation paired.
+                try:
+                    payload = json.loads(message.content)
+                except ValueError:
+                    payload = None
+                if (
+                    isinstance(payload, dict)
+                    and isinstance(payload.get("output"), str)
+                    and payload.get("_tool_contract") != "recovery_v1"
+                ):
+                    content, _ = self._compact_message_content(message.content, 128)
+                    message = message.model_copy(update={"content": content})
+            shortened.append(message)
+        return shortened
 
     def _safe_runtime_memory_message(
         self,
@@ -310,13 +397,17 @@ class ContextEngine:
             truncated_count += int(truncated)
         return normalized, truncated_count
 
-    def _normalize_message(self, message: ModelMessage) -> tuple[ModelMessage, bool]:
+    def _normalize_message(
+        self, message: ModelMessage, *, truncate: bool = True
+    ) -> tuple[ModelMessage, bool]:
         message = self.continuation_codec.to_storage(message)
         if message.role in {"system", "user"}:
             content = self.redactor.redact_text(message.content)
             return message.model_copy(update={"content": content}, deep=True), False
         max_chars = (
-            self.max_tool_output_chars if message.role == "tool" else self.max_tool_output_chars * 2
+            self.max_tool_output_chars
+            if message.role in {"tool", "tool_context"}
+            else self.max_tool_output_chars * 2
         )
         if message.role == "tool":
             try:
@@ -339,10 +430,14 @@ class ContextEngine:
                 return message.model_copy(update={"content": safe_content}, deep=True), False
         safe_content = (
             self.content_guard.inspect(message.content).safe_text
-            if message.role == "tool"
+            if message.role in {"tool", "tool_context"}
             else self.redactor.redact_text(message.content)
         )
-        content, truncated = self._compact_message_content(safe_content, max_chars)
+        content, truncated = (
+            self._compact_message_content(safe_content, max_chars)
+            if truncate
+            else (safe_content, False)
+        )
         return message.model_copy(update={"content": content}, deep=True), truncated
 
     @staticmethod

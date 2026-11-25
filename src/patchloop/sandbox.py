@@ -682,6 +682,7 @@ class _ManagedSandboxBase:
         purpose: Literal["workload", "preflight"] = "workload",
         identity_id: str | None = None,
         execution_id: str | None = None,
+        cancel_reservation: Callable[[], None] | None = None,
     ) -> ManagedCommandIdentity:
         identity = ManagedCommandIdentity(
             id=identity_id or str(uuid4()),
@@ -710,6 +711,8 @@ class _ManagedSandboxBase:
             else:
                 with self._active_lock:
                     self._active.pop(identity.id, None)
+                if cancel_reservation is not None:
+                    cancel_reservation()
             raise
         return identity
 
@@ -829,6 +832,11 @@ class LocalProcessSandbox(_ManagedSandboxBase):
         super().__init__()
         self._windows_jobs: dict[int, int] = {}
         self._temp_directory = temp_directory
+        self.reserve_launch: Callable[[str], Callable[[], None] | None] | None = None
+
+    def unbind_execution(self) -> None:
+        super().unbind_execution()
+        self.reserve_launch = None
 
     def _environment(self) -> dict[str, str]:
         env = _minimal_environment()
@@ -847,24 +855,45 @@ class LocalProcessSandbox(_ManagedSandboxBase):
         workdir: str | None = None,
     ) -> SandboxResult:
         creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
-        process = subprocess.Popen(
-            command,
-            cwd=repository if workdir is None else resolve_command_workdir(repository, workdir),
-            env=self._environment(),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            shell=False,
-            start_new_session=os.name != "nt",
-            creationflags=creationflags,
-        )
+        command_id = str(uuid4())
+        cancel_reservation = self.reserve_launch(command_id) if self.reserve_launch else None
+        try:
+            process = subprocess.Popen(
+                command,
+                cwd=repository if workdir is None else resolve_command_workdir(repository, workdir),
+                env=self._environment(),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                shell=False,
+                start_new_session=os.name != "nt",
+                creationflags=creationflags,
+            )
+        except (OSError, ValueError, subprocess.SubprocessError):
+            if cancel_reservation is not None:
+                cancel_reservation()
+            raise
         if os.name == "nt":
             try:
                 self._windows_jobs[process.pid] = _create_windows_kill_job(process)
-            except Exception:
-                process.kill()
-                process.wait(timeout=5)
+            except BaseException as launch_error:
+                try:
+                    process.kill()
+                    process.wait(timeout=5)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    raise SandboxCleanupError(
+                        f"command launch cleanup failed: {command_id}"
+                    ) from exc
+                if cancel_reservation is not None:
+                    cancel_reservation()
+                if isinstance(launch_error, SandboxCleanupError):
+                    raise SandboxError(str(launch_error)) from launch_error
                 raise
-        identity = self._register(process, backend=self.name)
+        identity = self._register(
+            process,
+            backend=self.name,
+            identity_id=command_id,
+            cancel_reservation=cancel_reservation,
+        )
         captured = self._communicate(process, identity, timeout_seconds, max_output_chars)
         output = (captured.stdout_tail + captured.stderr_tail)[-max_output_chars:]
         return SandboxResult(

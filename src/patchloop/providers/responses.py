@@ -57,7 +57,7 @@ class ResponsesAdapter(ProviderAdapter):
         self._validate_binding(binding)
         input_items: list[dict[str, Any]] = []
         for message in request.messages:
-            input_items.extend(_encode_message(message))
+            input_items.extend(_encode_message(message.wire_message()))
 
         streaming = binding.transport.streaming and binding.capabilities.streaming
         output_tokens = request.max_output_tokens or binding.generation.max_output_tokens

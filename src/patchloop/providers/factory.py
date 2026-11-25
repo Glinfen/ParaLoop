@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from patchloop.providers.base import ProviderGateway as ProviderGatewayPort
+from patchloop.providers.base import ProviderRequest
 from patchloop.providers.chat import ChatCompletionsAdapter
 from patchloop.providers.config import CredentialResolver
 from patchloop.providers.contracts import (
@@ -20,6 +21,31 @@ from patchloop.providers.transport import AsyncTransport, HttpxTransport
 
 type GatewayBuilder = Callable[[ProviderBinding, AsyncTransport | None], ProviderGatewayPort]
 type ProviderRoute = tuple[ProviderProtocol, ChatDialect]
+
+
+def effective_request_header(
+    binding: ProviderBinding, request: ProviderRequest
+) -> dict[str, object]:
+    """Use the selected encoder's defaults without processing conversation content."""
+    adapter = (
+        ResponsesAdapter()
+        if binding.protocol is ProviderProtocol.RESPONSES
+        else ChatCompletionsAdapter(binding.dialect)
+    )
+    encoded = adapter.encode(
+        request.model_copy(update={"messages": (), "tools": request.tools[:1]}), binding
+    )
+    return {
+        "protocol": binding.protocol.value,
+        "dialect": binding.dialect.value,
+        "generation": binding.generation.model_dump(mode="json"),
+        "max_output_tokens": request.max_output_tokens or binding.generation.max_output_tokens,
+        "streaming": encoded.stream,
+        "wire_options": {
+            k: v for k, v in encoded.body.items() if k not in {"messages", "input", "tools"}
+        },
+        "tools": [tool.model_dump(mode="json") for tool in request.tools],
+    }
 
 
 def _build_chat_gateway(

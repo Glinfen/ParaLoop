@@ -19,6 +19,7 @@ from patchloop.persistence.projects import (
     _project,
     _save_task,
     assign_ready_sequences,
+    register_session_locks,
 )
 from patchloop.persistence.resources import StoreResources
 from patchloop.persistence_contracts import LeaseGuard, WorkspaceLeaseGuard
@@ -140,6 +141,7 @@ class DeliveryStore:
 
     def claim(self, lease: Dispatcher) -> tuple[ProjectTask, IntegrationAttempt] | None:
         with connect_write(self.path) as db:
+            register_session_locks(db, self.path)
             _fence(db, lease)
             project = _project(db, lease.project_id)
             if project.status != ProjectStatus.ACTIVE or not project.accepted_sha:
@@ -163,7 +165,8 @@ class DeliveryStore:
                        AND (a.status!='pending' OR i.expected_sha!=:head
                             OR json_extract(i.checks_json,'$.expected_sequence')!=:seq)))
                   AND NOT EXISTS (SELECT 1 FROM executions e
-                    WHERE e.session_id='project-candidate-'||i.id AND e.lease_expires_at>:now
+                    WHERE e.session_id='project-candidate-'||i.id AND (e.lease_expires_at>:now OR
+                          (e.lease_expires_at IS NULL AND session_locked(e.session_id)))
                     AND e.status IN ('claimed','running','waiting_for_approval','paused'))
                 ORDER BY json_extract(j.payload_json,'$.ready_sequence'), j.sequence LIMIT 1
             """,

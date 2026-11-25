@@ -2,23 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+import json
+from collections.abc import Callable
 from datetime import datetime
 from typing import Protocol
 
 from patchloop.context.presentation import (
     timestamp_label,
 )
-from patchloop.domain import (
-    Task,
-    ToolResult,
-)
-from patchloop.events import SessionEvent
-from patchloop.execution.runtime_contracts import ExecutionLease
-from patchloop.execution.runtime_events import RuntimeEvents
+from patchloop.domain import Task, ToolAdditionalContext, ToolResult, utc_now
+from patchloop.events import RuntimeEvents, SessionEvent
+from patchloop.execution.models import ExecutionLease
 from patchloop.persistence import RuntimeCheckpoint
 from patchloop.persistence_contracts import (
-    ExpiredObservation,
     LeaseGuard,
     LeaseLost,
     ProviderRequestRecord,
@@ -27,6 +23,7 @@ from patchloop.persistence_contracts import (
 from patchloop.providers.base import (
     ModelMessage,
 )
+from patchloop.security import UntrustedContentGuard
 from patchloop.session.models import Turn, TurnRole
 
 
@@ -35,7 +32,13 @@ class SessionInputStore(Protocol):
 
     def pending_step_messages(self, task_id: str, step: int) -> list[SessionEvent]: ...
 
+    def admitted_step_sources(
+        self, task_id: str, step: int
+    ) -> tuple[list[Turn], list[SessionEvent]]: ...
+
     def list_turns(self, session_id: str, *, after_sequence: int = 0) -> list[Turn]: ...
+
+    def initial_dialogue(self, task: Task) -> tuple[list[Turn], int]: ...
 
     def get_provider_request(self, request_id: str) -> ProviderRequestRecord: ...
 
@@ -48,6 +51,42 @@ class CheckpointSavePort(Protocol):
     def save_checkpoint(self, checkpoint: RuntimeCheckpoint) -> None: ...
 
 
+def _tool_context_message(
+    receipt: ToolResult, entries: list[ToolAdditionalContext], paired: ModelMessage | None
+) -> ModelMessage:
+    guard = UntrustedContentGuard()
+    contexts = [
+        {"source": entry.source, "content": guard.inspect(entry.content).safe_text}
+        for entry in entries
+    ]
+    if paired is None:
+        # Compaction may have removed the original pair. Keep the source and call
+        # ID on a data block without adding a second function result.
+        data = {
+            "type": "untrusted_tool_context",
+            "call_id": receipt.call_id,
+            "tool_name": receipt.tool_name,
+            "additional_contexts": contexts,
+        }
+        return ModelMessage(role="tool_context", content=json.dumps(data, ensure_ascii=False))
+    try:
+        observation = json.loads(paired.content)
+    except ValueError:
+        observation = None
+    if not isinstance(observation, dict) or observation.get("call_id") != receipt.call_id:
+        observation = {
+            "tool_name": receipt.tool_name,
+            "call_id": receipt.call_id,
+            "output": paired.content,
+        }
+    observation["additional_contexts"] = contexts
+    return paired.model_copy(
+        update={
+            "content": json.dumps(observation, ensure_ascii=False, separators=(",", ":")),
+        }
+    )
+
+
 class SessionInputService:
     def __init__(
         self,
@@ -57,12 +96,14 @@ class SessionInputService:
         events: RuntimeEvents,
         append_messages: Callable[[Task, list[ModelMessage], list[ModelMessage]], None],
         checkpoints: CheckpointSavePort,
+        account_interrupted: Callable[[RuntimeCheckpoint, str], RuntimeCheckpoint],
     ) -> None:
         self.state_store = store
         self._lease = lease
         self._emit = events
         self._append_messages = append_messages
         self._checkpoints = checkpoints
+        self._account_interrupted = account_interrupted
 
     def pending(self, task: Task, after_sequence: int) -> list[Turn]:
         if self.state_store is None or task.session_id is None:
@@ -74,14 +115,12 @@ class SessionInputService:
         task: Task,
         state: RuntimeCheckpoint,
         messages: list[ModelMessage],
-        *,
-        observations: Sequence[tuple[SessionEvent, str]] = (),
     ) -> tuple[RuntimeCheckpoint, list[ModelMessage]]:
         if self.state_store is None or task.session_id is None:
             return state, messages
         turns = self.pending(task, state.consumed_input_sequence)
         extras = self.state_store.pending_step_messages(task.id, state.next_step_index)
-        if not turns and not extras and not observations:
+        if not turns and not extras:
             return state, messages
         pending_request_id = state.pending_provider_request_id
         if turns and pending_request_id is not None:
@@ -100,17 +139,82 @@ class SessionInputService:
                     pending_request_id,
                     lease_guard=guard,
                 )
+            if request is not None:
+                state = self._account_interrupted(state, pending_request_id)
         updated_messages = list(messages)
+        # A previously submitted prefix is immutable. Ordinarily the just-completed
+        # batch is in its suffix and the extra data belongs on that exact tool reply.
+        prefix = state.append_only_state
+        frozen_count = prefix.last_submitted_message_count if prefix else 0
+        tool_positions = {
+            message.tool_call_id: index
+            for index, message in enumerate(messages)
+            if index >= frozen_count and message.role == "tool"
+        }
+        self._project_inputs(task, updated_messages, turns, extras, tool_positions)
+        updated = state.model_copy(
+            update={
+                "messages": updated_messages,
+                "consumed_input_sequence": turns[-1].sequence
+                if turns
+                else state.consumed_input_sequence,
+                "admitting_event_ids": tuple(e.id for e in extras),
+                "pending_provider_request_id": None,
+                "updated_at": utc_now(),
+            }
+        )
+        self._checkpoints.save_checkpoint(updated)
+        self._emit(
+            "input.consumed",
+            task,
+            {
+                "from_sequence": state.consumed_input_sequence,
+                "through_sequence": updated.consumed_input_sequence,
+                "turn_ids": [turn.id for turn in turns],
+            },
+        )
+        return updated.model_copy(update={"admitting_event_ids": ()}), updated_messages
+
+    def required_window_inputs(self, task: Task, step: int) -> list[ModelMessage]:
+        if self.state_store is None or task.session_id is None:
+            return []
+        turns, extras = self.state_store.admitted_step_sources(task.id, step)
+        messages: list[ModelMessage] = []
+        self._project_inputs(task, messages, turns, extras, {})
+        return messages
+
+    def _project_inputs(
+        self,
+        task: Task,
+        updated_messages: list[ModelMessage],
+        turns: list[Turn],
+        extras: list[SessionEvent],
+        tool_positions: dict[str | None, int],
+    ) -> None:
+        assert self.state_store is not None
+        ordinals: dict[str, list[int]] = {}
+        for event in extras:
+            if event.type == "inbox/queued":
+                ordinals.setdefault(event.data["call_id"], []).append(event.data["ordinal"])
         for event in extras:
             data = event.data
             if event.type == "inbox/queued":
-                receipt = self.state_store.get_tool_result(task.id, data["call_id"])
+                call_id = data["call_id"]
+                indices = ordinals.pop(call_id, None)
+                if indices is None:
+                    continue
+                receipt = self.state_store.get_tool_result(task.id, call_id)
                 if receipt is None:
                     raise ValueError("missing tool receipt for queued context")
-                item = receipt.additional_contexts[data["ordinal"]]
-                message = ModelMessage(
-                    role="user", content=f"[{item.source} · {receipt.tool_name}] {item.content}"
+                position = tool_positions.get(receipt.call_id)
+                message = _tool_context_message(
+                    receipt,
+                    [receipt.additional_contexts[i] for i in indices],
+                    updated_messages[position] if position is not None else None,
                 )
+                if position is not None:
+                    updated_messages[position] = message
+                    continue
             else:
                 message = ModelMessage(
                     role="assistant" if data.get("interrupted") else "developer",
@@ -129,47 +233,11 @@ class SessionInputService:
                 if turn.role is TurnRole.USER and turn.task_id in {None, task.id}
             ],
         )
-        if observations:
-            self._append_messages(
-                task,
-                updated_messages,
-                [ModelMessage(role="user", content=content) for _, content in observations],
-            )
-        updated = state.model_copy(
-            update={
-                "messages": updated_messages,
-                "consumed_input_sequence": turns[-1].sequence
-                if turns
-                else state.consumed_input_sequence,
-                "admitting_event_ids": tuple(e.id for e in extras)
-                + tuple(e.id for e, _ in observations),
-                "pending_provider_request_id": None,
-            }
-        )
-        try:
-            self._checkpoints.save_checkpoint(updated)
-        except ExpiredObservation as exc:
-            remaining = [(e, body) for e, body in observations if e.id != exc.event_id]
-            if len(remaining) == len(observations):
-                raise
-            # The transaction rolled back all admissions. Rebuild from the original
-            # messages so a withdrawn advisory cannot leak into a provider request.
-            return self.consume(task, state, messages, observations=remaining)
-        self._emit(
-            "input.consumed",
-            task,
-            {
-                "from_sequence": state.consumed_input_sequence,
-                "through_sequence": updated.consumed_input_sequence,
-                "turn_ids": [turn.id for turn in turns],
-            },
-        )
-        return updated.model_copy(update={"admitting_event_ids": ()}), updated_messages
 
     def history(self, task: Task) -> tuple[list[ModelMessage], int]:
         if self.state_store is None or task.session_id is None:
             return [], 0
-        turns = self.state_store.list_turns(task.session_id)
+        turns, through_sequence = self.state_store.initial_dialogue(task)
         messages = [
             ModelMessage(
                 role=turn.role.value,
@@ -182,7 +250,7 @@ class SessionInputService:
             for turn in turns
             if turn.role in {TurnRole.USER, TurnRole.ASSISTANT}
         ]
-        return messages, (turns[-1].sequence if turns else 0)
+        return messages, through_sequence
 
     @staticmethod
     def present_user_content(task: Task, content: str, created_at: object) -> str:

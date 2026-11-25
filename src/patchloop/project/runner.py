@@ -9,6 +9,7 @@ from pathlib import Path
 from threading import Event, Thread
 from uuid import uuid4
 
+from patchloop import locking
 from patchloop.domain import Task, TaskRuntimeCondition, TaskStatus
 from patchloop.execution.approvals import ApprovalPending
 from patchloop.execution.models import ApprovalStatus, ExecutionStatus
@@ -355,7 +356,10 @@ class ProjectRunner:
                     ExecutionStatus.PAUSED,
                     ExecutionStatus.WAITING_FOR_APPROVAL,
                 }
-                and e.lease_expires_at > now()
+                and (
+                    e.lease_expires_at > now() if e.lease_expires_at is not None
+                    else locking.occupied(locking.session_path(self.store.path, e.session_id))
+                )
                 for e in executions
             ):
                 continue

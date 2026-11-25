@@ -292,9 +292,20 @@ def test_deepseek_enabled_reasoning_requires_replayable_history_and_response() -
     with pytest.raises(ProviderError) as missing_history:
         adapter.encode(
             make_request(
-                messages=(ModelMessage(role="assistant", content="old answer"),),
-                tools=(ToolSpec(name="read_file", description="Read", parameters={},
-                                permission="read"),),
+                messages=(
+                    ModelMessage(
+                        role="assistant",
+                        content="",
+                        tool_calls=[
+                            ToolCall(id="prior", name="read_file", arguments={"path": "a"})
+                        ],
+                    ),
+                ),
+                tools=(
+                    ToolSpec(
+                        name="read_file", description="Read", parameters={}, permission="read"
+                    ),
+                ),
             ),
             binding,
         )

@@ -16,37 +16,33 @@ from uuid import uuid4
 from patchloop.agent_loop.lifecycle import RuntimeLifecycle
 from patchloop.agent_loop.loop import AgentLoop
 from patchloop.agent_loop.model_phase import ModelPhase
+from patchloop.agent_loop.run_policies import (
+    RunPolicyState,
+)
 from patchloop.agent_loop.tool_phase import ToolPhase
 from patchloop.context import (
     ContextEngine,
 )
+from patchloop.context.bridge import ExecutionContextBridge
 from patchloop.context.service import ContextService
 from patchloop.domain import (
     Task,
 )
-from patchloop.events import EventLogger
-from patchloop.execution.bootstrap import (
+from patchloop.events import EventLogger, RuntimeEvents
+from patchloop.execution.model_call_contracts import ModelCallPolicy
+from patchloop.execution.model_calls import (
+    ModelCallService,
     adapt_provider,
     binding_for_provider,
     display_name_for_provider,
 )
-from patchloop.execution.checkpointing import ExecutionStateWriter
-from patchloop.execution.context_bridge import ExecutionContextBridge
-from patchloop.execution.context_commit import ContextCommitAdapter
-from patchloop.execution.context_memory import ContextMemoryAdapter
-from patchloop.execution.memory_runtime import RuntimeMemoryAdapter
-from patchloop.execution.model_call_contracts import ModelCallPolicy
-from patchloop.execution.model_calls import ModelCallService
 from patchloop.execution.ownership import (
     ExecutionOwnershipManager,
 )
-from patchloop.execution.run_policies import (
-    RunPolicyState,
-)
-from patchloop.execution.runtime_events import RuntimeEvents
 from patchloop.execution.scope import RuntimeExecutionScope
-from patchloop.execution.session_inputs import SessionInputService
 from patchloop.execution.tool_execution import ToolExecutionService
+from patchloop.memory.context_adapter import ContextMemoryAdapter
+from patchloop.memory.runtime import RuntimeMemoryAdapter
 from patchloop.persistence import RuntimeCheckpoint, SQLiteStore
 from patchloop.providers.base import (
     ModelProvider,
@@ -55,6 +51,8 @@ from patchloop.providers.base import (
 from patchloop.providers.base import (
     ProviderGateway as ProviderGatewayPort,
 )
+from patchloop.session.inputs import SessionInputService
+from patchloop.session.writer import ContextCommitAdapter, SessionWriter
 from patchloop.tools.gateway import ToolGateway
 
 
@@ -87,6 +85,7 @@ class RuntimeAssembly:
             owner_id=self.owner_id,
             clock=lambda: monotonic(),
         )
+        self.writer = SessionWriter(state_store, self.scope)
         self.policy = RunPolicyState()
         self.context_service = self.new_context_service()
         self.model_calls = self.new_model_calls()
@@ -102,10 +101,10 @@ class RuntimeAssembly:
             lease=self.scope,
             memory=self.memory,
             events=self.events,
+            writer=self.writer,
         )
         if state_store is not None:
             self.gateway.claim_validator = self.tools.validate_claimed_call
-        self.writer = ExecutionStateWriter(state_store, self.scope)
         self.bridge = ExecutionContextBridge(
             self.context_service, gateway, state_store, engine=context_engine, events=self.events
         )
@@ -116,6 +115,7 @@ class RuntimeAssembly:
             events=self.events,
             append_messages=self.bridge.append_messages,
             checkpoints=self.writer,
+            account_interrupted=self.account_interrupted,
         )
 
         self.lifecycle = RuntimeLifecycle(
@@ -136,6 +136,12 @@ class RuntimeAssembly:
             new_context_service=lambda: self.new_context_service(),
             new_model_calls=lambda acknowledged: self.new_model_calls(acknowledged),
             model_call_policy=self.model_call_policy,
+        )
+
+    def account_interrupted(self, state: RuntimeCheckpoint, request_id: str) -> RuntimeCheckpoint:
+        self.model_calls.account_interrupted_request(request_id)
+        return self.writer.account_response(
+            state, self.model_calls.snapshot(), state.elapsed_seconds
         )
 
     def new_context_service(self) -> ContextService:
@@ -181,6 +187,7 @@ class RuntimeAssembly:
             self.provider_gateway,
             self.provider_binding,
             store=self.state_store,
+            request_writer=self.writer,
             provider_name=self.provider_name,
             lease_guard=self.scope.lease_guard,
             assert_ownership=self.scope.assert_owned,
@@ -197,6 +204,7 @@ class RuntimeAssembly:
             task_id=task.id,
             budget=task.budget.model_copy(deep=True),
             task_binding=task.execution.provider,
+            prompt_cache_layout=task.execution.prompt_cache_layout.value,
             append_only_optimization=task.execution.append_only_optimization,
             context_budget_policy=task.execution.context_budget_policy,
             compression_policy=task.execution.compression_policy,

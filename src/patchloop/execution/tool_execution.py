@@ -20,19 +20,19 @@ from patchloop.context.mutations import PreparedTaskMutation
 from patchloop.domain import (
     AgentStep,
     ErrorKind,
-    StepStatus,
     Task,
     ToolCall,
     ToolResult,
-    utc_now,
 )
-from patchloop.execution.approval_flow import ApprovalFlowStore, EffectApprovalFlow
+from patchloop.events import RuntimeEvents
+from patchloop.execution.approvals import (
+    ApprovalFlowStore,
+    EffectApprovalFlow,
+)
 from patchloop.execution.effects import (
-    ReconcileOutcome,
     arguments_fingerprint,
     assert_file_preconditions,
     persist_model_response_batch,
-    reconcile_effect,
     response_from_step,
     restore_file_preconditions,
     revalidate_effect_call,
@@ -42,20 +42,24 @@ from patchloop.execution.models import (
     ApprovalStatus,
     Effect,
     EffectStatus,
+    ExecutionLease,
+    FileEffectPrecondition,
+    PolicyFacts,
+    PreparedStep,
     RecoveryDisposition,
     RecoveryDispositionKind,
+    ToolExecutionReceipt,
 )
 from patchloop.execution.policy import (
     PolicyEvaluation,
     PolicyRule,
 )
-from patchloop.execution.run_policies import PolicyFacts, ResultDecision, observe_result
-from patchloop.execution.runtime_contracts import ExecutionLease, PreparedStep, ToolExecutionReceipt
-from patchloop.execution.runtime_events import RuntimeEvents
-from patchloop.execution.tool_recovery import (
+from patchloop.execution.tool_feedback import (
     RecoveryEvidenceV1,
+    ResultDecision,
     ToolRecoveryStateV1,
     observe_committed_result,
+    observe_result,
 )
 from patchloop.persistence import RuntimeCheckpoint
 from patchloop.persistence_contracts import (
@@ -67,10 +71,13 @@ from patchloop.providers.base import (
     ModelResponse,
 )
 from patchloop.security import PolicyDecision
+from patchloop.session.recovery import missing_tool_result
+from patchloop.session.writer import SessionWriter
 from patchloop.tools.base import PermissionLevel
 from patchloop.tools.contracts import ToolContractError, policy_failure
 from patchloop.tools.gateway import ToolGateway
 from patchloop.tools.invocation import Continuation, FinishReady, run_serial
+from patchloop.workspace.models import ChangeRecord
 
 
 class ToolExecutionStore(ApprovalFlowStore, Protocol):
@@ -102,6 +109,7 @@ class ToolExecutionStore(ApprovalFlowStore, Protocol):
         result: ToolResult | None = None,
         mutation: PreparedTaskMutation | None = None,
         history_capture: tuple[str, bool, int] | None = None,
+        workspace_change: ChangeRecord | None = None,
     ) -> Effect: ...
 
     def commit_tool_result(
@@ -130,9 +138,19 @@ class ToolExecutionStore(ApprovalFlowStore, Protocol):
 
     def list_committed_tool_calls(self, task_id: str) -> list[tuple[ToolCall, ToolResult]]: ...
 
+    def pair_interrupted_results(
+        self, task_id: str, *, lease_guard: LeaseGuard, defer_step_index: int | None = None
+    ) -> None: ...
+
     def list_effects(self, task_id: str) -> list[Effect]: ...
 
-    def list_steps(self, task_id: str) -> list[AgentStep]: ...
+    def get_step(self, task_id: str, index: int) -> AgentStep | None: ...
+
+    def count_tool_results(self, task_id: str) -> int: ...
+
+    def effects_for_call(self, task_id: str, call_id: str) -> list[Effect]: ...
+
+    def step_effects(self, task_id: str, step_id: str) -> list[Effect]: ...
 
     def list_tool_results(self, task_id: str) -> list[ToolResult]: ...
 
@@ -204,11 +222,7 @@ class ToolExecutionService:
         paired_call_ids: set[str],
         reason: str,
     ) -> Iterator[ToolExecutionReceipt]:
-        """Pair each committed/cancelled call before the caller appends new input.
-
-        Yield after each settlement so presentation failures retain the original
-        boundary and never settle later effects prematurely.
-        """
+        """Prepare ordered observations for one atomic Session step closure."""
         for position, call in enumerate(calls):
             effect = effects[position] if position < len(effects) else None
             if effect is None or self.state_store is None or call.id in paired_call_ids:
@@ -219,14 +233,19 @@ class ToolExecutionService:
                 self._register_call(task, call)
             persisted = self.state_store.get_tool_result(task.id, call.id)
             if persisted is not None:
-                if not task.execution.legacy_limits_enforced and all(
-                    result.call_id != call.id for result in self.gateway.history
-                ):
+                if all(result.call_id != call.id for result in self.gateway.history):
                     self.gateway.history.append(persisted)
                 yield ToolExecutionReceipt(persisted, call.id, effect.id, replayed=True)
                 paired_call_ids.add(call.id)
                 continue
             current = self.state_store.get_effect(effect.id)
+            if current.status in {EffectStatus.EXECUTING, EffectStatus.UNKNOWN}:
+                _, result = missing_tool_result(current)
+                self.gateway.history.append(result)
+                self._count_receipt()
+                yield ToolExecutionReceipt(result, call.id, current.id)
+                paired_call_ids.add(call.id)
+                continue
             if current.status not in {
                 EffectStatus.PREPARED,
                 EffectStatus.WAITING_FOR_APPROVAL,
@@ -248,7 +267,9 @@ class ToolExecutionService:
                 effect_status=status.value,
                 next_action="replan_with_latest_requirements",
             )
-            self.settle_unexecuted_effect(current, call, result, status=status)
+            if status is EffectStatus.CANCELLED:
+                result.recovery_source = "not_executed"
+            self._count_receipt()
             yield ToolExecutionReceipt(result, call.id, effect.id)
             paired_call_ids.add(call.id)
 
@@ -259,16 +280,20 @@ class ToolExecutionService:
         *,
         lease: ExecutionLease,
         memory: MemoryDeduplication,
+        writer: SessionWriter,
         events: RuntimeEvents,
     ) -> None:
         self.gateway = gateway
         self.state_store = store
         self._lease = lease
+        self._writer = writer
         self._memory = memory
         self._emit = events
         self.approvals = EffectApprovalFlow(gateway, store, lease=lease, events=events)
         self._recovery = ToolRecoveryStateV1()
         self._labels: dict[str, tuple[int, object]] = {}
+        self._logical_calls: int | None = None
+        self._legacy_retry_placeholders: set[str] = set()
 
     def restore(self, state: ToolRecoveryStateV1 | None = None) -> None:
         self._recovery = ToolRecoveryStateV1() if state is None else state.model_copy(deep=True)
@@ -281,6 +306,21 @@ class ToolExecutionService:
 
     def reset_labels(self) -> None:
         self._labels = {}
+        self._logical_calls = None
+        self._legacy_retry_placeholders.clear()
+
+    def logical_count(self, task: Task) -> int:
+        if self._logical_calls is None:
+            self._logical_calls = (
+                self.state_store.count_tool_results(task.id)
+                if self.state_store is not None
+                else len({result.call_id for result in self.gateway.history})
+            )
+        return self._logical_calls
+
+    def _count_receipt(self) -> None:
+        if self._logical_calls is not None:
+            self._logical_calls += 1
 
     def _register_call(self, task: Task, call: ToolCall) -> None:
         if (
@@ -303,15 +343,9 @@ class ToolExecutionService:
         *,
         provider_request_id: str | None = None,
     ) -> list[Effect]:
-        if self.state_store is not None:
-            return self.state_store.prepare_effect_batch(
-                step,
-                effects,
-                expected_version=task.version,
-                lease_guard=self._lease.lease_guard(),
-                provider_request_id=provider_request_id,
-            )
-        return effects
+        return self._writer.commit_batch(
+            task, step, effects, provider_request_id=provider_request_id
+        )
 
     def execute_or_replay(
         self,
@@ -328,6 +362,26 @@ class ToolExecutionService:
         )
 
     def execution_stages(
+        self,
+        task: Task,
+        call: ToolCall,
+        *,
+        effect: Effect | None = None,
+        expected_input_sequence: int | None = None,
+        staged: bool = False,
+    ) -> Continuation[ToolExecutionReceipt]:
+        receipt = yield from self._execute_stages(
+            task,
+            call,
+            effect=effect,
+            expected_input_sequence=expected_input_sequence,
+            staged=staged,
+        )
+        if not receipt.replayed:
+            self._count_receipt()
+        return receipt
+
+    def _execute_stages(
         self,
         task: Task,
         call: ToolCall,
@@ -365,6 +419,7 @@ class ToolExecutionService:
                 and not persisted.success
                 and self.gateway.policy.failure_requires_replan(persisted, self.gateway.context)
                 and recovery_disposition is None
+                and not self.is_recovery_observation(effect)
                 and effect.action_kind
                 in {PermissionLevel.WRITE.value, PermissionLevel.EXECUTE.value}
             ):
@@ -385,32 +440,26 @@ class ToolExecutionService:
         logical_limit = task.budget.max_logical_tool_calls
         if logical_limit is None and task.execution.exploration_policy == "bounded_v1":
             logical_limit = 40
-        if logical_limit is not None:
-            results = (
-                self.state_store.list_tool_results(task.id)
-                if self.state_store is not None
-                else self.gateway.history
+        if logical_limit is not None and self.logical_count(task) >= logical_limit:
+            yield from self._ordered_settlement(staged)
+            result = self.gateway.reject_prepared(
+                task.id,
+                call,
+                "logical tool call budget exhausted",
+                error_kind=ErrorKind.BUDGET_EXCEEDED,
             )
-            if len({result.call_id for result in results}) >= logical_limit:
-                yield from self._ordered_settlement(staged)
-                result = self.gateway.reject_prepared(
-                    task.id,
-                    call,
-                    "logical tool call budget exhausted",
-                    error_kind=ErrorKind.BUDGET_EXCEEDED,
+            if effect is not None:
+                self.settle_unexecuted_effect(effect, call, result)
+            elif self.state_store is not None:
+                self.state_store.commit_tool_result(
+                    task.id, call, result, lease_guard=self._lease.lease_guard()
                 )
-                if effect is not None:
-                    self.settle_unexecuted_effect(effect, call, result)
-                elif self.state_store is not None:
-                    self.state_store.commit_tool_result(
-                        task.id, call, result, lease_guard=self._lease.lease_guard()
-                    )
-                return ToolExecutionReceipt(
-                    result=result,
-                    call_id=call.id,
-                    effect_id=None if effect is None else effect.id,
-                    replayed=False,
-                )
+            return ToolExecutionReceipt(
+                result=result,
+                call_id=call.id,
+                effect_id=None if effect is None else effect.id,
+                replayed=False,
+            )
         if (
             task.execution.legacy_limits_enforced
             and (effect is None or effect.retry_of_effect_id is None)
@@ -548,18 +597,15 @@ class ToolExecutionService:
                 and current_decision is PolicyDecision.ALLOW
             ):
                 current_decision = PolicyDecision.REQUIRE_APPROVAL
-            claimed_effect = self.state_store.claim_effect(
-                effect.id,
-                expected_version=effect.version,
-                lease_guard=guard,
-                effect_fingerprint=effect.content_fingerprint(),
-                workspace_ref=task.repository,
+            claimed_effect = self._writer.claim_tool(
+                task,
+                effect,
                 policy_version=self.gateway.policy.version,
                 config_version=config_version,
-                policy_decision=current_decision.value,
-                configured_rules=self.gateway.policy.rules,
-                current_evaluation=current_preparation.policy_evaluation,
-                expected_input_sequence=expected_input_sequence,
+                decision=current_decision.value,
+                rules=self.gateway.policy.rules,
+                evaluation=current_preparation.policy_evaluation,
+                input_sequence=expected_input_sequence,
             )
             approval_consumed = claimed_effect.approval_consumed
             self._lease.assert_owned()
@@ -622,6 +668,8 @@ class ToolExecutionService:
             )
         self.gateway.context.prepared_mutation = None
         self.gateway.context.raw_history_capture = None
+        self.gateway.context.edit_snapshot = None
+        self.gateway.context.workspace_change = None
         self.gateway.context.effect_id = None if claimed_effect is None else claimed_effect.id
         try:
             if staged:
@@ -657,6 +705,10 @@ class ToolExecutionService:
                         claimed_effect,
                         executable_call,
                         result,
+                        edit_snapshot=self.gateway.context.edit_snapshot,
+                        workspace_change=self.gateway.context.workspace_change
+                        if result.success
+                        else None,
                         mutation=mutation,
                         history_capture=history_capture,
                     )
@@ -682,6 +734,8 @@ class ToolExecutionService:
             self.gateway.context.prepared_mutation = None
             self.gateway.context.raw_history_capture = None
             raise
+        finally:
+            self.gateway.context.workspace_change = None
         if mutation is not None and mutation.next_plan is not None:
             if (
                 task.execution.legacy_limits_enforced
@@ -752,28 +806,18 @@ class ToolExecutionService:
         limit = task.budget.max_logical_tool_calls
         if limit is None and task.execution.exploration_policy == "bounded_v1":
             limit = 40
-        if limit is not None:
-            results = (
-                self.state_store.list_tool_results(task.id)
-                if self.state_store is not None
-                else self.gateway.history
-            )
-            if len({r.call_id for r in results}) + reserved >= limit:
-                return False
+        if limit is not None and self.logical_count(task) + reserved >= limit:
+            return False
         prepared = self.gateway.prepare_call(task.id, call)
         return prepared.error is None and prepared.policy_result.decision is PolicyDecision.ALLOW
 
     def committed_failure_statistics(self, task: Task) -> ResultDecision:
         """Reconcile logical failure totals from receipts, excluding recovery placeholders."""
-        if self.state_store is None:
-            results = {result.call_id: result for result in self.gateway.history}
-        else:
-            effects = {e.provider_call_id: e for e in self.state_store.list_effects(task.id)}
-            results = {
-                call.id: result
-                for call, result in self.state_store.list_committed_tool_calls(task.id)
-                if not self.is_recovery_observation(effects.get(call.id))
-            }
+        results = {
+            r.call_id: r
+            for r in self.gateway.history
+            if r.recovery_source is None and r.call_id not in self._legacy_retry_placeholders
+        }
         decision = ResultDecision(0, {})
         facts = PolicyFacts.from_task(task)
         for result in results.values():
@@ -786,18 +830,11 @@ class ToolExecutionService:
     def reportable_results(self) -> list[ToolResult]:
         if self.gateway.context.legacy_limits_enforced:
             return self.gateway.history
-        excluded = set()
-        if self.state_store is not None:
-            excluded = {
-                effect.provider_call_id
-                for effect in self.state_store.list_effects(self.gateway.context.task_id)
-                if self.is_recovery_retry_placeholder(effect)
-            }
         return list(
             {
                 result.call_id: result
                 for result in self.gateway.history
-                if result.call_id not in excluded
+                if result.call_id not in self._legacy_retry_placeholders
             }.values()
         )
 
@@ -808,11 +845,19 @@ class ToolExecutionService:
             return False
         effects = {item.provider_call_id: item for item in self.state_store.list_effects(task.id)}
         limit_reached = False
+        known = {item.call_id for item in self.gateway.history}
         for call, result in self.state_store.list_committed_tool_calls(task.id):
-            if call.id in self._recovery.counted_call_ids or (
+            if (
                 not task.execution.legacy_limits_enforced
+                and result.recovery_source is None
                 and self.is_recovery_retry_placeholder(effects.get(call.id))
             ):
+                self._legacy_retry_placeholders.add(call.id)
+                continue
+            if call.id not in known:
+                self.gateway.history.append(result)
+                known.add(call.id)
+            if call.id in self._recovery.counted_call_ids:
                 continue
             if self.observe_recovery_result(task, call, result, effects.get(call.id)):
                 limit_reached = True
@@ -825,13 +870,28 @@ class ToolExecutionService:
         result: ToolResult,
         effect: Effect | None,
     ) -> bool:
-        if call.id in self._recovery.counted_call_ids or self.is_recovery_observation(effect):
+        if (
+            result.recovery_source is not None
+            or call.id in self._recovery.counted_call_ids
+            or self.is_recovery_observation(effect)
+        ):
             return False
         resource_version = result.resource_version
         if result.failure is not None and result.failure.details.kind in {"file", "edit_match"}:
             resource_version = result.failure.details.file_sha256
         file_changed = False
-        if result.success and effect is not None and effect.file_preconditions:
+        if result.edit_observation is not None:
+            observation = result.edit_observation
+            file_changed = observation.before_sha256 != observation.after_sha256
+            resource_version = observation.after_sha256
+        elif (
+            result.success
+            and result.resource_version
+            and call.name
+            in {"create_file", "write_file", "replace_text", "apply_patch", "restore_file"}
+        ):
+            file_changed = True
+        elif result.success and effect is not None and effect.file_preconditions:
             file_changed = any(
                 item.original_sha256 != item.target_sha256 for item in effect.file_preconditions
             )
@@ -900,7 +960,7 @@ class ToolExecutionService:
             and effect.status is EffectStatus.EXECUTING
             and effect.approval_consumed
             and effect.arguments_fingerprint == arguments_fingerprint(call.arguments)
-            for effect in self.state_store.list_effects(task_id)
+            for effect in self.state_store.effects_for_call(task_id, call.id)
         )
 
     def settle_unexecuted_effect(
@@ -911,41 +971,9 @@ class ToolExecutionService:
         *,
         status: EffectStatus = EffectStatus.DENIED,
     ) -> Effect:
-        if self.state_store is None:
-            return effect.model_copy(update={"status": status})
-        guard = self._lease.lease_guard()
-        if guard is None:
-            raise LeaseLost(effect.task_id)
-        return self.state_store.settle_unexecuted_effect(
-            effect.id,
-            status=status,
-            expected_version=effect.version,
-            call=call,
-            result=result,
-            lease_guard=guard,
-        )
-
-    def close_interrupted_calls(self, task: Task, effects: list[Effect], allowed: set[str]) -> None:
-        """Close only unapproved siblings while the bound approval is handled normally."""
-        for effect in effects:
-            if effect.id in allowed or effect.status not in {
-                EffectStatus.PREPARED,
-                EffectStatus.WAITING_FOR_APPROVAL,
-            }:
-                continue
-            call = ToolCall(
-                id=effect.provider_call_id,
-                name=effect.tool_name,
-                arguments=effect.arguments_summary,
-            )
-            result = self.gateway.observe_unexecuted(
-                task.id,
-                call,
-                "Interrupted before claim. The original tool call was not executed.",
-                effect_status=EffectStatus.CANCELLED.value,
-                next_action="replan_with_latest_requirements",
-            )
-            self.settle_unexecuted_effect(effect, call, result, status=EffectStatus.CANCELLED)
+        if status is EffectStatus.CANCELLED:
+            result.recovery_source = "not_executed"
+        return self._writer.settle_unexecuted_effect(effect, call, result, status=status)
 
     def cancel_pending(self, task: Task, reason: str) -> None:
         """Close every unclaimed Provider call before ending or revising work."""
@@ -985,92 +1013,15 @@ class ToolExecutionService:
                 status=status,
             )
 
-    def reconcile(self, task: Task) -> Task:
-        """Resolve interrupted Effects without invoking a tool backend."""
-
-        if self.state_store is None:
-            return task
-        guard = self._lease.lease_guard()
-        if guard is None:
-            raise LeaseLost(task.id)
-        current_task = task
-        for effect in self.state_store.list_effects(task.id):
-            if effect.status is EffectStatus.UNKNOWN and not (
-                effect.builtin_file_read and self.gateway.is_builtin_file_read(effect.tool_name)
-            ):
-                if self.state_store.get_recovery_disposition_for_effect(effect.id) is not None:
-                    continue
-                _, current_task = self.state_store.mark_effect_unknown(
-                    effect.id,
-                    expected_version=effect.version,
-                    evidence=effect.reconciliation_evidence,
-                    lease_guard=guard,
-                )
-                return current_task
-            if effect.status not in {EffectStatus.EXECUTING, EffectStatus.UNKNOWN}:
-                continue
-            persisted_result = self.state_store.get_tool_result(task.id, effect.provider_call_id)
-            reconciliation = reconcile_effect(
-                effect,
-                self.gateway,
-                persisted_result=persisted_result,
+    def reconcile(self, task: Task, step_index: int) -> Task:
+        if self.state_store is not None:
+            guard = self._lease.lease_guard()
+            if guard is None:
+                raise LeaseLost(task.id)
+            self.state_store.pair_interrupted_results(
+                task.id, lease_guard=guard, defer_step_index=step_index
             )
-            if reconciliation.outcome is ReconcileOutcome.CONFIRMED_RESULT:
-                result = reconciliation.result
-                if result is None:
-                    raise RuntimeError("confirmed Effect reconciliation has no result")
-                call = ToolCall(
-                    id=effect.provider_call_id,
-                    name=effect.tool_name,
-                    arguments=effect.arguments_summary,
-                )
-                status = EffectStatus.SUCCEEDED if result.success else EffectStatus.FAILED
-                terminal = effect.model_copy(
-                    update={
-                        "status": status,
-                        "reconciliation_evidence": reconciliation.evidence,
-                    }
-                )
-                reference = f"tool-result:{effect.task_id}:{effect.provider_call_id}"
-                self.state_store.commit_effect(
-                    terminal,
-                    expected_version=effect.version,
-                    result_ref=reference,
-                    observation_ref=reference,
-                    lease_guard=guard,
-                    call=None if persisted_result is not None else call,
-                    result=None if persisted_result is not None else result,
-                )
-                if all(item.call_id != result.call_id for item in self.gateway.history):
-                    self.gateway.history.append(result)
-                self._emit(
-                    "effect.reconciled",
-                    current_task,
-                    {
-                        "effect_id": effect.id,
-                        "outcome": reconciliation.outcome.value,
-                        "evidence": reconciliation.evidence,
-                    },
-                )
-                continue
-            if reconciliation.outcome is ReconcileOutcome.RECOVERY_REQUIRED:
-                _, current_task = self.state_store.mark_effect_unknown(
-                    effect.id,
-                    expected_version=effect.version,
-                    evidence=reconciliation.evidence,
-                    lease_guard=guard,
-                )
-                self._emit(
-                    "effect.recovery_required",
-                    current_task,
-                    {
-                        "effect_id": effect.id,
-                        "outcome": reconciliation.outcome.value,
-                        "evidence": reconciliation.evidence,
-                    },
-                )
-                return current_task
-        return current_task
+        return task
 
     def commit_claimed_effect(
         self,
@@ -1078,55 +1029,26 @@ class ToolExecutionService:
         call: ToolCall,
         result: ToolResult,
         *,
+        edit_snapshot: FileEffectPrecondition | None = None,
+        workspace_change: ChangeRecord | None = None,
         mutation: PreparedTaskMutation | None = None,
         history_capture: tuple[str, bool, int] | None = None,
     ) -> ToolResult:
-        if self.state_store is None:
-            return result
-        guard = self._lease.lease_guard()
-        if guard is None:
-            raise LeaseLost(effect.task_id)
-        status = EffectStatus.SUCCEEDED if result.success else EffectStatus.FAILED
-        terminal = effect.model_copy(update={"status": status})
-        reference = f"tool-result:{effect.task_id}:{call.id}"
-        if (
-            self.gateway.context.layered_context
-            or self.gateway.context.tool_contract_version == "recovery_v1"
-        ):
-            self.state_store.commit_effect(
-                terminal,
-                expected_version=effect.version,
-                result_ref=reference,
-                observation_ref=reference,
-                lease_guard=guard,
-                call=call,
-                result=result,
-                mutation=mutation,
-                history_capture=history_capture,
-            )
-        else:
-            self.state_store.commit_effect(
-                terminal,
-                expected_version=effect.version,
-                result_ref=reference,
-                observation_ref=reference,
-                lease_guard=guard,
-                call=call,
-                result=result,
-            )
-        return result
+        return self._writer.commit_claimed_effect(
+            effect,
+            call,
+            result,
+            edit_snapshot=edit_snapshot,
+            workspace_change=workspace_change,
+            mutation=mutation,
+            history_capture=history_capture,
+        )
 
     def persisted_response_step(self, task_id: str, step_index: int) -> AgentStep | None:
         if self.state_store is None:
             return None
-        return next(
-            (
-                step
-                for step in self.state_store.list_steps(task_id)
-                if step.index == step_index and step.model_response is not None
-            ),
-            None,
-        )
+        step = self.state_store.get_step(task_id, step_index)
+        return step if step is not None and step.model_response is not None else None
 
     def prepare_response(
         self,
@@ -1136,73 +1058,12 @@ class ToolExecutionService:
     ) -> tuple[AgentStep, list[Effect]]:
         return persist_model_response_batch(task, step, response, self.gateway)
 
-    def materialize_recovery_retry_step(
-        self,
-        task: Task,
-        step_index: int,
-    ) -> AgentStep | None:
-        if self.state_store is None:
-            return None
-        retry = next(
-            (
-                effect
-                for effect in self.state_store.list_effects(task.id)
-                if effect.retry_of_effect_id is not None
-                and effect.status is EffectStatus.PREPARED
-                and (
-                    (
-                        disposition := self.state_store.get_recovery_disposition_for_effect(
-                            effect.retry_of_effect_id
-                        )
-                    )
-                    is not None
-                    and disposition.kind is RecoveryDispositionKind.CREATE_RETRY
-                    and disposition.retry_effect_id == effect.id
-                )
-            ),
-            None,
-        )
-        if retry is None:
-            return None
-        call = ToolCall(
-            id=retry.provider_call_id,
-            name=retry.tool_name,
-            arguments=retry.arguments_summary,
-        )
-        response = ModelResponse(
-            content="Execute the explicitly requested recovery retry.",
-            tool_calls=[call],
-        )
-        step = AgentStep(
-            id=retry.step_id,
-            task_id=task.id,
-            index=step_index,
-            status=StepStatus.RUNNING,
-            consumed_input_sequence=(
-                self.state_store.get_checkpoint(task.id).consumed_input_sequence
-            ),
-            model_response=response.model_dump(mode="json"),
-            effect_ids=[retry.id],
-            started_at=utc_now(),
-        )
-        self.state_store.prepare_effect_batch(
-            step,
-            [retry],
-            expected_version=task.version,
-            lease_guard=self._lease.lease_guard(),
-        )
-        self._emit(
-            "effect.retry_materialized",
-            task,
-            {"effect_id": retry.id, "retry_of_effect_id": retry.retry_of_effect_id},
-        )
-        return step
-
     def is_recovery_observation(self, effect: Effect | None) -> bool:
         """These receipts close the protocol pair without reporting a backend failure."""
         return (
             effect is not None
-            and effect.reconciliation_evidence.get("source") == "read_output_unavailable"
+            and effect.reconciliation_evidence.get("source")
+            in {"read_output_unavailable", "interrupted_unknown", "not_executed"}
         ) or self.is_recovery_retry_placeholder(effect)
 
     def is_recovery_retry_placeholder(self, effect: Effect | None) -> bool:
@@ -1214,7 +1075,9 @@ class ToolExecutionService:
     def effects_for_step(self, step: AgentStep) -> list[Effect]:
         if self.state_store is None:
             return []
-        effects = {effect.id: effect for effect in self.state_store.list_effects(step.task_id)}
+        effects = {
+            effect.id: effect for effect in self.state_store.step_effects(step.task_id, step.id)
+        }
         replacements = {
             effect.supersedes_effect_id: effect
             for effect in effects.values()

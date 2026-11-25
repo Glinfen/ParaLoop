@@ -7,10 +7,10 @@ from uuid import uuid4
 
 from patchloop.domain import Task, TaskOutcome, TaskRuntimeCondition, TaskStatus
 from patchloop.execution.models import EffectStatus
-from patchloop.execution.ownership import ExecutionOwnershipManager, LeaseHeartbeat
+from patchloop.execution.ownership import ExecutionOwnershipManager, bind_command_sandbox
 from patchloop.persistence import SQLiteStore
 from patchloop.project.models import Project
-from patchloop.sandbox import ManagedCommandIdentity, create_command_sandbox
+from patchloop.sandbox import create_command_sandbox
 from patchloop.session.service import SessionService
 from patchloop.storage import TaskNotFoundError
 from patchloop.workspace.cli import _settle_maintenance_cancel
@@ -35,28 +35,14 @@ def maintenance_workspace(
         owner_id="project-maintenance-" + uuid4().hex,
         repository=task.repository,
     )
-    heartbeat = LeaseHeartbeat(manager, owner)
-    heartbeat.start()
 
     def interruption() -> str | None:
-        if heartbeat.failure is not None:
-            return "lease_lost"
+        manager.assert_owned(owner)
         control = store.get_pending_control(task.id)
         return control.kind.value if control else None
 
-    def command_started(command: ManagedCommandIdentity) -> None:
-        store.register_managed_command(command, lease_guard=owner.lease_guard)
-
-    def command_finished(command: ManagedCommandIdentity) -> None:
-        store.finish_managed_command(command)
-
     try:
-        sandbox.bind_execution(
-            owner.execution.id,
-            command_started=command_started,
-            command_finished=command_finished,
-            interruption_probe=interruption,
-        )
+        bind_command_sandbox(store, sandbox, owner, interruption)
         if interruption():
             raise WorkspaceConflict("project maintenance was interrupted")
         yield WorkspaceService(
@@ -68,7 +54,6 @@ def maintenance_workspace(
             artifact_checks=artifact_checks,
         )
     finally:
-        heartbeat.stop()
         try:
             sandbox.terminate_all("project_verification_exit")
             _settle_maintenance_cancel(store, task.id, owner.lease_guard)

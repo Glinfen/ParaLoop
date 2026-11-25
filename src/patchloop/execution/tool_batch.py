@@ -8,8 +8,7 @@ from dataclasses import dataclass
 from time import monotonic
 
 from patchloop.domain import Task, ToolCall
-from patchloop.execution.models import Effect
-from patchloop.execution.runtime_contracts import ToolExecutionReceipt
+from patchloop.execution.models import Effect, ToolExecutionReceipt
 from patchloop.execution.tool_execution import ToolExecutionService
 from patchloop.sandbox import SandboxCleanupError
 from patchloop.tools.invocation import Continuation, FinishReady, ReadOutcome, ReadSnapshot

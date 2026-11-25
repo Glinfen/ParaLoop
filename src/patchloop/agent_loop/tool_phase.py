@@ -8,28 +8,31 @@ from __future__ import annotations
 
 from typing import cast
 
-from patchloop.agent_loop.contracts import AdvanceFrame, ModelPhaseResult
+from patchloop.agent_loop.contracts import (
+    AdvanceFrame,
+    ModelPhaseResult,
+    PhaseFailure,
+    ToolBatchInterrupted,
+)
+from patchloop.agent_loop.run_policies import (
+    PolicyFacts,
+    observe_result,
+)
 from patchloop.context import (
     ContextEngine,
 )
+from patchloop.context.bridge import ExecutionContextBridge
 from patchloop.context.service import ContextService
 from patchloop.domain import (
     AgentStep,
     ErrorKind,
     Task,
 )
-from patchloop.execution.approvals import ApprovalPending
-from patchloop.execution.context_bridge import ExecutionContextBridge
-from patchloop.execution.memory_runtime import RuntimeMemoryAdapter
-from patchloop.execution.run_policies import (
-    PolicyFacts,
-    observe_result,
-)
-from patchloop.execution.runtime_contracts import PhaseFailure, ToolBatchInterrupted
-from patchloop.execution.runtime_events import RuntimeEvents
+from patchloop.events import RuntimeEvents
+from patchloop.execution.approvals import ApprovalConditionsChanged, ApprovalPending
 from patchloop.execution.scope import RuntimeExecutionScope
-from patchloop.execution.session_inputs import SessionInputService
 from patchloop.execution.tool_execution import ToolExecutionService
+from patchloop.memory.runtime import RuntimeMemoryAdapter
 from patchloop.persistence import SQLiteStore
 from patchloop.persistence_contracts import (
     ContractError,
@@ -44,6 +47,7 @@ from patchloop.providers.contracts import (
     ProviderErrorKind,
 )
 from patchloop.sandbox import SandboxCleanupError
+from patchloop.session.inputs import SessionInputService
 from patchloop.tools.gateway import ToolGateway
 
 
@@ -122,7 +126,13 @@ class ToolPhase:
             effect = effects[position] if position < len(effects) else None
             try:
                 tool_receipt = tool_batch.get(position)
-            except (ApprovalPending, ContractError, ProviderError, SandboxCleanupError):
+            except (
+                ApprovalConditionsChanged,
+                ApprovalPending,
+                ContractError,
+                ProviderError,
+                SandboxCleanupError,
+            ):
                 raise
             except Exception as exc:
                 raise ToolBatchInterrupted(f"Tool batch interrupted at {call.id}: {exc}") from exc
@@ -184,6 +194,7 @@ class ToolPhase:
                 )
             if (
                 not result.success
+                and result.recovery_source is None
                 and not self._tools.is_recovery_observation(effect)
                 and (task.execution.legacy_limits_enforced or not tool_receipt.replayed)
             ):

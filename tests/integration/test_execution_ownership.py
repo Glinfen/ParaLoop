@@ -159,14 +159,7 @@ def test_workspace_alias_contends_and_failure_releases_execution(tmp_path: Path)
         )
 
     assert conflict.value.resource_id == workspace_id_for(repository)
-    released_execution = store.get_execution(
-        next(
-            execution_id
-            for execution_id in _execution_ids(store.path)
-            if execution_id != first.execution.id
-        )
-    )
-    assert released_execution.status is ExecutionStatus.RELEASED
+    assert _execution_ids(store.path) == [first.execution.id]
     released_task = store.get_task(second_task.id)
     assert released_task.runtime_condition is TaskRuntimeCondition.IDLE
 
@@ -243,12 +236,14 @@ def test_renew_and_assert_use_injected_clock(
 
     clock.advance(40)
     renewed = manager.renew(ownership)
-    assert renewed.execution.lease_expires_at == clock.now + timedelta(seconds=60)
+    assert renewed is ownership and renewed.execution.lease_expires_at is None
     assert renewed.workspace_lease is not None
     assert renewed.workspace_lease.lease_expires_at == renewed.execution.lease_expires_at
     clock.advance(59)
     manager.assert_owned(renewed)
     clock.advance(2)
+    manager.assert_owned(renewed)
+    renewed.close_handles()
     with pytest.raises(LeaseLost):
         manager.assert_owned(renewed)
 
@@ -275,6 +270,7 @@ def test_expired_owner_is_fenced_by_takeover_with_new_generation(
     )
 
     clock.advance(61)
+    first.close_handles()
     second_manager = _manager(
         ownership_store,
         clock,
@@ -415,8 +411,8 @@ def test_lease_events_are_safe_and_actionable(tmp_path: Path) -> None:
     )
 
     clock.advance(61)
-    with pytest.raises(LeaseLost):
-        first_manager.renew(first)
+    first_manager.assert_owned(first)
+    first_manager.renew(first)
 
     events = store.list_events("session-1")
     lease_events = [event for event in events if event.type.startswith("lease.")]
@@ -424,10 +420,7 @@ def test_lease_events_are_safe_and_actionable(tmp_path: Path) -> None:
         "lease.acquired",
         "lease.acquired",
     ]
-    assert [event.type for event in lease_events[-2:]] == [
-        "lease.renew_failed",
-        "lease.lost",
-    ]
+    assert len(lease_events) == 2
     assert all(event.data["owner_summary"].startswith("sha256:") for event in lease_events)
     serialized = "\n".join(event.model_dump_json() for event in lease_events)
     assert "sensitive-worker-name" not in serialized
@@ -479,9 +472,10 @@ def test_contention_release_and_takeover_events(tmp_path: Path) -> None:
 
     second_event_types = [event.type for event in store.list_events("session-2")]
     assert "lease.contended" in second_event_types
-    assert "lease.released" in second_event_types
+    assert "lease.released" not in second_event_types
 
     clock.advance(61)
+    first.close_handles()
     second = second_manager.acquire(
         session_id="session-2",
         task_id="task-2",
@@ -501,3 +495,66 @@ def _execution_ids(database: Path) -> list[str]:
 
     with sqlite3.connect(database) as connection:
         return [str(row[0]) for row in connection.execute("SELECT id FROM executions ORDER BY id")]
+
+
+def _hold_kernel_lock(db, repository, ready, stop):
+    store = SQLiteStore(Path(db))
+    task = store.get_task("first")
+    manager = ExecutionOwnershipManager(store)
+    owner = manager.acquire(
+        session_id=task.session_id,
+        task_id=task.id,
+        owner_id="child",
+        repository=repository,
+        expected_version=task.version,
+    )
+    ready.set()
+    stop.wait(30)
+    manager.release(owner)
+
+
+def test_process_death_releases_session_and_cross_database_workspace(tmp_path, monkeypatch):
+    import multiprocessing
+
+    monkeypatch.setenv("PATCHLOOP_LOCK_DIR", str(tmp_path / "locks"))
+    repo = tmp_path / "shared"
+    repo.mkdir()
+    other = tmp_path / "isolated"
+    other.mkdir()
+    a = SQLiteStore(tmp_path / "first.db")
+    b = SQLiteStore(tmp_path / "second.db")
+    first = _start_task(a, "session-a", "first", repo)
+    second = _start_task(b, "session-b", "second", repo)
+    isolated = _start_task(b, "session-c", "isolated", other)
+    ctx = multiprocessing.get_context("spawn")
+    ready, stop = ctx.Event(), ctx.Event()
+    child = ctx.Process(target=_hold_kernel_lock, args=(str(a.path), str(repo), ready, stop))
+    child.start()
+    try:
+        assert ready.wait(12)
+
+        def acquire(store, task, root):
+            return ExecutionOwnershipManager(store).acquire(
+                session_id=task.session_id, task_id=task.id, owner_id="parent", repository=root
+            )
+
+        with pytest.raises(LeaseConflict) as session:
+            acquire(a, first, repo)
+        assert session.value.resource_id == first.session_id
+        with pytest.raises(LeaseConflict) as workspace:
+            acquire(b, second, other / ".." / "shared")
+        assert workspace.value.resource_id == workspace_id_for(repo)
+        independent = acquire(b, isolated, other)
+        ExecutionOwnershipManager(b).release(independent)
+        child.terminate()
+        child.join(10)
+        assert not child.is_alive()
+        takeover = acquire(a, first, repo)
+        assert takeover.execution.generation == 2
+        ExecutionOwnershipManager(a).release(takeover)
+        new_writer = acquire(b, second, repo)
+        ExecutionOwnershipManager(b).release(new_writer)
+    finally:
+        if child.is_alive():
+            child.terminate()
+            child.join(10)

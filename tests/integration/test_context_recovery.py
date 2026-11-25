@@ -10,7 +10,6 @@ from patchloop.domain import (
     Task,
     TaskBudget,
     TaskExecutionConfig,
-    TaskRuntimeCondition,
     TaskStatus,
     ToolCall,
 )
@@ -628,7 +627,7 @@ def test_registered_compression_request_is_sent_once_after_recovery(tmp_path: Pa
     assert len(store.list_task_history(task.id, kind="tool_result")) == 1
 
 
-def test_captured_read_without_commit_requires_effect_reconciliation(tmp_path: Path) -> None:
+def test_captured_builtin_read_without_commit_reports_missing_output(tmp_path: Path) -> None:
     repository = tmp_path / "repository"
     repository.mkdir()
     (repository / "small.txt").write_text("evidence", encoding="utf-8")
@@ -661,17 +660,20 @@ def test_captured_read_without_commit_requires_effect_reconciliation(tmp_path: P
     assert store.get_tool_result(task.id, "read-small") is None
     assert store.list_task_history(task.id, kind="tool_result") == []
 
-    provider = FakeProvider([])
+    provider = FakeProvider([ModelResponse(content="The earlier read output is unavailable.")])
     result = AgentRuntime(
         provider,
         ToolGateway(ToolContext(repository), [ReadFileTool()]),
         state_store=store,
     ).resume(store.get_task(task.id), store.get_checkpoint(task.id))
-    assert result.runtime_condition is TaskRuntimeCondition.RECOVERY_REQUIRED
+    assert result.status is TaskStatus.COMPLETED, result.report
     assert len(first_provider.requests) == 1
-    assert len(provider.requests) == 0
-    assert store.get_tool_result(task.id, "read-small") is None
-    assert store.list_task_history(task.id, kind="tool_result") == []
+    ((messages, _),) = provider.requests
+    (reply,) = [m for m in messages if m.tool_call_id == "read-small"]
+    receipt = store.get_tool_result(task.id, "read-small")
+    assert not receipt.success and "unavailable" in receipt.output
+    assert "unavailable" in reply.content and "evidence" not in receipt.output
+    assert len(store.list_effects(task.id)) == 1
 
 
 @pytest.mark.parametrize(

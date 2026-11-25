@@ -131,8 +131,8 @@ def replace_effect_approval(
     safe = codec.redacted_effect(resources, replacement)
     safe_approval = codec.redacted_model(resources, approval, Approval)
     with connect_write(resources.path) as connection:
-        guards.assert_guard(resources, connection, lease_guard)
         original = db_rows.require_effect(resources, connection, effect_id)
+        guards.assert_guard(resources, connection, lease_guard, task_id=original.task_id)
         guards.check_version(original.id, original.version, expected_version)
         validate_replacement(original, safe, safe_approval)
         if db_rows.effect_by_id_or_identity(resources, connection, safe) is not None:

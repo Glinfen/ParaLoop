@@ -6,7 +6,8 @@ import hashlib
 import json
 import os
 import subprocess
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import IntEnum
@@ -58,6 +59,7 @@ from patchloop.evaluation import (
 )
 from patchloop.events import EventLogger, lease_owner_summary
 from patchloop.execution.approvals import ApprovalPending, ApprovalService
+from patchloop.execution.model_calls import pause_provider_on_keyboard_interrupt
 from patchloop.execution.models import Approval, Effect
 from patchloop.execution.policy import ApprovalScopeKind
 from patchloop.execution.policy_config import load_policy_configuration
@@ -69,6 +71,7 @@ from patchloop.intelligence import (
     evaluate_retrieval,
     load_retrieval_tasks,
 )
+from patchloop.locking import occupied, session_path
 from patchloop.memory import MemoryKind, MemoryQuery, MemoryStatus, MemoryStoreError
 from patchloop.observability import TaskMetrics, TaskReplay
 from patchloop.persistence import SQLiteStore
@@ -284,6 +287,9 @@ def _echo_json_line(value: object) -> None:
 
 
 def _command_error(exc: Exception) -> Never:
+    if isinstance(exc, typer.Exit):
+        # An interactive handler already emitted the control result and exit code.
+        raise exc
     message = exc.args[0] if isinstance(exc, KeyError) and exc.args else str(exc)
     conflict_types = (
         ApprovalConflict,
@@ -511,66 +517,7 @@ def _session_runtime_service(
         jedi_navigation=task.execution.python_navigation == "jedi_v1",
         python_index=task.execution.python_code_intelligence,
     )
-    channel: DirectedCoordination | None = None
-    shared: SharedWork | None = None
-    interface: InterfaceCoordination | None = None
-    if project and project.coordination != "off" and task.id.startswith("project-dev-"):
-        from patchloop.project.coordination import (
-            CoordinateTaskTool,
-            DirectedCoordination,
-            IntentAdvisory,
-            enable_scope_schemas,
-            present,
-        )
-        from patchloop.project.models import RECEIPT_MODES, WORK_SHARING_MODES
-        from patchloop.project.service import ProjectService
-
-        job = services.store.projects.task(project.id, task.id.removeprefix("project-dev-"))
-        if not job.repair_for and project.coordination == "intent_advisory_v1":
-            enable_scope_schemas(tools)
-            channel = IntentAdvisory(ProjectService(services.store), project, job)
-        elif not job.repair_for and project.coordination == "directed_v1":
-            channel = DirectedCoordination(ProjectService(services.store), project, job)
-            tools.append(CoordinateTaskTool(channel))
-        elif not job.repair_for:
-            from patchloop.project.shared_work import (
-                AcceptWork,
-                OfferWork,
-                PublishWork,
-                SendPeerNote,
-                SharedWork,
-            )
-            from patchloop.tools.write import ApplySharedWorkTool
-
-            if project.coordination in RECEIPT_MODES:
-                from patchloop.project.interface_coordination import (
-                    InterfaceCoordination,
-                    RespondInterface,
-                )
-
-                interface = InterfaceCoordination(ProjectService(services.store), project, job)
-                tools.append(RespondInterface(interface))
-                shared = interface
-            else:
-                shared = SharedWork(ProjectService(services.store), project, job)
-            channel = shared
-            tools.append(SendPeerNote(shared))
-            if project.coordination in WORK_SHARING_MODES:
-                tools.extend(
-                    [
-                        OfferWork(shared),
-                        AcceptWork(shared),
-                        PublishWork(shared),
-                        ApplySharedWorkTool(),
-                    ]
-                )
     gateway = ToolGateway(ToolContext(Path(task.repository), sandbox), tools, trace, policy)
-    if channel is not None:
-        gateway.step_observations = lambda: [(e, present(e)) for e in channel.next_messages()]
-        if shared is not None and project and project.coordination in WORK_SHARING_MODES:
-            gateway.context.shared_work_target = shared.target
-        if interface is not None:
-            gateway.context.review_interface_write = interface.before_write
     runtime = AgentRuntime(
         provider,
         gateway,
@@ -634,28 +581,17 @@ class _ProviderEventWriter:
 
 
 class _HumanProviderWriter:
-    """Render safe lifecycle progress while buffering text across chunk boundaries."""
+    """Render transport progress. The task result owns publication of the answer."""
 
     def __init__(self) -> None:
-        self.redactor = SecretRedactor()
-        self._text: list[str] = []
         self._reasoning_announced = False
 
     def __call__(self, event: ProviderEvent) -> None:
-        if event.type.value == "text_delta":
-            self._text.append(event.delta or "")
-        elif event.type.value == "reasoning_delta" and not self._reasoning_announced:
+        if event.type.value == "reasoning_delta" and not self._reasoning_announced:
             typer.echo("[provider] reasoning", err=True)
             self._reasoning_announced = True
         elif event.type.value in {"request_started", "attempt_started", "request_failed"}:
             typer.echo(f"[provider] {event.type.value}", err=True)
-        elif event.type.value == "response_completed":
-            self.flush()
-
-    def flush(self) -> None:
-        if self._text:
-            typer.echo(self.redactor.redact_text("".join(self._text)))
-            self._text.clear()
 
 
 def _echo_human_task(task: Task, services: WorkspaceServices) -> None:
@@ -699,7 +635,19 @@ def _tool_policy(task: Task, *, project: Project | None = None) -> ToolPolicy:
     return policy
 
 
-def _pause_interrupted_session(services: WorkspaceServices, session_id: str) -> None:
+@contextmanager
+def _interactive_execution(services: WorkspaceServices, task: Task) -> Iterator[None]:
+    try:
+        with pause_provider_on_keyboard_interrupt():
+            yield
+    except KeyboardInterrupt:
+        session_id = task.session_id or services.session.task(task.id).session_id
+        if session_id is None:
+            raise
+        _pause_interrupted_session(services, session_id)
+
+
+def _pause_interrupted_session(services: WorkspaceServices, session_id: str) -> Never:
     """Persist Ctrl+C as pause and drive cleanup to a durable boundary when possible."""
 
     try:
@@ -806,7 +754,11 @@ def _execution_projection(services: WorkspaceServices, task: Task) -> dict[str, 
         "failed",
         "cancelled",
         "released",
-    } and execution.lease_expires_at > datetime.now(UTC)
+    } and (
+        occupied(session_path(services.store.path, execution.session_id))
+        if execution.lease_expires_at is None
+        else execution.lease_expires_at > datetime.now(UTC)
+    )
     return {
         "id": execution.id,
         "status": execution.status.value,
@@ -827,7 +779,9 @@ def _execution_projection(services: WorkspaceServices, task: Task) -> dict[str, 
             else task.execution.context_features.model_dump(mode="json")
         ),
         "owner": lease_owner_summary(execution.owner_id),
-        "lease_expires_at": execution.lease_expires_at.isoformat(),
+        "lease_expires_at": execution.lease_expires_at.isoformat()
+        if execution.lease_expires_at
+        else None,
         "active": active,
         "attempts": len(executions),
     }
@@ -847,6 +801,10 @@ def _retry_command(services: WorkspaceServices, task: Task) -> str | None:
         checkpoint = services.session.checkpoint(task.id)
         request_id = checkpoint.pending_provider_request_id
         if not request_id or checkpoint.pending_effect_ids:
+            return None
+        if task.session_id and services.session.turns(
+            task.session_id, after_sequence=checkpoint.consumed_input_sequence
+        ):
             return None
         request = services.store.get_provider_request(request_id)
         attempts = services.store.list_provider_attempts(request_id)
@@ -879,6 +837,8 @@ def _next_commands(
         f"patchloop replay {task.id} --repo {repository}",
     ]
     if task.outcome.value != "active":
+        if session_open and services.session.get(session_id).active_task_id is None:
+            return [f'{prefix} start {session_id} "<goal>"', *inspection_commands]
         return inspection_commands
     commands = [
         f'{prefix} send {session_id} "<message>"',
@@ -886,7 +846,15 @@ def _next_commands(
         f"{prefix} cancel {session_id}",
         *inspection_commands,
     ]
-    if task.runtime_condition.value in {"paused", "idle", "waiting_for_approval"}:
+    if task.runtime_condition.value in {"paused", "idle", "waiting_for_approval"} or (
+        task.runtime_condition.value == "recovery_required"
+        and (
+            (recoveries and services.store.can_reconcile_reads(task.id))
+            or (task.error or "").startswith(
+                ("physical cleanup required:", "managed command requires cleanup:")
+            )
+        )
+    ):
         commands.insert(0, f"{prefix} resume {session_id}")
     retry = _retry_command(services, task)
     if retry:
@@ -896,15 +864,13 @@ def _next_commands(
         if approval.status.value != "pending":
             continue
         approval_prefix = f"patchloop approval --repo {repository} decide {approval.id}"
-        commands.extend([f"{approval_prefix} --approve", f"{approval_prefix} --deny"])
-    for effect in recoveries:
-        commands.append(f"{prefix} recover {session_id} --effect-id {effect.id}")
+        commands[0:0] = [f"{approval_prefix} --approve", f"{approval_prefix} --deny"]
     return commands
 
 
 def _task_presentation(
     services: WorkspaceServices,
-    session_id: str,
+    session_id: str | None,
     task: Task,
     approvals: list[Approval],
     recoveries: list[Effect],
@@ -950,7 +916,7 @@ def _task_presentation(
             "plan_changes": plan_changes,
             "test_results": test_results,
             "diff": _task_diff_projection(services, task),
-            "next_commands": _next_commands(
+            "next_commands": [] if session_id is None else _next_commands(
                 services,
                 session_id,
                 task,
@@ -964,7 +930,7 @@ def _task_presentation(
 
 def _task_budget_status(task: Task) -> dict[str, object]:
     if task.execution.context_budget_policy == "harness_window_v2":
-        from patchloop.execution.reporting import capacity_configuration
+        from patchloop.agent_loop.reporting import capacity_configuration
 
         return {"context_budget": capacity_configuration(task.budget, task.execution)}
     if task.execution.context_budget_policy != "separated_v2" or task.execution.provider is None:
@@ -1083,7 +1049,7 @@ def _command_payload(
 
 def _echo_task_result(
     services: WorkspaceServices,
-    session_id: str,
+    session_id: str | None,
     task: Task,
     *,
     exit_for_state: bool = False,
@@ -1556,14 +1522,13 @@ def start_session_task(
     ) as exc:
         _command_error(exc)
     try:
-        result = _session_runtime_service(
-            services,
-            task,
-            provider=provider,
-            provider_event_observer=event_writer,
-        ).resume(session_id)
-    except KeyboardInterrupt:
-        _pause_interrupted_session(services, session_id)
+        with _interactive_execution(services, task):
+            result = _session_runtime_service(
+                services,
+                task,
+                provider=provider,
+                provider_event_observer=event_writer,
+            ).resume(session_id)
     except (
         ContractError,
         KeyError,
@@ -1575,7 +1540,6 @@ def start_session_task(
     ) as exc:
         _command_error(exc)
     if event_writer is not None:
-        event_writer.flush()
         _echo_human_task(result, services)
         if (exit_code := _task_exit_code(result)) is not CliExitCode.SUCCESS:
             raise typer.Exit(code=int(exit_code))
@@ -1657,13 +1621,13 @@ def cancel_session(context: typer.Context, session_id: Annotated[str, typer.Argu
     services = _services_from_context(context)
     try:
         request = services.session.request_cancel(session_id)
+        task = services.session.task(request.task_id)
     except (ContractError, KeyError, TaskNotFoundError, ValueError) as exc:
         _command_error(exc)
-    task = services.session.active_task(session_id)
     _echo_json(
         _command_payload(
             services,
-            data=request.model_dump(mode="json"),
+            data={**request.model_dump(mode="json"), "control_status": request.status.value},
             session_id=session_id,
             task=task,
             status="cancel_requested",
@@ -1716,13 +1680,14 @@ def resume_session(
                 provider_event_observer=event_writer,
             )
         )
-        result = (
-            runtime_service.resume(session_id, retry_provider_request_id=retry_provider_request_id)
-            if retry_provider_request_id is not None
-            else runtime_service.resume(session_id)
-        )
-    except KeyboardInterrupt:
-        _pause_interrupted_session(services, session_id)
+        with _interactive_execution(services, task):
+            result = (
+                runtime_service.resume(
+                    session_id, retry_provider_request_id=retry_provider_request_id
+                )
+                if retry_provider_request_id is not None
+                else runtime_service.resume(session_id)
+            )
     except (
         ContractError,
         KeyError,
@@ -1734,7 +1699,6 @@ def resume_session(
     ) as exc:
         _command_error(exc)
     if event_writer is not None:
-        event_writer.flush()
         _echo_human_task(result, services)
         if (exit_code := _task_exit_code(result)) is not CliExitCode.SUCCESS:
             raise typer.Exit(code=int(exit_code))
@@ -1761,13 +1725,15 @@ def close_session(context: typer.Context, session_id: Annotated[str, typer.Argum
     )
 
 
-@session_app.command("recover")
+@session_app.command("recover", hidden=True)
 def show_session_recovery(
     context: typer.Context,
     session_id: Annotated[str, typer.Argument()],
     effect_id: Optional[str] = typer.Option(None),  # noqa: UP045
     abandon: Annotated[bool, typer.Option()] = False,
-    retry: Annotated[bool, typer.Option()] = False,
+    retry: Annotated[
+        bool, typer.Option(help="Ask the model to reassess the original operation on resume.")
+    ] = False,
     acknowledge_duplicate_risk: Annotated[
         bool,
         typer.Option(
@@ -1781,7 +1747,7 @@ def show_session_recovery(
     evidence: Annotated[str, typer.Option(help="JSON object with operator evidence.")] = "{}",
     source: Annotated[str, typer.Option()] = "cli",
 ) -> None:
-    """Inspect or explicitly resolve an Effect whose result is unknown."""
+    """Legacy operator interface. Use session resume for ordinary interrupted tasks."""
 
     services = _services_from_context(context)
     try:
@@ -1798,8 +1764,8 @@ def show_session_recovery(
                     "retry_may_duplicate_external_side_effect": True,
                     "retry_requires_duplicate_risk_acknowledgement": True,
                     "warning": (
-                        "The original action result is unknown. Retrying may repeat an "
-                        "external side effect."
+                        "The original action result is unknown. A newly proposed action "
+                        "may repeat an external side effect."
                     ),
                     "next_commands": [
                         f"{command_prefix} --effect-id {effect.id} --confirm-success "
@@ -1828,10 +1794,15 @@ def show_session_recovery(
                 )
             )
             return
-        if actions != 1 or effect_id is None or task is None:
-            raise ValueError(
-                "choose exactly one recovery action and provide --effect-id for an active task"
-            )
+        if actions != 1 or effect_id is None:
+            raise ValueError("choose one recovery action and provide --effect-id")
+        if confirm_success or confirm_failure:
+            observed = services.store.get_effect(effect_id)
+            task = services.store.get_task(observed.task_id)
+            if task.session_id != session_id:
+                raise ValueError("the Effect belongs to a different Session")
+        if task is None:
+            raise ValueError("this recovery action requires an active task")
         evidence_value = json.loads(evidence)
         if not isinstance(evidence_value, dict) or not evidence_value:
             raise ValueError("recovery action requires a non-empty JSON evidence object")
@@ -1851,7 +1822,7 @@ def show_session_recovery(
                     )
                 acknowledge_duplicate_risk = typer.confirm(
                     "The original action result is unknown and retry may duplicate an "
-                    "external side effect. Create a new retry Effect?",
+                    "external side effect. Ask the model to reconsider the operation?",
                     default=False,
                 )
             resolution = services.recovery.retry_pending(
@@ -1879,6 +1850,14 @@ def show_session_recovery(
     resolution_data: dict[str, object] = {
         "task": resolution.task.model_dump(mode="json"),
         "disposition": resolution.disposition.model_dump(mode="json"),
+        **(
+            {
+                "next_action": "resume_for_model_decision",
+                "client_submission_id": f"recover-retry:{resolution.disposition.id}",
+            }
+            if retry
+            else {}
+        ),
         "retry_effect": (
             None
             if resolution.retry_effect is None
@@ -3416,12 +3395,13 @@ def run_task(
             budget=budget,
             execution=execution,
         )
-        result = _session_runtime_service(
-            services,
-            task,
-            provider=provider,
-            provider_event_observer=event_writer,
-        ).resume(session.id)
+        with _interactive_execution(services, task):
+            result = _session_runtime_service(
+                services,
+                task,
+                provider=provider,
+                provider_event_observer=event_writer,
+            ).resume(session.id)
     except (
         ContractError,
         KeyError,
@@ -3458,8 +3438,6 @@ def run_task(
         if (exit_code := _task_exit_code(result)) is not CliExitCode.SUCCESS:
             raise typer.Exit(code=int(exit_code))
     elif human:
-        assert isinstance(event_writer, _HumanProviderWriter)
-        event_writer.flush()
         _echo_human_task(result, services)
         if (exit_code := _task_exit_code(result)) is not CliExitCode.SUCCESS:
             raise typer.Exit(code=int(exit_code))
@@ -3485,6 +3463,9 @@ def resume_task(
     services = _workspace_services(repository)
     try:
         task = services.session.task(task_id)
+        if task.outcome is not TaskOutcome.ACTIVE:
+            _echo_task_result(services, task.session_id, task, exit_for_state=True)
+            return
         load_policy_configuration(services.repository, session_id=task.session_id)
         provider = None
         if legacy_provider is not None:
@@ -3504,13 +3485,14 @@ def resume_task(
         _command_error(ValueError(f"task cannot resume from status: {task.status}"))
     try:
         runtime_service = _session_runtime_service(services, task, provider=provider)
-        result = (
-            runtime_service.resume_task(
-                task.id, retry_provider_request_id=retry_provider_request_id
+        with _interactive_execution(services, task):
+            result = (
+                runtime_service.resume_task(
+                    task.id, retry_provider_request_id=retry_provider_request_id
+                )
+                if retry_provider_request_id is not None
+                else runtime_service.resume_task(task.id)
             )
-            if retry_provider_request_id is not None
-            else runtime_service.resume_task(task.id)
-        )
     except (
         ContractError,
         KeyError,

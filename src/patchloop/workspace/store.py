@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -10,6 +12,7 @@ from patchloop.sqlite_support import connect, connect_write
 from patchloop.workspace.models import (
     ChangeRecord,
     CommitPlan,
+    OwnershipKind,
     VerificationRecord,
     WorkspaceBaseline,
     WorkspaceHandle,
@@ -50,10 +53,19 @@ class WorkspaceStore(Protocol):
     def get_baseline(self, workspace_id: str) -> WorkspaceBaseline: ...
     def save_change(self, change: ChangeRecord) -> None: ...
     def list_changes(self, workspace_id: str) -> list[ChangeRecord]: ...
+    def unconfirmed_edit_paths(self, workspace_id: str) -> set[str]: ...
     def save_verification(self, verification: VerificationRecord) -> None: ...
     def list_verifications(self, workspace_id: str) -> list[VerificationRecord]: ...
     def save_commit_plan(self, plan: CommitPlan) -> None: ...
     def get_commit_plan(self, plan_id: str) -> CommitPlan: ...
+
+
+def save_change_tx(connection: sqlite3.Connection, change: ChangeRecord) -> None:
+    connection.execute(
+        "INSERT INTO workspace_changes VALUES (?, ?, ?) "
+        "ON CONFLICT(workspace_id, path) DO UPDATE SET payload_json=excluded.payload_json",
+        (change.workspace_id, change.path, change.model_dump_json()),
+    )
 
 
 class SQLiteWorkspaceMixin:
@@ -151,19 +163,40 @@ class SQLiteWorkspaceMixin:
 
     def save_change(self, change: ChangeRecord) -> None:
         with connect_write(self.path) as connection:
-            connection.execute(
-                "INSERT INTO workspace_changes VALUES (?, ?, ?) "
-                "ON CONFLICT(workspace_id, path) DO UPDATE SET payload_json=excluded.payload_json",
-                (change.workspace_id, change.path, change.model_dump_json()),
+            save_change_tx(connection, change)
+
+    def unconfirmed_edit_paths(self, workspace_id: str) -> set[str]:
+        with connect(self.path) as connection:
+            rows = connection.execute(
+                "SELECT json_extract(e.payload_json,'$.arguments_summary.path') FROM effects e "
+                "JOIN tasks t ON t.id=e.task_id JOIN workspaces w ON w.session_id=t.session_id "
+                "WHERE w.id=? AND e.status IN ('executing','unknown') AND "
+                "json_extract(e.payload_json,'$.tool_name') IN "
+                "('write_file','create_file','replace_text','apply_patch','restore_file')",
+                (workspace_id,),
             )
+            return {os.path.normcase(os.path.normpath(row[0])) for row in rows if row[0]}
 
     def list_changes(self, workspace_id: str) -> list[ChangeRecord]:
         with connect(self.path) as connection:
             rows = connection.execute(
-                "SELECT payload_json FROM workspace_changes WHERE workspace_id = ? ORDER BY path",
+                "SELECT w.payload_json, EXISTS (SELECT 1 "
+                "FROM json_each(w.payload_json,'$.effect_ids') i "
+                "JOIN effects e ON e.id=i.value WHERE e.status IN ('executing','unknown')) "
+                "FROM workspace_changes w WHERE w.workspace_id = ? ORDER BY w.path",
                 (workspace_id,),
             ).fetchall()
-        return [ChangeRecord.model_validate_json(row[0]) for row in rows]
+        changes = []
+        for payload, unconfirmed in rows:
+            change = ChangeRecord.model_validate_json(payload)
+            if unconfirmed:
+                # Older writers could record ownership before publishing a tool receipt.
+                change.ownership = OwnershipKind.UNKNOWN
+                change.agent_expected_digest = change.accepted_digest = None
+                change.accepted = False
+                change.reason = "file edit has no committed success receipt"
+            changes.append(change)
+        return changes
 
     def save_verification(self, verification: VerificationRecord) -> None:
         with connect_write(self.path) as connection:

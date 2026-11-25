@@ -864,7 +864,9 @@ class LegacyProviderAdapter:
             _check_legacy_control(control)
             publisher.emit(ProviderEventType.ATTEMPT_STARTED, attempt_id=attempt_id)
             attempt_started = True
-            response = self.provider.complete(list(request.messages), list(request.tools))
+            response = self.provider.complete(
+                [m.wire_message() for m in request.messages], list(request.tools)
+            )
             if self.check_control_after_complete:
                 _check_legacy_control(control)
             response = response.model_copy(update={"request_id": request.request_id})
@@ -1019,6 +1021,9 @@ def _http_status_error(
     if status_code in {401, 403}:
         kind = ProviderErrorKind.AUTHENTICATION
         message = "provider rejected the configured credentials"
+    elif status_code == 408:
+        kind = ProviderErrorKind.TIMEOUT
+        message = "provider returned HTTP 408"
     elif status_code == 429:
         kind = ProviderErrorKind.RATE_LIMIT
         message = "provider rate limit was reached"
@@ -1036,7 +1041,7 @@ def _http_status_error(
         retry_after=retry_after,
         request_sent=True,
         retryable=retryable,
-        usage_unknown=True,
+        usage_unknown=kind is not ProviderErrorKind.AUTHENTICATION,
     )
 
 

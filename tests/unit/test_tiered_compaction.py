@@ -11,7 +11,7 @@ from patchloop.context.engine import ContextEngine
 from patchloop.context.models import ExecutionStateV1, TieredCompactionState
 from patchloop.context.presentation import semantic_hash
 from patchloop.domain import TaskExecutionConfig
-from patchloop.execution.bootstrap import binding_for_provider
+from patchloop.execution.model_calls import binding_for_provider
 from patchloop.providers.base import ModelMessage, ProviderRequest
 from tests.support.tiered_fixtures import config, selected, summary
 

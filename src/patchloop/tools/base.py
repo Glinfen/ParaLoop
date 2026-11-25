@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 from abc import ABC, abstractmethod
-from collections.abc import Callable
 from contextvars import ContextVar
 from enum import StrEnum
 from functools import wraps
@@ -31,9 +30,10 @@ from patchloop.security import RiskLevel, SecretRedactor
 
 if TYPE_CHECKING:
     from patchloop.context.mutations import PreparedTaskMutation
+    from patchloop.execution.models import FileEffectPrecondition
     from patchloop.persistence import SQLiteStore
     from patchloop.sandbox import CommandSandbox
-    from patchloop.workspace.models import WorkspaceHandle
+    from patchloop.workspace.models import ChangeRecord, WorkspaceHandle
     from patchloop.workspace.ownership import ChangeOwnershipLedger
 
 
@@ -88,10 +88,10 @@ class ToolContext:
         self.workspace = workspace
         self.ledger = ledger
         self.effect_id: str | None = None
+        self.edit_snapshot: FileEffectPrecondition | None = None
+        self.workspace_change: ChangeRecord | None = None
         self.task_id: str = ""
         self.state_store: SQLiteStore | None = None
-        self.shared_work_target: Callable[[str, int, str, str | None], str] | None = None
-        self.review_interface_write: Callable[[str, str | None, str, str], None] | None = None
         self.layered_context = False
         self.exploration_policy = "legacy_v1"
         self.tool_output_policy = "legacy_v1"
@@ -232,9 +232,7 @@ class Tool(ABC):
                         {
                             "path": resource.value,
                             "existed": path.exists(),
-                            "sha256": hashlib.sha256(
-                                path.read_text(encoding="utf-8").encode()
-                            ).hexdigest()
+                            "sha256": hashlib.sha256(path.read_bytes()).hexdigest()
                             if path.exists()
                             else None,
                         }

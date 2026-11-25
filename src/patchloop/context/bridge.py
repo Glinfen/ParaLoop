@@ -31,6 +31,7 @@ from patchloop.context.runtime_contracts import (
     ContextPreparationState,
     ContextRuntimeSnapshot,
     ContextTurnInput,
+    ExplorationEvidence,
     ToolPresentationInput,
 )
 from patchloop.context.service import ContextService
@@ -40,30 +41,30 @@ from patchloop.domain import (
     ToolCall,
     ToolResult,
 )
-from patchloop.execution.checkpointing import ExecutionStateWriter
-from patchloop.execution.context_commit import ContextCommitAdapter
-from patchloop.execution.context_memory import ContextMemoryAdapter
-from patchloop.execution.environment import WorkspaceObserver
-from patchloop.execution.memory_runtime import MemoryRuntimeSnapshot
-from patchloop.execution.model_call_contracts import ModelCallPolicy
+from patchloop.events import RuntimeEvents
+from patchloop.execution.model_call_contracts import ModelCallPolicy, model_budget_decision
 from patchloop.execution.model_calls import ModelCallService
-from patchloop.execution.reporting import (
-    VerificationStore,
-    collect_verification,
-)
-from patchloop.execution.run_policies import ExplorationEvidence, PolicyFacts, model_budget_decision
-from patchloop.execution.runtime_contracts import ExecutionFacts, ExecutionLease
-from patchloop.execution.runtime_events import RuntimeEvents
-from patchloop.execution.session_inputs import SessionInputService
-from patchloop.execution.tool_recovery import ToolRecoveryStateV1
+from patchloop.execution.models import ExecutionFacts, ExecutionLease, PolicyFacts
+from patchloop.execution.tool_feedback import ToolRecoveryStateV1
+from patchloop.memory.context_adapter import ContextMemoryAdapter
 from patchloop.memory.notes import file_hash
+from patchloop.memory.runtime import MemoryRuntimeSnapshot
 from patchloop.persistence import RuntimeCheckpoint
 from patchloop.providers.base import (
     ModelMessage,
     ToolSpec,
 )
+from patchloop.session.inputs import SessionInputService
+from patchloop.session.writer import ContextCommitAdapter, SessionWriter
 from patchloop.tools.gateway import ToolGateway
-from patchloop.verification import WRITE_TOOLS, verification_summary, workspace_observation
+from patchloop.verification import (
+    WRITE_TOOLS,
+    VerificationStore,
+    collect_verification,
+    verification_summary,
+    workspace_observation,
+)
+from patchloop.workspace.observation import WorkspaceObserver
 
 
 class ContextBridgeStore(VerificationStore, Protocol):
@@ -133,7 +134,7 @@ class ExecutionContextBridge:
         calls: ModelCallService,
         policy: ModelCallPolicy,
         inputs: SessionInputService,
-        writer: ExecutionStateWriter,
+        writer: SessionWriter,
         memory: ContextMemoryAdapter,
         memory_snapshot: Callable[[], MemoryRuntimeSnapshot],
         recovery_snapshot: Callable[[], ToolRecoveryStateV1],

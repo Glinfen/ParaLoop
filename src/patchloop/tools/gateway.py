@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from patchloop.context.history import history_id
 from patchloop.domain import ErrorKind, ToolAdditionalContext, ToolCall, ToolFailureV1, ToolResult
-from patchloop.events import Event, EventLogger, SessionEvent
+from patchloop.events import Event, EventLogger
 from patchloop.execution.policy import (
     ActionDescriptor,
     PolicyAction,
@@ -199,11 +199,20 @@ class ToolPolicy:
         context: ToolContext,
         *,
         parsed: BaseModel | None = None,
-        include_state: bool = True,
+        include_state: bool | None = None,
     ) -> PolicyEvaluation:
         parsed = parsed or tool.input_model_for_context(context).model_validate(call.arguments)
+        if include_state is None and tool.permission is PermissionLevel.WRITE:
+            boundary = self.evaluate(
+                task_id, call, tool, context, parsed=parsed, include_state=False
+            )
+            if (
+                boundary.decision is not PolicyDecision.REQUIRE_APPROVAL
+                and tool.name != "restore_file"
+            ):
+                return boundary
         descriptor = (
-            tool.policy_descriptor(parsed, context, include_state=include_state)
+            tool.policy_descriptor(parsed, context, include_state=include_state is not False)
             if type(tool).policy_descriptor is Tool.policy_descriptor or tool.policy_state_optional
             else tool.policy_descriptor(parsed, context)
         )
@@ -438,14 +447,17 @@ class ToolGateway:
         self.ownership_assertion = ownership_assertion
         self.history: list[ToolResult] = []
         self.claim_validator: Callable[[str, ToolCall], bool] | None = None
-        self.step_observations: Callable[[], list[tuple[SessionEvent, str]]] | None = None
         self._executed_claims: set[tuple[str, str]] = set()
         self._consumed_approval_calls: set[tuple[str, str]] = set()
 
     def is_builtin_file_read(self, name: str) -> bool:
-        from patchloop.tools.readonly import ListFilesTool, ReadFileTool
+        from patchloop.tools.readonly import ListFilesTool, ReadFileTool, SearchTextTool
 
-        tool_type = {"list_files": ListFilesTool, "read_file": ReadFileTool}.get(name)
+        tool_type = {
+            "list_files": ListFilesTool,
+            "read_file": ReadFileTool,
+            "search_text": SearchTextTool,
+        }.get(name)
         return tool_type is not None and type(self._tools.get(name)) is tool_type
 
     def specifications(self) -> list[ToolSpec]:
@@ -655,9 +667,7 @@ class ToolGateway:
                 except (OSError, ValueError):
                     self.context.diagnostic_read_allowed = False
         try:
-            evaluation = self.policy.evaluate(
-                task_id, call, tool, self.context, parsed=parsed, include_state=True
-            )
+            evaluation = self.policy.evaluate(task_id, call, tool, self.context, parsed=parsed)
         except ToolContractError as exc:
             return rejected(exc.failure, normalized)
         except (OSError, ValueError) as exc:

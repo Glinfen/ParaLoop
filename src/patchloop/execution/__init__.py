@@ -1,5 +1,7 @@
 """Execution-domain models and ports."""
 
+from typing import TYPE_CHECKING, Any
+
 from patchloop.execution.models import (
     Approval,
     ApprovalStatus,
@@ -15,7 +17,18 @@ from patchloop.execution.models import (
     SessionCheckpoint,
     WorkspaceLease,
 )
-from patchloop.execution.recovery import RecoveryResolution, RecoveryService
+
+if TYPE_CHECKING:
+    from patchloop.session.recovery import RecoveryResolution, RecoveryService
+
+
+def __getattr__(name: str) -> Any:
+    if name in {"RecoveryResolution", "RecoveryService"}:
+        from patchloop.session import recovery
+
+        return getattr(recovery, name)
+    raise AttributeError(name)
+
 
 __all__ = [
     "Approval",

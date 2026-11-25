@@ -3,10 +3,8 @@
 from datetime import UTC, datetime
 from unittest.mock import Mock
 
-from patchloop.execution.bootstrap import adapt_provider, binding_for_provider
-from patchloop.execution.model_accounting import ModelAccountingState
-from patchloop.execution.model_call_contracts import ModelCallPort
-from patchloop.execution.model_calls import ModelCallService
+from patchloop.execution.model_call_contracts import ModelAccountingState, ModelCallPort
+from patchloop.execution.model_calls import ModelCallService, adapt_provider, binding_for_provider
 from patchloop.persistence import RuntimeCheckpoint
 from patchloop.persistence_contracts import (
     ModelCallStore,
@@ -85,7 +83,7 @@ def test_legacy_step_dedup_and_compression_request_dedup_remain_distinct():
 def test_context_commit_merges_latest_execution_and_accounting_without_leaking_conflict():
     import pytest
 
-    from patchloop.execution.context_commit import ContextCommitAdapter
+    from patchloop.session.writer import ContextCommitAdapter
 
     base = RuntimeCheckpoint(task_id="task", next_step_index=2, messages=[])
     saved = []
