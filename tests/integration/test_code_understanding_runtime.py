@@ -13,6 +13,7 @@ from patchloop.security import SecretRedactor
 from patchloop.tools import ToolContext, ToolGateway
 from patchloop.tools.catalog import repository_tools
 from tests.support.layered_harness_fixtures import fixture_binding
+from tests.support.multilingual_repository import skip_without_code_index, write_mixed_repository
 
 
 def setup(tmp_path, responses, *, provider=None):
@@ -246,3 +247,97 @@ def test_cli_and_session_preserve_python_opt_in(tmp_path, monkeypatch, entry, py
     assert (
         "search_code" in {t.name for t in restored.runtime.gateway.specifications()}
     ) is python_index
+
+
+@pytest.mark.parametrize(
+    ("entry", "symbol", "source_path"),
+    [
+        ("run", "calc.Calculator.Divide", "calc/divide.go"),
+        ("session", "web/components/Receipt::ReceiptPanel", "web/components/Receipt.tsx"),
+    ],
+)
+def test_multilingual_cli_resume_reads_reported_location(
+    tmp_path, monkeypatch, entry, symbol, source_path
+):
+    from patchloop.cli import app
+
+    skip_without_code_index()
+    write_mixed_repository(tmp_path)
+
+    class Offline(FakeProvider):
+        def complete(self, messages, tools):
+            self.requests.append((list(messages), list(tools)))
+            raise ProviderError(ProviderErrorKind.CONNECTION, "offline", request_sent=False)
+
+    offline = Offline([])
+    monkeypatch.setattr("patchloop.cli._provider_from_env", lambda: offline)
+    runner = CliRunner()
+    if entry == "run":
+        start = ["run", "Locate a definition", "--repo", str(tmp_path), "--code-index"]
+    else:
+        prefix = ["session", "--repo", str(tmp_path)]
+        created = runner.invoke(app, [*prefix, "create"])
+        assert created.exit_code == 0, created.output
+        session_id = json.loads(created.stdout)["id"]
+        start = [
+            *prefix,
+            "start",
+            session_id,
+            "Locate a definition",
+            "--code-index",
+            "--python-index",
+        ]
+    paused = runner.invoke(app, start)
+    assert offline.requests, paused.output
+    task_id = json.loads(paused.stdout)["id"]
+    store = SQLiteStore(tmp_path / ".patchloop" / "patchloop.db")
+    task = store.get_task(task_id)
+    assert task.runtime_condition.value == "paused"
+    assert task.execution.multilingual_code_index
+    assert task.execution.python_code_intelligence is (entry == "session")
+    initial_description = [
+        spec.description for spec in offline.requests[0][1] if spec.name == "search_code"
+    ]
+    assert len(initial_description) == 1 and "TypeScript" in initial_description[0]
+
+    def messages_for(call_id):
+        messages = provider.requests[-1][0]
+        return json.loads(
+            next(message.content for message in messages if message.tool_call_id == call_id)
+        )["output"]
+
+    def replies():
+        yield ModelResponse(
+            tool_calls=[
+                ToolCall(
+                    id="find-definition",
+                    name="search_code",
+                    arguments={"query": symbol, "max_results": 1},
+                )
+            ]
+        )
+        hit = messages_for("find-definition")[0]
+        assert (hit["symbol"], hit["path"]) == (symbol, source_path)
+        arguments = {key: hit[key] for key in ("path", "start_line", "end_line")}
+        yield ModelResponse(
+            tool_calls=[ToolCall(id="read-definition", name="read_file", arguments=arguments)]
+        )
+        lines = (tmp_path / source_path).read_text(encoding="utf-8").splitlines()
+        visible = messages_for("read-definition")
+        start_line, end_line = hit["start_line"], hit["end_line"]
+        for number in range(start_line, end_line + 1):
+            assert f"{number}: {lines[number - 1]}" in visible
+        yield ModelResponse(content="Located and read the definition.")
+
+    provider = FakeProvider(replies())
+    monkeypatch.setattr("patchloop.cli._provider_from_env", lambda: provider)
+    if entry == "run":
+        resume = ["resume", task_id, "--repo", str(tmp_path)]
+    else:
+        resume = [*prefix, "resume", session_id]
+    resumed = runner.invoke(app, resume)
+    assert resumed.exit_code == 0, (resumed.output, resumed.exception)
+    assert [
+        spec.description for spec in provider.requests[0][1] if spec.name == "search_code"
+    ] == initial_description
+    assert store.get_task(task_id).status is TaskStatus.COMPLETED

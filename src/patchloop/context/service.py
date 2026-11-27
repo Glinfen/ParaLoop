@@ -585,6 +585,8 @@ class ContextService(HarnessWorkflow, LayeredWorkflow, TieredWorkflow):
             payload["code_understanding_profile"] = task.execution.code_understanding_profile
         if not task.execution.python_code_intelligence:
             payload["python_code_intelligence"] = False
+        if task.execution.multilingual_code_index:
+            payload["multilingual_code_index"] = True
         if task.execution.retrieval_profile != "legacy_v1":
             payload["retrieval_profile"] = task.execution.retrieval_profile
         if task.execution.exploration_policy != "legacy_v1":

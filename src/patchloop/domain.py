@@ -533,6 +533,9 @@ class TaskExecutionConfig(BaseModel):
     python_code_intelligence: bool = Field(
         default=True, strict=True, frozen=True, exclude_if=lambda value: value is True
     )
+    multilingual_code_index: bool = Field(
+        default=False, strict=True, frozen=True, exclude_if=lambda value: value is False
+    )
     harness_summary_mid_units: int | None = Field(
         default=None,
         ge=128,

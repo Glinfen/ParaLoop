@@ -11,7 +11,8 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from patchloop.intelligence import RepositoryIndexer, RepositorySearch
-from patchloop.intelligence.cache import RepositorySearchSession
+from patchloop.intelligence.cache import RepositorySearchSession, repository_index_path
+from patchloop.intelligence.models import IndexMode
 from patchloop.intelligence.repo_map import build_repo_map
 from patchloop.tools.base import Tool, ToolContext, ToolInputModel
 
@@ -40,13 +41,20 @@ class SearchCodeTool(Tool):
     )
     input_model = SearchCodeInput
 
-    def __init__(self, retrieval_profile: str = "legacy_v1") -> None:
+    def __init__(
+        self, retrieval_profile: str = "legacy_v1", *, index_mode: IndexMode = "python"
+    ) -> None:
         if retrieval_profile not in {"legacy_v1", "evidence_v1"}:
             raise ValueError("unsupported retrieval profile")
         self.retrieval_profile = retrieval_profile
         if retrieval_profile == "evidence_v1":
             self.input_model = EvidenceSearchCodeInput
-        self.session = RepositorySearchSession()
+        if index_mode == "multilingual":
+            self.description = (
+                "Search Python, Go, Java, JavaScript, and TypeScript code using indexed symbols, "
+                "text, references, and source/test relationships. Returns scored source locations."
+            )
+        self.session = RepositorySearchSession(index_mode=index_mode)
 
     def run(self, arguments: BaseModel, context: ToolContext) -> str:
         request = self.input_model.model_validate(arguments)
@@ -57,7 +65,7 @@ class SearchCodeTool(Tool):
             options = {"evidence": True, "scope": scope, "query_kind": request.query_kind}
         hits = self.session.search(
             context.repository,
-            context.repository / ".patchloop" / "repository-index.json",
+            repository_index_path(context.repository, self.session.index_mode),
             request.query,
             limit=request.max_results,
             recent_paths=context.recent_paths,

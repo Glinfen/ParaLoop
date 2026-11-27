@@ -1,4 +1,4 @@
-"""Python AST repository index with references and source-to-test mappings."""
+"""Repository index with references and source-to-test mappings."""
 
 from __future__ import annotations
 
@@ -9,12 +9,23 @@ from pathlib import Path
 from tokenize import detect_encoding
 
 from patchloop.intelligence.models import (
+    PYTHON_PARSER_VERSION,
     CodeReference,
     CodeSymbol,
     IndexedFile,
+    IndexMode,
     RepositorySnapshot,
     SymbolKind,
     TestMapping,
+)
+from patchloop.intelligence.multilingual_relationships import (
+    build_tree_sitter_relationships,
+    is_tree_sitter_test,
+)
+from patchloop.intelligence.tree_sitter_index import (
+    LANGUAGE_BY_SUFFIX,
+    load_tree_sitter,
+    parse_tree_sitter,
 )
 
 IGNORED_DIRECTORIES = {
@@ -28,6 +39,12 @@ IGNORED_DIRECTORIES = {
     "build",
     "dist",
 }
+_MULTILINGUAL_IGNORED_DIRECTORIES = IGNORED_DIRECTORIES | {
+    ".gradle",
+    "node_modules",
+    "target",
+    "vendor",
+}
 
 
 class RepositoryChangedError(ValueError):
@@ -39,20 +56,43 @@ def decode_python(content: bytes) -> str:
     return content.decode(encoding)
 
 
+def _is_repository_file(path: Path, repository: Path) -> bool:
+    if path.is_symlink():
+        return False
+    try:
+        resolved = path.resolve(strict=True)
+        resolved.relative_to(repository)
+    except (OSError, ValueError):
+        return False
+    return resolved == path and path.is_file()
+
+
 def python_files(repository: Path) -> list[Path]:
     repository = repository.resolve(strict=True)
     files: list[Path] = []
     for path in repository.rglob("*.py"):
         if any(part in IGNORED_DIRECTORIES for part in path.relative_to(repository).parts):
             continue
-        try:
-            resolved = path.resolve(strict=True)
-            resolved.relative_to(repository)
-        except (OSError, ValueError):
-            continue
-        if resolved == path and path.is_file() and not path.is_symlink():
+        if _is_repository_file(path, repository):
             files.append(path)
     return sorted(files)
+
+
+def _multilingual_files(repository: Path) -> list[Path]:
+    files: list[Path] = []
+    for directory, subdirectories, filenames in repository.walk(follow_symlinks=False):
+        subdirectories[:] = [
+            name
+            for name in subdirectories
+            if name not in _MULTILINGUAL_IGNORED_DIRECTORIES
+            and not (directory / name).is_symlink()
+            and not (directory / name).is_junction()
+        ]
+        for filename in filenames:
+            path = directory / filename
+            if path.suffix.lower() in LANGUAGE_BY_SUFFIX and _is_repository_file(path, repository):
+                files.append(path)
+    return sorted(files, key=lambda path: path.relative_to(repository).as_posix())
 
 
 def module_name(relative_path: str) -> str:
@@ -187,16 +227,36 @@ class _PythonVisitor(ast.NodeVisitor):
 
 
 class RepositoryIndexer:
-    def __init__(self, repository: Path) -> None:
+    def __init__(self, repository: Path, *, index_mode: IndexMode = "python") -> None:
         self.repository = repository.resolve(strict=True)
         if not self.repository.is_dir():
             raise ValueError(f"repository is not a directory: {repository}")
+        self.index_mode = index_mode
+        self.parser_version = (
+            load_tree_sitter().parser_version
+            if index_mode == "multilingual"
+            else PYTHON_PARSER_VERSION
+        )
+
+    def _files(self) -> list[Path]:
+        if self.index_mode == "multilingual":
+            return _multilingual_files(self.repository)
+        return python_files(self.repository)
 
     def build(self) -> RepositorySnapshot:
-        indexed_files = [self._index_file(path) for path in python_files(self.repository)]
-        self._resolve_references(indexed_files)
-        mappings = self._map_tests(indexed_files)
+        indexed_files = [self._index_file(path) for path in self._files()]
+        python = [item for item in indexed_files if item.language == "python"]
+        self._resolve_references(python)
+        mappings = self._map_tests(python)
+        if self.index_mode == "multilingual":
+            mappings.extend(
+                build_tree_sitter_relationships(
+                    [item for item in indexed_files if item.language != "python"]
+                )
+            )
         snapshot = RepositorySnapshot(
+            index_mode=self.index_mode,
+            parser_version=self.parser_version,
             repository=str(self.repository),
             files=indexed_files,
             test_mappings=mappings,
@@ -206,11 +266,15 @@ class RepositoryIndexer:
         return snapshot
 
     def is_current(self, snapshot: RepositorySnapshot) -> bool:
-        if Path(snapshot.repository) != self.repository:
+        if (
+            snapshot.index_mode != self.index_mode
+            or snapshot.parser_version != self.parser_version
+            or Path(snapshot.repository) != self.repository
+        ):
             return False
         current = {
             path.relative_to(self.repository).as_posix(): self._digest(path)
-            for path in python_files(self.repository)
+            for path in self._files()
         }
         indexed = {item.path: item.digest for item in snapshot.files}
         return current == indexed
@@ -219,6 +283,19 @@ class RepositoryIndexer:
         relative = path.relative_to(self.repository).as_posix()
         content = path.read_bytes()
         digest = hashlib.sha256(content).hexdigest()
+        if self.index_mode == "multilingual":
+            language = LANGUAGE_BY_SUFFIX[path.suffix.lower()]
+            if language != "python":
+                indexed = IndexedFile(
+                    path=relative,
+                    module="",
+                    digest=digest,
+                    line_count=0,
+                    language=language,
+                    is_test=is_tree_sitter_test(relative, language),
+                )
+                parse_tree_sitter(indexed, content)
+                return indexed
         try:
             text = decode_python(content)
         except (SyntaxError, UnicodeError, LookupError) as exc:

@@ -71,6 +71,10 @@ from patchloop.intelligence import (
     evaluate_retrieval,
     load_retrieval_tasks,
 )
+from patchloop.intelligence.cache import RepositorySearchSession, repository_index_path
+from patchloop.intelligence.index import RepositoryChangedError
+from patchloop.intelligence.models import IndexMode
+from patchloop.intelligence.tree_sitter_index import CodeIndexUnavailableError, load_tree_sitter
 from patchloop.locking import occupied, session_path
 from patchloop.memory import MemoryKind, MemoryQuery, MemoryStatus, MemoryStoreError
 from patchloop.observability import TaskMetrics, TaskReplay
@@ -135,6 +139,10 @@ from patchloop.tools.catalog import repository_tools
 from patchloop.workspace.cli import prepare_session_workspace, workspace_app
 from patchloop.workspace.models import WorkspaceMode
 from patchloop.workspace.service import WorkspaceService
+
+CodeIndexOption = Annotated[
+    bool, typer.Option("--code-index", help="Enable multilingual code indexing.")
+]
 
 app = typer.Typer(help="PatchLoop local-first coding agent runtime.", no_args_is_help=True)
 task_app = typer.Typer(help="Create and inspect local tasks.", no_args_is_help=True)
@@ -464,6 +472,14 @@ def _selected_provider(
     )
 
 
+def _require_code_index(enabled: bool) -> None:
+    if enabled:
+        try:
+            load_tree_sitter()
+        except CodeIndexUnavailableError as exc:
+            _command_error(CliUsageError(str(exc)))
+
+
 def _session_runtime_service(
     services: WorkspaceServices,
     task: Task,
@@ -471,6 +487,7 @@ def _session_runtime_service(
     provider: RuntimeProvider | None = None,
     provider_event_observer: ProviderEventObserver | None = None,
 ) -> SessionService:
+    _require_code_index(task.execution.multilingual_code_index)
     policy = _tool_policy(task)
     if provider is None:
         binding = task.execution.provider
@@ -490,6 +507,7 @@ def _session_runtime_service(
             retrieval_profile=task.execution.retrieval_profile,
             jedi_navigation=task.execution.python_navigation == "jedi_v1",
             python_index=task.execution.python_code_intelligence,
+            multilingual_code_index=task.execution.multilingual_code_index,
         ),
         trace,
         policy,
@@ -1256,6 +1274,7 @@ def start_session_task(
     python_index: Annotated[
         bool, typer.Option("--python-index", help="Enable optional Python AST retrieval.")
     ] = False,
+    code_index: CodeIndexOption = False,
     harness_summary_mid_units: Annotated[
         int | None,
         typer.Option(
@@ -1318,6 +1337,7 @@ def start_session_task(
 ) -> None:
     """Create the Session's active Task and run it until the next boundary."""
 
+    _require_code_index(code_index)
     services = _services_from_context(context)
     permissions = [PermissionLevel.READ.value]
     if allow_write:
@@ -1361,6 +1381,7 @@ def start_session_task(
                 harness_summary_mid_units=harness_summary_mid_units,
                 python_navigation="jedi_v1" if jedi_navigation else "disabled",
                 python_code_intelligence=python_index,
+                multilingual_code_index=code_index,
                 context_features=_parse_context_features(context_features),
                 tool_contract_version=_parse_tool_contract_version(tool_contract_version),
                 tool_recovery_policy=_parse_tool_recovery_policy(tool_recovery_policy),
@@ -2029,6 +2050,7 @@ def _all_tools(
     retrieval_profile: str = "legacy_v1",
     jedi_navigation: bool = False,
     python_index: bool = False,
+    multilingual_code_index: bool = False,
 ) -> list[Tool]:
     plan_tools: list[Tool] = (
         [RewriteTodoListTool(), UpdateTodoStatusTool(), WriteTaskNoteTool(), ReadHistoryTool()]
@@ -2038,6 +2060,7 @@ def _all_tools(
     return [
         *repository_tools(
             python_index=python_index,
+            multilingual_code_index=multilingual_code_index,
             jedi_navigation=jedi_navigation,
             retrieval_profile=retrieval_profile,
         ),
@@ -2115,6 +2138,7 @@ def list_tools(
     python_index: Annotated[
         bool, typer.Option("--python-index", help="Include optional Python AST retrieval.")
     ] = False,
+    code_index: CodeIndexOption = False,
     output_recovery_policy: Annotated[str, typer.Option("--output-recovery-policy")] = "legacy_v1",
     edit_recovery_policy: Annotated[str, typer.Option("--edit-recovery-policy")] = "off",
     repair_feedback_policy: Annotated[str, typer.Option("--repair-feedback-policy")] = "off",
@@ -2144,6 +2168,7 @@ def list_tools(
         typer.Option("--tool-contract-version", help="legacy_v1 or recovery_v1."),
     ] = "legacy_v1",
 ) -> None:
+    _require_code_index(code_index)
     version = _parse_tool_contract_version(tool_contract_version)
     tool_context = ToolContext(repo)
     tool_context.code_understanding_profile = "portable_v1"
@@ -2183,18 +2208,15 @@ def list_tools(
             edit_recovery=edit_recovery_policy == "last_edit_v1",
             jedi_navigation=jedi_navigation,
             python_index=python_index,
+            multilingual_code_index=code_index,
         ),
     )
     typer.echo(json.dumps([item.model_dump() for item in gateway.specifications()], indent=2))
 
 
-def _index_path(repository: Path) -> Path:
-    return _state_dir(repository) / "repository-index.json"
-
-
 def _load_or_build_index(repository: Path) -> tuple[RepositorySnapshot, bool]:
     indexer = RepositoryIndexer(repository)
-    path = _index_path(repository)
+    path = repository_index_path(repository)
     if path.is_file():
         try:
             snapshot = RepositorySnapshot.load(path)
@@ -2213,9 +2235,12 @@ def index_repository(
         Path,
         typer.Option(exists=True, file_okay=False, resolve_path=True),
     ] = Path("."),
+    code_index: CodeIndexOption = False,
 ) -> None:
-    snapshot = RepositoryIndexer(repo).build()
-    path = snapshot.save(_index_path(repo))
+    _require_code_index(code_index)
+    index_mode: IndexMode = "multilingual" if code_index else "python"
+    snapshot = RepositoryIndexer(repo, index_mode=index_mode).build()
+    path = snapshot.save(repository_index_path(repo, index_mode))
     typer.echo(
         json.dumps(
             {
@@ -2238,9 +2263,21 @@ def search_repository(
         typer.Option(exists=True, file_okay=False, resolve_path=True),
     ] = Path("."),
     limit: Annotated[int, typer.Option(min=1, max=50)] = 10,
+    code_index: CodeIndexOption = False,
 ) -> None:
-    snapshot, rebuilt = _load_or_build_index(repo)
-    hits = RepositorySearch(repo, snapshot).search(query, limit=limit)
+    if code_index:
+        _require_code_index(code_index)
+        session = RepositorySearchSession(index_mode="multilingual")
+        try:
+            hits = session.search(
+                repo, repository_index_path(repo, session.index_mode), query, limit=limit
+            )
+        except RepositoryChangedError as exc:
+            _command_error(exc)
+        rebuilt = session.metrics["index_action"] == "built"
+    else:
+        snapshot, rebuilt = _load_or_build_index(repo)
+        hits = RepositorySearch(repo, snapshot).search(query, limit=limit)
     typer.echo(
         json.dumps(
             {
@@ -3098,6 +3135,7 @@ def run_task(
     python_index: Annotated[
         bool, typer.Option("--python-index", help="Enable optional Python AST retrieval.")
     ] = False,
+    code_index: CodeIndexOption = False,
     harness_summary_mid_units: Annotated[
         int | None,
         typer.Option(
@@ -3165,6 +3203,7 @@ def run_task(
         )
     except CliUsageError as exc:
         _command_error(exc)
+    _require_code_index(code_index)
     services = _workspace_services(repository)
     try:
         _validate_sandbox_options(sandbox, sandbox_workspace_limit_mb)
@@ -3207,6 +3246,7 @@ def run_task(
         harness_summary_mid_units=harness_summary_mid_units,
         python_navigation="jedi_v1" if jedi_navigation else "disabled",
         python_code_intelligence=python_index,
+        multilingual_code_index=code_index,
         context_features=_parse_context_features(context_features),
         tool_contract_version=_parse_tool_contract_version(tool_contract_version),
         tool_recovery_policy=_parse_tool_recovery_policy(tool_recovery_policy),

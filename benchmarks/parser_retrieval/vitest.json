@@ -1,0 +1,126 @@
+{
+  "repositories": [
+    {
+      "id": "vitest",
+      "revision": "4d3e3c61b9b237447699deab9aca0eb9d6039978",
+      "suffix": ".ts",
+      "queries": [
+        {
+          "id": "vitest-core",
+          "query": "Vitest",
+          "evidence": [
+            {
+              "path": "packages/vitest/src/node/core.ts",
+              "pattern": "^export class Vitest\\b"
+            }
+          ]
+        },
+        {
+          "id": "vitest-project",
+          "query": "TestProject",
+          "evidence": [
+            {
+              "path": "packages/vitest/src/node/project.ts",
+              "pattern": "^export class TestProject\\b"
+            }
+          ]
+        },
+        {
+          "id": "vitest-create",
+          "query": "createVitest",
+          "evidence": [
+            {
+              "path": "packages/vitest/src/node/create.ts",
+              "pattern": "^export async function createVitest\\("
+            },
+            {
+              "path": "packages/vitest/src/integrations/vi.ts",
+              "pattern": "^function createVitest\\("
+            }
+          ]
+        },
+        {
+          "id": "vitest-start",
+          "query": "startVitest",
+          "evidence": [
+            {
+              "path": "packages/vitest/src/node/cli/cli-api.ts",
+              "pattern": "^export async function startVitest\\("
+            }
+          ]
+        },
+        {
+          "id": "vitest-worker-state",
+          "query": "getWorkerState",
+          "evidence": [
+            {
+              "path": "packages/browser/src/client/utils.ts",
+              "pattern": "^export function getWorkerState\\("
+            },
+            {
+              "path": "packages/vitest/src/runtime/utils.ts",
+              "pattern": "^export function getWorkerState\\("
+            },
+            {
+              "path": "packages/web-worker/src/utils.ts",
+              "pattern": "^export function getWorkerState\\("
+            }
+          ]
+        },
+        {
+          "id": "vitest-glob-specifications",
+          "query": "globTestSpecifications",
+          "evidence": [
+            {
+              "path": "packages/vitest/src/node/core.ts",
+              "pattern": "^\\s+public async globTestSpecifications\\("
+            },
+            {
+              "path": "packages/vitest/src/node/specifications.ts",
+              "pattern": "^\\s+public async globTestSpecifications\\("
+            }
+          ]
+        },
+        {
+          "id": "vitest-parse-cli-and-test",
+          "query": "parseCLI",
+          "evidence": [
+            {
+              "path": "packages/vitest/src/node/cli/cac.ts",
+              "pattern": "^export function parseCLI\\("
+            },
+            {
+              "path": "test/core/test/cli-test.test.ts",
+              "pattern": "^\\s*expect\\(parseCLI\\('vitest run'\\)\\)\\.toEqual\\("
+            }
+          ]
+        },
+        {
+          "id": "vitest-create-expect",
+          "query": "createExpect",
+          "evidence": [
+            {
+              "path": "packages/vitest/src/integrations/chai/index.ts",
+              "pattern": "^export function createExpect\\("
+            }
+          ]
+        },
+        {
+          "id": "vitest-deep-merge",
+          "query": "deepMerge",
+          "evidence": [
+            {
+              "path": "packages/utils/src/helpers.ts",
+              "pattern": "^export function deepMerge<"
+            }
+          ]
+        },
+        {
+          "id": "vitest-missing",
+          "query": "patchloopAbsentVitestProbe4e797",
+          "evidence": []
+        }
+      ]
+    }
+  ]
+}

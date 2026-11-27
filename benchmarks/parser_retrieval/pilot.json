@@ -1,0 +1,216 @@
+{
+  "repositories": [
+    {
+      "id": "django",
+      "revision": "bc833e8883db4a333a6485d91637b78c85e2b13b",
+      "suffix": ".py",
+      "queries": [
+        {
+          "id": "django-queryset",
+          "query": "QuerySet",
+          "evidence": [
+            {
+              "path": "django/db/models/query.py",
+              "pattern": "^class QuerySet\\("
+            }
+          ]
+        },
+        {
+          "id": "django-model-base",
+          "query": "ModelBase",
+          "evidence": [
+            {
+              "path": "django/db/models/base.py",
+              "pattern": "^class ModelBase\\("
+            }
+          ]
+        },
+        {
+          "id": "django-wsgi",
+          "query": "WSGIHandler",
+          "evidence": [
+            {
+              "path": "django/core/handlers/wsgi.py",
+              "pattern": "^class WSGIHandler\\("
+            }
+          ]
+        },
+        {
+          "id": "django-template-render",
+          "query": "render_to_string",
+          "evidence": [
+            {
+              "path": "django/template/loader.py",
+              "pattern": "^def render_to_string\\("
+            }
+          ]
+        },
+        {
+          "id": "django-prefetch",
+          "query": "prefetch_related_objects",
+          "evidence": [
+            {
+              "path": "django/db/models/query.py",
+              "pattern": "^def prefetch_related_objects\\("
+            }
+          ]
+        },
+        {
+          "id": "django-reverse",
+          "query": "reverse",
+          "evidence": [
+            {
+              "path": "django/urls/base.py",
+              "pattern": "^def reverse\\("
+            }
+          ]
+        },
+        {
+          "id": "django-filter",
+          "query": "filter",
+          "evidence": [
+            {
+              "path": "django/db/models/query.py",
+              "pattern": "^    def filter\\("
+            }
+          ]
+        },
+        {
+          "id": "django-resolve-url",
+          "query": "resolve_url",
+          "evidence": [
+            {
+              "path": "django/shortcuts.py",
+              "pattern": "^def resolve_url\\("
+            }
+          ]
+        },
+        {
+          "id": "django-datetime-and-test",
+          "query": "parse_datetime",
+          "evidence": [
+            {
+              "path": "django/utils/dateparse.py",
+              "pattern": "^def parse_datetime\\("
+            },
+            {
+              "path": "tests/utils_tests/test_dateparse.py",
+              "pattern": "^    def test_parse_datetime\\("
+            }
+          ]
+        },
+        {
+          "id": "django-missing",
+          "query": "patchloopAbsentProbeDf47b1",
+          "evidence": []
+        }
+      ]
+    },
+    {
+      "id": "cobra",
+      "revision": "88b30ab89da2d0d0abb153818746c5a2d30eccec",
+      "suffix": ".go",
+      "queries": [
+        {
+          "id": "cobra-command",
+          "query": "Command",
+          "evidence": [
+            {
+              "path": "command.go",
+              "pattern": "^type Command struct\\b"
+            }
+          ]
+        },
+        {
+          "id": "cobra-execute",
+          "query": "ExecuteC",
+          "evidence": [
+            {
+              "path": "command.go",
+              "pattern": "^func \\(c \\*Command\\) ExecuteC\\("
+            }
+          ]
+        },
+        {
+          "id": "cobra-add-command",
+          "query": "AddCommand",
+          "evidence": [
+            {
+              "path": "command.go",
+              "pattern": "^func \\(c \\*Command\\) AddCommand\\("
+            }
+          ]
+        },
+        {
+          "id": "cobra-find",
+          "query": "Find",
+          "evidence": [
+            {
+              "path": "command.go",
+              "pattern": "^func \\(c \\*Command\\) Find\\("
+            }
+          ]
+        },
+        {
+          "id": "cobra-validate-args",
+          "query": "OnlyValidArgs",
+          "evidence": [
+            {
+              "path": "args.go",
+              "pattern": "^func OnlyValidArgs\\("
+            }
+          ]
+        },
+        {
+          "id": "cobra-minimum-args",
+          "query": "MinimumNArgs",
+          "evidence": [
+            {
+              "path": "args.go",
+              "pattern": "^func MinimumNArgs\\("
+            }
+          ]
+        },
+        {
+          "id": "cobra-markdown",
+          "query": "GenMarkdown",
+          "evidence": [
+            {
+              "path": "doc/md_docs.go",
+              "pattern": "^func GenMarkdown\\("
+            }
+          ]
+        },
+        {
+          "id": "cobra-suggestions",
+          "query": "SuggestionsFor",
+          "evidence": [
+            {
+              "path": "command.go",
+              "pattern": "^func \\(c \\*Command\\) SuggestionsFor\\("
+            }
+          ]
+        },
+        {
+          "id": "cobra-exact-args-and-test",
+          "query": "ExactArgs",
+          "evidence": [
+            {
+              "path": "args.go",
+              "pattern": "^func ExactArgs\\("
+            },
+            {
+              "path": "args_test.go",
+              "pattern": "^func TestExactArgs\\("
+            }
+          ]
+        },
+        {
+          "id": "cobra-missing",
+          "query": "patchloopAbsentProbeCb47b1",
+          "evidence": []
+        }
+      ]
+    }
+  ]
+}
