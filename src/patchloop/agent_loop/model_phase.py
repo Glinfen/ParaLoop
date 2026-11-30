@@ -162,8 +162,12 @@ class ModelPhase:
         if fresh:
             # Names advertised to the model come from this epoch's effective tool list.
             specs = context.frozen_tools if append_only else self.gateway.specifications()
+            observe = self.gateway.context.step_observations
             frame.checkpoint, progress.messages = self._inputs.consume(
-                task, frame.checkpoint, progress.messages
+                task,
+                frame.checkpoint,
+                progress.messages,
+                observations=observe(step_index) if observe else (),
             )
 
         step = persisted_step or AgentStep(

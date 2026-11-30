@@ -959,6 +959,109 @@ def test_later_session_gets_one_startup_observation_and_resumes_past_step_twenty
     service.projects.release(lease)
 
 
+@pytest.mark.parametrize("coordination", [None, "off"])
+def test_live_text_conflict_reaches_later_writer_once_across_approval(
+    repo: Path, coordination: str | None
+) -> None:
+    info, _ = initialization(repo, [], coordination=coordination)
+    store = SQLiteStore(repo / ".patchloop/patchloop.db")
+    service = ProjectService(store)
+    project = service.projects.get(info["project_id"])
+    lease = service.projects.acquire(project.id, "conflict-reminder", 1800)
+    jobs = [
+        service.projects.submit(project.id, label, TaskSpec(goal=label)) for label in ("A", "B")
+    ]
+
+    class Worker(FakeProvider):
+        binding = project.execution.provider
+
+    def worker(label: str) -> Worker:
+        def call(name: str, **arguments: str) -> ModelResponse:
+            return ModelResponse(tool_calls=[ToolCall(name=name, arguments=arguments)])
+
+        return Worker(
+            [
+                call("read_file", path="tracked.txt"),
+                call("replace_text", path="tracked.txt", old_text="initial", new_text=label),
+                call("create_file", path=f"{label}.txt", content=label),
+                call("read_file", path="tracked.txt"),
+                ModelResponse(content="Done"),
+            ]
+        )
+
+    def advance(job: ProjectTask, model: Worker) -> ProjectTask:
+        if job.approval_id:
+            ApprovalService(store).decide_current(job.approval_id, approved=True, source="test")
+        fresh = ProjectService(SQLiteStore(store.path))
+        runner = ProjectRunner(
+            fresh,
+            lambda task: cli._session_runtime_service(
+                cli.WorkspaceServices(repo), task, provider=model
+            ),
+        )
+        claim = fresh.projects.claim(lease, {other.id for other in jobs if job.id != other.id})
+        assert claim and claim.id == job.id
+        runner._drive(lease, project, claim)
+        return fresh.projects.task(project.id, job.id)
+
+    # B starts later but writes the shared file first. Hold it live at its next write approval.
+    a, b = jobs
+    early, late = worker("B"), worker("A")
+    for _ in range(6):
+        b = advance(b, early)
+        assert b.status == JobStatus.WAITING and b.approval_id, b.reason
+        spaces = store.list_workspaces(b.session_id)
+        if spaces and (spaces[0].effective_root / "tracked.txt").read_text().strip() == "B":
+            break
+    else:
+        pytest.fail("first writer never produced its tracked edit")
+    for _ in range(7):
+        a = advance(a, late)
+        if a.status == JobStatus.FREEZING:
+            break
+        assert a.status == JobStatus.WAITING and a.approval_id, a.reason
+    assert a.status == JobStatus.FREEZING
+    for model, job, expected in ((early, b, False), (late, a, coordination != "off")):
+        events = store.list_events(job.session_id)
+        notices = [e for e in events if e.type == "project/text_advisory"]
+        assert len(notices) == int(expected)
+        seen = [
+            [m for m in messages if '"parallel_text_conflict"' in m.content]
+            for messages, _ in model.requests
+        ]
+        assert all(len(matches) <= 1 for matches in seen)
+        assert bool(seen[-1]) == expected
+        if expected:
+            # Providers that lack a tool-context role project advisory data as a user message.
+            assert not seen[0] and seen[-1][0].role in {"user", "tool_context"}
+            data = json.loads(seen[-1][0].content)
+            assert data["path"] == "tracked.txt"
+            assert data["excerpt"].splitlines() == [
+                "first writer",
+                "B",
+                "common base",
+                "initial",
+                "later writer",
+                "A",
+            ]
+            assert (
+                sum(
+                    e.type == "input/admitted" and e.data.get("event_id") == notices[0].id
+                    for e in events
+                )
+                == 1
+            )
+            admissions = service.projects.admitted_text_conflicts(job.runtime_id)
+            assert set(admissions) == {notices[0].data["issue"]}
+            _, recovered = store.admitted_step_sources(
+                job.runtime_id, next(iter(admissions.values()))
+            )
+            assert [event.id for event in recovered if event.type == "project/text_advisory"] == [
+                notices[0].id
+            ]
+    service.projects.release(lease)
+
+
 def finish_worker(
     service: ProjectService,
     lease: Dispatcher,

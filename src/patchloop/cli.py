@@ -553,6 +553,16 @@ def _session_runtime_service(
 
         tools.extend([InspectCommandChangesTool(), AcceptCommandChangesTool()])
     context = ToolContext(Path(task.repository), sandbox)
+    job = services.store.projects.task_for_session(task.session_id or "") if project else None
+    if project and (job is None or job.runtime_id != task.id):
+        raise CliUsageError("project worker identity differs from its runtime task")
+    if project and job and not job.repair_for and project.coordination != "off":
+        from patchloop.project.coordination import TextConflictReminder
+        from patchloop.project.service import ProjectService
+
+        context.step_observations = TextConflictReminder(
+            ProjectService(services.store), project, job
+        ).for_step
     if project and project.behavior_acceptance == "worker_v1":
         from patchloop.project.behavior import (
             ACCEPTANCE_TEST_GUIDANCE,
@@ -560,9 +570,7 @@ def _session_runtime_service(
             run_feedback,
         )
 
-        job = services.store.projects.task_for_session(task.session_id or "")
-        if job is None or job.runtime_id != task.id:
-            raise CliUsageError("behavior handoff requires the original worker identity")
+        assert job is not None
         handoff = DeclareBehaviorTool(services.store, job)
         tools.append(handoff)
         context.worker_instructions = ACCEPTANCE_TEST_GUIDANCE

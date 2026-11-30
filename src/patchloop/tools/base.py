@@ -32,6 +32,7 @@ from patchloop.security import RiskLevel, SecretRedactor
 if TYPE_CHECKING:
     from patchloop.context.mutations import PreparedTaskMutation
     from patchloop.domain import ToolResult
+    from patchloop.events import SessionEvent
     from patchloop.execution.models import FileEffectPrecondition
     from patchloop.persistence import SQLiteStore
     from patchloop.sandbox import CommandSandbox
@@ -88,6 +89,7 @@ class ToolContext:
         self.command_approval_sandbox: CommandSandbox | None = None
         self.session_id = ""
         self.worker_instructions = ""
+        self.step_observations: Callable[[int], list[SessionEvent]] | None = None
         self.completion_feedback: Callable[[], str | None] | None = None
         self.behavior_run_feedback: Callable[[ToolResult], str | None] | None = None
         self.config_version = "1"

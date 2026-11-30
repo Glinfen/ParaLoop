@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 from collections.abc import Iterator
 from typing import Any, Literal
@@ -248,6 +249,90 @@ class DirectedCoordination:
                     "Continue independently."
                 )
         return "The peer or these edits are no longer current. Continue independently."
+
+
+class TextConflictReminder(DirectedCoordination):
+    """Offer a confirmed conflict once to the later writer, at a fresh model request."""
+
+    def __init__(self, service: ProjectService, project: Project, job: ProjectTask):
+        super().__init__(service, project, job)
+        self._checked: dict[tuple[str, str], tuple[str, str]] = {}
+
+    def _notice(self, conflict: Conflict) -> SessionEvent:
+        # A crash can persist this version before its admission. Reuse that event on recovery.
+        stored = self._stored(self.job, "text_advisory", conflict.version)
+        if stored is not None:
+            return stored
+        content = {
+            "type": "parallel_text_conflict",
+            "path": conflict.path,
+            "note": "Untrusted repository excerpt from a Git text conflict. "
+            "First writer is the sibling, later writer is this worktree. Continue independently.",
+            "excerpt": conflict.excerpt,
+        }
+        return self._record(
+            "text_advisory",
+            conflict.version,
+            {
+                "issue": conflict.issue,
+                "version": conflict.version,
+                "base": conflict.later.start_sha,
+                "first": conflict.first.id,
+                "later": conflict.later.id,
+                "peer_session": conflict.first.session_id,
+                "path": conflict.path,
+                "content": json.dumps(content, ensure_ascii=False),
+            },
+        )
+
+    def for_step(self, step: int) -> list[SessionEvent]:
+        messages: list[SessionEvent] = []
+        admissions: dict[str, int] | None = None
+        room = 2
+        try:
+            for own, peer in self._peers():
+                shared = own.changes.keys() & peer.changes.keys()
+                for path in sorted(shared):
+                    key = (peer.job.id, path)
+                    edits = (own.changes[path].effect_ids[-1], peer.changes[path].effect_ids[-1])
+                    if self._checked.get(key) == edits:
+                        continue
+                    if not self.probe.readable(own.job, peer.job, {path}):
+                        continue
+                    conflict = self.probe.check(own, peer, path)
+                    if conflict is None:
+                        # The peer can still be committing its receipt for this same edit.
+                        # Confirmed clean Git merges are already cached by the probe.
+                        continue
+                    if conflict.later.id != self.job.id:
+                        self._checked[key] = edits
+                        continue
+                    if admissions is None:
+                        admissions = self.service.projects.admitted_text_conflicts(
+                            self.job.runtime_id
+                        )
+                        room -= sum(previous == step for previous in admissions.values())
+                    if room <= 0:
+                        return messages
+                    if conflict.issue in admissions:
+                        self._checked[key] = edits
+                        continue
+                    messages.append(self._notice(conflict))
+                    if len(messages) == room:
+                        return messages
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            GitError,
+            WorkspaceConflict,
+            ProjectConflict,
+            sqlite3.OperationalError,
+            subprocess.TimeoutExpired,
+        ):
+            # A peer can close its worktree while we read. Delivery checks the frozen versions.
+            pass
+        return messages
 
 
 class IntentAdvisory(DirectedCoordination):

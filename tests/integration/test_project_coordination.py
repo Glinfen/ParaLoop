@@ -1,11 +1,16 @@
 import subprocess
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from pydantic import ValidationError
 
-from patchloop.project.conflict_probe import conflict_excerpt
-from patchloop.project.coordination import enable_scope_schemas, intent_conflict
+from patchloop.project.conflict_probe import Conflict, WorkerEdits, conflict_excerpt
+from patchloop.project.coordination import (
+    TextConflictReminder,
+    enable_scope_schemas,
+    intent_conflict,
+)
 from patchloop.project.models import (
     IntentScope,
     JointCheck,
@@ -99,6 +104,50 @@ def test_conflict_excerpt_bounds_each_side_of_a_large_hunk() -> None:
     excerpt = conflict_excerpt(b"old\n", b"L" * 3000 + b"\n", b"R" * 4000 + b"\n")
     assert excerpt and len(excerpt) < 1400
     assert "common base\nold" in excerpt and excerpt.count("[…]") == 2
+
+
+def test_text_reminder_rechecks_unconfirmed_edits_and_preserves_the_step_limit(monkeypatch):
+    def task(label, sequence):
+        return ProjectTask(
+            project_id="p",
+            sequence=sequence,
+            request_id=label,
+            input_digest=label,
+            spec=TaskSpec(goal=label),
+            start_sha="a" * 40,
+        )
+
+    first, later = task("first", 1), task("later", 2)
+    paths = ("a.py", "b.py", "c.py")
+    edits = {path: Mock(effect_ids=[path]) for path in paths}
+    pair = (WorkerEdits(later, Mock(), edits), WorkerEdits(first, Mock(), edits))
+    admitted = {}
+    confirmed = False
+
+    def probe(_own, _peer, path):
+        if confirmed:
+            return Conflict(path, path, path, first, later, "hunk", "left", "right")
+        return None
+
+    def new_reminder():
+        service = Mock()
+        service.projects.admitted_text_conflicts.return_value = admitted
+        service.store.get_session_event.return_value = None
+        service.store.append_event.side_effect = lambda event: event
+        reminder = TextConflictReminder(service, Mock(), later)
+        monkeypatch.setattr(reminder, "_peers", lambda: iter([pair]))
+        monkeypatch.setattr(reminder.probe, "readable", lambda _own, _peer, paths: paths)
+        monkeypatch.setattr(reminder.probe, "check", probe)
+        return reminder
+
+    reminder = new_reminder()
+    assert reminder.for_step(2) == []
+    confirmed = True
+    assert [notice.data["path"] for notice in reminder.for_step(3)] == ["a.py", "b.py"]
+    admitted.update({"a.py": 3, "b.py": 3})
+    recovered = new_reminder()
+    assert recovered.for_step(3) == []
+    assert [notice.data["path"] for notice in recovered.for_step(4)] == ["c.py"]
 
 
 def test_custom_or_binary_merge_policy_excludes_text_probe(tmp_path: Path) -> None:

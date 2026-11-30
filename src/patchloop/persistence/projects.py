@@ -358,6 +358,20 @@ class ProjectStore:
         with connect(self.path) as db:
             return _session_job(db, session_id)
 
+    def admitted_text_conflicts(self, task_id: str) -> dict[str, int]:
+        """Return the model step at which each file conflict was admitted."""
+        with connect(self.path) as db:
+            rows = db.execute(
+                "SELECT json_extract(e.payload_json,'$.data.issue'), "
+                "json_extract(a.payload_json,'$.data.step') FROM session_events a "
+                "JOIN session_events e ON e.id=json_extract(a.payload_json,'$.data.event_id') "
+                "WHERE a.task_id=? AND a.type='input/admitted' AND e.task_id=a.task_id "
+                "AND e.type='project/text_advisory' "
+                "AND json_type(e.payload_json,'$.data.issue')='text'",
+                (task_id,),
+            )
+            return {issue: step for issue, step in rows}
+
     def update_project(self, project: Project, **changes: Any) -> Project:
         if changes.keys() - {
             "status",

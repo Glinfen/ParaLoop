@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from typing import Protocol
 
@@ -115,11 +115,14 @@ class SessionInputService:
         task: Task,
         state: RuntimeCheckpoint,
         messages: list[ModelMessage],
+        *,
+        observations: Sequence[SessionEvent] = (),
     ) -> tuple[RuntimeCheckpoint, list[ModelMessage]]:
         if self.state_store is None or task.session_id is None:
             return state, messages
         turns = self.pending(task, state.consumed_input_sequence)
         extras = self.state_store.pending_step_messages(task.id, state.next_step_index)
+        extras.extend(observations)
         if not turns and not extras:
             return state, messages
         pending_request_id = state.pending_provider_request_id
