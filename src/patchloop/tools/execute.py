@@ -52,6 +52,17 @@ class HistoryHintTestsInput(HistoryHintInput, RunTestsInput):
     pass
 
 
+def _command_source(context: ToolContext, workdir: str | None = None) -> Path:
+    if context.native_workspace is not None:
+        _end_validation(context, termination="not_started")
+        source = context.native_workspace.prepare(workdir)
+        _end_validation(context, termination="backend_error")
+        return source
+    if context.native_workspace_required:
+        raise ValueError("private command execution unavailable; use apply_patch for source edits")
+    return context.repository
+
+
 class RunTestsTool(Tool):
     name = "run_tests"
     description = (
@@ -95,7 +106,7 @@ class RunTestsTool(Tool):
         try:
             completed = sandbox.execute(
                 command,
-                context.repository,
+                _command_source(context),
                 timeout_seconds=request.timeout_seconds,
                 max_output_chars=(
                     min(request.max_output_chars, 8000)
@@ -115,6 +126,10 @@ class RunTestsTool(Tool):
             raise ValueError(str(exc)) from exc
         except SandboxError as exc:
             raise ValueError(str(exc)) from exc
+        if context.native_workspace is not None:
+            context.native_workspace.capture(
+                context.effect_id or "", context.call_id or "", completed, check_only=True
+            )
         completed = _present_completed(context, completed, min(request.max_output_chars, 8000))
         completed = _safe_completed(context, completed)
         _record_history_capture(context, completed)
@@ -135,6 +150,11 @@ class RunTestsTool(Tool):
                 "stdout_bytes": completed.stdout_bytes,
                 "stderr_bytes": completed.stderr_bytes,
                 **_capture_metadata(context, completed),
+                **(
+                    {"unavailable_submodules": context.native_workspace.unavailable}
+                    if context.native_workspace and context.native_workspace.unavailable
+                    else {}
+                ),
                 **(
                     {"command": command, "termination": "oom" if completed.oom_killed else "exited"}
                     if context.tool_output_policy == "bounded_evidence_v2"
@@ -230,9 +250,44 @@ class HistoryHintWorkdirInput(HistoryHintInput, WorkdirCommandInput):
     pass
 
 
+class NativeWritePaths(ToolInputModel):
+    write_paths: list[str] = Field(
+        default_factory=list,
+        exclude_if=lambda v: not v,
+        description=(
+            "Exact repository-relative output files. Explicit gofmt -w files are inferred."
+        ),
+    )
+
+
+class NativeCommandInput(NativeWritePaths, SandboxedCommandInput):
+    pass
+
+
+class NativeWorkdirInput(NativeWritePaths, WorkdirCommandInput):
+    pass
+
+
+class NativeHistoryInput(HistoryHintInput, NativeCommandInput):
+    pass
+
+
+class NativeHistoryWorkdirInput(HistoryHintInput, NativeWorkdirInput):
+    pass
+
+
 def command_workdir(context: ToolContext, value: str) -> str:
     from patchloop.sandbox import resolve_command_workdir
+    from patchloop.tools.contracts import ToolContractError, file_failure
+    from patchloop.workspace.native_submodules import SubmoduleUnavailable
 
+    if context.native_workspace is not None:
+        try:
+            return context.native_workspace.command_workdir(value)
+        except SubmoduleUnavailable as exc:
+            raise ToolContractError(
+                file_failure("submodule_unavailable", str(exc), exc.path, invoked=False)
+            ) from exc
     return (
         resolve_command_workdir(context.repository, value)
         .relative_to(context.repository)
@@ -247,6 +302,11 @@ class RunCommandTool(Tool):
     permission = PermissionLevel.EXECUTE
 
     def input_model_for_context(self, context: ToolContext) -> type[RunCommandInput]:
+        if context.native_workspace is not None:
+            relative = context.command_workdir_policy == "repository_relative_v1"
+            if context.output_recovery_policy == "history_hint_v1":
+                return NativeHistoryWorkdirInput if relative else NativeHistoryInput
+            return NativeWorkdirInput if relative else NativeCommandInput
         if context.output_recovery_policy == "history_hint_v1":
             if context.command_workdir_policy == "repository_relative_v1":
                 return HistoryHintWorkdirInput
@@ -280,6 +340,11 @@ class RunCommandTool(Tool):
                     "persist across calls. Use repository-relative workdir (default .), explicit "
                     "interpreter paths and argv; explicitly invoke a shell for compound commands."
                 )
+            if context.native_workspace is not None:
+                spec.description += (
+                    " Source runs in a private copy. Declare write_paths to apply matching writes. "
+                    "If additional files change, inspect and accept their numbered proposals."
+                )
         return spec
 
     def policy_descriptor(
@@ -295,19 +360,29 @@ class RunCommandTool(Tool):
             normalize_sandboxed_command,
         )
         from patchloop.security import RiskLevel
+        from patchloop.workspace.native_commands import declared_paths
+        from patchloop.workspace.ownership import safe_path
 
         if not isinstance(context.sandbox, GeneralCommandSandbox):
             raise ValueError("sandboxed_argv_v1 requires Docker isolation")
+        request = self.input_model_for_context(context).model_validate(
+            arguments.model_dump(exclude_unset=True)
+        )
         container_scoped = (
             context.command_approval_sandbox is context.sandbox
             and context.sandbox.name == "managed"
         )
         cwd = (
-            command_workdir(context, WorkdirCommandInput.model_validate(arguments).workdir)
+            command_workdir(context, request.workdir)
             if context.command_workdir_policy == "repository_relative_v1"
+            and isinstance(request, WorkdirCommandInput)
             else None
         )
-        identity = context.sandbox.prepare_general_execution(context.repository)
+        identity = (
+            context.native_workspace.source_identity()
+            if context.native_workspace is not None
+            else context.sandbox.prepare_general_execution(context.repository)
+        )
         if context.state_store is not None:
             store_path = context.state_store.path.resolve()
             if store_path.is_relative_to(context.repository):
@@ -321,18 +396,27 @@ class RunCommandTool(Tool):
             if context.ledger is None:
                 raise ValueError("general_execution_preflight: owned workspace required")
             context.ledger.refresh()
+        native_paths = (
+            declared_paths(request.command, request.write_paths, cwd)
+            if isinstance(request, NativeWritePaths)
+            else ()
+        )
+        if context.native_workspace is not None:
+            context.native_workspace.assert_parent_writes(native_paths)
+        for path in native_paths:
+            safe_path(context.repository, path)
         return ActionDescriptor(
             action=PolicyAction.EXECUTE,
             tool_name=self.name,
             workspace_ref=str(context.repository),
             session_id=context.session_id,
             resources=(
-                normalize_sandboxed_command(
-                    SandboxedCommandInput.model_validate(arguments).command
-                ),
+                normalize_sandboxed_command(request.command),
                 ResourceSelector(kind=ResourceKind.WORKSPACE, value="."),
                 *((ResourceSelector(kind=ResourceKind.PATH, value=cwd),) if cwd else ()),
+                *(ResourceSelector(kind=ResourceKind.PATH, value=p) for p in native_paths),
             ),
+            native_write_paths=native_paths,
             arguments_fingerprint=digest(arguments.model_dump(mode="json")),
             resource_state_fingerprint=digest(
                 {
@@ -367,7 +451,8 @@ class RunCommandTool(Tool):
         if general:
             if not isinstance(context.sandbox, GeneralCommandSandbox):
                 raise ValueError("sandboxed_argv_v1 requires Docker isolation")
-            context.sandbox.prepare_general_execution(context.repository)
+            if context.native_workspace is None:
+                context.sandbox.prepare_general_execution(context.repository)
             command = list(request.command)
         else:
             command = self._normalize_command(request.command, context.repository)
@@ -382,7 +467,12 @@ class RunCommandTool(Tool):
             metadata = context.diagnostics[METADATA_KEY]
             assert isinstance(metadata, dict)
             assert isinstance(context.sandbox, GeneralCommandSandbox)
-            metadata["effective_cwd"] = context.sandbox.effective_cwd(context.repository, workdir)
+            metadata["effective_cwd"] = (
+                context.native_workspace.sandbox.command_root
+                + ("/" + workdir if workdir != "." else "")
+                if context.native_workspace is not None
+                else context.sandbox.effective_cwd(context.repository, workdir)
+            )
             metadata["environment_ref"]["cwd"] = metadata["effective_cwd"]
         sandbox = context.sandbox
         if sandbox is None:
@@ -391,7 +481,7 @@ class RunCommandTool(Tool):
         try:
             completed = sandbox.execute(
                 command,
-                context.repository,
+                _command_source(context, workdir),
                 **({"workdir": workdir} if workdir is not None else {}),
                 timeout_seconds=request.timeout_seconds,
                 max_output_chars=(
@@ -412,6 +502,55 @@ class RunCommandTool(Tool):
             raise ValueError(str(exc)) from exc
         except SandboxError as exc:
             raise ValueError(str(exc)) from exc
+        native_info = {}
+        if context.native_workspace is not None:
+            from patchloop.tools.native_changes import page
+            from patchloop.workspace.native_commands import declared_paths
+
+            if not context.effect_id or not isinstance(request, NativeWritePaths):
+                raise ValueError("native source writes require a claimed command")
+            native_info["native_command"] = {
+                "private_view": True,
+                "execution_id": completed.execution_id,
+                "command_id": completed.managed_command_id,
+                "image_id": completed.image_id,
+            }
+            if context.native_workspace.unavailable:
+                native_info["unavailable_submodules"] = context.native_workspace.unavailable
+            capture = context.native_workspace.capture(
+                context.effect_id, context.call_id or "", completed, check_only=False
+            )
+            if capture is not None:
+                declared = declared_paths(command, request.write_paths, workdir)
+                numbers = list(range(1, len(capture.files) + 1))
+                reductions = context.native_workspace.large_deletions(capture, numbers)
+                automatic = not reductions and all(f.path in declared for f in capture.files)
+                if automatic:
+                    context.native_workspace.select(context.effect_id, capture, numbers)
+                else:
+                    context.add_context(
+                        f"Tool call {capture.call} has {len(capture.files)} private file changes. "
+                        "Use inspect_command_changes and accept_command_changes "
+                        "to apply the intended files.",
+                        source="native_command_changes",
+                    )
+                native_info["native_changes"] = {
+                    **page(capture),
+                    "status": "applied" if automatic else "pending_acceptance",
+                }
+                if reductions:
+                    number = next(
+                        i for i, f in enumerate(capture.files, 1) if f.path == reductions[0].path
+                    )
+                    native_info["native_changes"].update(
+                        large_deletions=[r.describe() for r in reductions[:25]],
+                        inspect={
+                            "tool": "inspect_command_changes",
+                            "source_call": capture.call,
+                            "path_number": number,
+                        },
+                        review="Request review_large_deletion=true for the exact selection.",
+                    )
         completed = _present_completed(context, completed, min(request.max_output_chars, 8000))
         completed = _safe_completed(context, completed)
         _record_history_capture(context, completed)
@@ -431,6 +570,7 @@ class RunCommandTool(Tool):
                 "output_truncated": completed.output_truncated,
                 "stdout_bytes": completed.stdout_bytes,
                 "stderr_bytes": completed.stderr_bytes,
+                **native_info,
                 **_capture_metadata(context, completed),
                 **(
                     {"command": command, "termination": "oom" if completed.oom_killed else "exited"}

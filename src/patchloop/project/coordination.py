@@ -12,8 +12,8 @@ from pydantic import BaseModel, Field
 from patchloop.events import SessionEvent, journal_event_id
 from patchloop.execution.policy import digest
 from patchloop.project.conflict_probe import Conflict, ConflictProbe, WorkerEdits
+from patchloop.project.intent import intent_conflict
 from patchloop.project.models import (
-    IntentScope,
     Project,
     ProjectConflict,
     ProjectTask,
@@ -61,14 +61,6 @@ def enable_scope_schemas(tools: list[Tool]) -> None:
             tool.input_model = ScopedPlanInput
         elif isinstance(tool, RewriteTodoListTool):
             tool.input_model = ScopedTodoInput
-
-
-def intent_conflict(left: IntentScope, right: IntentScope) -> str | None:
-    if left.target != right.target:
-        return None
-    destructive = {"remove", "rename", "replace", "migrate"}
-    count = int(left.operation in destructive) + int(right.operation in destructive)
-    return (None, "may_break_existing_use", "divergent_rewrite")[count]
 
 
 class DirectedCoordination:

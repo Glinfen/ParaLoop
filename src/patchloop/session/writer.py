@@ -9,6 +9,7 @@ from patchloop.context.mutations import PreparedTaskMutation
 from patchloop.context.runtime_contracts import ContextRuntimeSnapshot
 from patchloop.domain import (
     AgentStep,
+    ErrorKind,
     Task,
     ToolCall,
     ToolResult,
@@ -36,6 +37,7 @@ from patchloop.persistence_contracts import (
 from patchloop.prompt_cache.coordinator import PromptCacheCheckpointFields
 from patchloop.providers.base import ModelMessage, ToolSpec
 from patchloop.session.models import Session
+from patchloop.workspace.ownership import NativeInputConflict
 
 if TYPE_CHECKING:
     from patchloop.agent_loop.contracts import StepProgress
@@ -155,16 +157,32 @@ class SessionWriter:
             options["history_capture"] = history_capture
         if workspace_change is not None:
             options["workspace_change"] = workspace_change
-        self.state_store.commit_effect(
-            terminal,
-            expected_version=effect.version,
-            result_ref=reference,
-            observation_ref=reference,
-            lease_guard=guard,
-            call=call,
-            result=result,
-            **options,
-        )
+        try:
+            self.state_store.commit_effect(
+                terminal,
+                expected_version=effect.version,
+                result_ref=reference,
+                observation_ref=reference,
+                lease_guard=guard,
+                call=call,
+                result=result,
+                **options,
+            )
+        except NativeInputConflict as exc:
+            # Keep the actual tool observation consistent with the receipt delivered to the model.
+            result.success = False
+            result.error_kind = ErrorKind.EXECUTION_ERROR
+            result.output = f"{exc}. No files installed. Inspect get_diff before editing again."
+            result.additional_contexts = []
+            self.state_store.commit_effect(
+                effect.model_copy(update={"status": EffectStatus.FAILED}),
+                expected_version=effect.version,
+                result_ref=reference,
+                observation_ref=reference,
+                lease_guard=guard,
+                call=call,
+                result=result,
+            )
         return result
 
     def begin_provider_request(

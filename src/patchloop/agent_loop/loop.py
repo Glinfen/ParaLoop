@@ -339,6 +339,9 @@ class AgentLoop:
                         step_index=step_index,
                         finalizing=finalizing,
                         unknown_usage=bool(self._model_calls.snapshot().unknown_usage_attempts),
+                        completion_feedback=self.gateway.context.completion_feedback()
+                        if self.gateway.context.completion_feedback
+                        else None,
                         events=self._bridge.reference_events(task)
                         if task.execution.exploration_completion_policy == "verify_observations_v3"
                         else [],

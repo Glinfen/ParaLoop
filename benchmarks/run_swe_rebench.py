@@ -30,6 +30,11 @@ from patchloop.providers import ProfileResolver
 from patchloop.providers.contracts import ProviderBinding
 
 
+def repository_benchmark_budget(overrides: dict | None = None) -> TaskBudget:
+    defaults = json.loads(Path(__file__).with_name("repository_task_budget.json").read_bytes())
+    return TaskBudget.for_new_task(**{**defaults, **(overrides or {})})
+
+
 def execution_config() -> TaskExecutionConfig:
     return TaskExecutionConfig.for_new_task(
         # This benchmark baseline predates portable discovery; preserve frozen runs.
@@ -110,9 +115,7 @@ def patchloop_worker(
         prepared["environment"],
         prepared.get("frozen_links"),
     )
-    budget = TaskBudget.for_new_task(
-        max_context_tokens=128000, max_steps=300, max_seconds=3000, max_cost_usd=None
-    )
+    budget = repository_benchmark_budget()
     write_json(cell / "binding.json", binding.model_dump(mode="json"))
     write_json(cell / "execution.json", execution_config().model_dump(mode="json"))
 

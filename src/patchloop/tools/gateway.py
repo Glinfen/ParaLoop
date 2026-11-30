@@ -59,6 +59,19 @@ from patchloop.tools.invocation import Continuation, FinishReady, ReadSnapshot, 
 from patchloop.verification import METADATA_KEY, brief, command_fact
 
 
+def _failure_output(tool: Tool | None, failure: ToolFailureV1) -> str:
+    if tool and tool.argument_retry_hint and failure.details.kind == "argument":
+        return json.dumps(
+            {
+                "reason": failure.message,
+                "field_paths": failure.field_paths,
+                "next_action": failure.details.next_action,
+            },
+            ensure_ascii=False,
+        )
+    return failure.message
+
+
 class ToolPolicy:
     def __init__(
         self,
@@ -160,6 +173,8 @@ class ToolPolicy:
                 "not_a_file",
                 "file_exists",
                 "edit_match_missing",
+                "large_deletion",
+                "submodule_unavailable",
                 "edit_match_ambiguous",
             }
             if (
@@ -209,6 +224,7 @@ class ToolPolicy:
             if (
                 boundary.decision is not PolicyDecision.REQUIRE_APPROVAL
                 and tool.name != "restore_file"
+                and not getattr(parsed, "review_large_deletion", False)
             ):
                 return boundary
         descriptor = (
@@ -238,6 +254,10 @@ class ToolPolicy:
         reason: str | None = None
         if not self.allows(tool):
             reason = f"permission denied for {tool.permission} tool: {call.name}"
+        elif (
+            descriptor.native_write_paths and PermissionLevel.WRITE not in self.allowed_permissions
+        ):
+            reason = "native source writes require write permission"
         elif legacy.decision is PolicyDecision.DENY:
             reason = legacy.reason
         elif self.require_plan_for_mutations and tool.permission != PermissionLevel.READ:
@@ -254,6 +274,7 @@ class ToolPolicy:
             return evaluation.model_copy(update={"decision": PolicyDecision.DENY, "reason": reason})
         if (
             not self.policy_extension
+            and not descriptor.large_deletions
             and not (
                 tool.name == "run_command"
                 and context.command_execution_policy == "sandboxed_argv_v1"
@@ -489,6 +510,26 @@ class ToolGateway:
             )
         return arguments
 
+    def _legacy_arguments(
+        self, tool: Tool, call: ToolCall
+    ) -> tuple[BaseModel | None, str | None, ToolFailureV1 | None]:
+        if tool.argument_retry_hint:
+            parsed, failure = validate_arguments(
+                tool.input_model_for_context(self.context),
+                call.arguments,
+                call.arguments_error,
+                next_action=tool.argument_retry_hint,
+            )
+            return parsed, failure.message if failure else None, failure
+        if call.arguments_error is not None:
+            return None, call.arguments_error, None
+        try:
+            assert_executable_tool_arguments(call.arguments)
+            parsed = tool.input_model_for_context(self.context).model_validate(call.arguments)
+            return parsed, None, None
+        except (UnresolvedToolArgument, ValidationError) as exc:
+            return None, str(exc), None
+
     def prepare_call(self, task_id: str, call: ToolCall) -> ToolPreparation:
         """Validate and normalize a call without invoking a tool or approval callback."""
 
@@ -500,6 +541,7 @@ class ToolGateway:
             return self._prepare_recovery(task_id, call)
 
         tool = self._tools.get(call.name)
+        self._set_edit_diagnostic_access(task_id, tool, call.arguments)
         if tool is None:
             return ToolPreparation(
                 tool_name=call.name,
@@ -518,6 +560,7 @@ class ToolGateway:
         with suppress(ValueError, OSError):
             evaluation = self.policy.evaluate(task_id, call, tool, self.context)
         error: str | None = None
+        failure: ToolFailureV1 | None = None
         normalized: dict[str, object] = dict(call.arguments)
         if not self.policy.allows(tool):
             error = f"permission denied for {tool.permission} tool: {call.name}"
@@ -529,15 +572,10 @@ class ToolGateway:
                     "decision": PolicyDecision.DENY,
                 }
             )
-        elif call.arguments_error is not None:
-            error = call.arguments_error
         else:
-            try:
-                assert_executable_tool_arguments(call.arguments)
-                parsed = tool.input_model_for_context(self.context).model_validate(call.arguments)
+            parsed, error, failure = self._legacy_arguments(tool, call)
+            if parsed is not None:
                 normalized = parsed.model_dump(mode="json")
-            except (UnresolvedToolArgument, ValidationError) as exc:
-                error = str(exc)
         if (
             error is None
             and self.policy.require_plan_for_mutations
@@ -571,7 +609,29 @@ class ToolGateway:
             policy_evaluation=evaluation,
             action_descriptor=None if evaluation is None else evaluation.descriptor,
             error=error,
+            failure=failure,
         )
+
+    def _set_edit_diagnostic_access(
+        self, task_id: str, tool: Tool | None, arguments: dict[str, object]
+    ) -> None:
+        from patchloop.tools.readonly import ReadFileTool
+
+        self.context.diagnostic_read_allowed = False
+        path = arguments.get("path")
+        if (
+            tool is None
+            or tool.permission is not PermissionLevel.WRITE
+            or not isinstance(path, str)
+            or PermissionLevel.READ not in self.policy.allowed_permissions
+        ):
+            return
+        read_call = ToolCall(name="read_file", arguments={"path": path})
+        with suppress(OSError, ValueError):
+            decision = self.policy.evaluate(
+                task_id, read_call, ReadFileTool(), self.context, include_state=False
+            )
+            self.context.diagnostic_read_allowed = decision.decision is PolicyDecision.ALLOW
 
     def _prepare_recovery(self, task_id: str, call: ToolCall) -> ToolPreparation:
         self.context.diagnostic_read_allowed = False
@@ -614,7 +674,10 @@ class ToolGateway:
                 )
             )
         parsed, failure = validate_arguments(
-            tool.input_model_for_context(self.context), call.arguments, call.arguments_error
+            tool.input_model_for_context(self.context),
+            call.arguments,
+            call.arguments_error,
+            next_action=tool.argument_retry_hint,
         )
         if failure is not None or parsed is None:
             return rejected(failure or argument_failure("invalid_arguments", "invalid arguments"))
@@ -623,6 +686,8 @@ class ToolGateway:
             boundary = self.policy.evaluate(
                 task_id, call, tool, self.context, parsed=parsed, include_state=False
             )
+        except ToolContractError as exc:
+            return rejected(exc.failure, normalized)
         except PolicyNormalizationError as exc:
             return rejected(policy_failure(exc.reason_code, str(exc)), normalized)
         except PathDeniedError as exc:
@@ -644,28 +709,7 @@ class ToolGateway:
                 policy_failure(code, reason, resource_key=boundary.descriptor.resources[0].value),
                 normalized,
             )
-        if (
-            tool.permission is PermissionLevel.WRITE
-            and PermissionLevel.READ in self.policy.allowed_permissions
-        ):
-            raw_path = normalized.get("path")
-            if isinstance(raw_path, str):
-                from patchloop.tools.readonly import ReadFileTool
-
-                read_call = ToolCall(name="read_file", arguments={"path": raw_path})
-                try:
-                    read_policy = self.policy.evaluate(
-                        task_id,
-                        read_call,
-                        ReadFileTool(),
-                        self.context,
-                        include_state=False,
-                    )
-                    self.context.diagnostic_read_allowed = (
-                        read_policy.decision is PolicyDecision.ALLOW
-                    )
-                except (OSError, ValueError):
-                    self.context.diagnostic_read_allowed = False
+        self._set_edit_diagnostic_access(task_id, tool, normalized)
         try:
             evaluation = self.policy.evaluate(task_id, call, tool, self.context, parsed=parsed)
         except ToolContractError as exc:
@@ -729,25 +773,15 @@ class ToolGateway:
                 output=f"permission denied for {tool.permission} tool: {call.name}",
             )
             return (yield from self._finish_staged(task_id, call, result, started))
-        if call.arguments_error is not None:
+        _, error, failure = self._legacy_arguments(tool, call)
+        if error is not None:
             result = ToolResult(
                 call_id=call.id,
                 tool_name=call.name,
                 success=False,
                 error_kind=ErrorKind.INVALID_ARGUMENTS,
-                output=call.arguments_error,
-            )
-            return (yield from self._finish_staged(task_id, call, result, started))
-        try:
-            assert_executable_tool_arguments(call.arguments)
-            tool.input_model_for_context(self.context).model_validate(call.arguments)
-        except (UnresolvedToolArgument, ValidationError) as exc:
-            result = ToolResult(
-                call_id=call.id,
-                tool_name=call.name,
-                success=False,
-                error_kind=ErrorKind.INVALID_ARGUMENTS,
-                output=str(exc),
+                output=_failure_output(tool, failure) if failure else error,
+                failure=failure,
             )
             return (yield from self._finish_staged(task_id, call, result, started))
         if (
@@ -896,7 +930,7 @@ class ToolGateway:
                 tool_name=call.name,
                 success=False,
                 error_kind=ERROR_KINDS[prepared.failure.code],
-                output=prepared.failure.message,
+                output=_failure_output(tool, prepared.failure),
                 failure=prepared.failure,
             )
             return (yield from self._finish_staged(task_id, call, result, started))
@@ -973,7 +1007,7 @@ class ToolGateway:
                 tool_name=call.name,
                 success=False,
                 error_kind=ERROR_KINDS[exc.failure.code],
-                output=exc.failure.message,
+                output=_failure_output(tool, exc.failure),
                 failure=exc.failure,
             )
         except PathDeniedError as exc:
@@ -1187,7 +1221,11 @@ class ToolGateway:
             call,
             reason,
             effect_status="denied",
-            next_action="choose_alternative",
+            next_action=(
+                failure.details.next_action
+                if failure and failure.details.kind == "argument" and failure.details.next_action
+                else "choose_alternative"
+            ),
             error_kind=kind,
             failure=failure,
         )
@@ -1358,6 +1396,12 @@ class ToolGateway:
             )
             metadata.setdefault("details", redactor.redact_text(result.output))
             result.validation = command_fact(result, redactor.redact(metadata))
+            if self.context.behavior_run_feedback:
+                notice = self.context.behavior_run_feedback(result)
+                if notice:
+                    result.additional_contexts.append(
+                        ToolAdditionalContext(source="behavior_handoff", content=notice)
+                    )
             try:
                 payload = json.loads(result.output)
             except json.JSONDecodeError:

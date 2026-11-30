@@ -23,6 +23,7 @@ from patchloop.persistence.projects import (
 )
 from patchloop.persistence.resources import StoreResources
 from patchloop.persistence_contracts import LeaseGuard, WorkspaceLeaseGuard
+from patchloop.project.behavior_models import BehaviorGap, BehaviorSource
 from patchloop.project.models import (
     CheckSource,
     Dispatcher,
@@ -110,6 +111,7 @@ def reserve_publication(db: sqlite3.Connection, effect: Effect) -> None:
         or job.cancel_requested
         or project.status != ProjectStatus.ACTIVE
         or attempt.phase != "publishing"
+        or attempt.behavior_gaps
         or not attempt.publication_id
         or not attempt.checks_digest
         or not current_base(project, attempt)
@@ -158,6 +160,10 @@ class DeliveryStore:
                   AND (:reserved IS NULL OR i.id=:reserved)
                   AND (j.cancel_requested=0 OR i.id=:reserved)
                   AND (j.status IN ('ready_to_integrate','integrating') OR
+                      (j.status='needs_attention' AND :reserved IS NULL
+                       AND json_extract(i.checks_json,'$.failure_kind')
+                           ='behavior_handoff_incomplete'
+                       AND json_extract(i.checks_json,'$.expected_sequence')!=:seq) OR
                       (i.id=:reserved AND j.status='needs_attention'
                        AND json_extract(i.checks_json,'$.dispatcher.generation')!=:generation) OR
                       (j.status='waiting_for_approval'
@@ -168,7 +174,8 @@ class DeliveryStore:
                     WHERE e.session_id='project-candidate-'||i.id AND (e.lease_expires_at>:now OR
                           (e.lease_expires_at IS NULL AND session_locked(e.session_id)))
                     AND e.status IN ('claimed','running','waiting_for_approval','paused'))
-                ORDER BY json_extract(j.payload_json,'$.ready_sequence'), j.sequence LIMIT 1
+                ORDER BY (j.status='needs_attention'),
+                         json_extract(j.payload_json,'$.ready_sequence'), j.sequence LIMIT 1
             """,
                 {
                     "project": project.id,
@@ -207,11 +214,12 @@ class DeliveryStore:
                     )
                 ]
                 sources = [
+                    # Retain the base's position in the frozen provenance used by repair.
+                    # A check requested at initialization applies only to that revision.
                     CheckSource(
                         owner=project.id,
                         revision=project.initial_sha,
-                        commands=project.checks.checks,
-                        paths=project.checks.check_paths,
+                        commands=(),
                     )
                 ]
                 coverage = [*delivered, job]
@@ -220,6 +228,47 @@ class DeliveryStore:
                     CheckSource.for_candidate(member, sessions, project.initial_sha)
                     for member in coverage
                 )
+                behaviors: list[BehaviorSource] = []
+                gaps: dict[str, BehaviorGap] = {}
+                if project.behavior_acceptance == "worker_v1":
+                    for member in coverage:
+                        members = [member]
+                        if member.repair_job_id:
+                            members.append(_job(db, member.repair_job_id))
+                        for origin in members:
+                            if not origin.manifest or not origin.artifact_sha:
+                                raise ProjectConflict("missing frozen behavior manifest")
+                            if origin.manifest.behavior_gap:
+                                gaps[origin.id] = origin.manifest.behavior_gap
+                            individual = False
+                            for declaration in origin.manifest.behaviors:
+                                case = declaration.request.example
+                                if not case or not declaration.observation.test_digest:
+                                    gaps.setdefault(
+                                        origin.id,
+                                        BehaviorGap(
+                                            reason=declaration.request.blocked_reason
+                                            or "Missing frozen test evidence"
+                                        ),
+                                    )
+                                    continue
+                                individual |= case.joint_entry is None
+                                revision = origin.manifest.behavior_revision(
+                                    origin.start_sha, origin.artifact_sha
+                                )
+                                behaviors.append(
+                                    BehaviorSource(
+                                        owner=origin.id,
+                                        revision=revision,
+                                        example=case,
+                                        observation=declaration.observation,
+                                    )
+                                )
+                            if not origin.repair_for and not individual:
+                                gaps.setdefault(
+                                    origin.id,
+                                    BehaviorGap(reason="Missing individual behavior check"),
+                                )
                 assert job.artifact_sha
                 attempt = IntegrationAttempt(
                     job_id=job.id,
@@ -228,6 +277,8 @@ class DeliveryStore:
                     artifact_sha=job.artifact_sha,
                     config_digest=project.config_digest,
                     sources=tuple(sources),
+                    behaviors=tuple(behaviors),
+                    behavior_gaps=gaps,
                     dispatcher=lease,
                     repair_of=repair.repair_origin if repair else None,
                     repair_sha=repair.artifact_sha if repair else None,
@@ -283,6 +334,8 @@ class DeliveryStore:
                     artifact_sha=failed.artifact_sha,
                     config_digest=failed.config_digest,
                     sources=failed.sources,
+                    behaviors=failed.behaviors,
+                    behavior_gaps=failed.behavior_gaps,
                     dispatcher=lease,
                     candidate_sha=failed.candidate_sha,
                     reproduction_of=failed.id,
@@ -297,7 +350,7 @@ class DeliveryStore:
                     approval_id=None,
                 )
                 return
-            if failed.failure_kind != "merge_conflict" and not (
+            if failed.failure_kind not in {"merge_conflict", "joint_check_required"} and not (
                 failed.failure_kind == "check_failed" and failed.reproduction_of
             ):
                 raise ProjectConflict("no reproducible integration failure")
@@ -471,6 +524,7 @@ class DeliveryStore:
                 or job.integration_id != attempt.id
                 or attempt.dispatcher != lease
                 or attempt.phase != "publishing"
+                or attempt.behavior_gaps
                 or not attempt.candidate_sha
                 or actual_sha != (attempt.expected_sha if cancelled else attempt.candidate_sha)
                 or not current_base(project, attempt)

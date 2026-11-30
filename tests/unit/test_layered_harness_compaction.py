@@ -11,8 +11,9 @@ from patchloop.context.models import (
     HarnessCompactionState,
 )
 from patchloop.context.presentation import semantic_hash
-from patchloop.domain import TaskBudget, TaskExecutionConfig, ToolCall
+from patchloop.domain import TaskBudget, TaskExecutionConfig, ToolCall, ToolResult
 from patchloop.providers.base import ModelMessage, ModelResponse, ProviderRequest
+from patchloop.providers.continuation import ContinuationCodec
 from patchloop.providers.contracts import (
     ProviderAuth,
     ProviderBinding,
@@ -21,6 +22,24 @@ from patchloop.providers.contracts import (
     ProviderGeneration,
     ProviderProtocol,
 )
+from patchloop.tools.contracts import backend_failure
+
+
+def test_tool_facts_hash_matches_stored_nested_command_failure():
+    codec = ContinuationCodec()
+    failure = backend_failure("execution_error", "Password: fixture-value", invoked=True)
+    live = ToolResult(
+        call_id="command", tool_name="run_command", success=False, output="exit 1", failure=failure
+    )
+    stored = codec.to_storage(live)
+    assert live.output == stored.output
+    assert live.failure.message != stored.failure.message
+    assert "[REDACTED]" in stored.failure.message
+    expected = semantic_hash({"results": [stored.model_dump(mode="json")]})
+    assert harness.tool_facts_hash([live], live_codec=codec) == expected
+    assert harness.tool_facts_hash([stored]) == expected
+    other = live.model_copy(update={"failure": failure.model_copy(update={"message": "Timeout"})})
+    assert harness.tool_facts_hash([other], live_codec=codec) != expected
 
 
 def binding(output=8192):

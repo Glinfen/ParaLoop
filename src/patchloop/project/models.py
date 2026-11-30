@@ -14,8 +14,14 @@ from uuid import uuid4
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
 
-from patchloop.domain import TaskExecutionConfig
+from patchloop.domain import TaskBudget, TaskExecutionConfig
 from patchloop.execution.policy import ResourceKind, ResourceSelector, digest, normalize_command
+from patchloop.project.behavior_models import (
+    BehaviorDeclaration,
+    BehaviorGap,
+    BehaviorPolicy,
+    BehaviorSource,
+)
 from patchloop.security import SecretRedactor
 from patchloop.workspace.models import VerificationRecord
 
@@ -37,7 +43,7 @@ class FrozenModel(BaseModel):
 
 
 class Checks(FrozenModel):
-    checks: tuple[tuple[str, ...], ...] = Field(min_length=1, max_length=64)
+    checks: tuple[tuple[str, ...], ...] = Field(default=(), max_length=64)
     check_paths: tuple[str, ...] = Field(default=(), max_length=128, exclude_if=lambda v: not v)
 
     @field_validator("check_paths")
@@ -120,7 +126,10 @@ class TaskSpec(Checks):
         sections = [self.goal]
         if self.plan_text:
             sections.append(self.plan_text)
-        sections.append("Requested checks (argv)\n" + json.dumps(self.checks, ensure_ascii=False))
+        if self.checks:
+            sections.append(
+                "Requested checks (argv)\n" + json.dumps(self.checks, ensure_ascii=False)
+            )
         if self.scopes:
             sections.append(
                 "User-declared targets\n"
@@ -187,7 +196,9 @@ class Project(FrozenModel):
     initial_sha: str
     checks: Checks
     execution: TaskExecutionConfig
+    task_budget: TaskBudget | None = Field(default=None, exclude_if=lambda v: v is None)
     coordination: CoordinationMode = "off"
+    behavior_acceptance: BehaviorPolicy = Field(default="off", exclude_if=lambda v: v == "off")
     max_workers: WorkerLimit = 8
     env_file: Path | None
     policy_fingerprint: str
@@ -237,11 +248,25 @@ class ArtifactManifest(FrozenModel):
     """The approved inputs to freezing, independent of the worker's moving HEAD."""
 
     checked_base: str
+    behaviors: tuple[BehaviorDeclaration, ...] = Field(default=(), exclude_if=lambda v: not v)
+    behavior_gap: BehaviorGap | None = Field(default=None, exclude_if=lambda v: v is None)
     paths: dict[str, str | None]
     excluded_paths: tuple[str, ...] = ()
     verification_ids: tuple[str, ...] = ()
     plan_id: str | None = None
     user_input: FrozenUserInput | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    def behavior_revision(self, start: str | None, artifact: str) -> str:
+        if self.paths:
+            return artifact
+        if start is None:
+            raise ValueError("a no-change worker requires its original checkout")
+        return start
+
+    def matches_commit_verification(self, verification_id: str | None) -> bool:
+        if verification_id is None:
+            return not self.verification_ids
+        return verification_id in self.verification_ids
 
 
 class ProjectTask(FrozenModel):
@@ -371,6 +396,10 @@ class CheckSource(FrozenModel):
     joint_checks: tuple[JointCheck, ...] = Field(default=(), exclude_if=lambda v: not v)
     single_commands: tuple[tuple[str, ...], ...] = Field(default=(), exclude_if=lambda v: not v)
 
+    @property
+    def individual_commands(self) -> tuple[tuple[str, ...], ...]:
+        return self.single_commands if self.joint_checks else self.commands
+
     @classmethod
     def for_candidate(cls, job: ProjectTask, sessions: set[str], initial_sha: str) -> CheckSource:
         due = tuple(check for check in job.spec.joint_checks if check.with_session in sessions)
@@ -392,6 +421,9 @@ class CheckSource(FrozenModel):
 class IntegrationAttempt(FrozenModel):
     id: str = Field(default_factory=identifier)
     job_id: str
+    behaviors: tuple[BehaviorSource, ...] = Field(default=(), exclude_if=lambda v: not v)
+    behavior_gaps: dict[str, BehaviorGap] = Field(default_factory=dict, exclude_if=lambda v: not v)
+    failed_behavior: str | None = Field(default=None, exclude_if=lambda v: v is None)
     expected_sha: str
     expected_sequence: int
     artifact_sha: str
@@ -428,9 +460,16 @@ class IntegrationAttempt(FrozenModel):
 
     @property
     def commands(self) -> tuple[tuple[str, ...], ...]:
-        single = (argv for s in self.sources for argv in (s.single_commands or s.commands))
+        single = (argv for s in self.sources for argv in s.individual_commands)
         joint = (check.command for s in self.sources for check in s.joint_checks)
         return tuple(dict.fromkeys((*single, *joint)))
+
+    @property
+    def verification_plan(self) -> tuple[tuple[tuple[str, ...], BehaviorSource | None], ...]:
+        return (
+            *((argv, None) for argv in self.commands),
+            *((s.command, s) for s in self.behaviors),
+        )
 
     def publication(self, project: Project) -> dict[str, object]:
         prefix = project.ref.rsplit("/", 1)[0]
@@ -460,6 +499,11 @@ class IntegrationAttempt(FrozenModel):
                 "delivery_sequence": self.expected_sequence,
                 "config": self.config_digest,
                 "sources": [s.model_dump(mode="json") for s in self.sources],
+                **(
+                    {"behaviors": [s.model_dump(mode="json") for s in self.behaviors]}
+                    if self.behaviors
+                    else {}
+                ),
                 "receipts": [r.model_dump(mode="json") for r in records],
                 **(
                     {"repair_of": self.repair_of, "repair_sha": self.repair_sha}

@@ -99,6 +99,7 @@ class FakeStore:
     """Small in-memory store implementing SRF-01 semantics for service tests."""
 
     def __init__(self) -> None:
+        self.edit_sizes: dict[tuple[str, str], int] = {}
         self._policy_lock = RLock()
         self.sessions: dict[str, Session] = {}
         self.tasks: dict[str, Task] = {}
@@ -304,6 +305,9 @@ class FakeStore:
         except KeyError as exc:
             raise KeyError(f"effect not found: {effect_id}") from exc
 
+    def edit_reference_lines(self, task_id: str, path: str) -> int | None:
+        return self.edit_sizes.get((task_id, path))
+
     def list_effects(self, task_id: str) -> list[Effect]:
         return sorted(
             [self._copy(effect) for effect in self.effects.values() if effect.task_id == task_id],
@@ -370,7 +374,14 @@ class FakeStore:
     def get_session_checkpoint(self, task_id: str) -> SessionCheckpoint:
         return self.get_checkpoint(task_id)
 
-    def start_task(self, session_id: str, task: Task, *, expected_version: int) -> Task:
+    def start_task(
+        self,
+        session_id: str,
+        task: Task,
+        *,
+        expected_version: int,
+        initial_observation: str | None = None,
+    ) -> Task:
         session = self.get_session(session_id)
         self._check_version(session.id, session.version, expected_version)
         if session.status is SessionStatus.CLOSED:
@@ -390,6 +401,14 @@ class FakeStore:
             task_id=bound.id,
             data={"outcome": bound.outcome.value, "condition": bound.runtime_condition.value},
         )
+        if initial_observation is not None:
+            self._journal(
+                self.get_session(session_id),
+                event_id=journal_event_id("inbox/observation", bound.id, "startup"),
+                event_type="inbox/observation",
+                task_id=bound.id,
+                data={"available_step": 0, "content": initial_observation},
+            )
         return self._copy(bound)
 
     def update_task(
@@ -1925,6 +1944,20 @@ class FakeStore:
         )
         self.effects[effect.id] = self._copy(committed)
         if call is not None and result is not None:
+            snap = effect.edit_snapshot
+            if result.success and snap and snap.existed and snap.original_content is not None:
+                key = (effect.task_id, snap.path)
+                self.edit_sizes.setdefault(
+                    key,
+                    snap.first_edit_lines
+                    if snap.first_edit_lines is not None
+                    else len(snap.original_content.splitlines()),
+                )
+                for review in (
+                    effect.action_descriptor.large_deletions if effect.action_descriptor else ()
+                ):
+                    if review.path == snap.path:
+                        self.edit_sizes[key] = review.after_lines
             self.tool_results[(effect.task_id, call.id)] = (
                 self._copy(call),
                 self._copy(result),

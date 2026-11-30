@@ -135,6 +135,8 @@ def test_verified_commit_preserves_user_index(service: WorkspaceService) -> None
     workspace_id = open_direct(service)
     edit(service, workspace_id, "agent.txt", b"accepted agent\n")
     service.accept(workspace_id, ["agent.txt"])
+    with pytest.raises(WorkspaceConflict, match="successful verification"):
+        service.prepare_commit(workspace_id, "ordinary workspace still needs verification")
     with pytest.raises(ApprovalPending) as pending:
         service.verify(workspace_id, VerificationInput(command=[sys.executable, "--version"]))
     approve_pending(service, pending.value)

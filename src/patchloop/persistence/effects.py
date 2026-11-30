@@ -117,6 +117,9 @@ def committed_edit_for_restore(
                  WHERE later.task_id=s.task_id AND later.sequence>s.sequence
                    AND n.status='succeeded' AND json_extract(r.result_json,'$.success')=1
                    AND (json_extract(n.payload_json,'$.edit_snapshot.path')=:path
+                        OR EXISTS (SELECT 1 FROM json_each(n.payload_json,
+                            '$.reconciliation_evidence.native_writes.files') f
+                            WHERE json_extract(f.value,'$.path')=:path)
                         OR (json_extract(n.payload_json,'$.edit_snapshot') IS NULL AND EXISTS (
                           SELECT 1 FROM json_each(n.payload_json,'$.file_preconditions') p
                           WHERE json_extract(p.value,'$.path')=:path
@@ -580,6 +583,14 @@ def claim_effect(
         return claimed
 
 
+def _confirmed_receipt(resources: StoreResources, effect: Effect) -> Effect:
+    if effect.reconciliation_evidence.get("native_writes"):
+        from patchloop.persistence.native_writes import clear_installed
+
+        clear_installed(resources.path, effect)
+    return effect
+
+
 def commit_effect(
     resources: StoreResources,
     effect: Effect,
@@ -643,7 +654,7 @@ def commit_effect(
                     and current.edit_snapshot == safe.edit_snapshot
                 )
             ):
-                return current
+                return _confirmed_receipt(resources, current)
         guards.check_version(safe.id, current.version, expected_version)
         missing_read = (
             current.status is EffectStatus.UNKNOWN
@@ -664,6 +675,58 @@ def commit_effect(
         db_rows.write_effect_row(resources, connection, committed)
         if safe_call is not None and safe_result is not None:
             task = db_rows.require_task(resources, connection, safe.task_id)
+            if safe.status is EffectStatus.SUCCEEDED and safe_result.success and safe.edit_snapshot:
+                from patchloop.persistence.edit_sizes import record
+
+                snap = safe.edit_snapshot
+                if snap.existed and snap.original_content is not None:
+                    reviews = (
+                        current.action_descriptor.large_deletions
+                        if current.action_descriptor
+                        else ()
+                    )
+                    approved = None
+                    if reviews:
+                        (review,) = reviews
+                        if not (
+                            current.consumed_exact_approval
+                            and review.path == snap.path
+                            and review.before_hash == snap.original_sha256
+                            and review.after_hash == snap.target_sha256
+                        ):
+                            raise ValueError(
+                                "edit snapshot differs from its exact large-deletion approval"
+                            )
+                        approved = review.after_lines
+                    first = snap.first_edit_lines
+                    if first is None:
+                        first = len(snap.original_content.splitlines())
+                    record(connection, task.id, snap.path, first, approved)
+            if (
+                safe.tool_name in {"run_command", "accept_command_changes"}
+                and safe.status is EffectStatus.SUCCEEDED
+                and safe_result.success
+            ):
+                from patchloop.persistence.native_writes import install_selected
+
+                evidence = install_selected(
+                    resources,
+                    connection,
+                    lease_guard,
+                    task,
+                    current,
+                    safe_call,
+                    safe_result,
+                    result_ref,
+                    observation_ref,
+                    history_capture,
+                )
+                if evidence is not None:
+                    committed.reconciliation_evidence = {
+                        **committed.reconciliation_evidence,
+                        "native_writes": evidence,
+                    }
+                    db_rows.write_effect_row(resources, connection, committed)
             if task.execution.append_only_optimization == "layered_v1":
                 task_mutations.apply_task_mutation_tx(
                     resources, connection, task, safe_call, mutation
@@ -752,7 +815,7 @@ def commit_effect(
             sequence,
             completed_effect_id=committed.id,
         )
-        return committed
+    return _confirmed_receipt(resources, committed)
 
 
 def settle_unexecuted_effect(

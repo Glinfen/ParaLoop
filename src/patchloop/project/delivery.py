@@ -7,6 +7,8 @@ from patchloop.execution.approvals import ApprovalPending
 from patchloop.execution.models import ApprovalStatus
 from patchloop.persistence.project_delivery import current_base
 from patchloop.persistence_contracts import LeaseConflict, StaleVersion
+from patchloop.project.behavior import check_behavior_record
+from patchloop.project.behavior_models import missing_joint
 from patchloop.project.checks import CheckFailure, bind_check_sources, check_result
 from patchloop.project.models import (
     Dispatcher,
@@ -55,6 +57,7 @@ class ProjectIntegrator:
         self.attempt = attempt
         self.reconciling = False
         self.checking_command: tuple[str, ...] | None = None
+        self.checking_behavior: str | None = None
 
     def _save(self, **changes: object) -> None:
         attempt = self.attempt.model_copy(update=changes)
@@ -130,12 +133,17 @@ class ProjectIntegrator:
                 update={
                     "failure_kind": kind,
                     "failed_command": self.checking_command,
+                    "failed_behavior": self.checking_behavior,
                     "phase": "failed",
                     "conflicts": conflicts,
                     "reason": self.store.redactor.redact_text(str(exc)),
                 }
             )
-            if not self.job.repair_job_id and kind in {"merge_conflict", "check_failed"}:
+            if not self.job.repair_job_id and kind in {
+                "merge_conflict",
+                "check_failed",
+                "joint_check_required",
+            }:
                 if kind == "check_failed" and not attempt.reproduction_of:
                     self.service.deliveries.after_failure(
                         self.lease, self.job, attempt, repair_spec=None
@@ -174,6 +182,7 @@ class ProjectIntegrator:
                 for r in self.store.list_verifications(handles[0].id)
                 if r.id == attempt.verification_ids[-1]
                 and tuple(r.command) == attempt.failed_command
+                and r.behavior_id == attempt.failed_behavior
             ),
             None,
         )
@@ -266,7 +275,12 @@ class ProjectIntegrator:
                 try:
                     self._verify(workspace, handle, candidate)
                 except CheckFailure as exc:
-                    if exc.kind in {"check_failed", "check_not_reproduced"}:
+                    if exc.kind in {
+                        "check_failed",
+                        "check_not_reproduced",
+                        "joint_check_required",
+                        "behavior_handoff_incomplete",
+                    }:
                         # Persist the next step first. An exit before this write can
                         # still reconstruct the failure from the settled check receipt.
                         self._failed(exc.kind, exc)
@@ -292,23 +306,31 @@ class ProjectIntegrator:
     def _verify(self, workspace: WorkspaceService, handle: WorkspaceHandle, candidate: str) -> None:
         state = workspace.state_digest(handle)
         receipts = {
-            tuple(r.command): r
+            (tuple(r.command), r.behavior_id): r
             for r in workspace.artifact_verifications(handle, self.attempt.task_id, candidate)
             if r.digest == state
         }
         verified: list[VerificationRecord] = []
-        commands = self.attempt.commands
+        plan = self.attempt.verification_plan
         if self.attempt.reproduction_of:
             first = self.service.deliveries.attempt(self.attempt.reproduction_of)
-            if not first.failed_command or first.failed_command not in commands:
+            plan = tuple(
+                (argv, case)
+                for argv, case in plan
+                if argv == first.failed_command
+                and (case.identity if case else None) == first.failed_behavior
+            )
+            if len(plan) != 1:
                 raise WorkspaceConflict("reproduction has no registered failing command")
-            commands = (first.failed_command,)
-        for argv in commands:
+        for argv, case in plan:
             self._guard()
             self.checking_command = argv
+            self.checking_behavior = case.identity if case else None
             try:
-                record = receipts.get(argv) or workspace.verify(
-                    handle.id, VerificationInput(command=list(argv))
+                record = receipts.get((argv, self.checking_behavior)) or workspace.verify(
+                    handle.id,
+                    VerificationInput(command=list(argv)),
+                    **({"behavior": case} if case else {}),
                 )
             except VerificationChangedWorkspace as exc:
                 raise CheckFailure("source_modified", str(exc)) from exc
@@ -316,11 +338,27 @@ class ProjectIntegrator:
             ids = tuple(r.id for r in verified)
             if self.attempt.verification_ids[: len(ids)] != ids:
                 self._save(verification_ids=ids)
-            check_result(record)
+            if case:
+                check_behavior_record(case, record)
+            else:
+                check_result(record)
             self.checking_command = None
+            self.checking_behavior = None
         if self.attempt.reproduction_of:
             raise CheckFailure(
                 "check_not_reproduced", "the failing command passed on the clean reproduction"
+            )
+        if self.attempt.behavior_gaps:
+            raise CheckFailure(
+                "behavior_handoff_incomplete",
+                "Candidate retained; incomplete behavior handoff: "
+                + ", ".join(
+                    f"{owner} ({gap.reason})" for owner, gap in self.attempt.behavior_gaps.items()
+                ),
+            )
+        if shared := missing_joint(self.attempt.behaviors):
+            raise CheckFailure(
+                "joint_check_required", "combined example required for " + ", ".join(shared)
             )
         self._save(
             phase="publishing",

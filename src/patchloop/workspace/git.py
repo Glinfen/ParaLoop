@@ -230,8 +230,11 @@ class GitAdapter:
         *,
         input_data: bytes | None = None,
         index_file: Path | None = None,
+        offline: bool = False,
     ) -> bytes:
-        result = self._result(repository, args, input_data=input_data, index_file=index_file)
+        result = self._result(
+            repository, args, input_data=input_data, index_file=index_file, offline=offline
+        )
         if result.returncode:
             raise GitCommandError(result.returncode, result.stderr.decode("utf-8", "replace"))
         return result.stdout
@@ -243,8 +246,15 @@ class GitAdapter:
         *,
         input_data: bytes | None = None,
         index_file: Path | None = None,
+        offline: bool = False,
     ) -> subprocess.CompletedProcess[bytes]:
         env = self._environment()
+        if offline:
+            env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
+        if args[:1] == ["check-ignore"]:
+            # check-ignore rejects the 'literal' pathspec magic; callers prefix every
+            # NUL-delimited filename with ./ so that an initial colon is ordinary data.
+            env.pop("GIT_LITERAL_PATHSPECS", None)
         if index_file is not None:
             env["GIT_INDEX_FILE"] = str(index_file.resolve())
         try:
@@ -284,6 +294,16 @@ class GitAdapter:
                 entry, path = record.split(b"\t", 1)
                 entries[os.fsdecode(path)] = entry.decode("ascii")
         return entries
+
+    def read_local_objects(
+        self, repository: Path, git_dir: Path, args: list[str], data: bytes | None = None
+    ) -> bytes:
+        return self._run(
+            repository,
+            ["--no-replace-objects", "-c", "protocol.allow=never", f"--git-dir={git_dir}", *args],
+            input_data=data,
+            offline=True,
+        )
 
     def is_ancestor(self, repository: Path, older: str, newer: str) -> bool:
         ancestor = self._result(repository, ["merge-base", "--is-ancestor", older, newer])
@@ -543,6 +563,51 @@ class GitAdapter:
             if item
         ]
 
+    def command_index(self, repository: Path, git_dir: Path) -> tuple[set[str], dict[str, str]]:
+        raw = self._run(repository, [f"--git-dir={git_dir}", "ls-files", "--stage", "-z"])
+        tracked: set[str] = set()
+        modules: dict[str, str] = {}
+        for record in raw.split(b"\0"):
+            if not record:
+                continue
+            header, name = record.split(b"\t", 1)
+            mode, oid, stage = header.split()
+            path = os.fsdecode(name)
+            if stage != b"0":
+                raise ValueError(f"native input has unresolved index stages: {path}")
+            if mode == b"160000":
+                modules[path] = oid.decode("ascii")
+            else:
+                tracked.add(path)
+        return tracked, modules
+
+    def command_untracked_paths(self, repository: Path, git_dir: Path, view: Path) -> set[str]:
+        """Read ignore rules for the actual view without exposing its Git metadata."""
+        raw = self._run(
+            repository,
+            [
+                f"--git-dir={git_dir}",
+                f"--work-tree={view}",
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+            ],
+        )
+        return {os.fsdecode(path) for path in raw.split(b"\0") if path}
+
+    def ignored_paths(self, repository: Path, paths: set[str]) -> set[str]:
+        if not paths:
+            return set()
+        result = self._result(
+            repository,
+            ["check-ignore", "--stdin", "-z"],
+            input_data=b"".join(b"./" + os.fsencode(p) + b"\0" for p in sorted(paths)),
+        )
+        if result.returncode not in {0, 1}:
+            raise GitCommandError(result.returncode, result.stderr.decode("utf-8", "replace"))
+        return {os.fsdecode(p).removeprefix("./") for p in result.stdout.split(b"\0") if p}
+
     def blob(self, repository: Path, revision: str, relative: str) -> bytes:
         head = self.resolve_revision(repository, revision)
         return self._run(repository, ["cat-file", "blob", head + ":" + relative])
@@ -631,26 +696,7 @@ class GitAdapter:
                 str(target),
             ],
         )
-        try:
-            filters = self._run(
-                target,
-                [
-                    *destination,
-                    "config",
-                    "--null",
-                    "--name-only",
-                    "--get-regexp",
-                    r"^filter\..*\.(smudge|process)$",
-                ],
-            )
-        except GitCommandError as exc:
-            if exc.returncode != 1:
-                raise
-            filters = b""
-        overrides: list[str] = []
-        for key_bytes in filters.split(b"\0")[:-1]:
-            key = key_bytes.decode("utf-8")
-            overrides.extend(["-c", key + "=", "-c", key.rsplit(".", 1)[0] + ".required=false"])
+        overrides = self._disable_checkout_filters(target, destination)
         self._run(
             target,
             [
@@ -667,6 +713,42 @@ class GitAdapter:
             item
             for item in self.worktrees(repository)
             if canonical_path(item.path) == canonical_path(target)
+        )
+
+    def _disable_checkout_filters(self, repository: Path, destination: list[str]) -> list[str]:
+        try:
+            filters = self._run(
+                repository,
+                [
+                    *destination,
+                    "config",
+                    "--null",
+                    "--name-only",
+                    "--get-regexp",
+                    r"^filter\..*\.(smudge|process)$",
+                ],
+            )
+        except GitCommandError as exc:
+            if exc.returncode != 1:
+                raise
+            return []
+        overrides = []
+        for key_bytes in filters.split(b"\0")[:-1]:
+            key = key_bytes.decode("utf-8")
+            overrides.extend(["-c", key + "=", "-c", key.rsplit(".", 1)[0] + ".required=false"])
+        return overrides
+
+    def export_index(self, repository: Path, empty_target: Path) -> None:
+        if any(empty_target.iterdir()):
+            raise GitError("behavior replay requires an empty private directory")
+        self._run(
+            repository,
+            [
+                *self._disable_checkout_filters(repository, []),
+                "checkout-index",
+                "--all",
+                "--prefix=" + empty_target.resolve().as_posix() + "/",
+            ],
         )
 
     def remove_worktree(self, repository: Path, target: Path) -> None:

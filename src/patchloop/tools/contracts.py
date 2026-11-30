@@ -34,6 +34,8 @@ ERROR_KINDS: dict[str, ErrorKind] = {
     "not_a_file": ErrorKind.EXECUTION_ERROR,
     "file_exists": ErrorKind.EXECUTION_ERROR,
     "file_precondition_changed": ErrorKind.EXECUTION_ERROR,
+    "large_deletion": ErrorKind.EXECUTION_ERROR,
+    "submodule_unavailable": ErrorKind.EXECUTION_ERROR,
     "source_not_committed": ErrorKind.EXECUTION_ERROR,
     "snapshot_unavailable": ErrorKind.EXECUTION_ERROR,
     "restore_conflict": ErrorKind.EXECUTION_ERROR,
@@ -62,6 +64,7 @@ def argument_failure(
     field_paths: list[str] | None = None,
     issue: Literal["empty", "missing", "wrong_type", "invalid", "range"] = "invalid",
     resource_key: str = "unknown_resource",
+    next_action: str | None = None,
 ) -> ToolFailureV1:
     return ToolFailureV1(
         code=code,
@@ -71,7 +74,7 @@ def argument_failure(
         field_paths=field_paths or [],
         resource_key=resource_key,
         backend_invoked=False,
-        details=ArgumentFailureDetails(issue=issue),
+        details=ArgumentFailureDetails(issue=issue, next_action=next_action),
     )
 
 
@@ -134,9 +137,11 @@ def validate_arguments(
     model: type[BaseModel],
     arguments: dict[str, Any],
     arguments_error: str | None,
+    *,
+    next_action: str | None = None,
 ) -> tuple[BaseModel | None, ToolFailureV1 | None]:
     if arguments_error is not None:
-        return None, argument_failure("invalid_arguments", arguments_error)
+        return None, argument_failure("invalid_arguments", arguments_error, next_action=next_action)
     for name, value in arguments.items():
         if name.casefold().endswith("path") and isinstance(value, str) and not value.strip():
             return None, argument_failure(
@@ -145,14 +150,15 @@ def validate_arguments(
                 field_paths=[name],
                 issue="empty",
                 resource_key="empty-path",
+                next_action=next_action,
             )
     try:
         assert_executable_tool_arguments(arguments)
         return model.model_validate(arguments), None
     except UnresolvedToolArgument as exc:
-        return None, argument_failure("invalid_arguments", str(exc))
+        return None, argument_failure("invalid_arguments", str(exc), next_action=next_action)
     except ValidationError as exc:
-        errors = exc.errors(include_url=False)
+        errors = exc.errors(include_url=False, include_input=False)
         fields = [".".join(str(part) for part in error["loc"]) for error in errors]
         code = "invalid_arguments"
         issue: Literal["empty", "missing", "wrong_type", "invalid", "range"] = "invalid"
@@ -171,6 +177,12 @@ def validate_arguments(
             if code == "invalid_line_range"
             else str(exc)
         )
+        if next_action is not None:
+            # Show actionable fields without echoing the worker's argument payload.
+            message = " ".join(
+                f"{field or 'arguments'}: {error['msg']}"
+                for field, error in zip(fields[:4], errors[:4], strict=True)
+            )
         if any(
             error["loc"] == ("max_output_chars",) and error.get("ctx", {}).get("le") == 8000
             for error in errors
@@ -186,4 +198,5 @@ def validate_arguments(
             field_paths=fields,
             issue=issue,
             resource_key="empty-path" if code == "empty_path" else "unknown_resource",
+            next_action=next_action,
         )

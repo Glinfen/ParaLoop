@@ -72,6 +72,10 @@ class FileChangeTracker:
             for path, content in self._original.items()
         }
 
+    def original_lines(self, path: Path) -> int | None:
+        content = self._original.get(path.resolve())
+        return len(content.splitlines()) if content is not None else None
+
     def restore(self, snapshot: dict[str, str | None]) -> None:
         restored: dict[Path, str | None] = {}
         for relative, content in snapshot.items():

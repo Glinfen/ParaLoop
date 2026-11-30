@@ -15,6 +15,7 @@ from patchloop.tools.base import PermissionLevel, Tool, ToolContext, ToolInputMo
 from patchloop.tools.contracts import ToolContractError
 
 if TYPE_CHECKING:
+    from patchloop.execution.edit_size import LargeDeletion
     from patchloop.execution.models import FileEffectPrecondition
     from patchloop.execution.policy import ActionDescriptor
 
@@ -89,13 +90,32 @@ def _match_error(
     )
 
 
-def _atomic_write(path: Path, content: str) -> None:
+def _atomic_write(path: Path, content: str, *, expected_sha256: str | None = None) -> None:
     temporary = path.with_name(f".{path.name}.patchloop-{uuid4().hex}.tmp")
     try:
         temporary.write_bytes(content.encode("utf-8"))
+        if (
+            expected_sha256 is not None
+            and hashlib.sha256(path.read_bytes()).hexdigest() != expected_sha256
+        ):
+            raise ValueError("file changed after large-deletion review; original retained")
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _large_deletion(
+    context: ToolContext, path: Path, before: str | None, after: str
+) -> LargeDeletion | None:
+    from patchloop.execution.edit_size import LargeDeletion
+
+    relative = path.relative_to(context.repository).as_posix()
+    reference = None
+    if context.state_store is not None:
+        reference = context.state_store.edit_reference_lines(context.task_id, relative)
+    if reference is None:
+        reference = context.changes.original_lines(path)
+    return LargeDeletion.inspect(relative, before, after, reference)
 
 
 def _write_with_ownership(
@@ -104,19 +124,52 @@ def _write_with_ownership(
     content: str,
     *,
     original_content: str | None,
+    review_large_deletion: bool = False,
+    verified_restore: bool = False,
 ) -> None:
     from patchloop.workspace.ownership import file_state, safe_path
 
     changed = original_content != content
+    reviewed_hash = None
+    if (changed or review_large_deletion) and original_content is not None and not verified_restore:
+        from patchloop.execution.edit_size import removal_preview
+        from patchloop.tools.contracts import file_failure
+
+        reduction = _large_deletion(context, path, original_content, content)
+        if reduction is not None:
+            authorized = False
+            if review_large_deletion and context.state_store is not None and context.effect_id:
+                effect = context.state_store.get_effect(context.effect_id)
+                authorized = bool(
+                    effect.task_id == context.task_id
+                    and effect.consumed_exact_approval
+                    and effect.action_descriptor
+                    and effect.action_descriptor.large_deletions == (reduction,)
+                )
+            if not authorized:
+                message = (
+                    f"large_deletion: {reduction.describe()}. Original retained. Use a local edit, "
+                    "or request exact one-time approval with review_large_deletion=true."
+                )
+                if context.diagnostic_read_allowed:
+                    message += "\n" + removal_preview(reduction.path, original_content, content)
+                raise ToolContractError(
+                    file_failure("large_deletion", message, reduction.path, invoked=False)
+                )
+            reviewed_hash = reduction.before_hash
+        elif review_large_deletion:
+            raise ValueError("large-deletion candidate changed; prepare a fresh edit")
     context.changes.capture_original(path, original_content)
     ledger = context.ledger
-    if ledger is None:
-        _atomic_write(path, content)
-    else:
+    if ledger is not None:
         ledger.assert_owned()
         safe_path(context.repository, path.relative_to(context.repository).as_posix())
         before = file_state(path)
+    if reviewed_hash is not None:
+        _atomic_write(path, content, expected_sha256=reviewed_hash)
+    else:
         _atomic_write(path, content)
+    if ledger is not None:
         after = file_state(path)
         if context.effect_id is not None and context.state_store is not None:
             context.workspace_change = ledger.prepare_change(context.effect_id, path, before, after)
@@ -153,6 +206,7 @@ def _write_with_ownership(
                 original_sha256=before_hash,
                 target_sha256=after_hash,
                 byte_exact=True,
+                first_edit_lines=context.changes.original_lines(path),
             )
     if context.post_edit_diagnostics == "python_compile_v1":
         from patchloop.tools.syntax import check_python_edit
@@ -245,12 +299,41 @@ class CreateFileTool(Tool):
         return f"created {request.path} ({len(request.content)} characters)"
 
 
-class WriteFileInput(ToolInputModel):
+class ReviewedEditInput(ToolInputModel):
     path: str = Field(min_length=1)
+    review_large_deletion: bool = Field(
+        default=False,
+        exclude_if=lambda v: not v,
+        description="Request one-time operator approval for an intentional large net deletion.",
+    )
+
+
+class ExistingFileEdit(Tool):
+    policy_state_optional = True
+
+    def policy_descriptor(
+        self, arguments: BaseModel, context: ToolContext, *, include_state: bool = True
+    ) -> ActionDescriptor:
+        descriptor = super().policy_descriptor(arguments, context, include_state=include_state)
+        if (
+            not include_state
+            or not isinstance(arguments, ReviewedEditInput)
+            or not arguments.review_large_deletion
+        ):
+            return descriptor
+        path, original = _read_edit_target(context, arguments.path)
+        target = _proposed_text(arguments, context, path, original)
+        review = _large_deletion(context, path, original, target)
+        if review is None:
+            raise ValueError("large-deletion candidate changed; prepare a fresh edit")
+        return descriptor.model_copy(update={"large_deletions": (review,)})
+
+
+class WriteFileInput(ReviewedEditInput):
     content: str
 
 
-class WriteFileTool(Tool):
+class WriteFileTool(ExistingFileEdit):
     name = "write_file"
     description = (
         "Atomically replace an existing UTF-8 file with complete content. Use this when "
@@ -262,18 +345,23 @@ class WriteFileTool(Tool):
     def run(self, arguments: BaseModel, context: ToolContext) -> str:
         request = WriteFileInput.model_validate(arguments)
         path, original = _read_edit_target(context, request.path)
-        _write_with_ownership(context, path, request.content, original_content=original)
+        _write_with_ownership(
+            context,
+            path,
+            request.content,
+            original_content=original,
+            review_large_deletion=request.review_large_deletion,
+        )
         return f"wrote {request.path} ({len(request.content)} characters)"
 
 
-class ReplaceTextInput(ToolInputModel):
-    path: str = Field(min_length=1)
+class ReplaceTextInput(ReviewedEditInput):
     old_text: str = Field(min_length=1)
     new_text: str
     expected_occurrences: int = Field(default=1, ge=1, le=1_000)
 
 
-class ReplaceTextTool(Tool):
+class ReplaceTextTool(ExistingFileEdit):
     name = "replace_text"
     description = "Atomically replace an exact text fragment with an occurrence-count guard."
     input_model = ReplaceTextInput
@@ -283,7 +371,13 @@ class ReplaceTextTool(Tool):
         request = ReplaceTextInput.model_validate(arguments)
         path, original = _read_edit_target(context, request.path)
         target = _replace_fragment(context, path, original, original, request)
-        _write_with_ownership(context, path, target, original_content=original)
+        _write_with_ownership(
+            context,
+            path,
+            target,
+            original_content=original,
+            review_large_deletion=request.review_large_deletion,
+        )
         return f"updated {request.path} ({request.expected_occurrences} replacement(s))"
 
 
@@ -293,12 +387,26 @@ class TextEditInput(ToolInputModel):
     expected_occurrences: int = Field(default=1, ge=1, le=1_000)
 
 
-class ApplyPatchInput(ToolInputModel):
-    path: str = Field(min_length=1)
+class ApplyPatchInput(ReviewedEditInput):
     edits: list[TextEditInput] = Field(min_length=1, max_length=100)
 
 
-class ApplyPatchTool(Tool):
+def _proposed_text(
+    request: ReviewedEditInput, context: ToolContext, path: Path, original: str
+) -> str:
+    if isinstance(request, WriteFileInput):
+        return request.content
+    if isinstance(request, ReplaceTextInput):
+        return _replace_fragment(context, path, original, original, request)
+    if not isinstance(request, ApplyPatchInput):
+        raise ValueError("unknown edit input")
+    target = original
+    for index, edit in enumerate(request.edits):
+        target = _replace_fragment(context, path, original, target, edit, index)
+    return target
+
+
+class ApplyPatchTool(ExistingFileEdit):
     name = "apply_patch"
     description = (
         "Atomically apply multiple exact text edits to one file; if any occurrence guard "
@@ -310,10 +418,14 @@ class ApplyPatchTool(Tool):
     def run(self, arguments: BaseModel, context: ToolContext) -> str:
         request = ApplyPatchInput.model_validate(arguments)
         path, original = _read_edit_target(context, request.path)
-        target = original
-        for index, edit in enumerate(request.edits):
-            target = _replace_fragment(context, path, original, target, edit, index)
-        _write_with_ownership(context, path, target, original_content=original)
+        target = _proposed_text(request, context, path, original)
+        _write_with_ownership(
+            context,
+            path,
+            target,
+            original_content=original,
+            review_large_deletion=request.review_large_deletion,
+        )
         replacement_count = sum(edit.expected_occurrences for edit in request.edits)
         return (
             f"patched {request.path} ({len(request.edits)} edit(s), "
@@ -433,7 +545,13 @@ class RestoreFileTool(Tool):
         request = RestoreFileInput.model_validate(arguments)
         path, current, snapshot = _verified_restore(request, context)
         assert snapshot.original_content is not None
-        _write_with_ownership(context, path, snapshot.original_content, original_content=current)
+        _write_with_ownership(
+            context,
+            path,
+            snapshot.original_content,
+            original_content=current,
+            verified_restore=True,
+        )
         return (
             f"restored {request.path} to text before {request.source_call_id}; "
             "verification needs recheck"

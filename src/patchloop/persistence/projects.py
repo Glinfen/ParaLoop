@@ -11,6 +11,7 @@ from typing import Any
 
 from pydantic import TypeAdapter
 
+from patchloop import locking
 from patchloop.execution.policy import digest
 from patchloop.project.models import (
     Declaration,
@@ -32,12 +33,12 @@ from patchloop.project.models import (
 )
 from patchloop.sqlite_support import connect, connect_write
 
-from patchloop import locking
-
 
 def register_session_locks(db: sqlite3.Connection, database: Path) -> None:
     db.create_function(
-        "session_locked", 1, lambda session: locking.occupied(locking.session_path(database, session))
+        "session_locked",
+        1,
+        lambda session: locking.occupied(locking.session_path(database, session)),
     )
 
 
@@ -417,6 +418,18 @@ class ProjectStore:
         with connect(self.path) as db:
             return _tasks(db, project_id)
 
+    def earlier_pending_tasks(self, job: ProjectTask, limit: int) -> list[ProjectTask]:
+        with connect(self.path) as db:
+            rows = db.execute(
+                "SELECT payload_json FROM project_tasks WHERE project_id=? AND sequence>0 "
+                "AND sequence<? AND cancel_requested=0 AND status IN "
+                "('queued','developing','waiting_for_approval','freezing','ready_to_integrate',"
+                "'integrating','rework') AND json_extract(payload_json,'$.repair_for') IS NULL "
+                "ORDER BY sequence DESC LIMIT ?",
+                (job.project_id, job.sequence, limit),
+            )
+            return [ProjectTask.model_validate_json(row[0]) for row in rows]
+
     def freeze_user_input(self, job: ProjectTask) -> FrozenUserInput:
         with connect(self.path) as db:
             db.execute("BEGIN")
@@ -727,7 +740,7 @@ class ProjectStore:
                     or not changes.get("artifact_sha")
                     or job.cancel_requested
                     or job.manifest is None
-                    or not job.manifest.verification_ids
+                    or len(job.manifest.verification_ids) != len(set(job.spec.checks))
                 ):
                     raise ProjectConflict("artifact has no eligible freeze")
                 if not job.manifest.paths:

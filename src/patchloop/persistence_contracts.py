@@ -176,14 +176,6 @@ class SubmissionConflict(ContractError):
         self.client_submission_id = client_submission_id
 
 
-class ExpiredObservation(ContractError):
-    code = "expired_observation"
-
-    def __init__(self, event_id: str) -> None:
-        super().__init__("advisory expired before input admission", event_id=event_id)
-        self.event_id = event_id
-
-
 class InputRevisionConflict(ContractError):
     code = "input_revision_conflict"
 
@@ -535,7 +527,14 @@ class SessionStore(Protocol):
 
     def list_events(self, session_id: str, *, after_sequence: int = 0) -> list[SessionEvent]: ...
 
-    def start_task(self, session_id: str, task: Task, *, expected_version: int) -> Task: ...
+    def start_task(
+        self,
+        session_id: str,
+        task: Task,
+        *,
+        expected_version: int,
+        initial_observation: str | None = None,
+    ) -> Task: ...
 
     def request_pause(
         self, request: ControlRequest, *, expected_version: int
@@ -638,6 +637,8 @@ class RuntimeStore(ModelCallStore, Protocol):
     ) -> ToolResult: ...
 
     def get_tool_result(self, task_id: str, call_id: str) -> ToolResult | None: ...
+
+    def edit_reference_lines(self, task_id: str, path: str) -> int | None: ...
 
     def list_tool_results(self, task_id: str) -> list[ToolResult]: ...
 
@@ -890,6 +891,7 @@ __all__ = [
     "ProviderRequestStatus",
     "ProviderUsageStatus",
     "RecoveryRequired",
+    "RequestHistory",
     "RuntimePort",
     "RuntimeStore",
     "SessionStore",

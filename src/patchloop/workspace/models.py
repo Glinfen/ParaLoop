@@ -141,6 +141,8 @@ class VerificationRecord(WorkspaceModel):
     head: str
     digest: str
     command: list[str]
+    behavior_id: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    workdir: str = Field(default=".", exclude_if=lambda v: v == ".")
     returncode: int
     sandbox_backend: str | None = None
     image_id: str | None = None
@@ -151,6 +153,15 @@ class VerificationRecord(WorkspaceModel):
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 
+def verification_arguments(
+    command: list[str], behavior_id: str | None, workdir: str
+) -> dict[str, object]:
+    arguments: dict[str, object] = {"command": command}
+    if behavior_id is not None:
+        arguments.update(behavior_id=behavior_id, workdir=workdir)
+    return arguments
+
+
 class CommitPlan(WorkspaceModel):
     id: str = Field(default_factory=lambda: uuid4().hex)
     workspace_id: str
@@ -158,7 +169,7 @@ class CommitPlan(WorkspaceModel):
     head: str
     digest: str
     paths: list[str]
-    verification_id: str
+    verification_id: str | None
     policy_version: str
     config_version: str
     commit_revision: str | None = None

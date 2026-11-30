@@ -16,6 +16,7 @@ from patchloop.execution.policy import (
     digest,
 )
 from patchloop.execution.policy_config import load_policy_configuration
+from patchloop.project.behavior_models import missing_joint
 from patchloop.project.models import (
     IntegrationAttempt,
     Project,
@@ -38,6 +39,8 @@ def same_failure(first: VerificationRecord, repeat: VerificationRecord) -> bool:
             record.result_summary,
             flags=re.IGNORECASE,
         )
+        if record.behavior_id:
+            output = re.sub(r"(?i)([/\\])behavior-[a-z0-9_]+(?=[/\\])", r"\1<replay>", output)
         lines = [
             line.strip()
             for line in output.splitlines()
@@ -49,6 +52,7 @@ def same_failure(first: VerificationRecord, repeat: VerificationRecord) -> bool:
 
     return (
         first.head == repeat.head
+        and first.behavior_id == repeat.behavior_id
         and first.command == repeat.command
         and first.returncode == repeat.returncode
         and first.returncode > 0
@@ -273,6 +277,37 @@ def repair_spec(
     ]
     if job.spec.plan_text:
         parts.append("Original task plan (excerpt)\n" + job.spec.plan_text[:16000])
+    if failed.behaviors:
+        parts.append(
+            "Frozen caller-facing examples; original assertions are independently replayed. "
+            "If a test contradicts a user requirement, report the conflict and rationale "
+            "with declare_behavior_check(blocked_reason=...)."
+        )
+        for source in failed.behaviors:
+            example = source.example
+            parts.append(
+                json.dumps(
+                    {
+                        "owner": source.owner,
+                        "requirement": example.requirement,
+                        "public_entries": example.entries,
+                        "expected": example.expected,
+                        "test": example.test_path,
+                        "argv": source.command,
+                        "workdir": example.workdir,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        if required := missing_joint(failed.behaviors):
+            parts.insert(
+                1,
+                "For each shared entry below, exercise the behaviors together on "
+                "the integrated public interface. Run it and use declare_behavior_check "
+                "with joint_entry exactly as listed. Reuse a combined test if it already exists. "
+                "Use the original worker's quoted requirement. "
+                + json.dumps(required, ensure_ascii=False),
+            )
     parts.append(_user_excerpts(service, job, 6500, include_submission=False))
     selected = peers[:8]
     parts.extend(_user_excerpts(service, peer, 9000 // len(selected)) for peer in selected)

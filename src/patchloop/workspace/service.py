@@ -26,6 +26,7 @@ from patchloop.execution.policy import (
     normalize_command,
 )
 from patchloop.execution.policy_config import PolicyConfigurationSnapshot, load_policy_configuration
+from patchloop.project.behavior_models import BehaviorSource, missing_joint
 from patchloop.project.models import IntegrationAttempt, JobStatus, Project, ProjectTask
 from patchloop.sandbox import CommandSandbox, LocalProcessSandbox, ManagedCommandSandbox
 from patchloop.security import PolicyDecision, RiskLevel, SecretRedactor
@@ -39,6 +40,7 @@ from patchloop.workspace.models import (
     WorkspaceHandle,
     WorkspaceMode,
     WorkspaceStatus,
+    verification_arguments,
 )
 from patchloop.workspace.ownership import (
     ChangeOwnershipLedger,
@@ -656,9 +658,19 @@ class WorkspaceService:
             ledger.handle, "revert", {"paths": sorted(paths)}, lambda: ledger.revert(paths)
         )
 
-    def verify(self, workspace_id: str, result: VerificationInput) -> VerificationRecord:
+    def verify(
+        self,
+        workspace_id: str,
+        result: VerificationInput,
+        *,
+        behavior: BehaviorSource | None = None,
+    ) -> VerificationRecord:
         handle = self._load(workspace_id)
         normalize_command(result.command)
+        behavior_id = behavior.identity if behavior else None
+        workdir = behavior.example.workdir if behavior else "."
+        if behavior and tuple(result.command) != behavior.command:
+            raise WorkspaceConflict("verification argv differs from frozen behavior")
         state = self.state_digest(handle)
 
         def execute() -> VerificationRecord:
@@ -673,12 +685,26 @@ class WorkspaceService:
 
                 bind_command_sandbox(self.store, managed, ownership, probe)
             try:
-                output = self.sandbox.execute(
-                    result.command,
-                    handle.effective_root,
-                    timeout_seconds=300,
-                    max_output_chars=4000,
-                )
+                if behavior:
+                    from patchloop.project.behavior_replay import verification_view
+
+                    with verification_view(
+                        handle.effective_root, self.git, behavior, self.store.path.parent / "tmp"
+                    ) as (root, _):
+                        output = self.sandbox.execute(
+                            result.command,
+                            root,
+                            timeout_seconds=300,
+                            max_output_chars=4000,
+                            **({"workdir": workdir} if workdir != "." else {}),
+                        )
+                else:
+                    output = self.sandbox.execute(
+                        result.command,
+                        handle.effective_root,
+                        timeout_seconds=300,
+                        max_output_chars=4000,
+                    )
             finally:
                 if managed is not None:
                     managed.terminate_all("workspace_verify")
@@ -695,6 +721,8 @@ class WorkspaceService:
                 head=handle.base_revision or "",
                 digest=state,
                 command=result.command,
+                behavior_id=behavior_id,
+                workdir=workdir,
                 returncode=output.exit_code,
                 sandbox_backend=output.backend,
                 image_id=output.image_id,
@@ -706,7 +734,9 @@ class WorkspaceService:
             self.store.save_verification(record)
             return record
 
-        return self._authorized(handle, "verify", {"command": result.command}, execute)
+        return self._authorized(
+            handle, "verify", verification_arguments(result.command, behavior_id, workdir), execute
+        )
 
     def initialize_project_ref(self, project: Project) -> tuple[str, ...]:
         handle = self.project_source(project)
@@ -769,7 +799,8 @@ class WorkspaceService:
             record
             for record in self.store.list_verifications(handle.id)
             if record.effect_id
-            and settled.get(record.effect_id) == digest({"command": record.command})
+            and settled.get(record.effect_id)
+            == digest(verification_arguments(record.command, record.behavior_id, record.workdir))
             and record.effective_root == handle.effective_root
             and record.head == checked_base
             and record.config_version == config
@@ -825,16 +856,28 @@ class WorkspaceService:
         records = {r.id: r for r in self.artifact_verifications(handle, attempt.task_id, revision)}
         verified = [records[k] for k in attempt.verification_ids if k in records]
         if (
-            tuple(tuple(r.command) for r in verified) != attempt.commands
+            tuple((tuple(r.command), r.behavior_id) for r in verified)
+            != tuple(
+                (argv, source.identity if source else None)
+                for argv, source in attempt.verification_plan
+            )
+            or bool(attempt.behavior_gaps)
+            or bool(missing_joint(attempt.behaviors))
             or any(r.returncode or r.digest != attempt.state_digest for r in verified)
             or attempt.checks_digest != attempt.evidence_digest(verified)
         ):
             raise WorkspaceConflict("candidate has no matching settled combination checks")
+        if attempt.behaviors:
+            from patchloop.project.behavior import check_behavior_record
+
+            for (_, source), record in zip(attempt.verification_plan, verified, strict=True):
+                if source:
+                    check_behavior_record(source, record)
 
     def pin_project_input(self, handle: WorkspaceHandle, job: ProjectTask, revision: str) -> None:
         manifest = job.manifest
-        if not manifest or not manifest.verification_ids:
-            raise WorkspaceConflict("missing verified artifact manifest")
+        if not manifest or bool(manifest.paths) != bool(manifest.plan_id):
+            raise WorkspaceConflict("missing artifact manifest or commit plan")
         if (
             job.cancel_requested
             or job.status != JobStatus.FREEZING
@@ -850,16 +893,21 @@ class WorkspaceService:
         }
         checks = [records[key] for key in manifest.verification_ids if key in records]
         if (
-            tuple(tuple(r.command) for r in checks) != tuple(dict.fromkeys(job.spec.checks))
+            len(checks) != len(manifest.verification_ids)
+            or tuple(tuple(r.command) for r in checks) != tuple(dict.fromkeys(job.spec.checks))
             or any(r.returncode for r in checks)
-            or len({r.digest for r in checks}) != 1
+            or len({r.digest for r in checks}) > 1
         ):
             raise WorkspaceConflict("task checks have no matching settled evidence")
-        if (
-            manifest.plan_id
-            and self.store.get_commit_plan(manifest.plan_id).digest != checks[0].digest
-        ):
-            raise WorkspaceConflict("task checks belong to a different commit plan state")
+        if manifest.plan_id:
+            plan = self.store.get_commit_plan(manifest.plan_id)
+            if (
+                plan.workspace_id != handle.id
+                or plan.commit_revision != revision
+                or not manifest.matches_commit_verification(plan.verification_id)
+                or (checks and plan.digest != checks[0].digest)
+            ):
+                raise WorkspaceConflict("commit plan does not match the frozen artifact")
         self.check_managed_identity(handle)
         arguments: dict[str, object] = {
             "ref": job.input_ref,
@@ -917,17 +965,45 @@ class WorkspaceService:
         changes = self.ledger(workspace_id).refresh()
         if any(item.ownership == OwnershipKind.MIXED for item in changes):
             raise WorkspaceConflict("mixed changes prevent commit")
-        paths = [
-            item.path
+        accepted = {
+            item.path: item.current_digest
             for item in changes
             if item.ownership == OwnershipKind.AGENT
             and item.accepted
             and item.accepted_digest == item.current_digest
-        ]
-        if not paths:
+        }
+        if not accepted:
             raise WorkspaceConflict("no accepted agent changes")
         state = self.state_digest(handle)
-        verifications = self.store.list_verifications(workspace_id)
+        return CommitPlan(
+            workspace_id=workspace_id,
+            message=message,
+            head=handle.base_revision or "",
+            digest=state,
+            paths=list(accepted),
+            verification_id=self._commit_verification(handle, state, accepted),
+            policy_version=self.policy_version,
+            config_version=self.config_version,
+        )
+
+    def _commit_verification(
+        self, handle: WorkspaceHandle, state: str, accepted: dict[str, str | None]
+    ) -> str | None:
+        if self.artifact_checks and self.ownership:
+            job = self.store.projects.task_for_session(handle.session_id)
+            if job and self.ownership.execution.task_id == job.freeze_id and not job.spec.checks:
+                # Only the freezer can seal an unchecked input, with the exact edits it owns.
+                if (
+                    job.cancel_requested
+                    or job.status != JobStatus.FREEZING
+                    or job.session_id != handle.session_id
+                    or not job.manifest
+                    or job.manifest.checked_base != handle.base_revision
+                    or job.manifest.paths != accepted
+                ):
+                    raise WorkspaceConflict("accepted edits differ from the active freeze manifest")
+                return None
+        verifications = self.store.list_verifications(handle.id)
         verification = verifications[0] if verifications else None
         if (
             verification is None
@@ -939,16 +1015,7 @@ class WorkspaceService:
             or verification.config_version != self.config_version
         ):
             raise WorkspaceConflict("successful verification of current version required")
-        return CommitPlan(
-            workspace_id=workspace_id,
-            message=message,
-            head=handle.base_revision or "",
-            digest=state,
-            paths=paths,
-            verification_id=verification.id,
-            policy_version=self.policy_version,
-            config_version=self.config_version,
-        )
+        return verification.id
 
     def commit(self, workspace_id: str, plan_id: str) -> dict[str, object]:
         plan = self.store.get_commit_plan(plan_id)
@@ -1035,7 +1102,11 @@ class WorkspaceService:
                     or self.git.discover(expected).identity != handle.repository.identity
                 ):
                     raise WorkspaceConflict("managed worktree identity mismatch")
-                self.git.remove_worktree(handle.repository.repository_root, expected)
+                job = self.store.projects.task_for_session(handle.session_id)
+                from patchloop.workspace.native_commands import closing_native_workspace
+
+                with closing_native_workspace(self.store.path, job.runtime_id if job else None):
+                    self.git.remove_worktree(handle.repository.repository_root, expected)
                 handle.cleanup_status = "complete"
             handle.status = WorkspaceStatus.CLOSED
             handle.version = self.store.get_workspace(handle.id).version

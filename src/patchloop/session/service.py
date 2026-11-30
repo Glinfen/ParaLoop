@@ -162,8 +162,12 @@ class SessionService:
         task_id: str | None = None,
         budget: TaskBudget | None = None,
         execution: TaskExecutionConfig | None = None,
+        initial_observation: str | None = None,
     ) -> Task:
         session = self.store.get_session(session_id)
+        startup = (
+            {"initial_observation": initial_observation} if initial_observation is not None else {}
+        )
         repository = session.workspace_ref
         if isinstance(self.store, WorkspaceStore):
             handles = [
@@ -191,6 +195,7 @@ class SessionService:
                 session.id,
                 goal,
                 expected_version=session.version,
+                **startup,
             )
         values: dict[str, object] = {
             "goal": goal,
@@ -212,7 +217,7 @@ class SessionService:
                     context_budget_policy=execution.context_budget_policy
                 )
         task = Task.model_validate(values)
-        return self.store.start_task(session.id, task, expected_version=session.version)
+        return self.store.start_task(session.id, task, expected_version=session.version, **startup)
 
     def request_pause(
         self,

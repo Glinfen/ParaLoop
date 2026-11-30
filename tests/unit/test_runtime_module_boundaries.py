@@ -166,6 +166,9 @@ def test_agent_loop_dependencies_follow_the_directed_graph():
         path = ROOT / relative
         assert path.stem in allowed, relative
         for module in imports(path):
+            assert module != "patchloop.project" and not module.startswith("patchloop.project."), (
+                relative, "project coordination belongs at task admission"
+            )
             if module == "patchloop.agent_loop":
                 pytest.fail(f"internal import through package facade: {relative}")
             if module.startswith("patchloop.agent_loop."):

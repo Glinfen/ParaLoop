@@ -175,6 +175,7 @@ class FileEffectPrecondition(BaseModel):
     original_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     target_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     byte_exact: bool = Field(default=False, exclude_if=lambda value: not value)
+    first_edit_lines: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
 
 
 class Effect(BaseModel):
@@ -222,6 +223,11 @@ class Effect(BaseModel):
 
     def identity_key(self) -> tuple[str, str, int]:
         return self.task_id, self.step_id, self.batch_position
+
+    @property
+    def consumed_exact_approval(self) -> bool:
+        # Claiming clears the pending approval ID and records its consumption kind.
+        return self.approval_consumed and self.consumed_grant_id is None
 
     @property
     def is_builtin_file_read(self) -> bool:

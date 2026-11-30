@@ -200,8 +200,24 @@ def review_final(
     finalizing: bool,
     unknown_usage: bool,
     events: list[dict[str, Any]],
+    completion_feedback: str | None = None,
 ) -> RunPolicyDecision:
     state = deepcopy(state)
+    # Older checkpoints persisted the first handoff review as a boolean.
+    handoff_reviews = cast(
+        int, state.get("handoff_reviews", int(bool(state.get("handoff_reminded"))))
+    )
+    if (
+        completion_feedback
+        and not finalizing
+        and step_index + 2 < task.budget.max_steps  # leave a tool step before forced finalization
+        and handoff_reviews < 2
+    ):
+        # This reply completed. Earlier unmetered attempts remain in the ledger;
+        # the next request still goes through the normal budget and recovery checks.
+        state["handoff_reviews"] = handoff_reviews + 1
+        prompt = f"Behavior handoff correction {handoff_reviews + 1}/2. {completion_feedback}"
+        return RunPolicyDecision("review", state, (ModelMessage(role="user", content=prompt),))
     reference_feedback = None
     observation_review = task.execution.exploration_completion_policy == "verify_observations_v3"
     review_count = cast(int, state.get("evidence_review_count", 0))

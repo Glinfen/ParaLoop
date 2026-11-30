@@ -98,6 +98,145 @@ def setup_runtime(tmp_path, *, store_class=SQLiteStore, mid=None):
     return AgentRuntime(provider, gateway, state_store=store), task, provider, store
 
 
+def test_harness_freezes_redacted_diff_and_resumes_after_publication(tmp_path):
+    from patchloop.context.presentation import semantic_hash
+    from patchloop.providers.base import ProviderRequestPurpose
+    from patchloop.security import SecretRedactor
+    from patchloop.tools.write import GetDiffTool
+
+    class FixtureRedactor(SecretRedactor):
+        def redact_text(self, text):
+            return super().redact_text(text).replace("private-fixture-label", self.replacement)
+
+    class StopAfterPublication(SQLiteStore):
+        def save_checkpoint(self, checkpoint, **kwargs):
+            super().save_checkpoint(checkpoint, **kwargs)
+            if checkpoint.last_harness_compaction is not None:
+                raise KeyboardInterrupt("after durable publication")
+
+    class DiffProvider(CheckpointProvider):
+        def complete(self, messages, tools):
+            response = super().complete(messages, tools)
+            if response.tool_calls and response.tool_calls[0].id == "read-1":
+                return response.model_copy(
+                    update={"tool_calls": [ToolCall(id="diff", name="get_diff")]}
+                )
+            return response
+
+    _, task, _, store = setup_runtime(
+        tmp_path, store_class=lambda path: StopAfterPublication(path, redactor=FixtureRedactor())
+    )
+    repo = Path(task.repository)
+    context = ToolContext(repo)
+    path = repo / "translations.txt"
+    context.changes.capture(path)
+    path.write_text(
+        "password: fixture-value\n"
+        + "context line\n" * 350
+        + "private-fixture-label\n"
+        + "context line\n" * 350,
+        encoding="utf-8",
+    )
+    task.execution = TaskExecutionConfig.for_new_task()
+    task.budget = TaskBudget.for_new_task(max_context_tokens=5000, max_steps=4, max_cost_usd=None)
+    provider = DiffProvider()
+    gateway = ToolGateway(context, [GetDiffTool(), ReadFileTool()])
+    with pytest.raises(KeyboardInterrupt, match="after durable publication"):
+        AgentRuntime(provider, gateway, state_store=store).run(task)
+
+    store = SQLiteStore(store.path, redactor=FixtureRedactor())
+    checkpoint = store.get_checkpoint(task.id)
+    live = next(r for r in gateway.history if r.call_id == "diff")
+    stored = next(r for r in checkpoint.tool_history if r.call_id == "diff")
+    assert "fixture-value" in live.output and "private-fixture-label" in live.output
+    assert "fixture-value" not in stored.output and "private-fixture-label" not in stored.output
+    frozen = checkpoint.last_harness_compaction.harness_state
+    assert frozen.facts_hash == semantic_hash(
+        {"results": [r.model_dump(mode="json") for r in checkpoint.tool_history]}
+    )
+    resumed = AgentRuntime(
+        provider, ToolGateway(ToolContext(repo), [GetDiffTool(), ReadFileTool()]), state_store=store
+    ).resume(store.get_task(task.id), checkpoint)
+    assert resumed.status is TaskStatus.COMPLETED, resumed.error
+    receipt = store.get_provider_request(frozen.request.request_id)
+    assert (
+        receipt.purpose is ProviderRequestPurpose.EPOCH_COMPRESSION and receipt.response is not None
+    )
+    assert (
+        sum("PATCHLOOP_CHECKPOINT_HARNESS_V1" in m[-1].content for m, _ in provider.requests) == 1
+    )
+    assert any(
+        (parse_context_block(m) or {}).get("kind") == "summary" for m in provider.requests[-1][0]
+    )
+
+
+def test_harness_freeze_rejects_changed_committed_tool_output(tmp_path):
+    from patchloop.events import EventLogger
+
+    class DivergentStore(SQLiteStore):
+        def save_checkpoint(self, checkpoint, **kwargs):
+            if checkpoint.tool_history and checkpoint.pending_context_compaction is None:
+                first, *rest = checkpoint.tool_history
+                first = first.model_copy(
+                    update={"output": "Different public result for the same call."}
+                )
+                checkpoint = checkpoint.model_copy(update={"tool_history": [first, *rest]})
+            return super().save_checkpoint(checkpoint, **kwargs)
+
+    _, task, provider, store = setup_runtime(tmp_path, store_class=DivergentStore)
+    trace = EventLogger(tmp_path / "trace.jsonl")
+    runtime = AgentRuntime(
+        provider,
+        ToolGateway(ToolContext(Path(task.repository)), [ReadFileTool()]),
+        state_store=store,
+        event_logger=trace,
+    )
+    result = runtime.run(task)
+    assert result.status is TaskStatus.FAILED
+    failed = next(event.data for event in trace.read() if event.type == "task.failed")
+    assert failed["details"]["field"] == "facts_hash"
+    assert failed["details"]["phase"] == "freeze"
+    saved = store.get_checkpoint(task.id)
+    assert saved.pending_context_compaction is None and saved.last_harness_compaction is None
+    assert saved.cache_epoch_state.generation == 0
+    assert all("PATCHLOOP_CHECKPOINT_HARNESS_V1" not in m[-1].content for m, _ in provider.requests)
+
+
+def test_harness_rejects_another_tasks_paid_summary_reference(tmp_path):
+    from patchloop.events import EventLogger
+
+    class SwappedReceiptStore(SQLiteStore):
+        other_ref = None
+
+        def save_checkpoint(self, checkpoint, **kwargs):
+            pending = checkpoint.pending_context_compaction
+            if self.other_ref and pending and pending.accepted_response_ref is not None:
+                swapped = pending.model_copy(update={"accepted_response_ref": self.other_ref})
+                checkpoint = checkpoint.model_copy(update={"pending_context_compaction": swapped})
+            return super().save_checkpoint(checkpoint, **kwargs)
+
+    runtime, donor, _, store = setup_runtime(tmp_path, store_class=SwappedReceiptStore)
+    assert runtime.run(donor).status is TaskStatus.COMPLETED
+    published = store.get_checkpoint(donor.id).last_harness_compaction
+    store.other_ref = published.accepted_response_ref
+    recipient = Task(
+        goal=donor.goal, repository=donor.repository, budget=donor.budget, execution=donor.execution
+    )
+    trace = EventLogger(tmp_path / "recipient.jsonl")
+    gateway = ToolGateway(ToolContext(Path(recipient.repository)), [ReadFileTool()])
+    result = AgentRuntime(CheckpointProvider(), gateway, state_store=store, event_logger=trace).run(
+        recipient
+    )
+    assert result.status is TaskStatus.FAILED
+    failure = next(event.data for event in trace.read() if event.type == "task.failed")
+    assert failure["details"]["phase"] == "accept"
+    assert failure["details"]["field"] == "accepted_response_ref"
+    saved = store.get_checkpoint(recipient.id)
+    assert saved.pending_context_compaction.accepted_response_ref is None
+    assert saved.last_harness_compaction is None and saved.cache_epoch_state.generation == 0
+    assert store.get_checkpoint(donor.id).last_harness_compaction == published
+
+
 @pytest.mark.parametrize("tool_response", [False, True])
 def test_wide_accounted_response_recovers_without_new_output_allowance(tmp_path, tool_response):
     class CrashStore(SQLiteStore):

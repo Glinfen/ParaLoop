@@ -1159,8 +1159,8 @@ class LayeredWorkflow(ContextWorkflowHost):
                 plan_hash=semantic_hash(
                     {"plan": None if facts.plan is None else facts.plan.model_dump(mode="json")}
                 ),
-                facts_hash=semantic_hash(
-                    {"results": [r.model_dump(mode="json") for r in state.tool_history]}
+                facts_hash=harness.tool_facts_hash(
+                    state.tool_history, live_codec=self._history.continuation_codec
                 ),
                 config_hash=semantic_hash(task.execution),
                 task_budget_hash=semantic_hash(task.budget),

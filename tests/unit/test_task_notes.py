@@ -149,6 +149,41 @@ def test_explicit_successful_tool_source_marks_only_evidence_link_supported(
     assert context.prepared_mutation.next_note.validity == "supported"
 
 
+def test_note_uses_task_local_tool_numbers_and_recovers_from_bad_sources(tmp_path, monkeypatch):
+    from patchloop.execution.ownership import ExecutionOwnershipManager
+
+    monkeypatch.setenv("PATCHLOOP_LOCK_DIR", str(tmp_path / "locks"))
+    store = SQLiteStore(tmp_path / "state.db")
+    task = store.prepare_task_execution(_task(tmp_path))
+    manager = ExecutionOwnershipManager(store)
+    owner = manager.acquire(session_id=task.session_id, task_id=task.id, owner_id="worker",
+                            repository=tmp_path, workspace_writer=False)
+    try:
+        call = ToolCall(id="read-evidence", name="read_file")
+        ordinal, _ = store.register_tool_call(task.id, call, lease_guard=owner.lease_guard)
+        context = ToolContext(tmp_path)
+        context.task_id, context.state_store = task.id, store
+        gateway = ToolGateway(context, [WriteTaskNoteTool()])
+        def write(**sources):
+            return gateway.execute(task.id, ToolCall(name="write_task_note", arguments={
+                "kind": "observation", "text": "A finding", **sources,
+            }))
+        assert not write(source_tool_calls=[ordinal]).success
+        store.commit_tool_result(task.id, call, ToolResult(call_id=call.id, tool_name=call.name,
+                                 success=True, output="evidence"), lease_guard=owner.lease_guard)
+        assert write(source_tool_calls=[ordinal, ordinal]).success
+        note = context.prepared_mutation.next_note
+        entry, = store.list_task_history(task.id, kind="tool_result")
+        assert note.source_refs == [entry.ref] and note.validity == "supported"
+        for args in ({"source_tool_calls": [ordinal + 1]}, {"source_refs": [entry.ref[:-3]]}):
+            failure = write(**args)
+            assert not failure.success and "result in this task" in failure.output
+        assert write(source_tool_calls=[ordinal]).success
+        assert "source_refs" not in WriteTaskNoteInput.model_json_schema()["properties"]
+    finally:
+        manager.release(owner)
+
+
 def test_on_demand_index_is_bounded_and_unchanged_bodies_are_not_republished():
     from patchloop.memory.notes import TaskNoteContentV1
 

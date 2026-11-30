@@ -124,9 +124,9 @@ class RuntimeExecutionScope:
         prepared = self.state_store.prepare_task_execution(task)
         manager = self.manager or ExecutionOwnershipManager(self.state_store)
         permissions = self.gateway.policy.allowed_permissions
-        workspace_writer = bool(
-            permissions & {PermissionLevel.WRITE, PermissionLevel.EXECUTE}
-        ) or (prepared.error or "").startswith(WORKSPACE_IDENTITY_RECOVERY_PREFIX)
+        workspace_writer = bool(permissions & {PermissionLevel.WRITE, PermissionLevel.EXECUTE}) or (
+            prepared.error or ""
+        ).startswith(WORKSPACE_IDENTITY_RECOVERY_PREFIX)
         ownership = manager.acquire(
             session_id=prepared.session_id or "",
             task_id=prepared.id,
@@ -242,7 +242,29 @@ class RuntimeExecutionScope:
             )
             raise RecoveryRequired(task.id, reason=reason) from exc
         project = self.state_store.projects.for_session(session.id)
+        self.gateway.context.native_workspace = None
+        self.gateway.context.native_workspace_required = bool(
+            project and task.execution.command_execution_policy == "sandboxed_argv_v1"
+        )
         if project:
+            if self.gateway.context.native_workspace_required:
+                from patchloop.persistence.native_writes import recover_install
+                from patchloop.sandbox import DockerSandbox
+                from patchloop.workspace.native_commands import NativeCommandWorkspace
+
+                sandbox = self.gateway.context.sandbox
+                service.check_managed_identity(handle)
+                service.project_source(project)
+                service.policy_configuration(handle)
+                recover_install(self.state_store, task.id, ownership.lease_guard)
+                if isinstance(sandbox, DockerSandbox) and handle.managed_worktree:
+                    self.gateway.context.native_workspace = NativeCommandWorkspace(
+                        self.state_store,
+                        self.gateway.context.ledger,
+                        task.id,
+                        sandbox,
+                        ownership.lease_guard,
+                    )
 
             def assert_project_tool(permission: PermissionLevel) -> None:
                 self.assert_tool_ownership(permission)

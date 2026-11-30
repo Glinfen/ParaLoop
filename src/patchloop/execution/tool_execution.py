@@ -326,6 +326,7 @@ class ToolExecutionService:
         if (
             task.execution.append_only_optimization == "layered_v1"
             or task.execution.tool_contract_version == "recovery_v1"
+            or self.gateway.context.native_workspace is not None
             or (not task.execution.legacy_limits_enforced and self.state_store is not None)
         ):
             guard = self._lease.lease_guard()
@@ -712,6 +713,15 @@ class ToolExecutionService:
                         mutation=mutation,
                         history_capture=history_capture,
                     )
+                    native = self.gateway.context.native_workspace
+                    if (
+                        native
+                        and result.success
+                        and call.name in {"run_command", "accept_command_changes"}
+                    ):
+                        self.gateway.context.changes.import_workspace_changes(
+                            native.store.list_changes(native.handle.id)
+                        )
                 elif (
                     task.execution.append_only_optimization == "layered_v1"
                     or task.execution.tool_contract_version == "recovery_v1"

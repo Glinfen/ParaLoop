@@ -239,6 +239,8 @@ def test_multiresource_deny_and_ask_aggregation() -> None:
 
 
 def test_grants_are_exact_and_deny_still_wins() -> None:
+    from patchloop.execution.edit_size import LargeDeletion
+
     action = descriptor("a.py")
     grant = ApprovalGrant(
         id="grant",
@@ -254,6 +256,18 @@ def test_grants_are_exact_and_deny_still_wins() -> None:
         config_version="c1",
     )
     assert grant.matches(action, "p1", "c1")
+    reduction = LargeDeletion.inspect("a.py", "x\n" * 200, "", None)
+    assert reduction is not None
+    guarded = action.model_copy(update={"large_deletions": (reduction,)})
+    assert not grant.matches(guarded, "p1", "c1")
+    review = PolicyEngine().evaluate(
+        guarded,
+        grants=(grant,),
+        rules=(rule("allow", "**", PolicyRuleEffect.ALLOW),),
+        policy_version="p1",
+        config_version="c1",
+    )
+    assert review.decision == PolicyDecision.REQUIRE_APPROVAL and review.matched_grant_id is None
     for changed in [
         action.model_copy(update={"session_id": "other"}),
         descriptor("b.py"),

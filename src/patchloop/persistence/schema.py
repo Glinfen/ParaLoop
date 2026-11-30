@@ -2,7 +2,17 @@
 
 from __future__ import annotations
 
-RUNTIME_SCHEMA_VERSION = 14
+RUNTIME_SCHEMA_VERSION = 15
+
+_RUNTIME_MIGRATION_V15 = """
+    CREATE TABLE IF NOT EXISTS task_edit_size_references (
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+        path TEXT NOT NULL,
+        original_lines INTEGER NOT NULL,
+        reference_lines INTEGER NOT NULL,
+        PRIMARY KEY(task_id, path)
+    )
+"""
 
 _RUNTIME_MIGRATION_V14 = (
     """CREATE TABLE IF NOT EXISTS projects (
@@ -26,6 +36,7 @@ _RUNTIME_MIGRATION_V14 = (
 
 
 _RUNTIME_TABLES = {
+    "task_edit_size_references",
     "projects",
     "project_tasks",
     "project_dispatchers",

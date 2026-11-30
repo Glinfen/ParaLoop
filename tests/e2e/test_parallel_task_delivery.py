@@ -15,14 +15,15 @@ from typing import Any
 import pytest
 from typer.testing import CliRunner
 
-from patchloop import cli
+from patchloop import cli, locking
 from patchloop.cli import app
-from patchloop.domain import Task, ToolCall
+from patchloop.domain import Task, TaskBudget, ToolCall
 from patchloop.execution.approvals import ApprovalService
 from patchloop.persistence import SQLiteStore
 from patchloop.persistence.project_delivery import DeliveryStore
 from patchloop.persistence.projects import ProjectStore
 from patchloop.project import integration
+from patchloop.project.behavior import ACCEPTANCE_TEST_GUIDANCE
 from patchloop.project.delivery import ProjectIntegrator
 from patchloop.project.models import (
     ArtifactManifest,
@@ -34,13 +35,19 @@ from patchloop.project.models import (
     ProjectStatus,
     ProjectTask,
     TaskSpec,
-    now,
 )
 from patchloop.project.runner import ProjectRunner
 from patchloop.project.service import ProjectService
 from patchloop.providers.base import ModelMessage, ModelResponse, ModelUsage, ToolSpec
 from patchloop.providers.fake import FakeProvider
-from patchloop.sandbox import LocalProcessSandbox, SandboxResult
+from patchloop.sandbox import (
+    DockerSandbox,
+    DockerSandboxConfig,
+    LocalProcessSandbox,
+    ManagedCommandIdentity,
+    ManagedCommandStatus,
+    SandboxResult,
+)
 from patchloop.session.service import SessionService
 from patchloop.sqlite_support import connect
 from patchloop.workspace.git import GitAdapter, GitError
@@ -94,15 +101,34 @@ def initialization(
     argv: list[str] | None = None,
     *,
     coordination: str | None = None,
+    behavior_acceptance: str | None = "off",
     inline: bool = False,
+    task_budget: Path | None = None,
+    native_image: str | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     checks = repo.parent / "checks.json"
-    command_argv = argv or [sys.executable, "check.py"]
+    command_argv = [sys.executable, "check.py"] if argv is None else argv
     checks.write_text(json.dumps({"checks": [command_argv]}), encoding="utf-8")
-    args = ["init", "--base", "HEAD", "--sandbox", "local"]
+    args = ["init", "--base", "HEAD", "--sandbox", "docker" if native_image else "local"]
+    if behavior_acceptance is not None:
+        args.extend(["--behavior-acceptance", behavior_acceptance])
+    if native_image:
+        args.extend(
+            [
+                "--sandbox-image",
+                native_image,
+                "--command-execution-policy",
+                "sandboxed_argv_v1",
+                "--command-workdir-policy",
+                "repository_relative_v1",
+            ]
+        )
+    if task_budget:
+        args.extend(["--task-budget", str(task_budget)])
     if coordination:
         args.extend(["--coordination", coordination])
-    args.extend(["--", *command_argv] if inline else ["--checks", str(checks)])
+    if command_argv:
+        args.extend(["--", *command_argv] if inline else ["--checks", str(checks)])
     result = command(repo, *args, expected=(10,))
     store = SQLiteStore(repo / ".patchloop" / "patchloop.db")
     approvals = []
@@ -116,6 +142,29 @@ def initialization(
         ApprovalService(store).decide_current(approval.id, approved=True, source="test")
         result = command(repo, *args, expected=(0, 1, 10))
     return result, approvals
+
+
+def test_project_init_freezes_the_native_command_environment(repo: Path) -> None:
+    result = command(
+        repo,
+        "init",
+        "--sandbox",
+        "docker",
+        "--sandbox-image",
+        "native:fixture",
+        "--command-execution-policy",
+        "sandboxed_argv_v1",
+        "--command-workdir-policy",
+        "repository_relative_v1",
+        expected=(10,),
+    )
+    store = SQLiteStore(repo / ".patchloop" / "patchloop.db")
+    project = store.projects.get(result["project_id"])
+    assert project.execution.sandbox_image == "native:fixture"
+    assert project.execution.command_execution_policy == "sandboxed_argv_v1"
+    assert project.execution.command_workdir_policy == "repository_relative_v1"
+    assert project.execution.sandbox_backend == "docker"
+    assert not project.verification_ids
 
 
 def test_project_verified_base_dirty_checkout_and_idempotent_queue(repo: Path) -> None:
@@ -187,7 +236,7 @@ def test_project_verified_base_dirty_checkout_and_idempotent_queue(repo: Path) -
     submitted = CliRunner().invoke(app, launch)
     assert submitted.exit_code == 0, submitted.output
     first_session = json.loads(submitted.stdout)
-    assert first_session["checks"] == [[sys.executable, "check.py"]]
+    assert first_session["checks"] == []
     retry = CliRunner().invoke(app, [*launch, "--request-id", first_session["request_id"]])
     assert (
         retry.exit_code == 0
@@ -321,10 +370,13 @@ def test_default_eight_workers_queue_the_ninth_and_deliver_while_full(repo: Path
             assert queued.status == JobStatus.QUEUED and queued.start_sha is None
             with connect(store.path) as db:
                 writers = db.execute(
-                    "SELECT task_id,repository_path FROM workspace_leases WHERE lease_expires_at>? "
-                    "AND task_id IN (SELECT value FROM json_each(?))",
-                    (now().isoformat(), json.dumps([j.runtime_id for j in jobs.values()])),
+                    "SELECT task_id,repository_path,session_id FROM workspace_leases "
+                    "WHERE task_id IN (SELECT value FROM json_each(?))",
+                    (json.dumps([j.runtime_id for j in jobs.values()]),),
                 ).fetchall()
+            writers = [
+                r for r in writers if locking.occupied(locking.session_path(store.path, r[2]))
+            ]
             assert {row[0] for row in writers} == {jobs[n].runtime_id for n in range(1, 9)}
             assert len({row[1] for row in writers}) == 8
             assert not entered[9].is_set()
@@ -341,15 +393,17 @@ def test_default_eight_workers_queue_the_ninth_and_deliver_while_full(repo: Path
                 repo, "rev-parse", project.ref
             )
             events = store.list_events(jobs[1].session_id)
-            admitted = {e.data.get("event_id") for e in events if e.type == "input/admitted"}
-            peers = [
-                d["task"]
-                for e in events
-                if e.type == "project/intent_advisory" and e.id in admitted
-                for d in e.data["declarations"]
-                if d["task"] != jobs[1].id
-            ]
-            assert sorted(peers) == sorted(jobs[n].id for n in related)
+            assert not any(e.type == "inbox/observation" for e in events)
+            for n in related:
+                notices = [
+                    e
+                    for e in store.list_events(jobs[n].session_id)
+                    if e.type == "inbox/observation"
+                ]
+                assert len(notices) == 1
+                peers = json.loads(notices[0].data["content"])["sessions"]
+                first = next(p for p in peers if p["session"] == jobs[1].session_id)
+                assert first["declared_conflicts"][0]["risk"] == "may_break_existing_use"
         finally:
             stop.set()
             release_first.set()
@@ -572,10 +626,13 @@ def test_second_cli_submits_while_first_worker_holds_writer(
             assert command(repo, "status", p)["tasks"][-1]["status"] == "queued"
             with connect(store.path) as db:
                 writers = db.execute(
-                    "SELECT task_id,repository_path FROM workspace_leases "
-                    "WHERE task_id IN (?,?) AND lease_expires_at>?",
-                    (a["runtime_task_id"], b["runtime_task_id"], now().isoformat()),
+                    "SELECT task_id,repository_path,session_id FROM workspace_leases "
+                    "WHERE task_id IN (?,?)",
+                    (a["runtime_task_id"], b["runtime_task_id"]),
                 ).fetchall()
+            writers = [
+                r for r in writers if locking.occupied(locking.session_path(store.path, r[2]))
+            ]
             assert {r[0] for r in writers} == {a["runtime_task_id"], b["runtime_task_id"]}
             assert len({r[1] for r in writers}) == 2
             assert command(repo, "cancel", p, c["project_task_id"])["status"] == "cancelled"
@@ -726,7 +783,7 @@ def test_second_cli_submits_while_first_worker_holds_writer(
                 b["project_task_id"],
                 a["project_task_id"],
             ]
-            assert len(combined["results"]) == 3
+            assert len(combined["results"]) == 2
             assert all(
                 r["head"] == status["accepted_sha"]
                 and r["returncode"] == 0
@@ -781,538 +838,125 @@ def test_second_cli_submits_while_first_worker_holds_writer(
             dispatch.result(timeout=45)
 
 
-def test_native_intent_before_writes_and_withdrawal_before_admission(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
+def test_later_session_gets_one_startup_observation_and_resumes_past_step_twenty(
+    repo: Path,
 ) -> None:
-    from patchloop.project.coordination import IntentAdvisory
-    from patchloop.project.models import IntentScope
+    (repo / "numbers.txt").write_text("".join(f"{n}\n" for n in range(25)))
+    git(repo, "add", "numbers.txt")
+    git(repo, "commit", "-qm", "numbered fixture", "--", "numbers.txt")
+    profile = Path(__file__).resolve().parents[2] / "benchmarks/repository_task_budget.json"
+    info, _ = initialization(repo, [], task_budget=profile)
+    store = SQLiteStore(repo / ".patchloop/patchloop.db")
+    service = ProjectService(store)
+    project = service.projects.get(info["project_id"])
+    assert project.task_budget == TaskBudget.for_new_task(**json.loads(profile.read_bytes()))
+    assert info["task_budget"]["max_steps"] == 300
+    assert command(repo, "init", "--sandbox", "local")["task_budget"] == info["task_budget"]
+    approvals = ApprovalService(store)
+    lease = service.projects.acquire(project.id, "startup-test", 1800)
+    usage = ModelUsage(
+        input_tokens=100,
+        output_tokens=10,
+        cost_status="estimated",
+        input_tokens_reported=True,
+        output_tokens_reported=True,
+    )
+    done = ModelResponse(content="Done", usage=usage)
+    first = service.projects.submit(project.id, "A", TaskSpec(goal="Rename reports"))
+    second = service.projects.submit(project.id, "B", TaskSpec(goal="Add export"))
 
-    initial, _ = initialization(repo, coordination="intent_advisory_v1")
-    db = repo / ".patchloop" / "patchloop.db"
-    service = ProjectService(SQLiteStore(db))
-    project = service.projects.get(initial["project_id"])
-    lease = service.projects.acquire(project.id, "advisory", 600)
-    keys = ("GET /reports", "GET /summary")
-    jobs = {
-        label: service.projects.submit(
-            project.id,
-            label,
-            TaskSpec(
-                goal=label,
-                checks=project.checks.checks,
-                scopes=tuple(IntentScope(kind="api", key=k, operation="rename") for k in keys)
-                if label == "A"
-                else (),
+    class Worker(FakeProvider):
+        binding = project.execution.provider
+
+    first_model = Worker([done])
+    second_model = Worker(
+        [
+            ModelResponse(
+                usage=usage,
+                tool_calls=[
+                    ToolCall(name="create_file", arguments={"path": "b.txt", "content": "export"})
+                ],
+            ),
+            *(
+                ModelResponse(
+                    usage=usage,
+                    tool_calls=[
+                        ToolCall(
+                            name="read_file",
+                            arguments={"path": "numbers.txt", "start_line": n, "end_line": n},
+                        )
+                    ],
+                )
+                for n in range(1, 21)
+            ),
+            done,
+        ]
+    )
+
+    def drive(job: ProjectTask, model: FakeProvider, excluded: set[str]) -> ProjectTask:
+        # Reopen the database and rebuild the runtime on every approval.
+        fresh = ProjectService(SQLiteStore(store.path))
+        worker = ProjectRunner(
+            fresh,
+            lambda task: cli._session_runtime_service(
+                cli.WorkspaceServices(repo), task, provider=model
             ),
         )
-        for label in ("A", "B")
-    }
-    received: dict[str, list[list[str]]] = {"A": [], "B": []}
-    schemas: dict[str, dict] = {}
-    usage = ModelUsage(
-        input_tokens=10,
-        output_tokens=6,
-        cost_status="estimated",
-        input_tokens_reported=True,
-        output_tokens_reported=True,
-    )
+        claim = fresh.projects.claim(lease, excluded)
+        assert claim and claim.id == job.id
+        worker._drive(lease, fresh.projects.get(project.id), claim)
+        return fresh.projects.task(project.id, job.id)
 
-    def environment(task: Task) -> SessionService:
-        label = task.goal.splitlines()[0]
+    third = None
+    for job, model in ((first, first_model), (second, second_model)):
+        for _ in range(6):
+            excluded = {
+                other.id for other in service.projects.tasks(project.id) if other.id != job.id
+            }
+            state = drive(job, model, excluded)
+            if state.status == JobStatus.FREEZING:
+                break
+            assert state.status == JobStatus.WAITING and state.approval_id, state.reason
+            if job == second and second_model.requests and third is None:
+                third = service.projects.submit(project.id, "C", TaskSpec(goal="Later feature"))
+            approvals.decide_current(state.approval_id, approved=True, source="test")
+        else:
+            pytest.fail("worker never completed development")
 
-        class Model:
-            name = "scripted-intent"
-            binding = task.execution.provider
-
-            def complete(
-                self, messages: list[ModelMessage], tools: list[ToolSpec]
-            ) -> ModelResponse:
-                plan = next(t for t in tools if t.name in ("update_plan", "rewrite_todo_list"))
-                assert "scopes" in plan.parameters["properties"]
-                assert schemas.setdefault(label, plan.parameters) == plan.parameters
-                assert not any(t.name == "coordinate_task" for t in tools)
-                received[label].append(
-                    [
-                        json.loads(m.content.split("\n", 1)[1])["key"]
-                        for m in messages
-                        if m.role == "user"
-                        and m.content.startswith("[Parallel project observation")
-                    ]
-                )
-                n = len(received[label])
-                if label == "B" and n in (1, 3):
-                    args: dict[str, Any] = {
-                        "items": [{"description": "Implement the endpoint"}],
-                        "scopes": [
-                            {"kind": "api", "key": k, "operation": "extend"}
-                            for k in (keys if n == 1 else keys[:1])
-                        ],
-                    }
-                    if plan.name == "rewrite_todo_list":
-                        old = service.store.get_checkpoint(task.id).plan
-                        args["expected_revision"] = old.revision if old else 0
-                        if old:
-                            args["items"][0]["id"] = old.items[0].id
-                    call = ToolCall(name=plan.name, arguments=args)
-                elif (label == "A" and n == 1) or (label == "B" and n in (2, 4)):
-                    call = ToolCall(
-                        name="create_file", arguments={"path": f"{label}-{n}.txt", "content": label}
-                    )
-                else:
-                    return ModelResponse(content="Done", usage=usage)
-                return ModelResponse(tool_calls=[call], usage=usage)
-
-        return cli._session_runtime_service(cli.WorkspaceServices(repo), task, provider=Model())
-
-    runner = ProjectRunner(service, environment)
-
-    def advance(label: str, *, resume: bool = False) -> ProjectTask:
-        other = {j.id for k, j in jobs.items() if k != label}
-        for i in range(8):
-            job = service.projects.task(project.id, jobs[label].id)
-            if job.status == JobStatus.FREEZING:
-                return job
-            if job.approval_id:
-                approval = service.store.get_approval(job.approval_id)
-                if service.store.get_effect(approval.effect_id).tool_name == "create_file" and (
-                    i or not resume
-                ):
-                    return job
-                ApprovalService(service.store).decide_current(
-                    approval.id, approved=True, source="test"
-                )
-            claim = service.projects.claim(lease, other)
-            assert claim and claim.id == job.id, (job.status, job.reason)
-            runner._drive(lease, project, claim)
-        pytest.fail("worker did not reach an edit approval or freeze")
-
-    advance("A")
-    assert received["A"] == [[]]
-    advance("B")
-    assert received["B"] == [[], list(keys)]
-    for job in jobs.values():
-        (handle,) = service.store.list_workspaces(job.session_id)
-        assert not git(handle.effective_root, "status", "--porcelain")
-    notices = IntentAdvisory(service, project, jobs["A"]).next_messages()
-    assert [e.data["key"] for e in notices] == list(keys)
-    assert all({v["source"] for v in e.data["declarations"]} == {"user", "worker"} for e in notices)
-    assert not IntentAdvisory(service, project, jobs["B"]).next_messages()
-    advance("B", resume=True)
-    # A had an unadmitted event for each target. The withdrawn one must not survive restart.
-    restarted = ProjectService(SQLiteStore(db))
-    assert [e.id for e in IntentAdvisory(restarted, project, jobs["A"]).next_messages()] == [
-        notices[0].id
-    ]
-    assert not IntentAdvisory(restarted, project, jobs["B"]).next_messages()
-    # Replay the old selection to simulate the peer committing a withdrawal between
-    # the observation read and input/admitted. Only A's still-valid notice may enter.
-    monkeypatch.setattr(IntentAdvisory, "next_messages", lambda self: notices)
-    a = advance("A", resume=True)
-    assert a.status == JobStatus.FREEZING, a.reason
-    assert received["A"] == [[], [keys[0]]]
+    assert len(first_model.requests) == 1 and len(second_model.requests) == 22
+    assert store.get_task(second.runtime_id).budget == project.task_budget
+    assert store.get_task(second.runtime_id).goal == second.spec.goal
+    assert third is not None
+    first_messages, tools = first_model.requests[0]
+    assert all("parallel_startup" not in msg.content for msg in first_messages)
+    solo = SessionService(store)
+    session = solo.create(str(repo))
+    ordinary = solo.start_task(session.id, first.spec.goal, execution=project.execution)
+    assert ordinary.budget == TaskBudget.for_new_task()
+    ordinary_model = Worker([done])
+    cli._session_runtime_service(
+        cli.WorkspaceServices(repo), ordinary, provider=ordinary_model
+    ).resume(session.id)
+    assert tools == ordinary_model.requests[0][1]
+    for messages in (first_messages, ordinary_model.requests[0][0]):
+        assert all(ACCEPTANCE_TEST_GUIDANCE not in message.content for message in messages)
     assert not any(
-        e.type == "input/admitted" and e.data.get("event_id") == notices[1].id
-        for e in service.store.list_events(a.session_id)
+        t.name in {"coordinate_task", "respond_interface", "apply_shared_work"} for t in tools
     )
-    a = advance_freeze(runner, lease, project, a)
-    assert a.manifest and a.manifest.user_input
-    assert not a.manifest.user_input.turns  # Advisory observations were never human turns.
-    a = advance_delivery(service, lease, a)
+    for messages, exposed in second_model.requests:
+        assert exposed == tools
+        notices = [m for m in messages if '"type": "parallel_startup"' in m.content]
+        assert len(notices) == 1
+        assert notices[0].role in {"user", "tool_context"}
+        peers = json.loads(notices[0].content)["sessions"]
+        assert [p["session"] for p in peers] == [first.session_id]
+    events = store.list_events(second.session_id)
+    (notice,) = [e for e in events if e.type == "inbox/observation"]
     assert (
-        a.status == JobStatus.DELIVERED
-        and service.result(project.id, [a.session_id])["accepted_checks"]["joint_status"]
-        == "not_registered"
+        sum(e.type == "input/admitted" and e.data.get("event_id") == notice.id for e in events) == 1
     )
-
-
-def test_directed_handoff_on_fresh_requests_across_approval_resumes(repo: Path) -> None:
-    from patchloop.project.coordination import DirectedCoordination, HandoffInput
-    from patchloop.project.models import IntegrationAttempt
-    from patchloop.project.rework import matching_handoffs
-
-    projection, _ = initialization(repo, coordination="directed_v1")
-    assert projection["coordination"] == "directed_v1"
-    store = SQLiteStore(repo / ".patchloop" / "patchloop.db")
-    project = store.projects.get(projection["project_id"])
-    service = ProjectService(store)
-    lease = store.projects.acquire(project.id, "handoff-test", 600)
-    received: dict[str, list[list[dict]]] = {label: [] for label in ("A", "B", "C", "D")}
-    channels = {"A": "project/received_propose", "B": "project/conflict"}
-    jobs = {}
-
-    def environment(task: Task) -> SessionService:
-        label = task.goal.splitlines()[0]
-
-        class Model:
-            name = "scripted-handoff"
-            binding = task.execution.provider
-
-            def complete(
-                self, messages: list[ModelMessage], tools: list[ToolSpec]
-            ) -> ModelResponse:
-                assert any(t.name == "coordinate_task" for t in tools)
-                notices = [
-                    json.loads(m.content.split("\n", 1)[1])
-                    for m in messages
-                    if m.role == "user" and m.content.startswith("[Parallel project observation")
-                ]
-                received[label].append(notices)
-                turn = len(received[label])
-                signal = next((n for n in notices if n["kind"] == channels.get(label)), None)
-                if label == "D" and turn == 1:
-                    call = ToolCall(name="read_file", arguments={"path": "check.py"})
-                elif turn == 1:
-                    call = ToolCall(
-                        name="replace_text",
-                        arguments={"path": "tracked.txt", "old_text": "initial", "new_text": label},
-                    )
-                elif (label, turn) in {("A", 3), ("B", 2)}:
-                    assert (
-                        signal
-                        and signal["path"] == "tracked.txt"
-                        and "common base" in signal["excerpt"]
-                    )
-                    call = ToolCall(
-                        name="coordinate_task",
-                        arguments={
-                            "issue": signal["issue"],
-                            "version": signal["version"],
-                            "action": "propose" if label == "B" else "reply",
-                            "message": "Suggestion " + label,
-                        },
-                    )
-                else:
-                    call = ToolCall(
-                        name="create_file",
-                        arguments={"path": f"marker-{label}-{turn}.txt", "content": label},
-                    )
-                return ModelResponse(
-                    tool_calls=[call],
-                    usage=ModelUsage(
-                        input_tokens=20,
-                        output_tokens=8,
-                        cost_status="estimated",
-                        input_tokens_reported=True,
-                        output_tokens_reported=True,
-                    ),
-                )
-
-        return cli._session_runtime_service(cli.WorkspaceServices(repo), task, provider=Model())
-
-    runner = ProjectRunner(service, environment)
-
-    def until_wait(label: str, operation: str, *, resume: bool = False) -> None:
-        other = {j.id for k, j in jobs.items() if k != label}
-        for attempt in range(9):
-            job = store.projects.task(project.id, jobs[label].id)
-            if job.approval_id:
-                approval = store.get_approval(job.approval_id)
-                if approval.status == "pending":
-                    if store.get_effect(approval.effect_id).tool_name == operation and (
-                        attempt or not resume
-                    ):
-                        return
-                    ApprovalService(store).decide_current(approval.id, approved=True, source="test")
-            claimed = store.projects.claim(lease, other)
-            assert claimed and claimed.id == job.id, (job.status, job.reason)
-            runner._drive(lease, project, claimed)
-        pytest.fail(f"{label} did not reach {operation}")
-
-    for label in ("A", "B"):
-        jobs[label] = store.projects.submit(
-            project.id,
-            label,
-            TaskSpec(goal=label, checks=((sys.executable, "verify-answer.py", label),)),
-        )
-        until_wait(label, "create_file")
-    until_wait("A", "create_file", resume=True)
-    until_wait("B", "create_file", resume=True)
-    assert not received["A"][0]
-    assert [n["kind"] for n in received["B"][0]] == ["project/brief"]
-    assert received["B"][0][0]["confirmed_peer_paths"] == ["tracked.txt"]
-    assert [n["kind"] for n in received["B"][-1]].count("project/conflict") == 1
-    assert [n["message"] for n in received["B"][-1] if n["kind"] == "project/received_reply"] == [
-        "Suggestion A"
-    ]
-    assert [n["message"] for n in received["A"][-1] if n["kind"] == "project/received_propose"] == [
-        "Suggestion B"
-    ]
-    signal = next(n for n in received["B"][-1] if n["kind"] == "project/conflict")
-    channel = DirectedCoordination(service, project, jobs["B"])
-    args = HandoffInput(
-        issue=signal["issue"], version=signal["version"], action="propose", message="another"
-    )
-    assert "already" in channel.send(args)
-    assert not channel.next_messages()
-    frozen = {
-        label: git(store.list_workspaces(job.session_id)[0].effective_root, "stash", "create")
-        for label, job in jobs.items()
-    }
-    b = jobs["B"].model_copy(update={"artifact_sha": frozen["B"]})
-    attempt = IntegrationAttempt(
-        job_id=b.id,
-        expected_sha=frozen["A"],
-        expected_sequence=1,
-        artifact_sha=frozen["B"],
-        config_digest=project.config_digest,
-        sources=(),
-        dispatcher=lease,
-    )
-    matching = matching_handoffs(service, project, b, [jobs["A"]], attempt, repo, ["tracked.txt"])
-    assert len(matching) == 1 and matching[0]["reply"] == "Suggestion A"
-    assert not matching_handoffs(
-        service,
-        project,
-        b,
-        [jobs["A"]],
-        attempt.model_copy(update={"expected_sha": project.initial_sha}),
-        repo,
-        ["tracked.txt"],
-    )
-    # An external edit does not belong to either confirmed version.
-    (store.list_workspaces(jobs["A"].session_id)[0].effective_root / "tracked.txt").write_bytes(
-        b"external\n"
-    )
-    assert "no longer current" in channel.send(args)
-    assert not channel.next_messages()
-
-    # D has three older siblings. Admit two briefs first and carry the third to its next turn.
-    for label, before in (("C", "replace_text"), ("D", "create_file")):
-        jobs[label] = store.projects.submit(
-            project.id, label, TaskSpec(goal=label, checks=project.checks.checks)
-        )
-        until_wait(label, before)
-    first, second = received["D"]
-    assert [n["peer"] for n in first if n["kind"] == "project/brief"] == [
-        jobs["A"].id,
-        jobs["B"].id,
-    ]
-    assert any(n["kind"] == "project/brief" and n["peer"] == jobs["C"].id for n in second)
-
-
-@pytest.mark.parametrize("mode", ["peer_notes_v1", "shared_work_v1"])
-def test_workers_choose_and_transfer_a_part_through_approved_calls(repo: Path, mode: str) -> None:
-    projection, _ = initialization(repo, coordination=mode)
-    store = SQLiteStore(repo / ".patchloop" / "patchloop.db")
-    project = store.projects.get(projection["project_id"])
-    service = ProjectService(store)
-    lease = store.projects.acquire(project.id, "work-part-test", 600)
-    jobs, turns = {}, {"A": 0, "B": 0}
-    notices = {"A": set(), "B": set()}
-    shared = mode == "shared_work_v1"
-    usage = ModelUsage(
-        input_tokens=20,
-        output_tokens=8,
-        cost_status="estimated",
-        input_tokens_reported=True,
-        output_tokens_reported=True,
-    )
-
-    def environment(task: Task) -> SessionService:
-        label = task.goal.splitlines()[0]
-        other = "B" if label == "A" else "A"
-
-        class Model:
-            name = "work-part-script"
-            binding = project.execution.provider
-
-            def complete(self, messages, tools):
-                specs = {t.name for t in tools}
-                assert "send_peer_note" in specs
-                assert ("apply_shared_work" in specs) == shared
-                seen = [
-                    json.loads(m.content.split("\n", 1)[1])
-                    for m in messages
-                    if m.role == "user" and m.content.startswith("[Parallel project observation")
-                ]
-                notices[label].update(m["kind"] for m in seen)
-                turn = turns[label]
-                turns[label] += 1
-                if turn == 0:
-                    name, args = "create_file", {"path": f"start-{label}", "content": label}
-                elif turn == 1:
-                    name, args = (
-                        "send_peer_note",
-                        {"peer": jobs[other].id, "message": "shared idea"},
-                    )
-                    if shared:
-                        if label == "B":
-                            name, args = "offer_work_part", {**args, "owner": "peer"}
-                        else:
-                            name, args = "accept_work_part", {"peer": jobs[other].id}
-                elif label == "A" and turn == 2:
-                    name, args = "create_file", {"path": "part.txt", "content": "owned by A\n"}
-                elif shared and turn == 3:
-                    name = "publish_work_part" if label == "A" else "apply_shared_work"
-                    args = {"peer": jobs[other].id, "path": "part.txt"}
-                    if label == "B":
-                        part = next(m for m in seen if m["kind"] == "project/heard_part")
-                        args["artifact"] = part["artifact"]
-                        assert "content" not in part and "base_text" not in part
-                else:
-                    name, args = "create_file", {"path": f"wait-{label}-{turn}", "content": label}
-                return ModelResponse(usage=usage, tool_calls=[ToolCall(name=name, arguments=args)])
-
-        return cli._session_runtime_service(cli.WorkspaceServices(repo), task, provider=Model())
-
-    runner = ProjectRunner(service, environment)
-
-    def advance(label):
-        j = store.projects.task(project.id, jobs[label].id)
-        if j.approval_id:
-            ApprovalService(store).decide_current(j.approval_id, approved=True, source="test")
-        claimed = store.projects.claim(lease, {other.id for k, other in jobs.items() if k != label})
-        assert claimed and claimed.id == j.id
-        runner._drive(lease, project, claimed)
-        j = store.projects.task(project.id, j.id)
-        assert j.status == JobStatus.WAITING, (label, j.status, j.reason)
-        return store.get_effect(store.get_approval(j.approval_id).effect_id).tool_name
-
-    for label in ("A", "B"):
-        jobs[label] = store.projects.submit(
-            project.id,
-            label,
-            TaskSpec(goal=label, checks=((sys.executable, "verify-answer.py", label),)),
-        )
-        for _ in range(4):
-            if advance(label) == "create_file":
-                break
-        else:
-            pytest.fail("worker did not reach first edit")
-    assert advance("B") == ("offer_work_part" if shared else "send_peer_note")
-    assert advance("B") == "create_file"
-    assert advance("A") == ("accept_work_part" if shared else "send_peer_note")
-    assert advance("A") == "create_file"
-    if shared:
-        assert advance("A") == "publish_work_part"
-        assert advance("A") == "create_file"
-        assert advance("B") == "apply_shared_work"
-        assert advance("B") == "create_file"
-        recipient = store.list_workspaces(jobs["B"].session_id)[0]
-        assert (recipient.effective_root / "part.txt").read_text() == "owned by A\n"
-        record = next(c for c in store.list_changes(recipient.id) if c.path == "part.txt")
-        effect = store.get_effect(record.effect_ids[-1])
-        assert effect.tool_name == "apply_shared_work" and effect.file_preconditions
-        assert effect.status == "succeeded"
-    else:
-        assert "project/heard_note" in notices["A"]
-    assert all("project/peer_brief" in v for v in notices.values())
-
-
-@pytest.mark.parametrize("mode", ["receipt_optional_v1", "receipt_required_v1"])
-def test_interface_receipt_scopes_write_gate_across_approvals(repo: Path, mode: str) -> None:
-    source = "class Editor:\n    def edit_file(self, path):\n        return path\n"
-    (repo / "api.py").write_text(source)
-    git(repo, "add", "api.py")
-    git(repo, "commit", "-qm", "interface fixture", "--", "api.py")
-    projection, _ = initialization(repo, coordination=mode)
-    store = SQLiteStore(repo / ".patchloop" / "patchloop.db")
-    project = store.projects.get(projection["project_id"])
-    service = ProjectService(store)
-    lease = store.projects.acquire(project.id, "receipt-test", 600)
-    jobs, requests = {}, {"A": 0, "B": 0}
-    held = mode == "receipt_required_v1"
-    usage = ModelUsage(
-        input_tokens=20,
-        output_tokens=8,
-        cost_status="estimated",
-        input_tokens_reported=True,
-        output_tokens_reported=True,
-    )
-
-    def environment(task: Task) -> SessionService:
-        label = task.goal.splitlines()[0]
-
-        class Model:
-            name = "receipt-script"
-            binding = project.execution.provider
-
-            def complete(self, messages, tools):
-                assert "respond_interface" in {tool.name for tool in tools}
-                turn = requests[label]
-                requests[label] += 1
-                if label == "A" and turn == 0:
-                    name, args = (
-                        "replace_text",
-                        {
-                            "path": "api.py",
-                            "old_text": "def edit_file(",
-                            "new_text": "def edit_files(",
-                        },
-                    )
-                elif label == "B" and turn == 0:
-                    name, args = "read_file", {"path": "api.py"}
-                elif label == "B" and turn in (1, 4):
-                    name, args = (
-                        "replace_text",
-                        {
-                            "path": "api.py",
-                            "old_text": "return path",
-                            "new_text": "return str(path)",
-                        },
-                    )
-                elif label == "B" and turn == 3:
-                    notices = [
-                        json.loads(m.content.split("\n", 1)[1])
-                        for m in messages
-                        if m.role == "user"
-                        and m.content.startswith("[Parallel project observation")
-                    ]
-                    notice = next(n for n in notices if n["kind"] == "project/interface_notice")
-                    name, args = (
-                        "respond_interface",
-                        {
-                            "interface_id": notice["interface_id"],
-                            "depends_on": "path is passed to editor",
-                            "plan": "retain the conversion at the shared entry",
-                            "joint_check": "multiple paths converted once",
-                        },
-                    )
-                else:
-                    name, args = "create_file", {"path": f"marker-{label}{turn}", "content": label}
-                return ModelResponse(usage=usage, tool_calls=[ToolCall(name=name, arguments=args)])
-
-        return cli._session_runtime_service(cli.WorkspaceServices(repo), task, provider=Model())
-
-    runner = ProjectRunner(service, environment)
-
-    def advance(label):
-        j = store.projects.task(project.id, jobs[label].id)
-        if j.approval_id:
-            ApprovalService(store).decide_current(j.approval_id, approved=True, source="test")
-        claimed = store.projects.claim(lease, {other.id for k, other in jobs.items() if k != label})
-        assert claimed and claimed.id == j.id
-        runner._drive(lease, project, claimed)
-        j = store.projects.task(project.id, j.id)
-        assert j.status == JobStatus.WAITING, (j.reason, label, requests)
-        return store.get_effect(store.get_approval(j.approval_id).effect_id).tool_name
-
-    for label in ("A", "B"):
-        jobs[label] = store.projects.submit(
-            project.id,
-            label,
-            TaskSpec(goal=label, checks=((sys.executable, "verify-answer.py", label),)),
-        )
-        for _ in range(5):
-            if advance(label) == "replace_text":
-                break
-        else:
-            pytest.fail("did not reach a proposed edit")
-        assert advance(label) == "create_file"
-    target = store.list_workspaces(jobs["B"].session_id)[0].effective_root / "api.py"
-    assert ("return str(path)" in target.read_text()) == (not held)
-    events = store.list_events(jobs["B"].session_id)
-    writes = [e.data["outcome"] for e in events if e.type == "project/interface_write"]
-    assert writes == (["receipt_required"] if held else ["allowed_without_receipt"])
-    if held:
-        assert advance("B") == "respond_interface"
-        assert advance("B") == "replace_text"
-        assert advance("B") == "create_file"
-        assert "return str(path)" in target.read_text()
-        assert any(
-            e.type == "project/interface_peer_receipt"
-            for e in store.list_events(jobs["A"].session_id)
-        )
+    assert not any(e.type == "inbox/observation" for e in store.list_events(first.session_id))
+    service.projects.release(lease)
 
 
 def finish_worker(
@@ -1328,6 +972,10 @@ def finish_worker(
     edit: ToolCall | None = None,
     submitted: ProjectTask | None = None,
     at_edit_approval: Callable[[ProjectTask], None] | None = None,
+    calls: tuple[ToolCall, ...] = (),
+    review_calls: tuple[ToolCall, ...] | None = None,
+    second_review_calls: tuple[ToolCall, ...] | None = None,
+    sandbox: DockerSandbox | None = None,
 ) -> tuple[ProjectRunner, ProjectTask]:
     """Stop at the actual development/freeze boundary without a polling thread."""
     services = cli.WorkspaceServices(project.repository)
@@ -1351,7 +999,12 @@ def finish_worker(
                 ],
             )
         )
+    responses.extend(ModelResponse(usage=usage, tool_calls=[call]) for call in calls)
     responses.append(ModelResponse(content="Done", usage=usage))
+    for correction in (review_calls, second_review_calls):
+        if correction is not None:
+            responses.extend(ModelResponse(usage=usage, tool_calls=[call]) for call in correction)
+            responses.append(ModelResponse(content="Done", usage=usage))
 
     class Model(FakeProvider):
         binding = project.execution.provider
@@ -1377,7 +1030,10 @@ def finish_worker(
 
     model = Model(responses)
     runner = ProjectRunner(
-        service, lambda task: cli._session_runtime_service(services, task, provider=model)
+        service,
+        lambda task: cli._session_runtime_service(
+            services, task, provider=model, docker_sandbox=sandbox
+        ),
     )
     job = (
         repair
@@ -1386,7 +1042,7 @@ def finish_worker(
             project.id, label.replace(" ", "-"), TaskSpec(goal=label, checks=checks)
         )
     )
-    for _ in range(8):
+    for _ in range(8 + len(calls) + len(review_calls or ()) + len(second_review_calls or ())):
         service.projects.renew(lease, 600)
         others = (
             {other.id for other in service.projects.tasks(project.id) if other.id != job.id}
@@ -1411,6 +1067,938 @@ def finish_worker(
             at_edit_approval = None
         ApprovalService(service.store).decide_current(job.approval_id, approved=True, source="test")
     pytest.fail("worker did not finish")
+
+
+def test_worker_receives_registration_feedback_and_retries_before_delivery(repo, monkeypatch):
+    info, _ = initialization(repo, [], behavior_acceptance=None)
+    service = ProjectService(SQLiteStore(repo / ".patchloop" / "patchloop.db"))
+    project = service.projects.get(info["project_id"])
+    lease = service.projects.acquire(project.id, "test", 600)
+    goal = "Read the initial text"
+    path = "test_public_text.py"
+    argv = ["python", "-m", "pytest", "-q", path]
+    example = {
+        "requirement": goal,
+        "entries": ["file:tracked.txt"],
+        "expected": "initial",
+        "test_path": path,
+        "command": argv,
+    }
+    tool = "declare_behavior_check"
+    wrapped = ToolCall(
+        name=tool,
+        arguments={
+            "example": {
+                **example,
+                "command": [
+                    "sh",
+                    "-c",
+                    " ".join(argv),
+                ],
+            }
+        },
+    )
+    premature = ToolCall(name=tool, arguments={"example": example})
+    launcher = ToolCall(
+        name=tool, arguments={"example": {**example, "command": ["yarn", "test", path]}}
+    )
+    run = ToolCall(name="run_tests", arguments={"command": argv})
+    corrected = ToolCall(
+        name=tool, arguments={"example": {k: v for k, v in example.items() if k != "command"}}
+    )
+    feedback = {}
+    complete = FakeProvider.complete
+
+    def observe(self, messages, tools):
+        guidance = [m for m in messages if ACCEPTANCE_TEST_GUIDANCE in m.content]
+        assert [m.role for m in guidance] == ["system"]
+        if not self.requests:
+            registration = next(spec for spec in tools if spec.name == tool)
+            assert ACCEPTANCE_TEST_GUIDANCE not in registration.model_dump_json()
+        for message in messages:
+            if message.role == "tool" and message.tool_call_id in (
+                wrapped.id,
+                launcher.id,
+                premature.id,
+            ):
+                feedback.setdefault(message.tool_call_id, message.content)
+            if message.role == "user" and "Behavior handoff correction" in message.content:
+                feedback[message.content] = message.content
+        response = complete(self, messages, tools)
+        if response.tool_calls and response.tool_calls[0].id == corrected.id:
+            (worker,) = service.projects.tasks(project.id)
+            ref = next(
+                entry.ref
+                for entry in service.store.list_task_history(worker.runtime_id, kind="tool_result")
+                if entry.call_id == run.id
+            )
+            response = response.model_copy(
+                update={
+                    "tool_calls": [
+                        corrected.model_copy(
+                            update={"arguments": {**corrected.arguments, "run_ref": ref}}
+                        )
+                    ]
+                }
+            )
+        return response
+
+    monkeypatch.setattr(FakeProvider, "complete", observe)
+    runner, job = finish_worker(
+        service,
+        lease,
+        project,
+        goal,
+        (),
+        change=(
+            path,
+            "from pathlib import Path\ndef test_text():\n"
+            "    assert Path('tracked.txt').read_text().strip() == 'initial'\n",
+        ),
+        calls=(wrapped,),
+        review_calls=(launcher,),
+        second_review_calls=(premature, run, corrected),
+    )
+    assert "example.command" in feedback[wrapped.id]
+    assert "direct test runner" in feedback[wrapped.id]
+    assert "call declare_behavior_check again" in feedback[wrapped.id]
+    assert "choose_alternative" not in feedback[wrapped.id]
+    assert "yarn launcher" in feedback[launcher.id]
+    assert any("1/2" in k and "Shell-wrapped" in k for k in feedback)
+    assert any("2/2" in k and "yarn launcher" in k for k in feedback)
+    assert "run this exact argv and workdir first" in feedback[premature.id]
+    assert "call declare_behavior_check again" in feedback[premature.id]
+    job = advance_freeze(runner, lease, project, job)
+    assert job.status == JobStatus.READY, job.reason
+    (saved,) = job.manifest.behaviors
+    assert saved.observation.status == "passed" and saved.observation.call_id == run.id
+    assert advance_delivery(service, lease, job).status == JobStatus.DELIVERED
+    service.projects.release(lease)
+
+
+def test_worker_acceptance_replays_both_workers_and_requires_a_combined_public_call(repo):
+    api = (
+        "import json\nfrom pathlib import Path\n"
+        "def replay(name, forget=False):\n"
+        "    handler = json.loads(Path('commands.json').read_text())[name]\n"
+        "    if forget and handler == 'replay' and Path('forget.enabled').exists():\n"
+        "        return 'cleared'\n"
+        "    return 'replayed'\n"
+    )
+    (repo / "public_api.py").write_text(api)
+    (repo / "commands.json").write_text('{"repeat-command":"replay"}')
+    git(repo, "add", "public_api.py", "commands.json")
+    git(repo, "commit", "-qm", "public command registry", "--", "public_api.py", "commands.json")
+    info, _ = initialization(repo, [], behavior_acceptance=None)
+    store = SQLiteStore(repo / ".patchloop" / "patchloop.db")
+    service = ProjectService(store)
+    project = store.projects.get(info["project_id"])
+    assert project.behavior_acceptance == info["behavior_acceptance"] == "worker_v1"
+    lease = service.projects.acquire(project.id, "test", 600)
+
+    def behavior_calls(goal, filename, assertion, entries, *, joint=None):
+        argv = ["python", "-m", "pytest", "-q", filename]
+        return (
+            ToolCall(
+                name="create_file",
+                arguments={
+                    "path": filename,
+                    "content": (
+                        "from public_api import replay\n\ndef test_public_behavior():\n"
+                        f"    assert {assertion}\n"
+                    ),
+                },
+            ),
+            ToolCall(name="run_tests", arguments={"command": argv}),
+            ToolCall(
+                name="declare_behavior_check",
+                arguments={
+                    "example": {
+                        "requirement": goal,
+                        "expected": assertion,
+                        "entries": entries,
+                        "test_path": filename,
+                        "command": argv,
+                        "joint_entry": joint,
+                    }
+                },
+            ),
+        )
+
+    b_goal = "Clear history after one-shot replay"
+    a_goal = "Expose the renamed replay command"
+    old, new = "command:repeat-command", "command:cmd-repeat-last"
+    runner, b = finish_worker(
+        service,
+        lease,
+        project,
+        b_goal,
+        (),
+        change=("forget.enabled", "on"),
+        calls=behavior_calls(
+            b_goal, "test_forget.py", "replay('repeat-command', forget=True) == 'cleared'", [old]
+        ),
+    )
+    b = advance_freeze(runner, lease, project, b)
+    assert b.status == JobStatus.READY, b.reason
+    assert b.manifest.behaviors[0].observation.status == "passed"
+    runner, a = finish_worker(
+        service,
+        lease,
+        project,
+        a_goal,
+        (),
+        edit=ToolCall(
+            name="write_file",
+            arguments={
+                "path": "commands.json",
+                "content": '{"repeat-command":"replay","cmd-repeat-last":"v2"}',
+            },
+        ),
+        calls=behavior_calls(
+            a_goal, "test_rename.py", "replay('cmd-repeat-last') == 'replayed'", [old, new]
+        ),
+    )
+    a = advance_freeze(runner, lease, project, a)
+    assert a.status == JobStatus.READY, a.reason
+    b = advance_delivery(service, lease, b)
+    assert b.status == JobStatus.DELIVERED, b.reason
+    a = advance_delivery(service, lease, a)
+    assert a.status == JobStatus.REWORK, a.reason
+    initial = service.deliveries.history(a.id)[-1]
+    assert initial.failure_kind == "joint_check_required" and len(initial.verification_ids) == 2
+    assert initial.candidate_sha and initial.expected_sha == b.delivery_sha
+    repair = service.projects.task(project.id, a.repair_job_id)
+    assert old in repair.spec.plan_text and b_goal in repair.spec.plan_text
+    create_joint, run_joint, declare_joint = behavior_calls(
+        b_goal,
+        "test_joint.py",
+        "replay('cmd-repeat-last', forget=True) == 'cleared'",
+        [old, new],
+        joint=old,
+    )
+    fix_joint = ToolCall(
+        name="write_file",
+        arguments={
+            "path": "commands.json",
+            "content": '{"repeat-command":"replay","cmd-repeat-last":"replay"}',
+        },
+    )
+    rerun_joint = ToolCall(name=run_joint.name, arguments=run_joint.arguments)
+    runner, repair = finish_worker(
+        service,
+        lease,
+        project,
+        a_goal,
+        (),
+        repair=repair,
+        calls=(create_joint, run_joint, fix_joint, rerun_joint, declare_joint),
+    )
+    joint_runs = {
+        c.id: r.validation.exit_code
+        for c, r in store.list_committed_tool_calls(repair.runtime_id)
+        if c.name == "run_tests" and r.validation
+    }
+    assert joint_runs == {run_joint.id: 1, rerun_joint.id: 0}
+    repair = advance_freeze(runner, lease, project, repair)
+    assert repair.status == JobStatus.READY, repair.reason
+    waiting = advance_delivery(service, lease, a, before_publish=True)
+    assert waiting.status == JobStatus.WAITING, waiting.reason
+    before = service.deliveries.history(a.id)[-1]
+    assert len(before.verification_ids) == len(before.behaviors) == 3
+    ApprovalService(store).decide_current(waiting.approval_id, approved=True, source="test")
+    delivered = advance_delivery(ProjectService(SQLiteStore(store.path)), lease, waiting)
+    assert delivered.status == JobStatus.DELIVERED, delivered.reason
+    after = service.deliveries.history(a.id)[-1]
+    assert after.verification_ids == before.verification_ids
+    assert len({s.identity for s in after.behaviors}) == 3
+    checks = service._candidate_checks(after, [b, delivered])
+    assert all(check["status"] == "passed" for check in checks["behavior_checks"])
+    assert not checks["missing_combined_entries"]
+    assert service.git.project_head(repo, project.id) == after.candidate_sha
+    service.projects.release(lease)
+
+
+@pytest.mark.parametrize("recover", [False, True], ids=["blocked", "public-test"])
+def test_unverified_worker_can_recover_or_hand_off_a_candidate(repo, recover):
+    goal = "Expose the greeting as public output"
+    (repo / "public_api.py").write_text("def greeting():\n    return 'hello'\n")
+    git(repo, "add", "public_api.py")
+    git(repo, "commit", "-qm", "existing public greeting", "--", "public_api.py")
+    argv = ["python", "-m", "pytest", "-q", "test_greeting.py"]
+    review_calls = (
+        (
+            ToolCall(
+                name="create_file",
+                arguments={
+                    "path": "test_greeting.py",
+                    "content": (
+                        "from public_api import greeting\n\ndef test_greeting():\n"
+                        "    assert greeting() == 'hello'\n"
+                    ),
+                },
+            ),
+            ToolCall(name="run_tests", arguments={"command": argv}),
+            ToolCall(
+                name="declare_behavior_check",
+                arguments={
+                    "example": {
+                        "requirement": goal,
+                        "expected": "hello",
+                        "entries": ["api:greeting"],
+                        "test_path": "test_greeting.py",
+                        "command": argv,
+                    }
+                },
+            ),
+        )
+        if recover
+        else ()
+    )
+    info, _ = initialization(repo, [], behavior_acceptance=None)
+    store = SQLiteStore(repo / ".patchloop" / "patchloop.db")
+    service = ProjectService(store)
+    project = store.projects.get(info["project_id"])
+    lease = service.projects.acquire(project.id, "test", 600)
+    runner, job = finish_worker(
+        service,
+        lease,
+        project,
+        goal,
+        (),
+        calls=(
+            ToolCall(
+                name="declare_behavior_check",
+                arguments={"blocked_reason": "missing browser fixture"},
+            ),
+        ),
+        review_calls=review_calls,
+        second_review_calls=None if recover else (),
+    )
+    job = advance_freeze(runner, lease, project, job)
+    if recover:
+        assert job.status == JobStatus.READY, job.reason
+        assert job.manifest.behaviors[0].observation.status == "passed"
+    else:
+        assert job.status == JobStatus.READY and job.artifact_sha
+        assert job.manifest.behaviors[0].observation.status == "unverified"
+        job = advance_delivery(service, lease, job)
+        assert job.status == JobStatus.ATTENTION and "missing browser fixture" in job.reason
+        checks = service.result(project.id, [job.session_id])["sessions"][0]["candidate_checks"]
+        assert checks["candidate_sha"] == job.artifact_sha
+        assert checks["behavior_gaps"][job.id]["local_status"] == "unverified"
+    assert service.git.project_head(repo, project.id) == project.accepted_sha
+    service.projects.release(lease)
+
+
+def test_incomplete_candidate_keeps_code_and_rechecks_the_next_delivered_worker(repo):
+    info, _ = initialization(repo, [], behavior_acceptance=None)
+    service = ProjectService(SQLiteStore(repo / ".patchloop" / "patchloop.db"))
+    project = service.projects.get(info["project_id"])
+    lease = service.projects.acquire(project.id, "test", 600)
+    path = "test_draft.py"
+    runner, a = finish_worker(
+        service,
+        lease,
+        project,
+        "Include the draft",
+        (),
+        change=("draft.txt", "A"),
+        calls=(
+            ToolCall(
+                name="create_file",
+                arguments={
+                    "path": path,
+                    "content": "from pathlib import Path\ndef test_draft():\n"
+                    "    assert Path('draft.txt').exists()\n",
+                },
+            ),
+        ),
+        review_calls=(),
+        second_review_calls=(),
+    )
+    a = advance_freeze(runner, lease, project, a)
+    assert a.status == JobStatus.READY and a.artifact_sha
+    assert git(repo, "show", f"{a.input_ref}:draft.txt") == "A"
+    assert git(repo, "show", f"{a.input_ref}:{path}").startswith("from pathlib")
+    a = advance_delivery(service, lease, a)
+    assert a.status == JobStatus.ATTENTION and service.deliveries.claim(lease) is None
+    goal = "Include the checked change"
+    target = "test_peer.py"
+    runner, b = finish_worker(
+        service,
+        lease,
+        project,
+        goal,
+        (),
+        change=("peer.txt", "B"),
+        calls=(
+            ToolCall(
+                name="create_file",
+                arguments={
+                    "path": target,
+                    "content": "from pathlib import Path\ndef test_peer():\n"
+                    "    assert Path('peer.txt').read_text() == 'B'\n",
+                },
+            ),
+            ToolCall(
+                name="run_tests", arguments={"command": ["python", "-m", "pytest", "-q", target]}
+            ),
+            ToolCall(
+                name="declare_behavior_check",
+                arguments={
+                    "example": {
+                        "requirement": goal,
+                        "entries": ["peer"],
+                        "expected": "B",
+                        "test_path": target,
+                    }
+                },
+            ),
+        ),
+    )
+    b = advance_delivery(service, lease, advance_freeze(runner, lease, project, b))
+    assert b.status == JobStatus.DELIVERED, b.reason
+    a = advance_delivery(service, lease, a)
+    result = service.result(project.id, [a.session_id, b.session_id])
+    current = result["sessions"][0]["candidate_checks"]
+    assert result["status"] == "needs_attention" and result["commit"] is None
+    assert current["failure_kind"] == "behavior_handoff_incomplete"
+    assert current["behavior_gaps"][a.id]["local_status"] == "unverified"
+    assert [(item["owner"], item["status"]) for item in current["behavior_checks"]] == [
+        (b.id, "passed")
+    ]
+    sha = current["candidate_sha"]
+    assert (
+        git(repo, "show", f"{sha}:draft.txt") == "A" and git(repo, "show", f"{sha}:peer.txt") == "B"
+    )
+    assert service.git.project_head(repo, project.id) == b.delivery_sha != sha
+    assert service.deliveries.claim(lease) is None
+    service.projects.release(lease)
+
+
+def test_clean_candidate_reproduces_a_delivered_workers_broken_behavior(repo):
+    tests = {
+        "label.txt": "Room avatar",
+        "test_label.py": (
+            "from pathlib import Path\ndef test_label():\n"
+            "    assert Path('label.txt').read_text() == 'Room avatar'\n"
+        ),
+        "test_picture.py": (
+            "from pathlib import Path\ndef test_picture():\n"
+            "    assert Path('picture.svg').read_text() == '<svg/>'\n"
+        ),
+    }
+    for path, content in tests.items():
+        (repo / path).write_text(content)
+    git(repo, "add", "--", *tests)
+    git(repo, "commit", "-qm", "public accessible label and image checks", "--", *tests)
+    info, _ = initialization(repo, [], behavior_acceptance=None)
+    service = ProjectService(SQLiteStore(repo / ".patchloop" / "patchloop.db"))
+    project = service.projects.get(info["project_id"])
+    lease = service.projects.acquire(project.id, "test", 600)
+
+    def check(goal, path, entry, expected):
+        argv = ["python", "-m", "pytest", "-q", path]
+        return (
+            ToolCall(name="run_tests", arguments={"command": argv}),
+            ToolCall(
+                name="declare_behavior_check",
+                arguments={
+                    "example": {
+                        "requirement": goal,
+                        "entries": [entry],
+                        "expected": expected,
+                        "test_path": path,
+                        "command": argv,
+                    }
+                },
+            ),
+        )
+
+    label = "Preserve the accessible Room avatar label"
+    runner, first = finish_worker(
+        service,
+        lease,
+        project,
+        label,
+        (),
+        calls=check(label, "test_label.py", "ui:avatar-name", "Room avatar"),
+    )
+    first = advance_freeze(runner, lease, project, first)
+    assert first.status == JobStatus.READY and not first.manifest.paths, first.reason
+    picture = "Provide an SVG picture"
+    change_label = ToolCall(
+        name="write_file", arguments={"path": "label.txt", "content": "Room profile picture"}
+    )
+    runner, second = finish_worker(
+        service,
+        lease,
+        project,
+        picture,
+        (),
+        change=("picture.svg", "<svg/>"),
+        calls=(change_label, *check(picture, "test_picture.py", "ui:avatar-image", "SVG picture")),
+    )
+    second = advance_freeze(runner, lease, project, second)
+    assert (
+        second.status == JobStatus.READY
+        and second.manifest.behaviors[0].observation.status == "passed"
+    ), second.reason
+    first = advance_delivery(service, lease, first)
+    assert first.status == JobStatus.DELIVERED, first.reason
+    second = advance_delivery(service, lease, second)
+    assert second.status == JobStatus.REWORK, second.reason
+    initial, repeat = service.deliveries.history(second.id)
+    original = next(s for s in initial.behaviors if s.owner == first.id)
+    assert initial.failure_kind == repeat.failure_kind == "check_failed"
+    assert initial.failed_behavior == repeat.failed_behavior == original.identity
+    assert initial.candidate_sha == repeat.candidate_sha and repeat.reproduction_of == initial.id
+    assert repeat.session_id != initial.session_id and not initial.conflicts
+    assert service.git.project_head(repo, project.id) == first.delivery_sha
+    service.projects.release(lease)
+
+
+class _NativeFixtureSandbox(DockerSandbox):
+    """Exercise the managed receipt protocol with local fixture programs and real Git/SQLite."""
+
+    def __init__(self):
+        super().__init__(DockerSandboxConfig(image="native:fixture", user="1000:1000"))
+        self.invocations = []
+
+    def _resolve_image_id(self):
+        return "sha256:" + "a" * 64
+
+    def execute(self, command, repository, *, timeout_seconds, max_output_chars, workdir=None):
+        import os
+        import shutil
+
+        assert self._execution_id and self._command_started and self._command_finished
+        assert "native-commands" in repository.parts and (repository / ".git").read_bytes() == b""
+        args = list(command)
+        if args[0] == "gofmt" and not shutil.which("gofmt"):
+            args = [
+                sys.executable,
+                "-c",
+                "from pathlib import Path; import sys\n"
+                "for name in sys.argv[1:]:\n"
+                " p=Path(name); p.write_bytes(p.read_bytes().replace(b'x=1', b'x = 1'))",
+                *args[2:],
+            ]
+        elif args[0] == "python":
+            args[0] = sys.executable
+        self.invocations.append(command)
+        ident = ManagedCommandIdentity(
+            execution_id=self._execution_id,
+            backend="docker",
+            process_id=os.getpid(),
+            process_start_marker="fixture",
+        )
+        self._command_started(ident)
+        done = subprocess.run(
+            args, cwd=repository / (workdir or "."), capture_output=True, timeout=timeout_seconds
+        )
+        self._command_finished(ident.model_copy(update={"status": ManagedCommandStatus.EXITED}))
+        return SandboxResult(
+            exit_code=done.returncode,
+            output=(done.stdout + done.stderr).decode(),
+            backend="docker",
+            execution_id=self._execution_id,
+            managed_command_id=ident.id,
+            image_id=self._resolve_image_id(),
+        )
+
+
+@pytest.mark.parametrize("outcome", ["complete", "prepare_error", "command_error"])
+def test_parallact_preflight_requires_private_worker_receipt(repo, monkeypatch, outcome):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import parallact_sandbox
+    from parallact_preflight import probe_worker, run_preflight
+
+    from patchloop.workspace.native_commands import NativeCommandWorkspace
+
+    pin = git(repo, "rev-parse", "HEAD")
+    git(repo, "update-index", "--add", "--cacheinfo", f"160000,{pin},e")
+    git(repo, "commit", "-qm", "Record unavailable module")
+    sandbox = _NativeFixtureSandbox()
+    if outcome == "command_error":
+        argv = ["python", "-c", "import sys; sys.exit(7)"]
+        with pytest.raises(RuntimeError, match=r"executed command .*exit=7"):
+            probe_worker(repo, sandbox, argv)
+        assert sandbox.invocations == [argv]
+    elif outcome == "prepare_error":
+
+        def broken(*args):
+            raise ValueError("private checkout unavailable")
+
+        monkeypatch.setattr(NativeCommandWorkspace, "prepare", broken)
+        with pytest.raises(RuntimeError, match="private checkout unavailable"):
+            probe_worker(repo, sandbox, ["python", "-V"])
+        assert not sandbox.invocations
+    else:
+        command = ["python", "-c", "from pathlib import Path; assert Path('e').is_dir()"]
+        module = repo / "lib"
+        module.mkdir()
+        git(module, "init", "-q")
+        (module / "data.txt").write_bytes(b"pinned")
+        git(module, "add", ".")
+        git(
+            module, "-c", "user.name=Test", "-c", "user.email=t@example.org", "commit", "-qm", "lib"
+        )
+        module_pin = git(module, "rev-parse", "HEAD")
+        git(repo, "update-index", "--add", "--cacheinfo", f"160000,{module_pin},lib")
+        git(repo, "commit", "-qm", "Add local initialized module")
+        (module / "data.txt").write_bytes(b"private dirty data")
+        prepared = repo.parent / "prepared.json"
+        base = git(repo, "rev-parse", "HEAD")
+        prepared.write_text(json.dumps({"repository": str(repo), "base": base}), encoding="utf-8")
+        monkeypatch.setattr(parallact_sandbox, "ParallACTSandbox", lambda *_: sandbox)
+        proof = run_preflight(prepared, command)
+        assert proof["route"] == "project_worker_private_view" and proof["private_view"]
+        assert proof["effect_id"] and proof["approval_id"] and proof["command_id"]
+        assert proof["exit"] == 0 and proof["unavailable_submodules"] == {"e": pin}
+        assert sandbox.invocations == [command]
+        assert proof["base"] == base and not (repo / ".patchloop").exists()
+        assert (module / "data.txt").read_bytes() == b"private dirty data"
+
+
+def test_native_large_deletion_is_held_as_one_group_until_exact_review(repo):
+    original = b"test case\n" * 1172
+    (repo / "big.txt").write_bytes(original)
+    git(repo, "add", "big.txt")
+    git(repo, "commit", "--only", "-qm", "Large original", "--", "big.txt")
+    data, _ = initialization(repo, [], native_image="native:fixture")
+    store = SQLiteStore(repo / ".patchloop" / "patchloop.db")
+    service = ProjectService(store)
+    project = service.projects.get(data["project_id"])
+    lease = service.projects.acquire(project.id, "large-change", 600)
+    args = {"source_call": 1, "path_numbers": [1, 2]}
+    calls = (
+        ToolCall(
+            name="run_command",
+            arguments={
+                "command": [
+                    "python",
+                    "-c",
+                    "from pathlib import Path; Path('big.txt').unlink(); "
+                    "Path('new.txt').write_bytes(b'companion')",
+                ],
+                "write_paths": ["big.txt", "new.txt"],
+            },
+        ),
+        ToolCall(name="accept_command_changes", arguments=args),
+        ToolCall(
+            name="run_command",
+            arguments={
+                "command": [
+                    "python",
+                    "-c",
+                    "from pathlib import Path; lines=Path('big.txt').read_bytes().splitlines(); "
+                    "assert len(lines) == 1172 "
+                    "and not Path('new.txt').exists()",
+                ]
+            },
+        ),
+        ToolCall(name="inspect_command_changes", arguments={"source_call": 1, "path_number": 1}),
+        ToolCall(
+            name="read_file", arguments={"path": "big.txt", "start_line": 501, "end_line": 531}
+        ),
+        ToolCall(name="write_file", arguments={"path": "big.txt", "content": "test case\n" * 38}),
+        ToolCall(name="accept_command_changes", arguments={**args, "review_large_deletion": True}),
+    )
+    try:
+        _, job = finish_worker(
+            service,
+            lease,
+            project,
+            "Review bulk change",
+            (),
+            calls=calls,
+            sandbox=_NativeFixtureSandbox(),
+        )
+        observations = [store.get_tool_result(job.runtime_id, call.id) for call in calls]
+        summary = json.loads(observations[0].output)["native_changes"]
+        assert summary["status"] == "pending_acceptance" and "1172 -> 0" in str(summary)
+        assert not observations[1].success and "large_deletion" in observations[1].output
+        assert all(row.success for row in observations[2:5])
+        assert not observations[5].success and "1172 -> 38" in observations[5].output
+        assert observations[-1].success
+        effects = {e.provider_call_id: e for e in store.list_effects(job.runtime_id)}
+        accepted = effects[calls[-1].id]
+        assert accepted.consumed_exact_approval
+        assert len(accepted.action_descriptor.large_deletions) == 1
+        (handle,) = store.list_workspaces(job.session_id)
+        assert service.projects.get(project.id).accepted_sha == project.initial_sha
+        assert all(
+            effects[calls[5].id].id not in r.effect_ids for r in store.list_changes(handle.id)
+        )
+        assert not (handle.effective_root / "big.txt").exists()
+        assert (handle.effective_root / "new.txt").read_bytes() == b"companion"
+        assert {r.path for r in store.list_changes(handle.id) if accepted.id in r.effect_ids} == {
+            "big.txt",
+            "new.txt",
+        }
+        assert SQLiteStore(store.path).edit_reference_lines(job.runtime_id, "big.txt") == 0
+    finally:
+        service.projects.release(lease)
+
+
+def test_go_package_with_both_submodule_mount_aliases(repo, monkeypatch):
+    import os
+
+    image = os.environ.get("PATCHLOOP_PARALLACT_GO_TEST_IMAGE")
+    if not image:
+        pytest.skip(
+            "Set PATCHLOOP_PARALLACT_GO_TEST_IMAGE to a local Go image for live Docker mounts"
+        )
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from parallact_preflight import run_preflight
+
+    module = repo / "lib"
+    module.mkdir()
+    git(module, "init", "-q")
+    (module / "data.txt").write_bytes(b"committed")
+    git(module, "add", ".")
+    git(module, "-c", "user.name=Test", "-c", "user.email=t@example.org", "commit", "-qm", "lib")
+    oid = git(module, "rev-parse", "HEAD")
+    (module / "data.txt").write_bytes(b"uncommitted")
+    git(repo, "update-index", "--add", "--cacheinfo", f"160000,{oid},lib")
+    git(repo, "update-index", "--add", "--cacheinfo", f"160000,{oid},e")
+    (repo / "go.mod").write_bytes(b"module example.org/probe\n\ngo 1.18\n")
+    (repo / "pkg").mkdir()
+    (repo / "pkg/module_test.go").write_bytes(b"""package probe
+import ("errors"; "os"; "syscall"; "testing")
+func TestMounts(t *testing.T) {
+    for _, root := range []string{"/workspace", "/app"} {
+        name := root + "/lib/data.txt"
+        data, err := os.ReadFile(name)
+        if err != nil || string(data) != "committed" { t.Fatalf("pinned data: %s %v", data, err) }
+        for _, dest := range []string{name, root + "/e/attempt"} {
+            if err = os.WriteFile(dest, []byte("attempt"), 0644); !errors.Is(err, syscall.EROFS) {
+                t.Fatalf("expected read-only mount for %s, got %v", dest, err)
+            }
+        }
+    }
+}
+""")
+    git(repo, "add", "go.mod", "pkg")
+    git(repo, "commit", "-qm", "Probe both mounts from a parent Go package")
+    prepared = repo.parent / "prepared.json"
+    prepared.write_text(
+        json.dumps(
+            {
+                "repository": str(repo),
+                "base": git(repo, "rev-parse", "HEAD"),
+                "image": image,
+                "environment": {
+                    "HOME": "/tmp",
+                    "GOPATH": "/tmp/gopath",
+                    "GOCACHE": "/tmp/gocache",
+                    "GOTOOLCHAIN": "local",
+                },
+                "frozen_links": {},
+                "volumes": {},
+                "files": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    proof = run_preflight(prepared, ["go", "test", "-vet=off", "./pkg"])
+    assert proof["exit"] == 0 and proof["unavailable_submodules"] == {"e": oid}
+    assert (module / "data.txt").read_bytes() == b"uncommitted"
+
+
+@pytest.mark.parametrize("external", ["none", "before_install", "after_receipt"])
+def test_formatted_worker_source_has_an_exact_delivery_receipt(repo, external, monkeypatch):
+    for name in ("a.go", "b.go"):
+        (repo / name).write_text("package test\n\nvar x=0\n")
+    git(repo, "add", "a.go", "b.go")
+    git(repo, "commit", "--only", "-qm", "Go fixture", "--", "a.go", "b.go")
+    data, _ = initialization(repo, [], native_image="native:fixture")
+    service = ProjectService(SQLiteStore(repo / ".patchloop" / "patchloop.db"))
+    project = service.projects.get(data["project_id"])
+    lease = service.projects.acquire(project.id, "format-test", 600)
+    first, second = [
+        json.loads(CliRunner().invoke(app, ["session", "--repo", str(repo), "launch", goal]).stdout)
+        for goal in ("change both Go values", "add an independent feature")
+    ]
+    sandbox = _NativeFixtureSandbox()
+    if external == "before_install":
+        commit = SQLiteStore.commit_effect
+
+        def external_edit(store, effect, **kwargs):
+            if effect.tool_name == "run_command" and effect.status == "succeeded":
+                (handle,) = store.list_workspaces(first["session_id"])
+                (handle.effective_root / "a.go").write_text("external edit\n")
+            return commit(store, effect, **kwargs)
+
+        monkeypatch.setattr(SQLiteStore, "commit_effect", external_edit)
+    edits = [
+        ToolCall(
+            name="apply_patch",
+            arguments={"path": name, "edits": [{"old_text": "x=0", "new_text": "x=1"}]},
+        )
+        for name in ("a.go", "b.go")
+    ]
+    formatter = ToolCall(name="run_command", arguments={"command": ["gofmt", "-w", "a.go", "b.go"]})
+    worker, job = finish_worker(
+        service,
+        lease,
+        project,
+        "format",
+        (),
+        submitted=service.projects.task_for_session(first["session_id"]),
+        calls=(*edits, formatter),
+        sandbox=sandbox,
+    )
+    (fmt,) = [e for e in service.store.list_effects(job.runtime_id) if e.tool_name == "run_command"]
+    observed = service.store.get_tool_result(job.runtime_id, fmt.provider_call_id)
+    (handle,) = service.store.list_workspaces(job.session_id)
+    if external == "before_install":
+        assert observed and not observed.success and "No files installed" in observed.output
+        assert fmt.status == "failed" and "native_writes" not in fmt.reconciliation_evidence
+        assert "x=1" in (handle.effective_root / "b.go").read_text()
+    else:
+        assert observed and observed.success, (
+            observed.output if observed else "missing tool receipt"
+        )
+        receipt = fmt.reconciliation_evidence["native_writes"]
+        assert [f["path"] for f in receipt["files"]] == ["a.go", "b.go"]
+        assert all(f["before"] != f["after"] for f in receipt["files"])
+        original_edit = next(
+            e
+            for e in service.store.list_effects(job.runtime_id)
+            if e.edit_snapshot and e.edit_snapshot.path == "a.go"
+        )
+        restored = service.store.committed_edit_for_restore(
+            job.runtime_id, original_edit.provider_call_id, "a.go"
+        )
+        assert restored and restored[1], "formatting must supersede the earlier edit snapshot"
+    if external == "after_receipt":
+        (handle.effective_root / "a.go").write_text("external edit\n")
+    job = advance_freeze(worker, lease, project, job)
+    if external != "none":
+        assert job.status == JobStatus.ATTENTION and "a.go" in job.reason
+        assert (handle.effective_root / "a.go").read_text() == "external edit\n"
+        assert service.projects.get(project.id).accepted_sha == project.accepted_sha
+        return
+    assert job.status == JobStatus.READY, job.reason
+    job = advance_delivery(service, lease, job)
+    assert job.status == JobStatus.DELIVERED, job.reason
+    other, job2 = finish_worker(
+        service,
+        lease,
+        project,
+        "other",
+        (),
+        submitted=service.projects.task_for_session(second["session_id"]),
+        change=("other.txt", "independent"),
+        sandbox=sandbox,
+    )
+    job2 = advance_delivery(service, lease, advance_freeze(other, lease, project, job2))
+    assert job2.status == JobStatus.DELIVERED, job2.reason
+    for name in ("a.go", "b.go"):
+        assert "x = 1" in git(repo, "show", f"{job2.delivery_sha}:{name}")
+    assert git(repo, "show", f"{job2.delivery_sha}:other.txt") == "independent"
+    assert len(sandbox.invocations) == 1
+
+
+@pytest.mark.parametrize("outage", ["after_first_file", "while_replacing_second"])
+def test_native_proposal_isolated_until_accepted_and_recovers_after_partial_install(
+    repo, monkeypatch, outage
+):
+    from patchloop.persistence import native_writes
+    from patchloop.workspace.native_commands import private_root
+
+    data, _ = initialization(repo, [], native_image="native:fixture")
+    store = SQLiteStore(repo / ".patchloop" / "patchloop.db")
+    service = ProjectService(store)
+    project = service.projects.get(data["project_id"])
+    lease = service.projects.acquire(project.id, "native-recovery", 600)
+    sandbox = _NativeFixtureSandbox()
+    program = (
+        "from pathlib import Path\n"
+        "assert Path('tracked.txt').read_bytes() == b'initial\\n'\n"
+        "p=Path('scratch'); p.write_bytes(b'changed'); p.replace('tracked.txt')\n"
+        "Path('new.txt').write_bytes(b'created'); Path('extra.txt').write_bytes(b'proposal only')"
+    )
+    failures = []
+    installs = []
+    original_install = native_writes._install
+    publish = native_writes._publish_new_file
+    normal_commit = SQLiteStore.commit_effect
+
+    class PowerLoss(Exception):
+        pass
+
+    def interrupted_install(root, change, staging):
+        original_install(root, change, staging)
+        installs.append(change.path)
+        if outage == "after_first_file" and len(installs) == 1:
+            raise PowerLoss
+
+    def interrupted_publish(source, target):
+        if outage == "while_replacing_second" and target.name == "tracked.txt" and not failures:
+            assert not target.exists()
+            raise PowerLoss
+        publish(source, target)
+
+    def restart(store, effect, **kwargs):
+        try:
+            return normal_commit(store, effect, **kwargs)
+        except PowerLoss:
+            failures.append(effect.id)
+            assert store.get_effect(effect.id).status == "executing"
+            fresh_store = SQLiteStore(store.path)
+            native_writes.recover_install(fresh_store, effect.task_id, kwargs["lease_guard"])
+            native_writes.recover_install(fresh_store, effect.task_id, kwargs["lease_guard"])
+            return normal_commit(store, effect, **kwargs)  # Lost acknowledgement of the replay.
+
+    monkeypatch.setattr(native_writes, "_install", interrupted_install)
+    monkeypatch.setattr(native_writes, "_publish_new_file", interrupted_publish)
+    monkeypatch.setattr(SQLiteStore, "commit_effect", restart)
+    calls = (
+        ToolCall(
+            name="run_command",
+            arguments={"command": ["python", "-c", program], "write_paths": ["tracked.txt"]},
+        ),
+        ToolCall(name="inspect_command_changes", arguments={"source_call": 1, "path_number": 3}),
+        ToolCall(
+            name="run_command",
+            arguments={
+                "command": [
+                    "python",
+                    "-c",
+                    "from pathlib import Path; assert Path('tracked.txt').read_bytes()=="
+                    "b'initial\\n' and not Path('extra.txt').exists()",
+                ]
+            },
+        ),
+        ToolCall(
+            name="accept_command_changes", arguments={"source_call": 1, "path_numbers": [2, 3]}
+        ),
+        ToolCall(
+            name="accept_command_changes", arguments={"source_call": 1, "path_numbers": [2, 3]}
+        ),
+    )
+    worker, job = finish_worker(
+        service, lease, project, "use the selected files", (), calls=calls, sandbox=sandbox
+    )
+    assert len(failures) == 1 and installs == ["new.txt", "tracked.txt"]
+    assert len(sandbox.invocations) == 2
+    for call in calls:
+        result = store.get_tool_result(job.runtime_id, call.id)
+        assert result and result.success, result
+    first = store.get_tool_result(job.runtime_id, calls[0].id)
+    assert json.loads(first.output)["native_changes"]["status"] == "pending_acceptance"
+    assert "+changed" in store.get_tool_result(job.runtime_id, calls[1].id).output
+    (handle,) = store.list_workspaces(job.session_id)
+    assert not (handle.effective_root / "extra.txt").exists()
+    assert not (private_root(store.path, job.runtime_id) / "install.json").exists()
+    assert all(r.effect_ids == failures for r in store.list_changes(handle.id))
+    job = advance_delivery(service, lease, advance_freeze(worker, lease, project, job))
+    assert job.status == JobStatus.DELIVERED, job.reason
+    assert git(repo, "show", f"{job.delivery_sha}:tracked.txt") == "changed"
 
 
 def advance_freeze(
@@ -1463,6 +2051,39 @@ def advance_delivery(
     pytest.fail("candidate did not settle")
 
 
+@pytest.mark.parametrize("base_check,write", [(True, True), (False, False), (False, True)])
+def test_natural_session_has_no_implicit_checks(repo: Path, base_check: bool, write: bool) -> None:
+    info, approvals = initialization(repo, None if base_check else [])
+    assert info["status"] == "active"
+    assert ("workspace.verify" in approvals) == base_check
+    svc = ProjectService(SQLiteStore(repo / ".patchloop" / "patchloop.db"))
+    project = svc.projects.get(info["project_id"])
+    result = CliRunner().invoke(app, ["session", "--repo", str(repo), "launch", "my request"])
+    assert result.exit_code == 0, result.output
+    submitted = svc.projects.task(project.id, json.loads(result.stdout)["project_task_id"])
+    assert submitted.spec.prompt() == "my request" and submitted.spec.checks == ()
+    lease = svc.projects.acquire(project.id, "test", 600)
+    runner, job = finish_worker(
+        svc, lease, project, "my request", (), write=write, submitted=submitted
+    )
+    job = advance_freeze(runner, lease, project, job)
+    assert job.status == JobStatus.READY and job.manifest, job.reason
+    assert not job.manifest.verification_ids
+    if write:
+        assert job.manifest.plan_id
+        assert svc.store.get_commit_plan(job.manifest.plan_id).verification_id is None
+    job = advance_delivery(svc, lease, job)
+    assert job.status == JobStatus.DELIVERED, job.reason
+    (attempt,) = svc.deliveries.history(job.id)
+    assert not attempt.commands and not attempt.verification_ids
+    for task_id in (job.freeze_id, job.check_task_id, attempt.task_id):
+        assert all(e.tool_name != "workspace.verify" for e in svc.store.list_effects(task_id))
+    receipt = svc.result(project.id, [job.session_id])
+    assert receipt["commit"] == job.delivery_sha and receipt["accepted_checks"]["single"] == []
+    if write:
+        assert git(repo, "show", str(job.delivery_sha) + ":answer.txt") == "my request"
+
+
 @pytest.mark.parametrize("first", ["A", "B"])
 def test_joint_check_blocks_clean_merge_in_either_order_and_keeps_user_input(
     repo: Path, first: str
@@ -1506,9 +2127,9 @@ def test_joint_check_blocks_clean_merge_in_either_order_and_keeps_user_input(
             path = repo.parent / "joint.json"
             path.write_text(json.dumps([joint.model_dump(mode="json")]), encoding="utf-8")
             args += ["--joint-checks", str(path)]
-        result = cli_runner.invoke(
-            app, [*base, *args, "--", sys.executable, "verify-answer.py", label, f"{label}.txt"]
-        )
+        if label == "A":
+            args += ["--", sys.executable, "verify-answer.py", label, f"{label}.txt"]
+        result = cli_runner.invoke(app, [*base, *args])
         assert result.exit_code == 0, (result.output, result.exception)
         session_id = json.loads(result.stdout)["session_id"]
         job = service.projects.task_for_session(session_id)
@@ -1583,6 +2204,7 @@ def test_joint_check_blocks_clean_merge_in_either_order_and_keeps_user_input(
     assert not failed["conflicts"] and reproduced["reproduction_of"] == failed["id"]
     assert failed["candidate_checks"]["joint_status"] == "failed"
     assert all(r["status"] == "passed" for r in failed["candidate_checks"]["single"])
+    assert all(r["owner"] != jobs["B"].id for r in failed["candidate_checks"]["single"])
     assert git(repo, "rev-parse", project.ref) == delivered.delivery_sha
     # A new service has only persisted artifacts, inputs and candidate receipts.
     service = ProjectService(SQLiteStore(db))
@@ -2152,7 +2774,7 @@ def test_candidate_timeout_records_the_interrupted_check(
     job = advance_delivery(service, lease, job)
     (attempt,) = service.deliveries.history(job.id)
     assert job.status == JobStatus.ENVIRONMENT_ERROR and attempt.failure_kind == "check_timeout"
-    assert attempt.failed_command == argv and len(attempt.verification_ids) == 1
+    assert attempt.failed_command == argv and not attempt.verification_ids
     assert attempt.publication_id is None and job.delivery_sha is None
     assert git(repo, "rev-parse", project.ref) == project.initial_sha
 

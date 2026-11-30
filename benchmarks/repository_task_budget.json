@@ -1,0 +1,6 @@
+{
+  "max_steps": 300,
+  "max_seconds": 3000,
+  "max_context_tokens": 128000,
+  "max_cost_usd": null
+}

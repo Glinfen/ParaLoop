@@ -17,7 +17,7 @@ from patchloop.context.models import (
     HarnessCompactionState,
 )
 from patchloop.context.presentation import semantic_hash, timestamp_label
-from patchloop.domain import TaskBudget
+from patchloop.domain import TaskBudget, ToolResult
 from patchloop.memory.notes import TaskNoteContentV1
 from patchloop.prompt_cache.coordinator import PrefixBudget, retained_compression_tail
 from patchloop.prompt_cache.epoch import (
@@ -31,6 +31,7 @@ from patchloop.prompt_cache.epoch import (
 )
 from patchloop.providers.base import ModelMessage, ModelResponse, ProviderRequest
 from patchloop.providers.context_budget import ContextAdmission, admit_context, context_safety_units
+from patchloop.providers.continuation import ContinuationCodec
 from patchloop.providers.contracts import ProviderBinding
 
 MINIMUM_SUMMARY = json.dumps(
@@ -51,6 +52,15 @@ def instruction_for(mid: int | None, tiers: dict[str, int] | None = None) -> str
 
 def template_hash(mid: int | None, tiers: dict[str, int] | None = None) -> str:
     return hashlib.sha256(instruction_for(mid, tiers).encode()).hexdigest()
+
+
+def tool_facts_hash(
+    results: list[ToolResult], *, live_codec: ContinuationCodec | None = None
+) -> str:
+    """Project live receipts once. Committed receipts already have their storage values."""
+    receipts = (result.model_dump(mode="json") for result in results)
+    stored = list(receipts) if live_codec is None else [live_codec.to_storage(r) for r in receipts]
+    return semantic_hash({"results": stored})
 
 
 def compute_harness_budget(

@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+from typing import Annotated
 
 from pydantic import BaseModel, Field
+from pydantic.json_schema import SkipJsonSchema
 
 from patchloop.context.mutations import PreparedTaskMutation
+from patchloop.domain import ArgumentFailureDetails, ToolFailureV1
 from patchloop.memory.notes import TaskNoteContentV1, displayed_validity, file_hash
 from patchloop.tools.base import Tool, ToolContext, ToolInputModel
+from patchloop.tools.contracts import ToolContractError
 
 
 class WriteTaskNoteInput(ToolInputModel):
@@ -16,7 +20,12 @@ class WriteTaskNoteInput(ToolInputModel):
     expected_revision: int | None = Field(default=None, ge=1)
     kind: str = Field(pattern=r"^(hypothesis|decision|rejected_option|open_question|observation)$")
     text: str = Field(min_length=1, max_length=2_000)
-    source_refs: list[str] = Field(default_factory=list, max_length=8)
+    source_tool_calls: list[Annotated[int, Field(gt=0, strict=True)]] = Field(
+        default_factory=list, max_length=8,
+        description="Optional source_tool_call numbers from this task's tool results, in order.",
+    )
+    # Accept previously persisted calls during recovery without advertising raw references.
+    source_refs: SkipJsonSchema[list[str]] = Field(default_factory=list, max_length=8)
     related_todo_ids: list[str] = Field(default_factory=list)
     dependency_paths: list[str] = Field(default_factory=list)
     archive: bool = False
@@ -62,20 +71,35 @@ class WriteTaskNoteTool(Tool):
                 raise ValueError(
                     f"note revision conflict: current={previous.revision}, ref={previous.ref}"
                 )
-        for ref in request.source_refs:
-            store.read_history(context.task_id, ref, limit=1)
-        tool_sources = {
-            entry.ref: entry
-            for entry in store.list_task_history(context.task_id, kind="tool_result")
-            if entry.call_id is not None
-        }
-        supported = any(
-            (entry := tool_sources.get(ref)) is not None
-            and entry.call_id is not None
-            and (result := store.get_tool_result(context.task_id, entry.call_id)) is not None
-            and result.success
-            for ref in request.source_refs
-        )
+        refs = list(dict.fromkeys(request.source_refs))
+        supported = False
+        if refs and request.source_tool_calls:
+            raise ValueError("choose only source_tool_calls for new note evidence")
+        try:
+            if refs:
+                for ref in refs:
+                    store.read_history(context.task_id, ref, limit=1)
+                supported = any(
+                    entry.ref in refs and entry.call_id is not None
+                    and (result := store.get_tool_result(context.task_id, entry.call_id))
+                    and result.success
+                    for entry in store.list_task_history(context.task_id, kind="tool_result")
+                )
+            elif request.source_tool_calls:
+                ordinals = list(dict.fromkeys(request.source_tool_calls))
+                sources = store.note_tool_sources(context.task_id, ordinals)
+                refs = [sources[n][0] for n in ordinals]
+                supported = any(sources[n][1] for n in ordinals)
+        except KeyError as exc:
+            raise ToolContractError(ToolFailureV1(
+                code="invalid_evidence_ref", phase="precondition", category="input",
+                message="This note source does not identify a recorded result in this task.",
+                field_paths=["source_refs" if request.source_refs else "source_tool_calls"],
+                resource_key="task_history", backend_invoked=True, effect_certainty="confirmed",
+                details=ArgumentFailureDetails(next_action=(
+                    "Select the source_tool_call number shown in a tool result, or omit sources."
+                )),
+            )) from exc
         plan_ids = set() if context.plan is None else {item.id for item in context.plan.items}
         if not set(request.related_todo_ids).issubset(plan_ids):
             raise ValueError("related_todo_ids must belong to the current task plan")
@@ -87,7 +111,7 @@ class WriteTaskNoteTool(Tool):
             dependencies[path.relative_to(context.repository).as_posix()] = file_hash(
                 path.read_bytes()
             )
-        refs = request.source_refs or [f"model-call:{context.call_id or 'unknown'}"]
+        refs = refs or [f"model-call:{context.call_id or 'unknown'}"]
         note_data: dict[str, object] = {
             "revision": 1 if previous is None else previous.revision + 1,
             "kind": request.kind,

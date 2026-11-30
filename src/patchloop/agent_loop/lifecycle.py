@@ -195,6 +195,8 @@ class RuntimeLifecycle:
             project_instructions=task.execution.project_instructions,
             layered=task.execution.append_only_optimization == "layered_v1",
         )
+        if worker_instructions := self.gateway.context.worker_instructions:
+            messages.insert(-1, ModelMessage(role="system", content=worker_instructions))
         project_message = repository_instruction_message(task, self.gateway, messages)
         if project_message is not None:
             messages.insert(len(messages) - 1, project_message)

@@ -397,7 +397,12 @@ def initial_dialogue(resources: StoreResources, task: Task) -> tuple[list[Turn],
 
 
 def start_task(
-    resources: StoreResources, session_id: str, task: Task, *, expected_version: int
+    resources: StoreResources,
+    session_id: str,
+    task: Task,
+    *,
+    expected_version: int,
+    initial_observation: str | None = None,
 ) -> Task:
     safe = codec.redacted_task(resources, task)
     with connect_write(resources.path) as connection:
@@ -430,6 +435,18 @@ def start_task(
             task_id=bound.id,
             data={"outcome": bound.outcome.value, "condition": bound.runtime_condition.value},
         )
+        if initial_observation is not None:
+            journal.append_once_tx(
+                resources,
+                connection,
+                bound,
+                "inbox/observation",
+                "startup",
+                {
+                    "available_step": 0,
+                    "content": resources.redactor.redact_text(initial_observation),
+                },
+            )
         return bound
 
 
@@ -810,7 +827,8 @@ def pending_step_messages(resources: StoreResources, task_id: str, step: int) ->
     with connect(resources.path) as connection:
         rows = connection.execute(
             "SELECT e.payload_json FROM session_events e WHERE e.task_id=? "
-            "AND (e.type='inbox/queued' OR (e.type='developer/message' AND "
+            "AND (e.type IN ('inbox/queued','inbox/observation') OR "
+            "(e.type='developer/message' AND "
             "json_extract(e.payload_json,'$.data.added') IS NULL) OR "
             "(e.type='assistant/message' AND json_extract(e.payload_json,'$.data.interrupted')=1)) "
             "AND json_extract(e.payload_json,'$.data.available_step')<=? "

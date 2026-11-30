@@ -16,6 +16,7 @@ from patchloop.execution.models import ApprovalStatus, ExecutionStatus
 from patchloop.persistence_contracts import LeaseConflict, StaleVersion
 from patchloop.project.delivery import ProjectIntegrator
 from patchloop.project.integration import ArtifactFreezer
+from patchloop.project.intent import startup_observation
 from patchloop.project.models import (
     Dispatcher,
     JobStatus,
@@ -229,6 +230,8 @@ class ProjectRunner:
                     job.spec.prompt(),
                     task_id=job.runtime_id,
                     execution=project.execution,
+                    budget=project.task_budget,
+                    initial_observation=startup_observation(self.service, project, job),
                 )
             self.projects.assert_current(lease)
             if self.projects.task(project.id, job.id).cancel_requested:
@@ -357,7 +360,8 @@ class ProjectRunner:
                     ExecutionStatus.WAITING_FOR_APPROVAL,
                 }
                 and (
-                    e.lease_expires_at > now() if e.lease_expires_at is not None
+                    e.lease_expires_at > now()
+                    if e.lease_expires_at is not None
                     else locking.occupied(locking.session_path(self.store.path, e.session_id))
                 )
                 for e in executions

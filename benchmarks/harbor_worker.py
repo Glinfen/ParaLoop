@@ -141,15 +141,9 @@ def worker_execution(protocol: dict) -> TaskExecutionConfig:
 
 
 def worker_budget(protocol: dict) -> TaskBudget:
-    return TaskBudget.for_new_task(
-        **{
-            "max_context_tokens": 128000,
-            "max_steps": 300,
-            "max_seconds": 3000,
-            "max_cost_usd": None,
-            **protocol.get("patchloop_budget_overrides", {}),
-        }
-    )
+    from run_swe_rebench import repository_benchmark_budget
+
+    return repository_benchmark_budget(protocol.get("patchloop_budget_overrides"))
 
 
 def worker(manifest: Path, instruction: Path, output: Path) -> int:

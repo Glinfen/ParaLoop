@@ -226,6 +226,39 @@ def get_registered_tool_call(resources: StoreResources, task_id: str, call_id: s
     return ToolCall.model_validate_json(row["call_json"])
 
 
+def tool_call_id_for_history(resources: StoreResources, task_id: str, ref: str) -> str | None:
+    """Resolve a task's indexed tool history without reading its output."""
+    with connect(resources.path) as connection:
+        row = connection.execute(
+            """SELECT call_id FROM task_history
+               WHERE task_id = ? AND history_id = ?
+                 AND kind IN ('tool_request', 'tool_result', 'tool_diagnostic')""",
+            (task_id, ref.removeprefix("history:")),
+        ).fetchone()
+    return row["call_id"] if row else None
+
+
+def note_tool_sources(
+    resources: StoreResources, task_id: str, ordinals: list[int]
+) -> dict[int, tuple[str, bool]]:
+    """Resolve only committed, readable tool output in this task."""
+    if not ordinals:
+        return {}
+    placeholders = ",".join("?" for _ in ordinals)
+    with connect(resources.path) as connection:
+        rows = connection.execute(
+            f"""SELECT s.sequence, h.history_id, json_extract(c.result_json, '$.success')
+                FROM task_tool_sequences s
+                JOIN task_history h ON h.task_id=s.task_id AND h.call_id=s.call_id
+                JOIN tool_calls c ON c.task_id=s.task_id AND c.call_id=s.call_id
+                WHERE s.task_id=? AND h.source_key='tool-result:' || s.call_id
+                  AND h.kind='tool_result' AND h.readable=1
+                  AND h.content IS NOT NULL AND s.sequence IN ({placeholders})""",
+            (task_id, *ordinals),
+        ).fetchall()
+    return {int(seq): (f"history:{history_id}", bool(ok)) for seq, history_id, ok in rows}
+
+
 def append_history(
     resources: StoreResources,
     task_id: str,

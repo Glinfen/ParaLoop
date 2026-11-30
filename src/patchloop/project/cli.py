@@ -15,11 +15,12 @@ from uuid import uuid4
 import typer
 from pydantic import TypeAdapter
 
-from patchloop.domain import TaskExecutionConfig
+from patchloop.domain import TaskBudget, TaskExecutionConfig
 from patchloop.execution.approvals import ApprovalService
 from patchloop.execution.models import ApprovalStatus
 from patchloop.persistence import SQLiteStore
 from patchloop.persistence_contracts import ApprovalConflict, StaleVersion
+from patchloop.project.behavior_models import BehaviorPolicy
 from patchloop.project.models import (
     Checks,
     CoordinationMode,
@@ -106,35 +107,78 @@ def initialize(
     ctx: typer.Context,
     checks: Annotated[Path | None, typer.Option("--checks")] = None,
     command: Annotated[
-        list[str] | None, typer.Argument(help="One project regression command, after --.")
+        list[str] | None, typer.Argument(help="Optional initial revision check, after --.")
     ] = None,
     base: Annotated[str, typer.Option("--base")] = "HEAD",
     sandbox: Annotated[str, typer.Option("--sandbox")] = "docker",
+    sandbox_image: Annotated[str | None, typer.Option("--sandbox-image")] = None,
+    command_execution_policy: Annotated[
+        str, typer.Option("--command-execution-policy")
+    ] = "restricted_v1",
+    command_workdir_policy: Annotated[
+        str, typer.Option("--command-workdir-policy")
+    ] = "repository_root_v1",
     provider_profile: Annotated[str | None, typer.Option("--provider-profile")] = None,
     model: Annotated[str | None, typer.Option("--model")] = None,
     provider_config: Annotated[Path | None, typer.Option("--provider-config")] = None,
     env_file: Annotated[Path | None, typer.Option("--env-file")] = None,
-    coordination: Annotated[CoordinationMode | None, typer.Option("--coordination")] = None,
+    task_budget: Annotated[
+        Path | None,
+        typer.Option(
+            "--task-budget",
+            envvar="PATCHLOOP_PROJECT_TASK_BUDGET",
+            help="JSON task budget overrides for every development session in this project.",
+        ),
+    ] = None,
+    coordination: Annotated[
+        CoordinationMode | None,
+        typer.Option(
+            "--coordination",
+            help="Off disables the startup note. All enabled profiles use the same one-time note.",
+        ),
+    ] = None,
+    behavior_acceptance: Annotated[
+        BehaviorPolicy | None,
+        typer.Option(
+            "--behavior-acceptance",
+            help="Worker-authored candidate checks. New projects default to worker_v1.",
+        ),
+    ] = None,
 ) -> None:
     with project_errors():
         checkout: ProjectCheckout = ctx.obj
         service = checkout.service
-        if bool(command) == (checks is not None):
-            raise ValueError("supply one regression command after -- or a --checks JSON file")
+        if command and checks is not None:
+            raise ValueError("choose either a base check after -- or a --checks JSON file")
         regression = (
             Checks.model_validate_json(checks.read_bytes())
             if checks is not None
-            else Checks(checks=(tuple(command or ()),))
+            else Checks(checks=(tuple(command),) if command else ())
         )
         if sandbox not in {"local", "docker"}:
             raise ValueError("project sandbox must be local or docker")
+        if sandbox_image and sandbox != "docker":
+            raise ValueError("--sandbox-image requires the Docker sandbox")
         env_file = env_file.resolve(strict=True) if env_file else None
         binding = ProfileResolver().resolve(provider_profile, model, provider_config, env_file)
         execution = TaskExecutionConfig.for_new_task(
             provider=binding,
             sandbox_backend=sandbox,
+            command_execution_policy=command_execution_policy,
+            command_workdir_policy=command_workdir_policy,
             allowed_permissions=["read", "write", "execute"],
+            **({"sandbox_image": sandbox_image} if sandbox_image else {}),
         )
+        budget = None
+        if task_budget is not None:
+            overrides = json.loads(task_budget.read_bytes())
+            if not isinstance(overrides, dict) or overrides.keys() - TaskBudget.model_fields.keys():
+                raise ValueError(
+                    "task budget must be a JSON object containing only TaskBudget fields"
+                )
+            budget = TaskBudget.for_new_task(
+                context_budget_policy=execution.context_budget_policy, **overrides
+            )
         project = service.initialize(
             checkout.info.repository_root,
             base,
@@ -142,6 +186,8 @@ def initialize(
             execution,
             env_file,
             coordination=coordination,
+            behavior_acceptance=behavior_acceptance,
+            task_budget=budget,
         )
         emit(service.project_status(project))
         if project.status == ProjectStatus.WAITING:
@@ -175,7 +221,6 @@ def launch_session(
     scopes: list[str] | None = None,
 ) -> ProjectTask:
     project = checkout.project()
-    checks = Checks(checks=(tuple(command),)) if command else project.checks
     declarations = []
     for raw in scopes or ():
         kind, sep, rest = raw.partition(":")
@@ -187,8 +232,7 @@ def launch_session(
         )
     spec = TaskSpec(
         goal=goal,
-        checks=checks.checks,
-        check_paths=checks.check_paths,
+        checks=(tuple(command),) if command else (),
         scopes=tuple(declarations),
         joint_checks=TypeAdapter(tuple[JointCheck, ...]).validate_json(joint_checks.read_bytes())
         if joint_checks is not None

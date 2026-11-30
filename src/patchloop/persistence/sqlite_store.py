@@ -9,6 +9,7 @@ from typing import Any
 
 import patchloop.persistence.approvals as approvals
 import patchloop.persistence.checkpoints as checkpoints
+import patchloop.persistence.edit_sizes as edit_sizes
 import patchloop.persistence.effects as effect_ops
 import patchloop.persistence.executions as executions
 import patchloop.persistence.history as history
@@ -158,6 +159,9 @@ class SQLiteStore(SQLiteWorkspaceMixin):
     def get_tool_call_sequence(self, task_id: str, call_id: str) -> tuple[int, datetime]:
         return history.get_tool_call_sequence(self._resources, task_id, call_id)
 
+    def note_tool_sources(self, task_id: str, ordinals: list[int]) -> dict[int, tuple[str, bool]]:
+        return history.note_tool_sources(self._resources, task_id, ordinals)
+
     def get_registered_tool_call(self, task_id: str, call_id: str) -> ToolCall:
         return history.get_registered_tool_call(self._resources, task_id, call_id)
 
@@ -237,6 +241,9 @@ class SQLiteStore(SQLiteWorkspaceMixin):
     ) -> list[HistoryEntry]:
         return history.list_task_history(self._resources, task_id, kind=kind)
 
+    def tool_call_id_for_history(self, task_id: str, ref: str) -> str | None:
+        return history.tool_call_id_for_history(self._resources, task_id, ref)
+
     def get_history_cursor(self, task_id: str) -> int:
         return history.get_history_cursor(self._resources, task_id)
 
@@ -267,6 +274,9 @@ class SQLiteStore(SQLiteWorkspaceMixin):
 
     def effects_for_call(self, task_id: str, call_id: str) -> list[Effect]:
         return effect_ops.effects_for_call(self._resources, task_id, call_id)
+
+    def edit_reference_lines(self, task_id: str, path: str) -> int | None:
+        return edit_sizes.edit_reference_lines(self._resources, task_id, path)
 
     def committed_edit_for_restore(
         self, task_id: str, call_id: str, path: str
@@ -409,9 +419,20 @@ class SQLiteStore(SQLiteWorkspaceMixin):
     def list_turns(self, session_id: str, *, after_sequence: int = 0) -> list[Turn]:
         return sessions.list_turns(self._resources, session_id, after_sequence=after_sequence)
 
-    def start_task(self, session_id: str, task: Task, *, expected_version: int) -> Task:
+    def start_task(
+        self,
+        session_id: str,
+        task: Task,
+        *,
+        expected_version: int,
+        initial_observation: str | None = None,
+    ) -> Task:
         return sessions.start_task(
-            self._resources, session_id, task, expected_version=expected_version
+            self._resources,
+            session_id,
+            task,
+            expected_version=expected_version,
+            initial_observation=initial_observation,
         )
 
     def prepare_task_execution(self, task: Task) -> Task:

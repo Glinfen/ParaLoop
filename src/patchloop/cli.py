@@ -477,6 +477,7 @@ def _session_runtime_service(
     *,
     provider: RuntimeProvider | None = None,
     provider_event_observer: ProviderEventObserver | None = None,
+    docker_sandbox: DockerSandbox | None = None,
 ) -> SessionService:
     project = services.store.projects.for_session(task.session_id)
     if project and (
@@ -501,7 +502,12 @@ def _session_runtime_service(
                 if binding is not None and binding.profile_id != "legacy"
                 else _provider_from_env()
             )
-    sandbox = (
+    if docker_sandbox is not None and (
+        task.execution.sandbox_backend != "docker"
+        or docker_sandbox.config.image != task.execution.sandbox_image
+    ):
+        raise CliUsageError("sandbox must match the frozen task backend and image")
+    sandbox = docker_sandbox or (
         create_command_sandbox(
             task.execution, temp_directory=services.store.path.parent / "tmp" / task.id
         )
@@ -517,7 +523,34 @@ def _session_runtime_service(
         jedi_navigation=task.execution.python_navigation == "jedi_v1",
         python_index=task.execution.python_code_intelligence,
     )
-    gateway = ToolGateway(ToolContext(Path(task.repository), sandbox), tools, trace, policy)
+    if (
+        project
+        and task.execution.command_execution_policy == "sandboxed_argv_v1"
+        and isinstance(sandbox, DockerSandbox)
+    ):
+        from patchloop.tools.native_changes import (
+            AcceptCommandChangesTool,
+            InspectCommandChangesTool,
+        )
+
+        tools.extend([InspectCommandChangesTool(), AcceptCommandChangesTool()])
+    context = ToolContext(Path(task.repository), sandbox)
+    if project and project.behavior_acceptance == "worker_v1":
+        from patchloop.project.behavior import (
+            ACCEPTANCE_TEST_GUIDANCE,
+            DeclareBehaviorTool,
+            run_feedback,
+        )
+
+        job = services.store.projects.task_for_session(task.session_id or "")
+        if job is None or job.runtime_id != task.id:
+            raise CliUsageError("behavior handoff requires the original worker identity")
+        handoff = DeclareBehaviorTool(services.store, job)
+        tools.append(handoff)
+        context.worker_instructions = ACCEPTANCE_TEST_GUIDANCE
+        context.completion_feedback = lambda: handoff.completion_feedback(context.repository)
+        context.behavior_run_feedback = run_feedback
+    gateway = ToolGateway(context, tools, trace, policy)
     runtime = AgentRuntime(
         provider,
         gateway,
@@ -1203,7 +1236,7 @@ def launch_project_task(
     goal: Annotated[str, typer.Argument(help="Goal for a new, isolated project session.")],
     command: Annotated[
         list[str] | None,
-        typer.Argument(help="Task acceptance command after --. Defaults to the project's checks."),
+        typer.Argument(help="Optional acceptance command for this task, after --."),
     ] = None,
     request_id: Annotated[
         str | None, typer.Option("--request-id", help="Reuse this key when retrying a submission.")

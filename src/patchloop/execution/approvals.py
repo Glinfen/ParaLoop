@@ -207,6 +207,8 @@ def scope_approval(
     grant = None
     if scope_kind is not ApprovalScopeKind.ONCE:
         descriptor = effect.action_descriptor
+        if descriptor is not None and descriptor.large_deletions:
+            raise ValueError("a large deletion requires a one-time approval of this exact diff")
         if descriptor is None:
             raise ValueError("scope authorization requires a normalized action descriptor")
         if descriptor.workspace_ref != task.repository or descriptor.session_id != task.session_id:
@@ -467,7 +469,14 @@ def build_approval(
         effect_fingerprint=effect.content_fingerprint(),
         arguments_fingerprint=effect.arguments_fingerprint,
         workspace_ref=task.repository,
-        action_summary=f"{effect.action_kind}:{effect.tool_name}:{arguments_digest}",
+        action_summary=(
+            (
+                "Review exact large deletion: "
+                + ", ".join(item.describe() for item in effect.action_descriptor.large_deletions)
+            )[:2000]
+            if effect.action_descriptor and effect.action_descriptor.large_deletions
+            else f"{effect.action_kind}:{effect.tool_name}:{arguments_digest}"
+        ),
         resource_summary=(
             f"workspace={task.repository}; resources={','.join(resources)}"
             if resources

@@ -183,6 +183,7 @@ def bound_tool_batch(
                     key: previous[key]
                     for key in (
                         "metadata",
+                        "source_tool_call",
                         "verification",
                         "verification_state",
                         "_tool_contract",
@@ -242,6 +243,7 @@ def bound_tool_batch(
         )
         if recoverable_calls is not None and result.call_id not in recoverable_calls:
             envelopes[-1].pop("history_ref", None)
+            envelopes[-1].pop("source_tool_call", None)
             envelopes[-1].update(source_recoverable=False, capture_incomplete=True)
         access = envelopes[-1].get("output_access")
         if isinstance(access, dict):

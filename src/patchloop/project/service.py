@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from patchloop.domain import (
+    TaskBudget,
     TaskExecutionConfig,
     TaskStatus,
 )
@@ -15,6 +16,8 @@ from patchloop.execution.policy import digest
 from patchloop.execution.policy_config import load_policy_configuration
 from patchloop.persistence import SQLiteStore
 from patchloop.persistence_contracts import LeaseConflict, StaleVersion
+from patchloop.project.behavior import result_status
+from patchloop.project.behavior_models import BehaviorPolicy, missing_joint
 from patchloop.project.checks import CheckFailure, check_result
 from patchloop.project.models import (
     Checks,
@@ -90,13 +93,19 @@ class ProjectService:
         env_file: Path | None = None,
         *,
         coordination: CoordinationMode | None = None,
+        behavior_acceptance: BehaviorPolicy | None = None,
+        task_budget: TaskBudget | None = None,
     ) -> Project:
         check_snapshot(checks)
         info = self.git.discover(root)
         self.git.require_merge_tree(info.repository_root)
         existing = self.projects.for_repository(info.identity)
         if coordination is None:
-            coordination = existing.coordination if existing else "off"
+            coordination = existing.coordination if existing else "intent_advisory_v1"
+        if behavior_acceptance is None:
+            behavior_acceptance = existing.behavior_acceptance if existing else "worker_v1"
+        if task_budget is None and existing is not None:
+            task_budget = existing.task_budget
         sha = (
             existing.initial_sha
             if existing and existing.base_selector == base
@@ -109,9 +118,15 @@ class ProjectService:
                 "sha": sha,
                 "checks": checks.model_dump(mode="json"),
                 "execution": execution.model_dump(mode="json"),
+                **({"task_budget": task_budget.model_dump(mode="json")} if task_budget else {}),
                 "policy": policy.fingerprint,
                 "env_file": str(env_file) if env_file else None,
                 **({"coordination": coordination} if coordination != "off" else {}),
+                **(
+                    {"behavior_acceptance": behavior_acceptance}
+                    if behavior_acceptance != "off"
+                    else {}
+                ),
             }
         )
         project = self.projects.register(
@@ -123,7 +138,9 @@ class ProjectService:
                 initial_sha=sha,
                 checks=checks,
                 execution=execution,
+                task_budget=task_budget,
                 coordination=coordination,
+                behavior_acceptance=behavior_acceptance,
                 env_file=env_file,
                 policy_fingerprint=policy.fingerprint,
                 config_digest=config,
@@ -291,8 +308,20 @@ class ProjectService:
                 session = self.store.get_session(session_id)
             except KeyError:
                 continue
-            if session.active_task_id in task_ids:
-                SessionService(self.store).cancel_task(session.active_task_id)
+            active = session.active_task_id
+            if active is None or active not in task_ids:
+                continue
+            try:
+                # The CLI and dispatcher may signal the same worker concurrently.
+                SessionService(self.store).request_cancel(
+                    session_id, request_id=f"project-cancel-{active}"
+                )
+            except StaleVersion:
+                # The job's cancellation is durable. Dispatch will revisit an active worker.
+                continue
+            except ValueError:
+                if self.store.get_session(session_id).active_task_id == active:
+                    raise
 
     def project_status(
         self, project: Project, jobs: list[ProjectTask] | None = None
@@ -310,6 +339,13 @@ class ProjectService:
         return {
             "project_id": project.id,
             "coordination": project.coordination,
+            "behavior_acceptance": project.behavior_acceptance,
+            "task_budget": (
+                project.task_budget
+                or TaskBudget.for_new_task(
+                    context_budget_policy=project.execution.context_budget_policy
+                )
+            ).model_dump(mode="json"),
             "max_workers": project.max_workers,
             "status": project.status,
             "phase": project.phase,
@@ -407,6 +443,8 @@ class ProjectService:
                     "request_id": job.request_id,
                     "status": job.status,
                     "reason": job.reason,
+                    "artifact_sha": job.artifact_sha,
+                    "input_ref": job.input_ref if job.artifact_sha else None,
                     "delivery_sha": job.delivery_sha,
                     "candidate_checks": self._candidate_checks(
                         self.deliveries.attempt(job.integration_id), jobs
@@ -435,13 +473,13 @@ class ProjectService:
                 {r.id: r for r in self.store.list_verifications(handles[0].id)} if handles else {}
             )
         by_command = {
-            tuple(r.command): r
+            (tuple(r.command), r.behavior_id): r
             for key in (attempt.verification_ids if attempt else ())
             if (r := (records or {}).get(key)) and r.head == sha
         }
 
         def receipt(command: tuple[str, ...]) -> dict[str, Any]:
-            found = by_command.get(command)
+            found = by_command.get((command, None))
             status = "not_run"
             if found:
                 try:
@@ -460,7 +498,7 @@ class ProjectService:
         single = [
             {"owner": source.owner, **receipt(argv)}
             for source in sources.values()
-            for argv in (source.single_commands or source.commands)
+            for argv in source.individual_commands
         ]
         joint = []
         cancelled = {j.session_id for j in jobs if j.status == JobStatus.CANCELLED}
@@ -490,6 +528,36 @@ class ProjectService:
                     }
                 )
         states = {r["status"] for r in joint}
+        behavior_checks = []
+        for case in attempt.behaviors if attempt else ():
+            record = by_command.get((case.command, case.identity))
+            outcome, detail = (
+                result_status(
+                    case.observation.test_kind or "",
+                    record.returncode,
+                    record.result_summary,
+                    case.command,
+                )
+                if record
+                else ("not_run", "")
+            )
+            behavior_checks.append(
+                {
+                    "owner": case.owner,
+                    "source_sha": case.revision,
+                    "behavior_id": case.identity,
+                    "example": case.example.model_dump(mode="json"),
+                    "participants": case.observation.participants,
+                    "local": case.observation.model_dump(mode="json"),
+                    "status": outcome,
+                    "detail": detail,
+                    "returncode": record.returncode if record else None,
+                    "failure_output": record.result_summary
+                    if record and outcome != "passed"
+                    else None,
+                    "verification_id": record.id if record else None,
+                }
+            )
         status = "pending"
         if not states:
             status = "not_registered"
@@ -508,6 +576,13 @@ class ProjectService:
             "single": single,
             "joint": joint,
             "joint_status": status,
+            "behavior_checks": behavior_checks,
+            "behavior_gaps": {
+                owner: gap.model_dump(mode="json") for owner, gap in attempt.behavior_gaps.items()
+            }
+            if attempt
+            else {},
+            "missing_combined_entries": missing_joint(attempt.behaviors) if attempt else {},
         }
 
     def task_status(self, job: ProjectTask) -> dict[str, Any]:

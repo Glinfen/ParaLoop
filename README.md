@@ -13,10 +13,10 @@ PatchLoop 默认以只读权限启动。文件写入和命令执行必须显式�
 
 一个任务还在改代码时，可以另开终端提交下一个任务。每次 `session launch` 都会创建独立会话并立即返回 `session_id`。每个项目默认最多同时开发 **8 个任务**。名额用满后，新任务按提交顺序排队。每个开发任务都有独立的 Git worktree，用户工作目录里未提交的改动保留在原处。
 
-**第一次使用**，在本功能分支的检出目录用 `python -m pip install -e .` 安装 PatchLoop，按下文准备沙箱和模型配置。进入已有提交的目标仓库，登记一条已经能通过的回归命令，再启动调度器。Git 需要支持 `merge-tree --write-tree`。下面以 Python 项目为例，`providers.toml` 和 `.env` 也可以使用绝对路径。
+**第一次使用**，在本功能分支的检出目录用 `python -m pip install -e .` 安装 PatchLoop，按下文准备沙箱和模型配置。进入已有提交的目标仓库，初始化项目并启动调度器。Git 需要支持 `merge-tree --write-tree`。`providers.toml` 和 `.env` 也可以使用绝对路径。
 
 ```bash
-patchloop project init --provider-config providers.toml --env-file .env -- python -m pytest -q
+patchloop project init --provider-config providers.toml --env-file .env
 patchloop project run --review
 ```
 
@@ -24,14 +24,16 @@ patchloop project run --review
 
 要调整并发数，可以在启动调度器时运行 `patchloop project run --review --max-workers 4`。这个正整数设置按项目保存，重启后沿用，可用 `patchloop project status` 的 `max_workers` 查看。冻结和集成各有一个独立名额，开发名额用满时也能继续验收、逐个发布已经就绪的任务。
 
-**开发时**，在两个终端分别运行下面的一条命令。两个终端可以在同一目录，也可以在该仓库的不同 worktree。示例中的测试路径应换成目标项目已有的验收用例。省略 `--` 及后面的命令会沿用项目回归检查。
+**开发时**，在两个终端分别提交自然语言需求。两个终端可以在同一目录，也可以在该仓库的不同 worktree。工作者自行选择、编写和运行测试，并根据结果继续开发。
 
 ```bash
-patchloop session launch "为导出命令增加 CSV 格式" -- python -m pytest -q tests/test_export.py
-patchloop session launch "修复空结果分页" -- python -m pytest -q tests/test_pagination.py
+patchloop session launch "为导出命令增加 CSV 格式"
+patchloop session launch "修复空结果分页"
 ```
 
-**取交付结果时**，下面的命令会把包含这批任务的已验证提交保存为普通本地分支。之后可以用熟悉的 Git 工具审查、合并或提 PR。
+如需检查起始版本，可在 `project init` 后加 `-- python -m pytest -q`，这条命令只对起始版本执行。某项任务需要固定的验收命令时，可在该次 `session launch` 后加 `-- python -m pytest -q tests/test_export.py`。
+
+**取交付结果时**，下面的命令会把包含这批任务的集成提交保存为普通本地分支。可以在该版本上统一验收、审查或提 PR。
 
 ```bash
 patchloop project status
@@ -41,9 +43,13 @@ git show --stat delivery/batch-1
 
 `result` 默认检查调用时队列中所有未取消的任务。要取其中一批，可以重复传 `--session SESSION_ID`。仍在处理时返回 `in_progress`，需要人工处理时返回 `needs_attention`，只有全部选定任务都已交付才会创建分支。已经存在的同名分支只有在指向同一提交时才能复用。脚本在提交任务前可自定 `--request-id`，网络中断后用同一标识和相同输入重试，会取回原会话。
 
-提交按队列逐个集成。每个候选版本都基于最新已交付提交，重跑项目回归，以及本任务和此前已交付任务的验收检查。遇到文本冲突或可复现的联合检查失败时，调度器最多派发一次定向修复。修复仍未通过，上一版已验证提交继续可用，`project status` 给出失败原因。隔离和集成分别沿用 [Git worktree](https://git-scm.com/docs/git-worktree) 和 [GitHub 合并队列](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue) 的做法。
+提交按队列逐个集成。新项目默认启用 `worker_v1`。每个工作者为用户要求登记一项可运行的行为测试，可直接复用已有用例。每次交付时，协调层在最新合并候选上重新运行本次和此前各方冻结的原始测试，以及用户显式登记且已到期的检查。若多方声明同一公开入口，集成工作者还要验证这些行为放在一起仍能工作。文本冲突、可复现的行为回归和缺少组合测试共用一次返工机会。需要排查时，`project status` 给出原因，最近成功交付的提交仍然可用。复现旧策略可在初始化时指定 `--behavior-acceptance off`。见[并行任务行为验收开发与回归记录](src/patchloop/project/WORKER_BEHAVIOR_ACCEPTANCE_PLAN.md)。
 
-要在开发期间收到提醒，新建项目时加 `--coordination intent_advisory_v1`。例如 A 提交时传 `--scope 'api:GET /reports=rename'`，B 传 `--scope 'api:GET /reports=extend'`。两者同时开发时，各自在下一次模型请求中看到这处潜在冲突，可以继续工作。工作者也可以在更新计划时声明范围。没有声明的任务照常运行。提醒默认关闭，已初始化项目沿用创建时的配置。
+隔离和集成分别沿用 [Git worktree](https://git-scm.com/docs/git-worktree) 和 [GitHub 合并队列](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue) 的做法。
+
+并行会话和普通会话共用主分支的执行循环、工具、审批恢复与步数预算。普通任务默认 20 步。仓库基准评测初始化新项目时，传入 `--task-budget /path/to/patchloop/benchmarks/repository_task_budget.json`。ParallACT、SWE-rebench 和 Harbor 基线共用该文件，默认每个开发会话 300 步、3000 秒。预算按项目冻结，`project status` 的 `task_budget` 显示实际值。ParallACT 的容器入口使用 [评测操作脚本](benchmarks/parallact_observer.py)，部署时将它作为 `/pilot/observer.py`，把预算文件放在同一目录，初始化成功后脚本会核对生效值。
+
+新项目默认开启启动提醒。A 先提交，B 开始开发时，如果 A 的工作仍未交付，B 的首轮模型请求会收到 A 的目标摘录、会话 ID 和快照时的状态。双方显式声明了同一目标的冲突操作时，提醒也会列出相应目标。A 之后的请求照常运行。B 后续看到的是同一份历史记录。审批恢复和重启沿用已记录的输入。项目可以通过 `--coordination off` 关闭提醒。此前保存的其他实验模式名称仍可读取，新启动的工作者统一采用这份启动提醒。
 
 要验证组合行为，给后提交的任务传 `--joint-checks joint.json`。下面的文件把 B 和 A 的会话关联起来。脚本应已存在于提交 B 时的已接受版本中，并能用断言验证两项功能一起工作。
 

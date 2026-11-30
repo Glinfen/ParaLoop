@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from contextvars import ContextVar
 from enum import StrEnum
 from functools import wraps
@@ -30,10 +31,12 @@ from patchloop.security import RiskLevel, SecretRedactor
 
 if TYPE_CHECKING:
     from patchloop.context.mutations import PreparedTaskMutation
+    from patchloop.domain import ToolResult
     from patchloop.execution.models import FileEffectPrecondition
     from patchloop.persistence import SQLiteStore
     from patchloop.sandbox import CommandSandbox
     from patchloop.workspace.models import ChangeRecord, WorkspaceHandle
+    from patchloop.workspace.native_commands import NativeCommandWorkspace
     from patchloop.workspace.ownership import ChangeOwnershipLedger
 
 
@@ -84,12 +87,17 @@ class ToolContext:
         # from model arguments or ordinary TaskExecutionConfig/CLI settings.
         self.command_approval_sandbox: CommandSandbox | None = None
         self.session_id = ""
+        self.worker_instructions = ""
+        self.completion_feedback: Callable[[], str | None] | None = None
+        self.behavior_run_feedback: Callable[[ToolResult], str | None] | None = None
         self.config_version = "1"
         self.workspace = workspace
         self.ledger = ledger
         self.effect_id: str | None = None
         self.edit_snapshot: FileEffectPrecondition | None = None
         self.workspace_change: ChangeRecord | None = None
+        self.native_workspace: NativeCommandWorkspace | None = None
+        self.native_workspace_required = False
         self.task_id: str = ""
         self.state_store: SQLiteStore | None = None
         self.layered_context = False
@@ -176,6 +184,7 @@ class Tool(ABC):
     name: str
     description: str
     input_model: type[BaseModel]
+    argument_retry_hint: str | None = None
     permission: PermissionLevel = PermissionLevel.READ
     scheduling: Literal["exclusive", "read_parallel"] = "exclusive"
     policy_state_optional = False

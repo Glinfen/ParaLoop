@@ -31,6 +31,7 @@ from patchloop.prompt_cache.diagnostics import CacheDiagnosticsSnapshot
 from patchloop.prompt_cache.epoch import CacheEpochSnapshot
 from patchloop.prompt_cache.publication import MemoryPublicationSnapshot
 from patchloop.providers.base import ModelMessage, ToolSpec
+from patchloop.providers.continuation import ContinuationCodec
 
 
 class ContextTurnInput(BaseModel):
@@ -222,6 +223,9 @@ class ContextFactsPort:
 
 
 class ContextHistoryPort(Protocol):
+    @property
+    def continuation_codec(self) -> ContinuationCodec: ...
+
     def get_history_cursor(self, task_id: str) -> int: ...
 
     def list_task_history(

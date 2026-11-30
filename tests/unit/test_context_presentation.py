@@ -42,7 +42,9 @@ def test_compact_todo_receipt_only_shows_changed_item(revision, changed):
         ],
         presentations=[
             ModelMessage(
-                role="tool", content=json.dumps({"metadata": {**labels, "environment": "verbose"}})
+                role="tool", content=json.dumps({
+                    "metadata": {**labels, "environment": "verbose"}, "source_tool_call": 7
+                })
             )
         ],
     )
@@ -51,6 +53,7 @@ def test_compact_todo_receipt_only_shows_changed_item(revision, changed):
     assert payload["revision"] == revision
     assert payload["plan_ref"] == f"plan:{revision}"
     assert payload["metadata"] == labels
+    assert payload["source_tool_call"] == 7
     assert payload["output"] is None
     assert result.output == raw
 
@@ -170,6 +173,7 @@ def test_all_feature_combinations_are_serializable_and_bounded() -> None:
         )
         envelope = json.loads(rendered)
         assert "history_ref" in envelope
+        assert envelope["source_tool_call"] == 3
         assert ("timestamp_label" in envelope["metadata"]) is features.message_timestamps
         assert ("toolcall_label" in envelope["metadata"]) is features.tool_call_counter
         assert ContextEngine.estimate_message(ModelMessage(role="tool", content=rendered)) < 700

@@ -1024,20 +1024,31 @@ class DockerSandbox(_ManagedSandboxBase):
         self._workspace_capacity_evidence: WorkspaceCapacityEvidence | None = None
         self._general_execution = False
         self._mask_directory: tempfile.TemporaryDirectory[str] | None = None
+        self._native_mount_view: Path | None = None
+        self._native_module_mounts: dict[str, Path] = {}
 
     def prepare_general_execution(self, repository: Path) -> dict[str, Any]:
         """Fail closed before approval/workload; never modify protected source files."""
+        return self.prepare_native_source(repository, frozenset())
+
+    def prepare_native_source(self, repository: Path, gitlinks: frozenset[str]) -> dict[str, Any]:
         user = self._effective_user()
         if self.config.network_enabled or user is None or int(user.split(":")[0]) == 0:
             raise SandboxError(
                 "general_execution_preflight: network=none and non-root user required"
             )
-        masks = self._protected_mounts(repository)
+        masks = self._protected_mounts(repository, gitlinks)
         image = self._resolve_image_id()
         self._general_execution = True
         return {"image": image, "config": self.config.model_dump(mode="json"), "masks": masks}
 
-    def _protected_mounts(self, repository: Path) -> list[tuple[str, bool]]:
+    def bind_native_modules(self, view: Path, mounts: dict[str, Path]) -> None:
+        self._native_mount_view = view.resolve(strict=True)
+        self._native_module_mounts = dict(mounts)
+
+    def _protected_mounts(
+        self, repository: Path, gitlinks: frozenset[str] = frozenset()
+    ) -> list[tuple[str, bool]]:
         from patchloop.execution.policy import (
             PolicyNormalizationError,
             ResourceKind,
@@ -1054,6 +1065,12 @@ class DockerSandbox(_ManagedSandboxBase):
         for base, dirs, files in os.walk(repository, followlinks=False, onerror=scan_error):
             for name in [*dirs, *files]:
                 path = Path(base) / name
+                relative = path.relative_to(repository).as_posix()
+                if relative in gitlinks:
+                    # The live entry is never copied, even if it is an untrusted link.
+                    if name in dirs:
+                        dirs.remove(name)
+                    continue
                 info = path.lstat()
                 if (
                     path.is_symlink()
@@ -1068,7 +1085,6 @@ class DockerSandbox(_ManagedSandboxBase):
                     raise SandboxError(
                         "general_execution_preflight: special workspace file unsupported"
                     )
-                relative = path.relative_to(repository).as_posix()
                 try:
                     ResourceSelector(kind=ResourceKind.PATH, value=relative)
                     denied = name.casefold() == "credentials.json"
@@ -1178,6 +1194,16 @@ class DockerSandbox(_ManagedSandboxBase):
                 arguments.extend(
                     ["--mount", f"type=bind,source={source},target=/workspace/{relative},readonly"]
                 )
+            if repository == self._native_mount_view:
+                for name, snapshot in self._native_module_mounts.items():
+                    if any(c in str(snapshot) + name for c in ',\r\n"'):
+                        raise SandboxError("unsupported submodule mount path")
+                    arguments.extend(
+                        [
+                            "--mount",
+                            f"type=bind,source={snapshot},target=/workspace/{name},readonly",
+                        ]
+                    )
         return arguments
 
     def build_command(

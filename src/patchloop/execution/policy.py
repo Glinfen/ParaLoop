@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from patchloop.execution.edit_size import LargeDeletion
 from patchloop.security import RISK_ORDER, PolicyDecision, RiskLevel, SecretRedactor
 
 if TYPE_CHECKING:
@@ -292,6 +293,8 @@ class ActionDescriptor(BaseModel):
     session_id: str
     resources: tuple[ResourceSelector, ...]
     arguments_fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+    native_write_paths: tuple[str, ...] = Field(default=(), exclude_if=lambda v: not v)
+    large_deletions: tuple[LargeDeletion, ...] = Field(default=(), exclude_if=lambda v: not v)
     resource_state_fingerprint: str = ""
     side_effect: bool
     risk: RiskLevel
@@ -302,6 +305,13 @@ class ActionDescriptor(BaseModel):
             raise ValueError("an action must declare resources")
         ordered = tuple(sorted(set(self.resources), key=lambda item: (item.kind, item.value)))
         object.__setattr__(self, "resources", ordered)
+        if self.native_write_paths and (
+            self.action is not PolicyAction.EXECUTE
+            or self.tool_name != "run_command"
+            or not set(self.native_write_paths)
+            <= {r.value for r in ordered if r.kind is ResourceKind.PATH}
+        ):
+            raise ValueError("native writes require exact paths in the command descriptor")
         return self
 
     @property
@@ -488,7 +498,8 @@ class ApprovalGrant(BaseModel):
         self, descriptor: ActionDescriptor, policy_version: str, config_version: str
     ) -> bool:
         return (
-            self.status == "active"
+            not descriptor.large_deletions
+            and self.status == "active"
             and self.remaining_uses != 0
             and (self.expires_at is None or self.expires_at > datetime.now(UTC))
             and self.workspace_ref == descriptor.workspace_ref
@@ -551,6 +562,15 @@ class PolicyEngine:
             [rule for rule in rules if rule.matches(descriptor, resource, policy_version)]
             for resource in descriptor.resources
         ]
+        if descriptor.native_write_paths:
+            edit = descriptor.model_copy(
+                update={"action": PolicyAction.EDIT, "risk": RiskLevel.MEDIUM}
+            )
+            for path in descriptor.native_write_paths:
+                target = ResourceSelector(kind=ResourceKind.PATH, value=path)
+                matches.append(
+                    [rule for rule in rules if rule.matches(edit, target, policy_version)]
+                )
         deny = sorted(
             {rule.id for group in matches for rule in group if rule.effect == PolicyRuleEffect.DENY}
         )
@@ -569,6 +589,9 @@ class PolicyEngine:
             decision = PolicyDecision.DENY
             selected = deny
             grant = None
+        elif descriptor.large_deletions:
+            grant = None
+            decision = PolicyDecision.REQUIRE_APPROVAL
         elif grant is None:
             sources = {
                 name: rank
@@ -593,7 +616,13 @@ class PolicyEngine:
         return PolicyEvaluation(
             decision=decision,
             risk=descriptor.risk,
-            reason=hard_reason or f"policy decision: {decision.value}",
+            reason=hard_reason
+            or (
+                "Exact large-deletion review required: "
+                + ", ".join(item.describe() for item in descriptor.large_deletions)[:1400]
+                if descriptor.large_deletions and decision is PolicyDecision.REQUIRE_APPROVAL
+                else f"policy decision: {decision.value}"
+            ),
             descriptor=descriptor,
             matched_rule_ids=tuple(sorted(set(selected))),
             matched_grant_id=None if grant is None else grant.id,

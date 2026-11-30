@@ -832,6 +832,45 @@ def test_exhausted_transport_preserves_retry_for_the_exact_frozen_request(tmp_pa
     assert [r.request_id for r in model.requests] == [request_id]
 
 
+def test_recovered_request_can_use_both_handoff_corrections(tmp_path):
+    from tests.unit.test_provider_gateway import FakeResponse, FakeTransport, make_gateway
+
+    binding = _binding(ProviderProtocol.CHAT_COMPLETIONS)
+    store = SQLiteStore(tmp_path / "handoff.db")
+
+    def service(provider):
+        context = ToolContext(tmp_path)
+        context.completion_feedback = lambda: "Register the focused behavior test."
+        return SessionService(
+            store, AgentRuntime(provider, ToolGateway(context, []), state_store=store)
+        )
+
+    failed = service(make_gateway(FakeTransport([FakeResponse(status_code=502)]), binding=binding))
+    session = failed.create(str(tmp_path))
+    task = failed.start_task(
+        session.id, "Verify the user entry", budget=TaskBudget.for_new_task(max_cost_usd=None)
+    )
+    assert failed.resume(session.id).runtime_condition is TaskRuntimeCondition.PAUSED
+    pending = store.get_checkpoint(task.id).pending_provider_request_id
+    assert pending
+
+    model = _ScriptedGateway(binding, [ModelResponse(content="Done") for _ in range(3)])
+    recovered = service(model)
+    assert recovered.resume(session.id).runtime_condition is TaskRuntimeCondition.PAUSED
+    assert not model.requests
+    result = recovered.resume(session.id, retry_provider_request_id=pending)
+    assert result.status is TaskStatus.COMPLETED, result.error
+    assert result.report.unknown_usage_attempts >= 1
+    first, second, third = model.requests
+    assert first.request_id == pending
+    for expected, request in enumerate((second, third), start=1):
+        assert any(
+            message.role == "user"
+            and f"Behavior handoff correction {expected}/2" in message.content
+            for message in request.messages
+        )
+
+
 @pytest.mark.parametrize("legacy_receipt", [False, True], ids=["new", "previous-version"])
 def test_http_authentication_refusal_can_resume_with_default_budget(tmp_path, legacy_receipt):
     from patchloop.sqlite_support import connect_write

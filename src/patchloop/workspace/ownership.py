@@ -29,6 +29,10 @@ class WorkspaceConflict(RuntimeError):
     code = "workspace_conflict"
 
 
+class NativeInputConflict(WorkspaceConflict):
+    """The sealed proposal was rejected before installing any files."""
+
+
 class VerificationChangedWorkspace(WorkspaceConflict):
     code = "verification_changed_workspace"
 

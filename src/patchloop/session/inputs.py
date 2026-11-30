@@ -215,10 +215,18 @@ class SessionInputService:
                 if position is not None:
                     updated_messages[position] = message
                     continue
-            else:
+            elif event.type in {"developer/message", "assistant/message"}:
                 message = ModelMessage(
                     role="assistant" if data.get("interrupted") else "developer",
                     content=data["content"],
+                )
+            else:
+                # Older checkpoints can reference structured observations with no text field.
+                content = data.get("content") or json.dumps(
+                    {"type": event.type, "data": data}, ensure_ascii=False
+                )
+                message = ModelMessage(
+                    role="tool_context", content=UntrustedContentGuard().inspect(content).safe_text
                 )
             self._append_messages(task, updated_messages, [message])
         self._append_messages(

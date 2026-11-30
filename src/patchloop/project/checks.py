@@ -81,6 +81,12 @@ def _probe(argv: tuple[str, ...]) -> bool:
 
 def _contains_check(git: GitAdapter, root: Path, revision: str, path: str, *, script: bool) -> bool:
     data = git.blob(root, revision, path)
+    return _contains_assertion(data, path, script=script)
+
+
+def _contains_assertion(
+    data: bytes, path: str, *, script: bool, python_item: tuple[str, ...] = ()
+) -> bool:
     if path.endswith(".py"):
         try:
             module = ast.parse(data)
@@ -111,7 +117,22 @@ def _contains_check(git: GitAdapter, root: Path, revision: str, path: str, *, sc
                 ):
                     pending.extend(ast.iter_child_nodes(node))
         else:
-            nodes = list(ast.walk(module))
+            selected: ast.AST = module
+            for component in python_item:
+                name = component.partition("[")[0]
+                item = next(
+                    (
+                        n
+                        for n in ast.iter_child_nodes(selected)
+                        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                        and n.name == name
+                    ),
+                    None,
+                )
+                if item is None:
+                    return False
+                selected = item
+            nodes = list(ast.walk(selected))
         return any(
             (isinstance(n, ast.Assert) and not isinstance(n.test, ast.Constant))
             or (
@@ -128,7 +149,9 @@ def _contains_check(git: GitAdapter, root: Path, revision: str, path: str, *, sc
         )
     return bool(
         re.search(
-            rb"(?m)^\s*(?:assert[.!_( ]|expect\(.+\)\.to\w+\("
+            rb"(?m)^\s*(?:assert[.!_( ]|(?:await\s+)?expect\(.+\)\.(?:not\.)?to\w+\("
+            rb"|(?:require|assert)\.\w+\(t,|t\.(?:Fatalf?|Errorf?|FailNow)\("
+            rb"|o\(.+\)\.(?:deepEquals|equals)\("
             rb"|(?:test\s+|\[\s+)[^;]+\|\|\s*exit\s+[1-9])",
             data,
         )
@@ -174,9 +197,13 @@ def _script_path(argv: tuple[str, ...], original: dict[str, str]) -> str:
 def bind_check_sources(
     git: GitAdapter, root: Path, candidate: str, sources: tuple[CheckSource, ...]
 ) -> None:
+    if not any(s.commands or s.paths for s in sources):
+        return
     trees = {candidate: git.tree_entries(root, candidate)}
     current = trees[candidate]
     for index, source in enumerate(sources):
+        if not source.commands and not source.paths:
+            continue
         if source.revision not in trees:
             trees[source.revision] = git.tree_entries(root, source.revision)
         original = trees[source.revision]
@@ -229,9 +256,9 @@ def bind_check_sources(
                     "unbound_check",
                     f"no independent executable assertion for {list(argv)} at {source.revision}",
                 )
-            if argv in (source.single_commands or source.commands):
+            if argv in source.individual_commands:
                 has_assertion = True
-        if index and not has_assertion:
+        if index and source.individual_commands and not has_assertion:
             raise CheckFailure(
                 "unbound_check", "task acceptance has only probes or collection commands"
             )

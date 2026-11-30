@@ -5,6 +5,8 @@ from pathlib import Path
 from patchloop.domain import TaskStatus
 from patchloop.execution.models import EffectStatus
 from patchloop.execution.policy import digest
+from patchloop.project.behavior import committed_test, frozen_handoff, read_test
+from patchloop.project.behavior_models import test_digest
 from patchloop.project.models import (
     ArtifactManifest,
     Dispatcher,
@@ -23,6 +25,7 @@ from patchloop.project.workspaces import (
     settled_workspace,
 )
 from patchloop.workspace.cli import prepare_session_workspace
+from patchloop.workspace.git import GitError
 from patchloop.workspace.models import (
     OwnershipKind,
     VerificationInput,
@@ -105,6 +108,24 @@ class ArtifactFreezer:
             and revision != self._no_change_base(reader)
         ):
             raise WorkspaceConflict("accepted project version changed after no-change verification")
+        manifest = self.job.manifest
+        if manifest and manifest.behaviors:
+            origin = manifest.behavior_revision(job.start_sha, revision)
+            for declaration in manifest.behaviors:
+                case = declaration.request.example
+                if case:
+                    try:
+                        committed_test(
+                            reader.git,
+                            handle.effective_root,
+                            origin,
+                            case.test_path,
+                            declaration.observation.test_digest,
+                        )
+                    except (ValueError, GitError) as exc:
+                        raise WorkspaceConflict(
+                            f"worker commit does not contain the registered test: {case.test_path}"
+                        ) from exc
         self.projects.transition(
             self.lease,
             self.job,
@@ -150,7 +171,14 @@ class ArtifactFreezer:
                 or not succeeded.issuperset(record.effect_ids)
                 or record.current_digest != record.agent_expected_digest
             ):
-                raise WorkspaceConflict(f"cannot attribute change to the completed worker: {path}")
+                reason = "ownership, effect identity or Git status differs"
+                if not record or not record.effect_ids:
+                    reason = "no successful file-write receipt"
+                elif record.current_digest != record.agent_expected_digest:
+                    reason = "content changed since the last recorded write"
+                raise WorkspaceConflict(
+                    f"cannot attribute change to the completed worker: {path} ({reason})"
+                )
             paths[path] = record.current_digest
         return paths, tuple(outputs)
 
@@ -164,16 +192,35 @@ class ArtifactFreezer:
             raise WorkspaceConflict("worker HEAD moved without a settled artifact commit")
         paths, outputs = self._inspect(workspace, handle)
         if job.manifest is None:
+            behaviors, gap = (
+                frozen_handoff(self.store, job, handle.effective_root)
+                if self.project.behavior_acceptance == "worker_v1"
+                else ((), None)
+            )
             self._save(
                 ArtifactManifest(
                     checked_base=handle.base_revision if paths else self._no_change_base(workspace),
                     paths=paths,
                     excluded_paths=outputs,
+                    behaviors=behaviors,
+                    behavior_gap=gap,
                     user_input=self.projects.freeze_user_input(job) if not job.repair_for else None,
                 )
             )
         elif job.manifest.paths != paths:
             raise WorkspaceConflict("worker paths or digests changed after artifact selection")
+        if self.project.behavior_acceptance == "worker_v1":
+            assert self.job.manifest
+            for item in self.job.manifest.behaviors:
+                case = item.request.example
+                if (
+                    case
+                    and test_digest(read_test(handle.effective_root, case.test_path))
+                    != item.observation.test_digest
+                ):
+                    raise WorkspaceConflict(
+                        "behavior test changed after declaration: " + case.test_path
+                    )
         if not paths:
             return self._no_change(workspace)
         accepted = {
@@ -193,7 +240,7 @@ class ArtifactFreezer:
         if (
             sorted(plan.paths) != sorted(paths)
             or plan.head != job.start_sha
-            or plan.verification_id not in manifest.verification_ids
+            or not manifest.matches_commit_verification(plan.verification_id)
         ):
             raise WorkspaceConflict("commit plan does not match the verified manifest")
         if manifest.plan_id != plan.id:
@@ -288,7 +335,7 @@ class ArtifactFreezer:
             or plan.workspace_id != handle.id
             or plan.head != self.job.start_sha
             or sorted(plan.paths) != sorted(manifest.paths)
-            or plan.verification_id not in manifest.verification_ids
+            or not manifest.matches_commit_verification(plan.verification_id)
         ):
             raise WorkspaceConflict("saved commit disagrees with the artifact manifest")
         original = plan.model_dump(mode="json")

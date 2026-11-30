@@ -1,5 +1,6 @@
 """Project recovery across admission, dispatcher replacement and prior runtime schemas."""
 
+import json
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -12,6 +13,7 @@ from patchloop.execution.models import ControlStatus, Effect
 from patchloop.execution.ownership import ExecutionOwnershipManager
 from patchloop.execution.policy import PolicyAction, PolicyRule, PolicyRuleEffect, ResourceKind
 from patchloop.persistence import SQLiteStore
+from patchloop.project.intent import startup_observation
 from patchloop.project.models import (
     ArtifactManifest,
     Checks,
@@ -187,6 +189,99 @@ def test_v11_upgrade_keeps_existing_session_and_task(tmp_path: Path) -> None:
     assert active(upgraded, tmp_path).status == ProjectStatus.ACTIVE
 
 
+@pytest.mark.parametrize("legacy", ["parallel_v12", "main_v12", "main_v13"])
+def test_both_published_v12_schemas_keep_their_existing_data(tmp_path: Path, legacy: str) -> None:
+    path = tmp_path / "previous.db"
+    store = SQLiteStore(path)
+    sessions = SessionService(store)
+    session = sessions.create(str(tmp_path))
+    task = sessions.start_task(session.id, "existing task")
+    if legacy == "parallel_v12":
+        project = active(store, tmp_path)
+        job = store.projects.submit(project.id, "original", TaskSpec(goal="existing job"))
+        missing = ["session_request_inputs", "session_window_nodes", "session_content"]
+    else:
+        missing = [
+            "project_integration_attempts",
+            "project_dispatchers",
+            "project_tasks",
+            "projects",
+        ]
+    with connect_write(path) as db:
+        for table in missing:
+            db.execute(f"DROP TABLE {table}")
+        db.execute(
+            "UPDATE patchloop_schema_migrations SET version=? WHERE component='runtime'",
+            (13 if legacy == "main_v13" else 12,),
+        )
+    upgraded = SQLiteStore(path)
+    assert upgraded.last_migration_backup
+    assert upgraded.get_task(task.id) == task
+    with connect_write(path) as db:
+        assert set(missing) <= {row[0] for row in db.execute("SELECT name FROM sqlite_master")}
+    if legacy == "parallel_v12":
+        assert upgraded.projects.task(project.id, job.id) == job
+        assert upgraded.projects.get(project.id).task_budget is None
+    else:
+        assert active(upgraded, tmp_path).status == ProjectStatus.ACTIVE
+
+
+def test_startup_observation_uses_only_earlier_unfinished_originals(tmp_path: Path) -> None:
+    from patchloop.project.models import IntentScope
+
+    service = ProjectService(SQLiteStore(tmp_path / "state.db"))
+    project = active(service.store, tmp_path)
+    jobs = service.projects
+    scope = IntentScope(kind="api", key="GET /reports", operation="rename")
+    a = jobs.submit(project.id, "a", TaskSpec(goal="Rename API", scopes=(scope,)))
+    cancelled = jobs.submit(project.id, "cancel", TaskSpec(goal="Discard"))
+    jobs.cancel(cancelled)
+    b = jobs.submit(
+        project.id,
+        "b",
+        TaskSpec(goal="Export", scopes=(scope.model_copy(update={"operation": "extend"}),)),
+    )
+    jobs.submit(project.id, "later", TaskSpec(goal="Must not appear"))
+    assert startup_observation(service, project, b) is None
+    for mode in (
+        "intent_advisory_v1",
+        "directed_v1",
+        "peer_notes_v1",
+        "shared_work_v1",
+        "receipt_optional_v1",
+        "receipt_required_v1",
+    ):
+        enabled = project.model_copy(update={"coordination": mode})
+        assert startup_observation(service, enabled, a) is None
+        assert (
+            startup_observation(service, enabled, b.model_copy(update={"repair_for": a.id})) is None
+        )
+        notice = json.loads(startup_observation(service, enabled, b))
+        assert [p["session"] for p in notice["sessions"]] == [a.session_id]
+        assert notice["sessions"][0]["declared_conflicts"] == [
+            {"kind": "api", "target": "GET /reports", "risk": "may_break_existing_use"}
+        ]
+    jobs.cancel(a)
+    assert startup_observation(service, enabled, b) is None
+
+
+def test_freeze_requires_evidence_for_each_requested_check(tmp_path: Path) -> None:
+    store = SQLiteStore(tmp_path / "state.db")
+    project = active(store, tmp_path)
+    jobs = store.projects
+    jobs.submit(project.id, "work", TaskSpec(goal="work", checks=(("check-a",), ("check-b",))))
+    lease = jobs.acquire(project.id, "dispatcher", 30)
+    claimed = jobs.claim(lease, set())
+    assert claimed is not None
+    job = jobs.transition(lease, claimed, status=JobStatus.FREEZING, phase="freeze")
+    manifest = ArtifactManifest(
+        checked_base=project.initial_sha, paths={"file": "digest"}, verification_ids=("first",)
+    )
+    job = jobs.transition(lease, job, manifest=manifest)
+    with pytest.raises(ProjectConflict, match="no eligible freeze"):
+        jobs.transition(lease, job, status=JobStatus.READY, artifact_sha="b" * 40)
+
+
 def test_previous_ready_record_is_adopted_for_freeze_only(tmp_path: Path) -> None:
     store = SQLiteStore(tmp_path / "state.db")
     project = active(store, tmp_path)
@@ -272,11 +367,14 @@ def test_running_cancel_waits_for_cleanup_and_keeps_other_task(tmp_path: Path) -
     )
     runner = ProjectRunner(service, lambda _: sessions)
     try:
-        service.cancel(project.id, job.id)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            signals = [pool.submit(service.cancel, project.id, job.id) for _ in range(2)]
+            assert all(f.result().cancel_requested for f in signals)
         runner._settle_cancels(lease, set())
         assert db.task(project.id, job.id).status == JobStatus.DEVELOPING
         pending = store.get_pending_control(job.runtime_id)
-        assert pending is not None
+        assert pending is not None and pending.id == f"project-cancel-{job.runtime_id}"
+        assert sum(e.type == "control.requested" for e in store.list_events(job.session_id)) == 1
         store.settle_control(
             pending.id,
             expected_version=pending.version,

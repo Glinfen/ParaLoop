@@ -256,7 +256,9 @@ def tool_observation_envelope(
             else:
                 break
         payload = {"diagnostic": diagnostic_data}
-    envelope: dict[str, object] = {"metadata": metadata, "result": payload, "history_ref": ref}
+    envelope: dict[str, object] = {
+        "metadata": metadata, "result": payload, "history_ref": ref, "source_tool_call": ordinal,
+    }
     if verification is not None:
         envelope["verification"] = verification.model_dump(mode="json")
     return json.dumps(
@@ -309,6 +311,7 @@ def recovery_tool_observation(
     envelope = {
         "_tool_contract": "recovery_v1",
         "metadata": metadata,
+        "source_tool_call": ordinal,
         "result": {"diagnostic": body},
         "history_ref": result_ref,
     }

@@ -230,6 +230,8 @@ class ToolFailureV1(BaseModel):
             "not_a_file": "file",
             "file_exists": "file",
             "file_precondition_changed": "file",
+            "large_deletion": "file",
+            "submodule_unavailable": "file",
             "source_not_committed": "file",
             "snapshot_unavailable": "file",
             "restore_conflict": "file",

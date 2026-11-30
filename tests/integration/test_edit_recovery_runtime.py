@@ -14,6 +14,7 @@ from patchloop.sandbox_output import CapturedOutput
 from patchloop.tools import (
     CreateFileTool,
     PermissionLevel,
+    ReadFileTool,
     ReadHistoryTool,
     ReplaceTextTool,
     RestoreFileTool,
@@ -53,6 +54,7 @@ def runtime_for(root, provider, store, *, sandbox=None, policy=None):
     gateway = ToolGateway(
         ToolContext(root, sandbox),
         [
+            ReadFileTool(),
             WriteFileTool(),
             ReplaceTextTool(),
             RestoreFileTool(),
@@ -77,6 +79,156 @@ def task_for(root, **config):
             **config,
         ),
     )
+
+
+def test_partial_read_cannot_replace_original_large_suite(tmp_path):
+    text = "".join(f"case-{i}\r\n" for i in range(1172))
+    path = tmp_path / "suite.txt"
+    path.write_bytes(text.encode())
+    candidate = "".join(text.splitlines(True)[500:538])
+    provider = FakeProvider(
+        [
+            response("partial", "read_file", path="suite.txt", start_line=501, end_line=531),
+            response("overwrite", "write_file", path="suite.txt", content=candidate),
+            ModelResponse(content="Done"),
+        ]
+    )
+    provider.binding = fixture_binding()
+    store = SQLiteStore(tmp_path / "state.db")
+    task = task_for(tmp_path)
+    result = runtime_for(tmp_path, provider, store).run(task)
+    assert result.status == TaskStatus.COMPLETED and not result.report.changed_files
+    assert store.get_tool_result(task.id, "partial").success
+    blocked = store.get_tool_result(task.id, "overwrite")
+    assert not blocked.success and blocked.failure.code == "large_deletion"
+    assert "1172 -> 38" in blocked.output and "@@" in blocked.output
+    assert len(blocked.failure.message) <= 2000
+    assert store.edit_reference_lines(task.id, "suite.txt") is None
+    assert path.read_bytes() == text.encode()
+
+
+@pytest.mark.parametrize("outcome", ["approve", "external", "unattended"])
+def test_large_reduction_cumulative_exact_approval_after_restart(tmp_path, monkeypatch, outcome):
+    from pathlib import Path
+
+    from patchloop.domain import TaskRuntimeCondition
+    from patchloop.execution.approvals import ApprovalService
+    from patchloop.execution.policy import ApprovalScopeKind
+
+    source = tmp_path / "suite.txt"
+    lines = [f"user line {i}\n" for i in range(400)]
+    source.write_bytes("".join(lines).encode())
+    partial, candidate = "".join(lines[:300]), "".join(lines[:200])
+    final = "small follow-up\n" + candidate
+    provider = FakeProvider(
+        [
+            response("partial", "write_file", path="suite.txt", content=partial),
+            response("held", "write_file", path="suite.txt", content=candidate),
+            response(
+                "review",
+                "write_file",
+                path="suite.txt",
+                content=candidate,
+                review_large_deletion=True,
+            ),
+            *(
+                [response("next", "write_file", path="suite.txt", content=final)]
+                if outcome == "approve"
+                else []
+            ),
+            ModelResponse(content="Done"),
+        ]
+    )
+    provider.binding = fixture_binding()
+    store = SQLiteStore(tmp_path / "state.db")
+    task = task_for(tmp_path, edit_recovery_policy="last_edit_v1")
+    result = runtime_for(tmp_path, provider, store).run(task)
+    assert result.runtime_condition == TaskRuntimeCondition.WAITING_FOR_APPROVAL, result.error
+    assert source.read_bytes() == partial.encode()
+    assert store.get_tool_result(task.id, "held").failure.code == "large_deletion"
+    assert store.edit_reference_lines(task.id, "suite.txt") == 400
+    effect = next(e for e in store.list_effects(task.id) if e.provider_call_id == "review")
+    (review,) = effect.action_descriptor.large_deletions
+    assert (review.reference_lines, review.before_lines, review.after_lines) == (400, 300, 200)
+    with pytest.raises(ValueError, match="one-time"):
+        ApprovalService(store).decide_current(
+            effect.approval_id,
+            approved=True,
+            source="operator",
+            scope_kind=ApprovalScopeKind.SESSION,
+        )
+    if outcome == "unattended":
+        monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+        import parallact_observer
+
+        monkeypatch.setattr(parallact_observer, "DB", store.path)
+        parallact_observer.approve(store, effect.approval_id)
+        assert store.get_approval(effect.approval_id).status == "denied"
+    else:
+        ApprovalService(store).decide_current(effect.approval_id, approved=True, source="operator")
+    if outcome == "external":
+        source.write_bytes(("external change\n" + partial).encode())
+    restarted = SQLiteStore(store.path)
+    result = runtime_for(tmp_path, provider, restarted).resume(
+        restarted.get_task(task.id), restarted.get_checkpoint(task.id)
+    )
+    if outcome == "approve":
+        assert (
+            result.status == TaskStatus.COMPLETED
+            and restarted.get_tool_result(task.id, "next").success
+        )
+        assert source.read_bytes() == final.encode()
+        assert restarted.edit_reference_lines(task.id, "suite.txt") == 200
+        assert restarted.get_effect(effect.id).edit_snapshot.original_content == partial
+    else:
+        assert (
+            source.read_bytes()
+            == (("external change\n" if outcome == "external" else "") + partial).encode()
+        )
+        assert restarted.edit_reference_lines(task.id, "suite.txt") == 400
+        assert restarted.get_effect(effect.id).status != "succeeded"
+
+
+def test_v14_task_survives_size_reference_migration(tmp_path):
+    import sqlite3
+
+    from patchloop.persistence.edit_sizes import record
+
+    database = tmp_path / "state.db"
+    store = SQLiteStore(database)
+    task = store.create_task(task_for(tmp_path))
+    with sqlite3.connect(database) as connection:
+        connection.execute("DROP TABLE task_edit_size_references")
+        connection.execute(
+            "UPDATE patchloop_schema_migrations SET version=14 WHERE component='runtime'"
+        )
+    migrated = SQLiteStore(database)
+    assert migrated.get_task(task.id).goal == task.goal
+    assert migrated.edit_reference_lines(task.id, "suite.txt") is None
+    with sqlite3.connect(database) as connection:
+        record(connection, task.id, "suite.txt", 400, None)
+        record(connection, task.id, "suite.txt", 300, 200)
+        assert connection.execute(
+            "SELECT original_lines,reference_lines FROM task_edit_size_references"
+        ).fetchone() == (400, 200)
+    migrated.delete_task(task.id)
+    assert migrated.edit_reference_lines(task.id, "suite.txt") is None
+
+
+def test_large_deletion_thresholds():
+    from patchloop.execution.edit_size import LargeDeletion
+
+    for before, after, blocked in (
+        (199, 0, False),
+        (200, 101, False),
+        (200, 100, True),
+        (501, 251, False),
+        (501, 250, True),
+        (200, 200, False),
+    ):
+        assert bool(LargeDeletion.inspect("a", "a\n" * before, "b\n" * after, None)) == blocked
+    assert LargeDeletion.inspect("new", None, "created", 1000) is None
+    assert LargeDeletion.inspect("same", "a\n", "a\n", 1000) is None
 
 
 def test_edit_observation_restore_file_combined_workflow(tmp_path, monkeypatch):
