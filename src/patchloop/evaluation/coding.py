@@ -228,6 +228,7 @@ class CodingBenchmarkRunner:
                 edit_recovery=self.execution.edit_recovery_policy == "last_edit_v1",
                 jedi_navigation=self.execution.python_navigation == "jedi_v1",
                 python_index=self.execution.python_code_intelligence,
+                multilingual_code_index=self.execution.multilingual_code_index,
                 command_execution_policy=self.execution.command_execution_policy,
             ),
             trace,
@@ -345,6 +346,7 @@ def _coding_tools(
     edit_recovery: bool = False,
     jedi_navigation: bool = False,
     python_index: bool = False,
+    multilingual_code_index: bool = False,
     command_execution_policy: str = "restricted_v1",
 ) -> list[Tool]:
     plan_tools: list[Tool] = (
@@ -353,7 +355,11 @@ def _coding_tools(
         else [UpdatePlanTool(), *([ReadHistoryTool()] if recovery else [])]
     )
     return [
-        *repository_tools(python_index=python_index, jedi_navigation=jedi_navigation),
+        *repository_tools(
+            python_index=python_index,
+            multilingual_code_index=multilingual_code_index,
+            jedi_navigation=jedi_navigation,
+        ),
         *plan_tools,
         CreateFileTool(),
         ApplyPatchTool(),

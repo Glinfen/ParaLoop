@@ -7,14 +7,20 @@ from patchloop.tools.readonly import ListFilesTool, ReadFileTool, SearchTextTool
 def repository_tools(
     *,
     python_index: bool = False,
+    multilingual_code_index: bool = False,
     jedi_navigation: bool = False,
     retrieval_profile: str = "legacy_v1",
 ) -> list[Tool]:
     result: list[Tool] = [ListFilesTool(), ReadFileTool(), SearchTextTool()]
-    if python_index:
+    if python_index or multilingual_code_index:
         from patchloop.tools.intelligence import SearchCodeTool
 
-        result.append(SearchCodeTool(retrieval_profile))
+        result.append(
+            SearchCodeTool(
+                retrieval_profile,
+                index_mode="multilingual" if multilingual_code_index else "python",
+            )
+        )
     if jedi_navigation:
         from patchloop.tools.navigation import NavigatePythonTool
 

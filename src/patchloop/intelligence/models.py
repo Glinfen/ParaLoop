@@ -9,11 +9,16 @@ import sys
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
+from typing import Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
 from patchloop.domain import utc_now
+
+CodeLanguage = Literal["python", "go", "java", "javascript", "typescript"]
+IndexMode = Literal["python", "multilingual"]
+PYTHON_PARSER_VERSION = f"python-ast-{sys.version_info.major}.{sys.version_info.minor}-v2"
 
 
 class SymbolKind(StrEnum):
@@ -21,6 +26,7 @@ class SymbolKind(StrEnum):
     CLASS = "class"
     FUNCTION = "function"
     METHOD = "method"
+    TYPE = "type"
 
 
 class CodeSymbol(BaseModel):
@@ -40,6 +46,7 @@ class CodeReference(BaseModel):
     path: str
     line: int = Field(ge=1)
     scope: str
+    scope_symbol_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     target_symbol_ids: list[str] = Field(default_factory=list)
 
 
@@ -48,6 +55,7 @@ class IndexedFile(BaseModel):
     module: str
     digest: str
     line_count: int = Field(ge=0)
+    language: CodeLanguage = Field(default="python", exclude_if=lambda value: value == "python")
     is_test: bool = False
     imports: list[str] = Field(default_factory=list)
     symbols: list[CodeSymbol] = Field(default_factory=list)
@@ -63,7 +71,8 @@ class TestMapping(BaseModel):
 
 class RepositorySnapshot(BaseModel):
     version: int = 2
-    parser_version: str = f"python-ast-{sys.version_info.major}.{sys.version_info.minor}-v2"
+    parser_version: str = PYTHON_PARSER_VERSION
+    index_mode: IndexMode = Field(default="python", exclude_if=lambda value: value == "python")
     repository: str
     files: list[IndexedFile]
     test_mappings: list[TestMapping] = Field(default_factory=list)
@@ -89,7 +98,7 @@ class RepositorySnapshot(BaseModel):
 
     def save(self, path: Path) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name(f"{path.name}.{os.getpid()}.{uuid4().hex}.tmp")
+        temporary = path.with_name(f".index-{uuid4().hex}.tmp")
         try:
             temporary.write_text(self.model_dump_json(indent=2), encoding="utf-8")
             os.replace(temporary, path)
@@ -98,14 +107,21 @@ class RepositorySnapshot(BaseModel):
         return path
 
     @classmethod
-    def load(cls, path: Path) -> RepositorySnapshot:
+    def load(
+        cls,
+        path: Path,
+        *,
+        index_mode: IndexMode = "python",
+        parser_version: str = PYTHON_PARSER_VERSION,
+    ) -> RepositorySnapshot:
         data = json.loads(path.read_text(encoding="utf-8"))
         if (
             not isinstance(data, dict)
             or data.get("version") != 2
-            or data.get("parser_version") != cls.model_fields["parser_version"].default
+            or data.get("index_mode", "python") != index_mode
+            or data.get("parser_version") != parser_version
         ):
-            raise ValueError("unsupported repository index schema or parser version")
+            raise ValueError("unsupported repository index schema, mode, or parser version")
         return cls.model_validate(data)
 
 

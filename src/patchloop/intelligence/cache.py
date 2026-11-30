@@ -7,12 +7,22 @@ from time import perf_counter
 from typing import Any, Literal, overload
 
 from patchloop.intelligence.index import RepositoryChangedError, RepositoryIndexer
-from patchloop.intelligence.models import RepositorySnapshot, SearchHit
+from patchloop.intelligence.models import IndexMode, RepositorySnapshot, SearchHit
 from patchloop.intelligence.search import RepositorySearch
 
 
+def repository_index_path(repository: Path, index_mode: IndexMode = "python") -> Path:
+    filename = (
+        "repository-index-multilingual.json"
+        if index_mode == "multilingual"
+        else "repository-index.json"
+    )
+    return repository.resolve() / ".patchloop" / filename
+
+
 class RepositorySearchSession:
-    def __init__(self) -> None:
+    def __init__(self, *, index_mode: IndexMode = "python") -> None:
+        self.index_mode = index_mode
         self.searcher: RepositorySearch | None = None
         self.metrics: dict[str, object] = {}
 
@@ -35,14 +45,16 @@ class RepositorySearchSession:
             if repository_tree_sha256(root) != expected_corpus_digest:
                 self.invalidate()
                 raise RepositoryChangedError("repository_changed: frozen corpus digest mismatch")
-        indexer = RepositoryIndexer(root)
+        indexer = RepositoryIndexer(root, index_mode=self.index_mode)
         snapshot = self.searcher.snapshot if self.searcher else None
         reason = "memory" if snapshot else "missing"
         load_ms = 0.0
         if snapshot is None and cache_path.is_file():
             load_started = perf_counter()
             try:
-                snapshot = RepositorySnapshot.load(cache_path)
+                snapshot = RepositorySnapshot.load(
+                    cache_path, index_mode=self.index_mode, parser_version=indexer.parser_version
+                )
                 reason = "disk"
             except (OSError, ValueError):
                 reason = "unreadable"
@@ -129,7 +141,9 @@ class RepositorySearchSession:
                 self.metrics["search_ms"] = (perf_counter() - started) * 1000
                 validate_started = perf_counter()
                 # Includes selected cached snippets and changes to the allowed file list.
-                if not RepositoryIndexer(repository).is_current(searcher.snapshot):
+                if not RepositoryIndexer(repository, index_mode=self.index_mode).is_current(
+                    searcher.snapshot
+                ):
                     raise RepositoryChangedError("repository_changed during query")
                 if expected_corpus_digest is not None:
                     from patchloop.evaluation.manifest import repository_tree_sha256

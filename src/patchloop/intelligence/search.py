@@ -22,6 +22,7 @@ TOKEN_PATTERN = re.compile(r"[A-Za-z0-9]+")
 CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 TEST_INTENT = {"test", "regression", "verify", "specification", "coverage"}
 IMPLEMENTATION_INTENT = {"implementation", "source", "production", "logic", "code"}
+_SUPPORTED_SOURCE_TYPE = "supported source type"
 CHINESE_TERMS = {
     "代码": " code ",
     "定位": " search ",
@@ -278,6 +279,7 @@ class RepositorySearch:
                 if not reason.startswith(
                     (
                         "Python source preference",
+                        _SUPPORTED_SOURCE_TYPE,
                         "recently accessed file",
                     )
                 )
@@ -331,27 +333,64 @@ class RepositorySearch:
                 }
                 for rank, (hit, symbol) in enumerate(eligible)
             ]
+        coverage, coverage_warning = self._coverage(files)
         return {
             "schema_version": "patchloop.search-evidence.v1",
             "status": "unsupported_query" if not tokens else "ok" if hits else "no_match",
             "scope": scope,
             "snapshot_digest": self.snapshot.digest,
-            "coverage": {
-                "language": "Python",
-                "indexed_files": len(files),
-                "parse_errors": sum(item.parse_error is not None for item in files),
-                "complete_python_parse": all(item.parse_error is None for item in files),
-                "relationships": "name/import heuristics",
-            },
+            "coverage": coverage,
             "hits": hits,
             "omitted_hits": max(0, len(eligible) - len(hits)),
             **({"hint": "Provide an identifier or use search_text."} if not tokens else {}),
-            **(
-                {"coverage_warning": "Some Python files could not be parsed; absence is unproven."}
-                if any(item.parse_error is not None for item in files)
-                else {}
-            ),
+            **({"coverage_warning": coverage_warning} if coverage_warning else {}),
         }
+
+    def _coverage(self, files: list[IndexedFile]) -> tuple[dict[str, Any], str | None]:
+        errors = Counter(item.language for item in files if item.parse_error is not None)
+        error_count = sum(errors.values())
+        common = {
+            "indexed_files": len(files),
+            "parse_errors": error_count,
+            "relationships": "name/import heuristics",
+        }
+        if self.snapshot.index_mode == "python":
+            return (
+                {
+                    "language": "Python",
+                    **common,
+                    "complete_python_parse": error_count == 0,
+                },
+                (
+                    "Some Python files could not be parsed; absence is unproven."
+                    if error_count
+                    else None
+                ),
+            )
+
+        counts = Counter(item.language for item in files)
+        warning = None
+        if not files:
+            warning = (
+                "The scope contains zero indexed source files. Use search_text for literal search."
+            )
+        elif error_count:
+            warning = (
+                "Some source files have parse errors. "
+                "Coverage is limited to parsed definitions and readable text."
+            )
+        return (
+            {
+                "language": "Multilingual",
+                **common,
+                "languages": {
+                    language: {"indexed_files": counts[language], "parse_errors": errors[language]}
+                    for language in sorted(counts)
+                },
+                "complete_parse": bool(files) and error_count == 0,
+            },
+            warning,
+        )
 
     def _window(
         self, symbol: CodeSymbol, start: int, end: int, *, legacy: bool = False
@@ -453,7 +492,8 @@ class RepositorySearch:
         test_relation = self._test_relation(
             query_tokens, item.path, symbol, wants_test, wants_implementation
         )
-        file_type = 1.0 if item.path.endswith(".py") else 0.0
+        multilingual = self.snapshot.index_mode == "multilingual"
+        file_type = 1.0 if multilingual or item.path.endswith(".py") else 0.0
         features = {
             "keyword": keyword,
             "symbol": symbol_match,
@@ -479,8 +519,9 @@ class RepositorySearch:
                 + 0.02 * recent_access
                 + 0.06 * test_relation
             )
-            reasons = self._reasons(features)
-            source = f"ast+text+{self.semantic_encoder.name}"
+            reasons = self._reasons(features, multilingual=multilingual)
+            parser = "ast" if item.language == "python" else "tree-sitter"
+            source = f"{parser}+text+{self.semantic_encoder.name}"
         return SearchHit(
             path=item.path,
             start_line=symbol.start_line,
@@ -516,7 +557,11 @@ class RepositorySearch:
             referenced = {
                 target
                 for reference in item.references
-                if reference.scope == candidate.qualified_name
+                if reference.scope_symbol_id == candidate.id
+                or (
+                    reference.scope_symbol_id is None
+                    and reference.scope == candidate.qualified_name
+                )
                 for target in reference.target_symbol_ids
             }
             self._scope_targets[candidate.id] = referenced
@@ -573,24 +618,28 @@ class RepositorySearch:
         path = (self.repository / relative_path).resolve(strict=True)
         path.relative_to(self.repository)
         content = path.read_bytes()
-        if hashlib.sha256(content).hexdigest() != self._files[relative_path].digest:
+        indexed = self._files[relative_path]
+        if hashlib.sha256(content).hexdigest() != indexed.digest:
             raise RepositoryChangedError("repository_changed while reading search evidence")
         try:
-            lines = decode_python(content).splitlines()
+            text = (
+                decode_python(content) if indexed.language == "python" else content.decode("utf-8")
+            )
+            lines = text.splitlines()
         except (SyntaxError, UnicodeError, LookupError):
             lines = []
         self._source_cache[relative_path] = lines
         return lines
 
     @staticmethod
-    def _reasons(features: Mapping[str, float]) -> list[str]:
+    def _reasons(features: Mapping[str, float], *, multilingual: bool = False) -> list[str]:
         labels = {
             "keyword": "keyword overlap",
             "symbol": "symbol-name match",
             "semantic": "semantic similarity",
             "path": "path match",
             "symbol_distance": "symbol-graph proximity",
-            "file_type": "Python source preference",
+            "file_type": _SUPPORTED_SOURCE_TYPE if multilingual else "Python source preference",
             "recent_access": "recently accessed file",
             "test_relation": "source/test relationship",
         }
