@@ -244,6 +244,23 @@ class FrozenUserInput(FrozenModel):
     turns: tuple[UserTurnRef, ...]
 
 
+class WorkerTestRun(FrozenModel):
+    call_id: str
+    command_display: str
+    workdir: str | None
+    outcome: str
+    exit_code: int | None
+
+
+class WorkerTestHandoff(FrozenModel):
+    """The worker's interpretation and local observations, for the coordinator to read."""
+
+    source_revision: str
+    worker_note: str
+    test_files: tuple[str, ...]
+    local_runs: tuple[WorkerTestRun, ...]
+
+
 class ArtifactManifest(FrozenModel):
     """The approved inputs to freezing, independent of the worker's moving HEAD."""
 
@@ -255,6 +272,7 @@ class ArtifactManifest(FrozenModel):
     verification_ids: tuple[str, ...] = ()
     plan_id: str | None = None
     user_input: FrozenUserInput | None = Field(default=None, exclude_if=lambda v: v is None)
+    test_handoff: WorkerTestHandoff | None = Field(default=None, exclude_if=lambda v: v is None)
 
     def behavior_revision(self, start: str | None, artifact: str) -> str:
         if self.paths:

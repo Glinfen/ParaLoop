@@ -23,8 +23,9 @@ from patchloop.project.models import (
     ProjectConflict,
     ProjectStatus,
     TaskSpec,
+    WorkerTestHandoff,
 )
-from patchloop.project.rework import repair_spec
+from patchloop.project.rework import _worker_test_evidence, repair_spec
 from patchloop.project.runner import ProjectRunner
 from patchloop.project.service import ProjectService
 from patchloop.sandbox import create_command_sandbox
@@ -510,11 +511,26 @@ def test_conflict_handoff_includes_only_diff_content_permitted_for_background_re
             )
         )
     base = service.git.resolve_revision(repo, "HEAD")
+    base = service.git.build_commit(
+        repo,
+        base,
+        "existing user-facing test",
+        {
+            "ui/avatar.test.js": (b"expect(label()).toBe('Room avatar')", 0o100644),
+            "test_existing.py": (
+                b"# unrelated setup\n" * 100 + b"assert entry() == 'old'\n",
+                0o100644,
+            ),
+            "test_large.py": (b"x" * 65537, 0o100644),
+            "test_link.py": (b"withheld.txt", 0o120000),
+        },
+    )
     files = {
         "open.txt": b"public edit",
         "withheld.txt": b"private edit",
         "review.txt": b"needs consent",
         ".env": b"protected content",
+        "test_existing.py": b"# unrelated setup\n" * 100 + b"assert entry() == 'new'\n",
     }
     incoming = service.git.build_commit(
         repo, base, "incoming", {k: (v, 0o100644) for k, v in files.items()}
@@ -537,8 +553,83 @@ def test_conflict_handoff_includes_only_diff_content_permitted_for_background_re
         repo,
     ).prompt()
     assert "+public edit" in handoff
+    assert "worker-tests:" not in handoff
     for withheld in ("private edit", "needs consent", "protected content"):
         assert withheld not in handoff
+
+    # The worker reused a test from its base; only the frozen object is evidence.
+    (repo / "ui").mkdir()
+    (repo / "ui/avatar.test.js").write_text("live checkout has different expectations")
+    advisory = WorkerTestHandoff(
+        source_revision=incoming,
+        worker_note="A caller opens the avatar.",
+        local_runs=(),
+        test_files=("withheld.txt", "review.txt", ".env", "ui/avatar.test.js"),
+    )
+    manifest = ArtifactManifest(
+        checked_base=base, paths={"open.txt": "changed"}, test_handoff=advisory
+    )
+    frozen = job.model_copy(
+        update={"start_sha": base, "artifact_sha": incoming, "manifest": manifest}
+    )
+    verification_failure = attempt.model_copy(update={"conflicts": ()})
+    plan = repair_spec(service, project, frozen, verification_failure, repo).prompt()
+    assert f"worker-tests:{job.sequence}" in plan
+    assert "expect(label())" not in plan and advisory.worker_note not in plan
+    record = _worker_test_evidence(service, project, frozen, repo, 8000, reader=job)
+    assert "expect(label()).toBe('Room avatar')" in record
+    for withheld in ("private edit", "needs consent", "protected content", "live checkout has"):
+        assert withheld not in plan and withheld not in record
+    assert set(json.loads(record.split("\n", 1)[1])["test_files"]) == {"ui/avatar.test.js"}
+    submitted = service.projects.submit(project.id, "reviewer", spec)
+    reviewer = service.projects.claim(lease, {job.id})
+    assert reviewer and reviewer.id == submitted.id
+    reviewer_root = tmp_path / "reviewer"
+    reviewer_root.mkdir()
+    sessions.create(str(reviewer_root), session_id=reviewer.session_id)
+    task = sessions.start_task(reviewer.session_id, spec.goal, task_id=reviewer.runtime_id)
+    service.store.put_policy_rule(
+        PolicyRule(
+            id="withhold-from-reviewer",
+            source="project",
+            workspace_ref=task.repository,
+            action=PolicyAction.READ,
+            resource_kind=ResourceKind.PATH,
+            pattern="ui/avatar.test.js",
+            effect=PolicyRuleEffect.DENY,
+            policy_version="worker",
+        )
+    )
+    restricted = _worker_test_evidence(service, project, frozen, repo, 8000, reader=reviewer)
+    assert json.loads(restricted.split("\n", 1)[1])["test_files"] == []
+    assert "expect(label())" not in restricted
+    for path in ("test_large.py", "test_link.py", "missing.py"):
+        assert service.git.small_regular_blob(repo, incoming, path, max_bytes=65536) is None
+    wrong = advisory.model_copy(update={"source_revision": base})
+    wrong_job = frozen.model_copy(
+        update={"manifest": manifest.model_copy(update={"test_handoff": wrong})}
+    )
+    other_record = _worker_test_evidence(service, project, wrong_job, repo, 8000, reader=job)
+    assert "could not be attributed" in other_record and "expect(label())" not in other_record
+    changed = manifest.model_copy(
+        update={
+            "paths": {"test_existing.py": "changed"},
+            "test_handoff": advisory.model_copy(update={"test_files": ("test_existing.py",)}),
+        }
+    )
+    frozen_job = frozen.model_copy(update={"manifest": changed})
+    with_source = _worker_test_evidence(service, project, frozen_job, repo, 8000, reader=job)
+    sample = json.loads(with_source.split("\n", 1)[1])["frozen_tests"]["test_existing.py"]
+    assert sample.startswith("# unrelated setup\n") and sample.endswith("assert entry() == 'new'\n")
+    assert "'old'" not in sample
+    with_patch = _worker_test_evidence(
+        service,
+        project,
+        frozen_job,
+        repo,
+        2400,
+    )
+    assert "-assert entry() == 'old'" in with_patch and "+assert entry() == 'new'" in with_patch
 
 
 def test_project_rule_binding_and_private_command_temp(tmp_path: Path) -> None:

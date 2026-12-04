@@ -612,6 +612,37 @@ class GitAdapter:
         head = self.resolve_revision(repository, revision)
         return self._run(repository, ["cat-file", "blob", head + ":" + relative])
 
+    def small_regular_blob(
+        self, repository: Path, revision: str, relative: str, *, max_bytes: int
+    ) -> bytes | None:
+        """Read one literal path from a frozen local tree, within the materialization limit."""
+        entry = self._run(
+            repository,
+            [
+                "--no-replace-objects",
+                "--literal-pathspecs",
+                "ls-tree",
+                "-zl",
+                "--full-tree",
+                revision,
+                "--",
+                relative,
+            ],
+            offline=True,
+        )
+        meta, _, path = entry.removesuffix(b"\0").partition(b"\t")
+        fields = meta.split()
+        if len(fields) != 4 or path != os.fsencode(relative):
+            return None
+        mode, kind, oid, size = fields
+        if mode not in {b"100644", b"100755"} or kind != b"blob" or int(size) > max_bytes:
+            return None
+        return self._run(
+            repository,
+            ["--no-replace-objects", "cat-file", "blob", oid.decode("ascii")],
+            offline=True,
+        )
+
     def uses_text_merge(self, repository: Path, relative: str) -> bool:
         fields = self._run(repository, ["check-attr", "-z", "merge", "--", relative]).split(b"\0")
         if len(fields) != 4 or fields[2] not in {b"set", b"text", b"unspecified"}:

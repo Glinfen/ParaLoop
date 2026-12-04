@@ -17,6 +17,7 @@ from patchloop.project.models import (
     now,
 )
 from patchloop.project.service import ProjectService, ensure_session
+from patchloop.project.worker_tests import collect_worker_tests
 from patchloop.project.workspaces import (
     check_clean,
     complete_maintenance,
@@ -126,12 +127,17 @@ class ArtifactFreezer:
                         raise WorkspaceConflict(
                             f"worker commit does not contain the registered test: {case.test_path}"
                         ) from exc
+        if manifest and not job.repair_for and manifest.test_handoff is None:
+            source = manifest.behavior_revision(job.start_sha, revision)
+            handoff = collect_worker_tests(self.store, worker, manifest, source)
+            manifest = manifest.model_copy(update={"test_handoff": handoff})
         self.projects.transition(
             self.lease,
             self.job,
             status=JobStatus.READY,
             phase="awaiting_integration",
             artifact_sha=revision,
+            manifest=manifest,
             reason=None,
             approval_id=None,
             finished_at=now(),

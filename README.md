@@ -79,11 +79,41 @@ git show --stat delivery/batch-1
 
 `result` 默认检查调用时队列中所有未取消的任务。要取其中一批，可以重复传 `--session SESSION_ID`。仍在处理时返回 `in_progress`，需要人工处理时返回 `needs_attention`，只有全部选定任务都已交付才会创建分支。已经存在的同名分支只有在指向同一提交时才能复用。脚本在提交任务前可自定 `--request-id`，网络中断后用同一标识和相同输入重试，会取回原会话。
 
-提交按队列逐个集成。新项目默认启用 `worker_v1`。每个工作者为用户要求登记一项可运行的行为测试，可直接复用已有用例。每次交付时，协调层在最新合并候选上重新运行本次和此前各方冻结的原始测试，以及用户显式登记且已到期的检查。若多方声明同一公开入口，集成工作者还要验证这些行为放在一起仍能工作。文本冲突、可复现的行为回归和缺少组合测试共用一次返工机会。需要排查时，`project status` 给出原因，最近成功交付的提交仍然可用。复现旧策略可在初始化时指定 `--behavior-acceptance off`。见[并行任务行为验收开发与回归记录](src/patchloop/project/WORKER_BEHAVIOR_ACCEPTANCE_PLAN.md)。
+新项目默认使用 `--behavior-acceptance off`。开发工作者从实际用户入口自测，在正常收尾时简述用户动作、预期和本地结果。宿主把已有说明、测试文件线索和本地命令回执保存在该会话的产物清单中。即使只有文字或缺少材料，代码仍可进入合并队列。协调层只自动运行用户显式指定且在当前候选上已经到期的必过检查。
+
+```mermaid
+flowchart TD
+    init["初始化项目，启动调度器"] --> queue["每个 session launch 提交一个需求，默认最多同时开发 8 项"]
+    queue --> a["会话 A 在自己的 worktree 开发、自测"]
+    queue --> b["会话 B 在自己的 worktree 开发、自测"]
+    a -. A 尚在处理时，协调层向后启动的 B 提示其目标 .-> b
+    a --> freeze["分别冻结改动、用户输入及测试交接资料，执行该任务指定的检查"]
+    b --> freeze
+    freeze --> merge["就绪队列逐项与最新已接受提交整合"]
+    merge -->|文本可合并| checks{"本候选有到期的必过检查？"}
+    checks -->|没有| publish["按审批策略发布候选，更新项目引用"]
+    checks -->|有| verify["执行单项或联用检查"]
+    verify -->|通过| publish
+    merge -->|文本冲突| retry{"这项交付已经返工过？"}
+    verify -->|检查失败且在干净候选复现| retry
+    retry -->|没有| repair["返工会话依据双方原话、修订和失败证据修复"]
+    repair -. 需要复现时用 read_history 回看 .-> records["对应工作者的冻结测试和本地回执"]
+    repair --> freeze
+    retry -->|已经返工| attention["保留已接受版本，报告原因"]
+    verify -->|环境异常或失败未复现| attention
+    freeze -->|改动来源无法确认或单项必过检查失败| attention
+    publish --> result["project result 导出共同版本，列出各会话的验证回执"]
+```
+
+`project result` 的 `sessions[].status` 说明该会话的交付进度。`accepted_verification.status` 为 `checks_passed` 时，可用同一字段下的 `verification_ids` 对照 `accepted_checks` 查看具体哪条检查在当前已接受提交上通过。缺少适用于该会话的通过回执时显示 `unverified`，仍可取得已交付的代码。用 `patchloop task show <runtime_task_id>` 可查看该工作者在自己 worktree 的测试回执。需要审核每个工作者的测试并在候选上自动重放时，可在新项目初始化时显式选择 `--behavior-acceptance worker_v1`。已有项目继续沿用初始化时保存的策略。[严格行为验收与回归记录](src/patchloop/project/WORKER_BEHAVIOR_ACCEPTANCE_PLAN.md)
+
+`sessions[].test_handoff` 随原会话返回工作者的收尾说明、测试源码版本、至多 4 个文件线索及最近 3 次相关本地命令的回执。默认返工首轮提供原始用户需求、后续修订、冲突或失败证据，以及可选的短引用。需要复现时，返工会话可使用 `read_history(ref="worker-tests:2")` 查阅本次集成中第 2 号工作者的本地资料。双方即使使用同名文件，也按各自的冻结版本和读取权限取证。合并候选的验证结果单列于 `accepted_verification`。较早的产物可能没有 `test_handoff`。
 
 隔离和集成分别沿用 [Git worktree](https://git-scm.com/docs/git-worktree) 和 [GitHub 合并队列](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue) 的做法。
 
 并行会话和普通会话共用主分支的执行循环、工具、审批恢复与步数预算。普通任务默认 20 步。仓库基准评测初始化新项目时，传入 `--task-budget /path/to/patchloop/benchmarks/repository_task_budget.json`。ParallACT、SWE-rebench 和 Harbor 基线共用该文件，默认每个开发会话 300 步、3000 秒。预算按项目冻结，`project status` 的 `task_budget` 显示实际值。ParallACT 的容器入口使用 [评测操作脚本](benchmarks/parallact_observer.py)，部署时将它作为 `/pilot/observer.py`，把预算文件放在同一目录，初始化成功后脚本会核对生效值。
+
+开发与返工会话在接近步数上限时会收到一次收尾提醒，提示优先核验用户能观察到的结果，并留一步报告已验证事项和缺口。提醒使用任务冻结的步数预算，剩余 10% 时触发，按整步向下取整，最少提前 1 步、最多 10 步。20 步任务在第 19 次模型请求收到，300 步任务在第 291 次收到，剩余步数均含当次请求。单步任务沿用正常工具调用。提醒随检查点保存，审批恢复后继续沿用同一条记录。
 
 新项目默认开启协调提醒。A 先提交，B 开始开发时，如果 A 的工作仍未交付，B 的首轮模型请求会收到 A 的目标摘录、会话 ID 和快照时的状态。双方显式声明了同一目标的冲突操作时，快照也会列出相应目标。
 

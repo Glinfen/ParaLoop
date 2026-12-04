@@ -18,6 +18,7 @@ from typer.testing import CliRunner
 from patchloop import cli, locking
 from patchloop.cli import app
 from patchloop.domain import Task, TaskBudget, ToolCall
+from patchloop.events import journal_event_id
 from patchloop.execution.approvals import ApprovalService
 from patchloop.persistence import SQLiteStore
 from patchloop.persistence.project_delivery import DeliveryStore
@@ -101,7 +102,7 @@ def initialization(
     argv: list[str] | None = None,
     *,
     coordination: str | None = None,
-    behavior_acceptance: str | None = "off",
+    behavior_acceptance: str | None = None,
     inline: bool = False,
     task_budget: Path | None = None,
     native_image: str | None = None,
@@ -142,6 +143,17 @@ def initialization(
         ApprovalService(store).decide_current(approval.id, approved=True, source="test")
         result = command(repo, *args, expected=(0, 1, 10))
     return result, approvals
+
+
+def test_project_init_freezes_multilingual_code_index(repo: Path, monkeypatch) -> None:
+    from patchloop.project import cli as project_cli
+
+    loaded = []
+    monkeypatch.setattr(project_cli, "load_tree_sitter", lambda: loaded.append(True))
+    result = command(repo, "init", "--sandbox", "local", "--code-index", expected=(10,))
+    project = SQLiteStore(repo / ".patchloop" / "patchloop.db").projects.get(result["project_id"])
+    assert loaded and result["multilingual_code_index"]
+    assert project.execution.multilingual_code_index
 
 
 def test_project_init_freezes_the_native_command_environment(repo: Path) -> None:
@@ -392,16 +404,18 @@ def test_default_eight_workers_queue_the_ninth_and_deliver_while_full(repo: Path
             assert service.result(project.id, [jobs[1].session_id])["commit"] == git(
                 repo, "rev-parse", project.ref
             )
-            events = store.list_events(jobs[1].session_id)
-            assert not any(e.type == "inbox/observation" for e in events)
+            assert (
+                store.get_session_event(
+                    journal_event_id("inbox/observation", jobs[1].runtime_id, "startup")
+                )
+                is None
+            )
             for n in related:
-                notices = [
-                    e
-                    for e in store.list_events(jobs[n].session_id)
-                    if e.type == "inbox/observation"
-                ]
-                assert len(notices) == 1
-                peers = json.loads(notices[0].data["content"])["sessions"]
+                notice = store.get_session_event(
+                    journal_event_id("inbox/observation", jobs[n].runtime_id, "startup")
+                )
+                assert notice is not None
+                peers = json.loads(notice.data["content"])["sessions"]
                 first = next(p for p in peers if p["session"] == jobs[1].session_id)
                 assert first["declared_conflicts"][0]["risk"] == "may_break_existing_use"
         finally:
@@ -938,8 +952,10 @@ def test_later_session_gets_one_startup_observation_and_resumes_past_step_twenty
         cli.WorkspaceServices(repo), ordinary, provider=ordinary_model
     ).resume(session.id)
     assert tools == ordinary_model.requests[0][1]
-    for messages in (first_messages, ordinary_model.requests[0][0]):
-        assert all(ACCEPTANCE_TEST_GUIDANCE not in message.content for message in messages)
+    assert not any(t.name == "declare_behavior_check" for t in tools)
+    for messages in (first_messages, second_model.requests[0][0]):
+        assert [m.role for m in messages if ACCEPTANCE_TEST_GUIDANCE in m.content] == ["system"]
+    assert all(ACCEPTANCE_TEST_GUIDANCE not in m.content for m in ordinary_model.requests[0][0])
     assert not any(
         t.name in {"coordinate_task", "respond_interface", "apply_shared_work"} for t in tools
     )
@@ -951,11 +967,93 @@ def test_later_session_gets_one_startup_observation_and_resumes_past_step_twenty
         peers = json.loads(notices[0].content)["sessions"]
         assert [p["session"] for p in peers] == [first.session_id]
     events = store.list_events(second.session_id)
-    (notice,) = [e for e in events if e.type == "inbox/observation"]
+    notice = store.get_session_event(
+        journal_event_id("inbox/observation", second.runtime_id, "startup")
+    )
+    assert notice is not None
     assert (
         sum(e.type == "input/admitted" and e.data.get("event_id") == notice.id for e in events) == 1
     )
-    assert not any(e.type == "inbox/observation" for e in store.list_events(first.session_id))
+    assert (
+        store.get_session_event(journal_event_id("inbox/observation", first.runtime_id, "startup"))
+        is None
+    )
+    assert not store.pending_step_messages(second.runtime_id, 289)
+    (reminder,) = store.pending_step_messages(second.runtime_id, 290)
+    assert "at most 10 of 300 model steps" in reminder.data["content"]
+    assert not store.pending_step_messages(ordinary.id, ordinary.budget.max_steps - 1)
+    service.projects.release(lease)
+
+
+@pytest.mark.parametrize(("limit", "finishes"), [(20, True), (3, False)])
+def test_worker_handoff_step_reminder_survives_approval_and_keeps_the_hard_limit(
+    repo: Path, limit: int, finishes: bool
+) -> None:
+    (repo / "lines").write_text("".join(f"{n}\n" for n in range(limit)))
+    git(repo, "add", "lines")
+    git(repo, "commit", "-qm", "numbered lines", "--", "lines")
+    budget = repo.parent / "budget.json"
+    budget.write_text(json.dumps({"max_steps": limit}))
+    info, _ = initialization(repo, [], coordination="off", task_budget=budget)
+    db = repo / ".patchloop/patchloop.db"
+    service = ProjectService(SQLiteStore(db))
+    project = service.projects.get(info["project_id"])
+    lease = service.projects.acquire(project.id, "reminder-test", 600)
+    job = service.projects.submit(project.id, "worker", TaskSpec(goal="Save the last line"))
+
+    class Worker(FakeProvider):
+        binding = project.execution.provider
+
+    before_notice = 18 if finishes else 2
+    calls = [
+        ToolCall(name="read_file", arguments={"path": "lines", "start_line": n, "end_line": n})
+        for n in range(1, before_notice + 1)
+    ]
+    calls.append(ToolCall(name="create_file", arguments={"path": "answer.txt", "content": "ok"}))
+    replies = [ModelResponse(tool_calls=[call]) for call in calls]
+    if finishes:
+        replies.append(ModelResponse(content="Wrote the requested file."))
+    model = Worker(replies)
+    edit_approved = False
+    for _ in range(6):
+        service = ProjectService(SQLiteStore(db))
+        runner = ProjectRunner(
+            service,
+            lambda task: cli._session_runtime_service(
+                cli.WorkspaceServices(repo), task, provider=model
+            ),
+        )
+        claim = service.projects.claim(lease, set())
+        assert claim and claim.id == job.id
+        runner._drive(lease, project, claim)
+        job = service.projects.task(project.id, job.id)
+        if job.status != JobStatus.WAITING:
+            break
+        assert job.approval_id
+        approval = service.store.get_approval(job.approval_id)
+        if service.store.get_effect(approval.effect_id).tool_name == "create_file":
+            assert len(model.requests) == before_notice + 1
+            edit_approved = True
+        ApprovalService(service.store).decide_current(approval.id, approved=True, source="test")
+
+    assert edit_approved and len(model.requests) == limit
+    assert job.status == (JobStatus.FREEZING if finishes else JobStatus.FAILED), job.reason
+    if not finishes:
+        assert job.reason == f"step budget exceeded ({limit})"
+    for index, (messages, tools) in enumerate(model.requests):
+        notices = [m for m in messages if m.content.startswith("Step budget reminder.")]
+        assert len(notices) == int(index >= before_notice)
+        if notices:
+            assert notices[0].wire_message().role == "user"
+            assert f"at most {limit - before_notice} of {limit}" in notices[0].content
+            assert any(t.name == "create_file" for t in tools)
+    events = service.store.list_events(job.session_id)
+    (notice,) = [e for e in events if e.data.get("content", "").startswith("Step budget reminder.")]
+    assert [
+        e.data["step"]
+        for e in events
+        if e.type == "input/admitted" and e.data.get("event_id") == notice.id
+    ] == [before_notice]
     service.projects.release(lease)
 
 
@@ -1078,6 +1176,7 @@ def finish_worker(
     calls: tuple[ToolCall, ...] = (),
     review_calls: tuple[ToolCall, ...] | None = None,
     second_review_calls: tuple[ToolCall, ...] | None = None,
+    final_reply: str = "Done",
     sandbox: DockerSandbox | None = None,
 ) -> tuple[ProjectRunner, ProjectTask]:
     """Stop at the actual development/freeze boundary without a polling thread."""
@@ -1103,11 +1202,11 @@ def finish_worker(
             )
         )
     responses.extend(ModelResponse(usage=usage, tool_calls=[call]) for call in calls)
-    responses.append(ModelResponse(content="Done", usage=usage))
+    responses.append(ModelResponse(content=final_reply, usage=usage))
     for correction in (review_calls, second_review_calls):
         if correction is not None:
             responses.extend(ModelResponse(usage=usage, tool_calls=[call]) for call in correction)
-            responses.append(ModelResponse(content="Done", usage=usage))
+            responses.append(ModelResponse(content=final_reply, usage=usage))
 
     class Model(FakeProvider):
         binding = project.execution.provider
@@ -1173,7 +1272,7 @@ def finish_worker(
 
 
 def test_worker_receives_registration_feedback_and_retries_before_delivery(repo, monkeypatch):
-    info, _ = initialization(repo, [], behavior_acceptance=None)
+    info, _ = initialization(repo, [], behavior_acceptance="worker_v1")
     service = ProjectService(SQLiteStore(repo / ".patchloop" / "patchloop.db"))
     project = service.projects.get(info["project_id"])
     lease = service.projects.acquire(project.id, "test", 600)
@@ -1292,11 +1391,13 @@ def test_worker_acceptance_replays_both_workers_and_requires_a_combined_public_c
     (repo / "commands.json").write_text('{"repeat-command":"replay"}')
     git(repo, "add", "public_api.py", "commands.json")
     git(repo, "commit", "-qm", "public command registry", "--", "public_api.py", "commands.json")
-    info, _ = initialization(repo, [], behavior_acceptance=None)
+    info, _ = initialization(repo, [], behavior_acceptance="worker_v1")
     store = SQLiteStore(repo / ".patchloop" / "patchloop.db")
     service = ProjectService(store)
     project = store.projects.get(info["project_id"])
     assert project.behavior_acceptance == info["behavior_acceptance"] == "worker_v1"
+    reopened = command(repo, "init", "--sandbox", "local")
+    assert reopened["project_id"] == project.id and reopened["behavior_acceptance"] == "worker_v1"
     lease = service.projects.acquire(project.id, "test", 600)
 
     def behavior_calls(goal, filename, assertion, entries, *, joint=None):
@@ -1458,7 +1559,7 @@ def test_unverified_worker_can_recover_or_hand_off_a_candidate(repo, recover):
         if recover
         else ()
     )
-    info, _ = initialization(repo, [], behavior_acceptance=None)
+    info, _ = initialization(repo, [], behavior_acceptance="worker_v1")
     store = SQLiteStore(repo / ".patchloop" / "patchloop.db")
     service = ProjectService(store)
     project = store.projects.get(info["project_id"])
@@ -1495,7 +1596,7 @@ def test_unverified_worker_can_recover_or_hand_off_a_candidate(repo, recover):
 
 
 def test_incomplete_candidate_keeps_code_and_rechecks_the_next_delivered_worker(repo):
-    info, _ = initialization(repo, [], behavior_acceptance=None)
+    info, _ = initialization(repo, [], behavior_acceptance="worker_v1")
     service = ProjectService(SQLiteStore(repo / ".patchloop" / "patchloop.db"))
     project = service.projects.get(info["project_id"])
     lease = service.projects.acquire(project.id, "test", 600)
@@ -1596,7 +1697,7 @@ def test_clean_candidate_reproduces_a_delivered_workers_broken_behavior(repo):
         (repo / path).write_text(content)
     git(repo, "add", "--", *tests)
     git(repo, "commit", "-qm", "public accessible label and image checks", "--", *tests)
-    info, _ = initialization(repo, [], behavior_acceptance=None)
+    info, _ = initialization(repo, [], behavior_acceptance="worker_v1")
     service = ProjectService(SQLiteStore(repo / ".patchloop" / "patchloop.db"))
     project = service.projects.get(info["project_id"])
     lease = service.projects.acquire(project.id, "test", 600)
@@ -2187,6 +2288,163 @@ def test_natural_session_has_no_implicit_checks(repo: Path, base_check: bool, wr
         assert git(repo, "show", str(job.delivery_sha) + ":answer.txt") == "my request"
 
 
+def test_default_delivers_two_unregistered_workers_and_preserves_the_local_receipt(
+    repo: Path,
+) -> None:
+    info, _ = initialization(repo, [])
+    assert info["behavior_acceptance"] == "off"
+    service = ProjectService(SQLiteStore(repo / ".patchloop" / "patchloop.db"))
+    project = service.projects.get(info["project_id"])
+    lease = service.projects.acquire(project.id, "local-test", 600)
+    test_path = "test_export.py"
+    run = ToolCall(
+        name="run_tests", arguments={"command": ["python", "-m", "pytest", "-q", test_path]}
+    )
+    a_note = "Reading the export yields CSV. I checked the user-visible file."
+    b_note = "Opening the first page should show page 1. I did not run that check."
+    runner, a = finish_worker(
+        service,
+        lease,
+        project,
+        "export CSV",
+        (),
+        change=("export.txt", "CSV"),
+        final_reply=a_note,
+        calls=(
+            ToolCall(
+                name="create_file",
+                arguments={
+                    "path": test_path,
+                    "content": (
+                        "from pathlib import Path\n\ndef test_export():\n"
+                        "    assert Path('export.txt').read_text() == 'CSV'\n"
+                    ),
+                },
+            ),
+            run,
+        ),
+    )
+    a = advance_freeze(runner, lease, project, a)
+    runner, b = finish_worker(
+        service, lease, project, "pagination", (), change=("page.txt", "page 1"), final_reply=b_note
+    )
+    b = advance_freeze(runner, lease, project, b)
+    assert a.start_sha == b.start_sha == project.initial_sha
+    for job in (a, b):
+        assert advance_delivery(service, lease, job).status == JobStatus.DELIVERED
+    result = ProjectService(SQLiteStore(service.store.path)).result(project.id, [], "combined")
+    assert result["status"] == "delivered"
+    assert result["commit"] == git(repo, "rev-parse", "combined")
+    for path, expected in (("export.txt", "CSV"), ("page.txt", "page 1")):
+        assert git(repo, "show", f"combined:{path}") == expected
+    assert git(repo, "show", f"combined:{test_path}").startswith("from pathlib import Path")
+    for row in result["sessions"]:
+        assert row["accepted_verification"] == {"status": "unverified", "verification_ids": []}
+    assert [row["runtime_task_id"] for row in result["sessions"]] == [a.runtime_id, b.runtime_id]
+    first, second = (row["test_handoff"] for row in result["sessions"])
+    assert [row["goal"] for row in result["sessions"]] == [a.spec.goal, b.spec.goal]
+    assert first["source_revision"] == a.artifact_sha and first["worker_note"] == a_note
+    assert first["test_files"] == [test_path]
+    (receipt,) = first["local_runs"]
+    assert (receipt["call_id"], receipt["workdir"], receipt["exit_code"]) == (run.id, ".", 0)
+    assert second == {
+        "source_revision": b.artifact_sha,
+        "worker_note": b_note,
+        "test_files": [],
+        "local_runs": [],
+    }
+    report = service.store.get_task(a.runtime_id).report
+    assert report and any(r.call_id == run.id and r.exit_code == 0 for r in report.validations)
+    assert not result["accepted_checks"]["behavior_gaps"]
+
+
+def test_conflict_repair_reads_each_workers_frozen_test_only_on_request(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    info, _ = initialization(repo, [])
+    service = ProjectService(SQLiteStore(repo / ".patchloop" / "patchloop.db"))
+    project = service.projects.get(info["project_id"])
+    lease = service.projects.acquire(project.id, "test-handoff", 600)
+    path = "test_entry.py"
+    workers = []
+    local_run = ToolCall(
+        name="run_tests", arguments={"command": ["python", "-m", "pytest", "-q", path]}
+    )
+    for goal, expected in (("Add CSV export", "csv header"), ("Support empty pages", "page empty")):
+        output = "export.txt" if not workers else "page.txt"
+        runner, job = finish_worker(
+            service,
+            lease,
+            project,
+            goal,
+            (),
+            change=(
+                path,
+                "from pathlib import Path\n\ndef test_entry():\n"
+                f"    assert Path('{output}').read_text() == '{expected}'\n",
+            ),
+            calls=(
+                ToolCall(name="create_file", arguments={"path": output, "content": expected}),
+                *((local_run,) if not workers else ()),
+            ),
+            final_reply=f"Worker's own interpretation: {expected}.",
+        )
+        workers.append(advance_freeze(runner, lease, project, job))
+    a, b = workers
+    a = advance_delivery(service, lease, a)
+    assert a.status == JobStatus.DELIVERED
+    blocked = advance_delivery(service, lease, b)
+    assert blocked.repair_job_id
+    reopened = ProjectService(SQLiteStore(service.store.path))
+    repair = reopened.projects.task(project.id, blocked.repair_job_id)
+    prompt = repair.spec.prompt()
+    assert path in prompt and "same user operation" in prompt
+    assert "assert Path(" not in prompt and "Worker's own interpretation" not in prompt
+    assert local_run.id not in prompt and "pytest" not in prompt
+    reads = []
+    for job in (a, b):
+        assert job.spec.goal in prompt
+        ref = f"worker-tests:{job.sequence}"
+        assert f'read_history(ref="{ref}")' in prompt
+        reads.append(ToolCall(name="read_history", arguments={"ref": ref}))
+    outsider = reopened.projects.submit(project.id, "other", TaskSpec(goal="unrelated task"))
+    unknown = ToolCall(name="read_history", arguments={"ref": f"worker-tests:{outsider.sequence}"})
+    first_page = ToolCall(name="read_history", arguments={**reads[0].arguments, "limit": 24})
+    complete = FakeProvider.complete
+
+    def observe(self, messages, tools):
+        if not self.requests:
+            first_input = "\n".join(m.content for m in messages)
+            assert ACCEPTANCE_TEST_GUIDANCE not in first_input
+            assert "Worker's own interpretation" not in first_input
+            assert all(
+                f"assert Path('{name}.txt')" not in first_input for name in ("export", "page")
+            )
+            assert [t.name for t in tools].count("read_history") == 1
+        return complete(self, messages, tools)
+
+    monkeypatch.setattr(FakeProvider, "complete", observe)
+    finish_worker(
+        reopened, lease, project, "repair", (), repair=repair, calls=(*reads, first_page, unknown)
+    )
+    for job, expected, call in ((a, "csv header", reads[0]), (b, "page empty", reads[1])):
+        reply = reopened.store.get_tool_result(repair.runtime_id, call.id)
+        assert reply.success, reply.output
+        page = json.loads(reply.output)
+        assert page["complete"]
+        packet = json.loads(page["content"].split("\n", 1)[1])
+        assert packet["source_revision"] == job.artifact_sha
+        assert expected in packet["worker_note"] and expected in packet["frozen_tests"][path]
+        assert ("page empty" if job == a else "csv header") not in packet["frozen_tests"][path]
+        local_ids = [r["call_id"] for r in packet["local_commands"]]
+        assert local_ids == ([local_run.id] if job == a else [])
+    short = json.loads(reopened.store.get_tool_result(repair.runtime_id, first_page.id).output)
+    assert short["next_offset"] == 24 and not short["complete"]
+    assert not reopened.store.get_tool_result(repair.runtime_id, unknown.id).success
+    assert not repair.spec.checks
+    assert reopened.git.project_head(repo, project.id) == a.delivery_sha
+
+
 @pytest.mark.parametrize("first", ["A", "B"])
 def test_joint_check_blocks_clean_merge_in_either_order_and_keeps_user_input(
     repo: Path, first: str
@@ -2345,6 +2603,9 @@ def test_joint_check_blocks_clean_merge_in_either_order_and_keeps_user_input(
     assert proof["owner"] == jobs["B"].id and proof["with_session"] == jobs["A"].session_id
     assert proof["verification_id"] and proof["returncode"] == 0
     assert proof["source_sha"] == project.initial_sha
+    for row in result["sessions"]:
+        assert row["accepted_verification"]["status"] == "checks_passed"
+        assert proof["verification_id"] in row["accepted_verification"]["verification_ids"]
     # All subsequent candidates inherit the same cross-task contract.
     runner, c = finish_worker(service, lease, project, "C", ((sys.executable, "check.py"),))
     c = advance_freeze(runner, lease, project, c)
@@ -2460,8 +2721,12 @@ def test_reproducible_combined_failure_repairs_from_candidate_and_preserves_expo
     assert record["repair"]["artifact_sha"] == repair.artifact_sha
     final = record["integration_attempts"][-1]
     assert final["repair_of"] == repeat["id"] and final["repair_sha"] == repair.artifact_sha
+    assert project.source_id
+    initial_checks = service.store.list_verifications(project.source_id)
+    assert [
+        (r.head, r.command[-1]) for r in initial_checks if r.id in project.verification_ids
+    ] == [(project.initial_sha, "check.py")]
     assert [r["command"][-1] for r in final["results"]] == [
-        "check.py",
         "check-export.py",
         "check-api.py",
     ]

@@ -23,7 +23,9 @@ class ParallACTSandbox(SWERebenchSandbox):
         if "tuta_native_cache" in prepared:
             cache = Path(prepared["tuta_native_cache"]).resolve(strict=True)
             receipt = json.loads((cache / "receipt.json").read_bytes())
-            if prepared["index"] != 12 or receipt["image"] != prepared["image"]:
+            if receipt["image"] != prepared["image"] or (
+                "base" in receipt and receipt["base"] != prepared.get("base")
+            ):
                 raise ValueError("Tuta native modules do not match the task image")
             # The Tuta test builder writes its SQLite binding back into the npm package.
             # Keep a private copy per worker or candidate, outside the writable container HOME.
@@ -53,7 +55,9 @@ class ParallACTSandbox(SWERebenchSandbox):
         args = super()._sandbox_arguments(repository, workdir)
         for target, volume in self.volumes.items():
             path = PurePosixPath(target)
-            if not path.is_relative_to("/app") or ".." in path.parts or path.name != "node_modules":
+            if path != PurePosixPath("/opt/parallact-go-proxy") and (
+                not path.is_relative_to("/app") or ".." in path.parts or path.name != "node_modules"
+            ):
                 raise ValueError("unexpected native dependency directory")
             if not volume.startswith("patchloop-parallact-deps-") or not volume.removeprefix(
                 "patchloop-parallact-deps-"

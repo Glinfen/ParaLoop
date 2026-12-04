@@ -109,6 +109,7 @@ def init():
     if Path(prepared["repository"]).resolve(strict=True) != Path.cwd().resolve():
         raise ValueError("ParallACT environment does not match this checkout")
     emit("worker_preflight", **run_preflight(environment))
+    code_index = os.environ.get("PARALLACT_CODE_INDEX") == "1"
     for _ in range(8):
         p = project(
             "init",
@@ -130,10 +131,13 @@ def init():
             "gpt-6-luna",
             "--provider-config",
             os.environ["PARALLACT_PROVIDER_CONFIG"],
+            *(["--code-index"] if code_index else []),
             expected=(0, 10),
         )
         if p["status"] == "active":
             check_budget(p.get("task_budget"))
+            if p["multilingual_code_index"] != code_index:
+                raise RuntimeError("project did not freeze the requested code-index configuration")
             assert p["max_workers"] == 8 and not db.projects.tasks(p["project_id"])
             assert not p["verification_ids"]
             emit("ready", project=p)

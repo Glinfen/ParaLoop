@@ -103,7 +103,7 @@ class ProjectService:
         if coordination is None:
             coordination = existing.coordination if existing else "intent_advisory_v1"
         if behavior_acceptance is None:
-            behavior_acceptance = existing.behavior_acceptance if existing else "worker_v1"
+            behavior_acceptance = existing.behavior_acceptance if existing else "off"
         if task_budget is None and existing is not None:
             task_budget = existing.task_budget
         sha = (
@@ -340,6 +340,7 @@ class ProjectService:
             "project_id": project.id,
             "coordination": project.coordination,
             "behavior_acceptance": project.behavior_acceptance,
+            "multilingual_code_index": project.execution.multilingual_code_index,
             "task_budget": (
                 project.task_budget
                 or TaskBudget.for_new_task(
@@ -430,22 +431,29 @@ class ProjectService:
         )
         if accepted and accepted.candidate_sha != project.accepted_sha:
             raise ProjectConflict("accepted commit and candidate evidence disagree")
+        accepted_checks = self._candidate_checks(accepted, jobs)
         result = {
             "project_id": project.id,
             "status": status,
             "commit": commit,
             "branch": branch if commit else None,
             "ref": project.ref,
-            "accepted_checks": self._candidate_checks(accepted, jobs),
+            "accepted_checks": accepted_checks,
             "sessions": [
                 {
                     "session_id": job.session_id,
+                    "runtime_task_id": job.runtime_id,
                     "request_id": job.request_id,
+                    "goal": job.spec.goal,
                     "status": job.status,
                     "reason": job.reason,
                     "artifact_sha": job.artifact_sha,
                     "input_ref": job.input_ref if job.artifact_sha else None,
                     "delivery_sha": job.delivery_sha,
+                    "test_handoff": job.manifest.test_handoff.model_dump(mode="json")
+                    if job.manifest and job.manifest.test_handoff
+                    else None,
+                    "accepted_verification": self._accepted_verification(job, accepted_checks),
                     "candidate_checks": self._candidate_checks(
                         self.deliveries.attempt(job.integration_id), jobs
                     )
@@ -459,6 +467,25 @@ class ProjectService:
         if branch is not None and commit:
             self.git.export_branch(project.repository, branch, commit)
         return result
+
+    @staticmethod
+    def _accepted_verification(job: ProjectTask, checks: dict[str, Any]) -> dict[str, Any]:
+        """Report checks on the current accepted commit that apply to this session."""
+        ids = []
+        for group in ("single", "joint", "behavior_checks"):
+            for check in checks[group]:
+                if check["status"] != "passed" or not check["verification_id"]:
+                    continue
+                if (
+                    check["owner"] == job.id
+                    or check.get("with_session") == job.session_id
+                    or job.id in check.get("participants", ())
+                ):
+                    ids.append(check["verification_id"])
+        return {
+            "status": "checks_passed" if ids else "unverified",
+            "verification_ids": list(dict.fromkeys(ids)),
+        }
 
     def _candidate_checks(
         self,

@@ -532,6 +532,12 @@ def _session_runtime_service(
         else create_command_sandbox(task.execution)
     )
     trace = EventLogger(_state_dir(services.repository) / "traces" / f"{task.id}.jsonl")
+    job = services.store.projects.task_for_session(task.session_id or "") if project else None
+    repair_history = None
+    if project and job and job.repair_for and project.behavior_acceptance == "off":
+        from patchloop.project.rework import RepairHistoryTool
+
+        repair_history = RepairHistoryTool()
     tools = _all_tools(
         layered=task.execution.append_only_optimization == "layered_v1",
         recovery=task.execution.tool_contract_version == "recovery_v1",
@@ -540,6 +546,7 @@ def _session_runtime_service(
         jedi_navigation=task.execution.python_navigation == "jedi_v1",
         python_index=task.execution.python_code_intelligence,
         multilingual_code_index=task.execution.multilingual_code_index,
+        history_tool=repair_history,
     )
     if (
         project
@@ -553,9 +560,14 @@ def _session_runtime_service(
 
         tools.extend([InspectCommandChangesTool(), AcceptCommandChangesTool()])
     context = ToolContext(Path(task.repository), sandbox)
-    job = services.store.projects.task_for_session(task.session_id or "") if project else None
-    if project and (job is None or job.runtime_id != task.id):
-        raise CliUsageError("project worker identity differs from its runtime task")
+    if project:
+        from patchloop.project.behavior import ACCEPTANCE_TEST_GUIDANCE, schedule_handoff_reminder
+
+        if job is None or job.runtime_id != task.id:
+            raise CliUsageError("project worker identity differs from its runtime task")
+        if not job.repair_for or project.behavior_acceptance == "worker_v1":
+            context.worker_instructions = ACCEPTANCE_TEST_GUIDANCE
+        schedule_handoff_reminder(services.store, task)
     if project and job and not job.repair_for and project.coordination != "off":
         from patchloop.project.coordination import TextConflictReminder
         from patchloop.project.service import ProjectService
@@ -564,16 +576,11 @@ def _session_runtime_service(
             ProjectService(services.store), project, job
         ).for_step
     if project and project.behavior_acceptance == "worker_v1":
-        from patchloop.project.behavior import (
-            ACCEPTANCE_TEST_GUIDANCE,
-            DeclareBehaviorTool,
-            run_feedback,
-        )
+        from patchloop.project.behavior import DeclareBehaviorTool, run_feedback
 
         assert job is not None
         handoff = DeclareBehaviorTool(services.store, job)
         tools.append(handoff)
-        context.worker_instructions = ACCEPTANCE_TEST_GUIDANCE
         context.completion_feedback = lambda: handoff.completion_feedback(context.repository)
         context.behavior_run_feedback = run_feedback
     gateway = ToolGateway(context, tools, trace, policy)
@@ -2228,11 +2235,13 @@ def _all_tools(
     jedi_navigation: bool = False,
     python_index: bool = False,
     multilingual_code_index: bool = False,
+    history_tool: ReadHistoryTool | None = None,
 ) -> list[Tool]:
+    history = history_tool or ReadHistoryTool()
     plan_tools: list[Tool] = (
-        [RewriteTodoListTool(), UpdateTodoStatusTool(), WriteTaskNoteTool(), ReadHistoryTool()]
+        [RewriteTodoListTool(), UpdateTodoStatusTool(), WriteTaskNoteTool(), history]
         if layered
-        else [UpdatePlanTool(), *([ReadHistoryTool()] if recovery else [])]
+        else [UpdatePlanTool(), *([history] if recovery or history_tool is not None else [])]
     )
     return [
         *repository_tools(

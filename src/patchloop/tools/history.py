@@ -16,17 +16,17 @@ from patchloop.providers.base import ModelMessage
 from patchloop.tools.base import Tool, ToolContext, ToolInputModel
 from patchloop.tools.contracts import ToolContractError
 
+TASK_HISTORY_REFS = r"history:h-[0-9a-f]{64}|plan:[0-9]+|note:[A-Za-z0-9-]+:[0-9]+"
+
 
 class ReadHistoryInput(ToolInputModel):
-    ref: str = Field(pattern=r"^(?:history:h-[0-9a-f]{64}|plan:[0-9]+|note:[A-Za-z0-9-]+:[0-9]+)$")
+    ref: str = Field(pattern=rf"^(?:{TASK_HISTORY_REFS})$")
     offset: int = Field(default=0, ge=0)
     limit: int = Field(default=4_000, ge=1, le=READ_HISTORY_MAX_CHARS)
 
 
 class ReadNotesHistoryInput(ReadHistoryInput):
-    ref: str = Field(
-        pattern=r"^(?:history:h-[0-9a-f]{64}|plan:[0-9]+|note:[A-Za-z0-9-]+:[0-9]+|notes:current)$"
-    )
+    ref: str = Field(pattern=rf"^(?:{TASK_HISTORY_REFS}|notes:current)$")
 
 
 class ReadHistoryTool(Tool):

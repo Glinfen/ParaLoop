@@ -9,7 +9,15 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ValidationError
 
-from patchloop.domain import ArgumentFailureDetails, ToolCall, ToolFailureV1, ToolResult
+from patchloop.domain import (
+    ArgumentFailureDetails,
+    Task,
+    TaskOutcome,
+    ToolCall,
+    ToolFailureV1,
+    ToolResult,
+)
+from patchloop.events import SessionEvent, journal_event_id
 from patchloop.execution.policy import ActionDescriptor, ResourceKind, ResourceSelector
 from patchloop.project.behavior_models import (
     RETRY_DECLARATION,
@@ -49,7 +57,10 @@ ACCEPTANCE_TEST_GUIDANCE = (
     "When designing an acceptance test, identify who uses the feature, exercise their actual "
     "entry point, and assert the result they can observe. "
     "Before handoff, if the test would still pass when the implementation works but the user "
-    "can no longer reach it through that entry point, revise the test to cover that path."
+    "can no longer reach it through that entry point, revise the test to cover that path. "
+    "End your normal final reply with a brief example for the integration coordinator: "
+    "the user's action and expected result, the test file or command if available, "
+    "and what you observed or could not test."
 )
 WORKER_GUIDE = (
     "Hand off a test of the user's public behavior. Exercise the product's real entry "
@@ -59,6 +70,38 @@ WORKER_GUIDE = (
 )
 _RUN_TOOLS = {"run_tests", "run_command"}
 CallHistory = list[tuple[ToolCall, ToolResult]]
+
+
+def schedule_handoff_reminder(store: SQLiteStore, task: Task) -> None:
+    limit = task.budget.max_steps
+    if (
+        task.session_id is None
+        or task.outcome != TaskOutcome.ACTIVE
+        or task.execution.exploration_policy == "bounded_v1"
+        or limit == 1
+    ):
+        return
+    event_id = journal_event_id("inbox/observation", task.id, "handoff-step-budget")
+    if store.get_session_event(event_id) is not None:
+        return
+    remaining = min(10, max(1, limit // 10))
+    store.append_event(
+        SessionEvent(
+            id=event_id,
+            type="inbox/observation",
+            session_id=task.session_id,
+            task_id=task.id,
+            data={
+                "available_step": limit - remaining,
+                "content": (
+                    f"Step budget reminder. You have at most {remaining} of {limit} model steps "
+                    "left, including this reply. Prioritize the requested change and a focused "
+                    "check of the user-visible result. Keep one step for a final response "
+                    "reporting verified results and remaining gaps."
+                ),
+            },
+        )
+    )
 
 
 def declarations(
@@ -97,7 +140,7 @@ def declarations(
     return (*latest.values(), blocker) if blocker else tuple(latest.values())
 
 
-def _test_file(path: str) -> bool:
+def looks_like_test_file(path: str) -> bool:
     p = PurePosixPath(path.lower())
     return (
         any(part in {"test", "tests", "__tests__", "spec", "specs", "qa"} for part in p.parts[:-1])
@@ -124,7 +167,7 @@ def _go_test_name(command: tuple[str, ...]) -> str | None:
 def test_kind(example: BehaviorExample, data: bytes) -> BehaviorTestKind:
     """Require a real assertion and an argv selecting this test or its Go package."""
     argv = example.command
-    if _probe(argv) or not _test_file(example.test_path):
+    if _probe(argv) or not looks_like_test_file(example.test_path):
         raise ValueError("select an assertion-bearing test file and run it, not a probe")
     path = PurePosixPath(example.test_path)
     cwd = PurePosixPath(example.workdir)
@@ -198,7 +241,7 @@ _PASSED = {
     "node": r"(?im)^\s*(?:#|\u2139)?\s*pass\s+[1-9]\d*\b",
 }
 
-_TEST_TOTALS = re.compile(
+TEST_TOTALS = re.compile(
     r"(?im)^\s*Tests?:\s+.*\b[1-9]\d* (?:passed|failed)\b|"
     r"^\s*(?:=+\s*)?\d+ (?:passed|failed)\b.*\bin [\d.]+s|"
     r"^\s*(?:#|\u2139)\s*(?:pass|fail)\s+[1-9]\d*\b|^Ran [1-9]\d* tests?\b"
@@ -210,7 +253,7 @@ def run_feedback(result: ToolResult) -> str | None:
     if (
         not facts
         or facts.termination != "exited"
-        or not (facts.command_kind == "test" or _TEST_TOTALS.search(facts.details))
+        or not (facts.command_kind == "test" or TEST_TOTALS.search(facts.details))
     ):
         return None
     return replay_restriction(tuple(facts.requested_command or ()))
@@ -418,7 +461,7 @@ def handoff_gap(
             saw_declaration = True
             if not response.success and response.failure:
                 reason = f"{reason}. {response.failure.message}"[:1000]
-            if isinstance(name, str) and _test_file(name):
+            if isinstance(name, str) and looks_like_test_file(name):
                 try:
                     read_test(root, name)
                     path = name
@@ -445,7 +488,7 @@ def handoff_gap(
             if (
                 call.name in _RUN_TOOLS
                 and facts
-                and (call.name == "run_tests" or _TEST_TOTALS.search(facts.details))
+                and (call.name == "run_tests" or TEST_TOTALS.search(facts.details))
             ):
                 run = (call, result)
                 break
@@ -489,7 +532,7 @@ def _observed_gap(
         return gap.model_copy(update={"environment_blocked": True})
     if registered and registered.call_id == call.id:
         return gap.model_copy(update={"local_status": registered.status})
-    if _TEST_TOTALS.search(output) and not _EMPTY.search(output):
+    if TEST_TOTALS.search(output) and not _EMPTY.search(output):
         if facts.exit_code:
             return gap.model_copy(update={"local_status": "failed"})
         if (

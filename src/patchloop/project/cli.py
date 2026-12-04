@@ -18,6 +18,7 @@ from pydantic import TypeAdapter
 from patchloop.domain import TaskBudget, TaskExecutionConfig
 from patchloop.execution.approvals import ApprovalService
 from patchloop.execution.models import ApprovalStatus
+from patchloop.intelligence.tree_sitter_index import load_tree_sitter
 from patchloop.persistence import SQLiteStore
 from patchloop.persistence_contracts import ApprovalConflict, StaleVersion
 from patchloop.project.behavior_models import BehaviorPolicy
@@ -122,6 +123,9 @@ def initialize(
     model: Annotated[str | None, typer.Option("--model")] = None,
     provider_config: Annotated[Path | None, typer.Option("--provider-config")] = None,
     env_file: Annotated[Path | None, typer.Option("--env-file")] = None,
+    code_index: Annotated[
+        bool, typer.Option("--code-index", help="Enable multilingual code indexing.")
+    ] = False,
     task_budget: Annotated[
         Path | None,
         typer.Option(
@@ -141,7 +145,10 @@ def initialize(
         BehaviorPolicy | None,
         typer.Option(
             "--behavior-acceptance",
-            help="Worker-authored candidate checks. New projects default to worker_v1.",
+            help=(
+                "Require replayable worker-authored checks with worker_v1. "
+                "Default for new projects: off."
+            ),
         ),
     ] = None,
 ) -> None:
@@ -161,8 +168,11 @@ def initialize(
             raise ValueError("--sandbox-image requires the Docker sandbox")
         env_file = env_file.resolve(strict=True) if env_file else None
         binding = ProfileResolver().resolve(provider_profile, model, provider_config, env_file)
+        if code_index:
+            load_tree_sitter()
         execution = TaskExecutionConfig.for_new_task(
             provider=binding,
+            multilingual_code_index=code_index,
             sandbox_backend=sandbox,
             command_execution_policy=command_execution_policy,
             command_workdir_policy=command_workdir_policy,

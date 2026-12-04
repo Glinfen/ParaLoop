@@ -1,5 +1,6 @@
 """Native source provenance with real Git and the existing Docker mount builder."""
 
+import json
 import os
 import shutil
 import subprocess
@@ -412,3 +413,51 @@ def test_task_image_aliases_mask_the_same_private_source(native, monkeypatch, tm
         assert any(f"target={alias}/.env," in arg and "readonly" in arg for arg in args)
     assert not any(f"source={native.repository}," in arg for arg in args)
     assert any("target=/app/node_modules,readonly" in arg for arg in args)
+
+
+def test_renumbered_tuta_case_uses_the_pinned_image_and_base(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from parallact_sandbox import ParallACTSandbox
+
+    cache = tmp_path / "dependencies"
+    (cache / "native-cache").mkdir(parents=True)
+    (cache / "sqlite-package").mkdir()
+    (cache / "sqlite-package" / "marker").write_bytes(b"compiled for this image")
+    image = "sha256:" + "a" * 64
+    base = "b" * 40
+    prepared = dict(index=143, image=image, base=base, environment={}, frozen_links={},
+                    volumes={}, files={}, repository=str(tmp_path / "work" / "repo"),
+                    tuta_native_cache=str(cache))
+    receipt = cache / "receipt.json"
+    for data in ({"image": image}, {"image": image, "base": base}):
+        receipt.write_text(json.dumps(data))
+        sandbox = ParallACTSandbox(prepared, tmp_path / "home")
+        assert sandbox.native_cache == cache / "native-cache"
+        assert (sandbox.sqlite_package / "marker").read_bytes() == b"compiled for this image"
+    for data in ({"image": "sha256:" + "f" * 64}, {"image": image, "base": "c" * 40}):
+        receipt.write_text(json.dumps(data))
+        with pytest.raises(ValueError, match="do not match"):
+            ParallACTSandbox(prepared, tmp_path / "home")
+
+
+def test_go_proxy_mount_is_read_only_and_scoped(native, monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from parallact_sandbox import ParallACTSandbox
+
+    target = "/opt/parallact-go-proxy"
+    volume = "patchloop-parallact-deps-abc"
+    sandbox = ParallACTSandbox(dict(image="native:fixture", environment={"GOPROXY": "file://" + target},
+                                    frozen_links={}, volumes={target: volume}, files={}), tmp_path / "home")
+    monkeypatch.setattr(sandbox, "_effective_user", lambda: "1000:1000")
+    monkeypatch.setattr(sandbox, "_resolve_image_id", lambda: "sha256:" + "a" * 64)
+    native.sandbox = sandbox
+    view = native.prepare()
+    args = sandbox._sandbox_arguments(view)
+    assert f"type=volume,source={volume},target={target},readonly,volume-nocopy" in args
+    assert "GOPROXY=file://" + target in args
+    sandbox.volumes = {"/opt/arbitrary": volume}
+    with pytest.raises(ValueError, match="unexpected native dependency directory"):
+        sandbox._sandbox_arguments(view)
+    sandbox.volumes = {target: "unrelated-volume"}
+    with pytest.raises(ValueError, match="unexpected native dependency volume"):
+        sandbox._sandbox_arguments(view)

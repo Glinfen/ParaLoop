@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from patchloop.agent_loop.run_policies import review_final
-from patchloop.domain import Task, ToolCall, ToolResult, ValidationRecord
+from patchloop.domain import Task, TaskReport, ToolCall, ToolResult, ValidationRecord
 from patchloop.execution.models import PolicyFacts
 from patchloop.persistence import SQLiteStore
 from patchloop.project.behavior import (
@@ -34,11 +34,62 @@ from patchloop.project.behavior_models import test_digest as content_digest
 from patchloop.project.behavior_replay import verification_view
 from patchloop.project.checks import CheckFailure
 from patchloop.project.models import ArtifactManifest
+from patchloop.project.worker_tests import collect_worker_tests
 from patchloop.tools.base import ToolContext
 from patchloop.tools.gateway import ToolGateway
 from patchloop.workspace.git import GitAdapter
 from patchloop.workspace.models import VerificationRecord
 from patchloop.workspace.ownership import VerificationChangedWorkspace
+
+
+def test_advisory_handoff_includes_shell_and_yarn_receipts_without_replay(tmp_path):
+    store = SQLiteStore(tmp_path / "state.db")
+    task = Task(repository=str(tmp_path), goal="Read the avatar label")
+    store.create_task(task)
+    runs = []
+    for argv, code, archived in (
+        (["sh", "-c", "yarn test tests/wrapped.test.js"], 1, True),
+        (["yarn", "test", "avatar.test.js"], 0, True),
+        (["yarn", "test", "--token", "private-example-value"], 1, False),
+        (["git", "diff", "--", "tests/avatar.test.js"], 0, True),
+    ):
+        call = ToolCall(name="run_command", arguments={"command": argv, "workdir": "ui"})
+        if archived:
+            store.append_history(
+                task.id,
+                source_key=f"tool-request:{call.id}",
+                kind="tool_request",
+                call_id=call.id,
+                content=call.model_dump_json(),
+            )
+        runs.append(
+            ValidationRecord(
+                tool_name=call.name,
+                call_id=call.id,
+                passed=code == 0,
+                exit_code=code,
+                command_outcome="failed" if code else "succeeded",
+                termination="exited",
+                command_kind="diagnostic",
+                schema_version=1,
+                effective_command=argv,
+                details="private command output",
+            )
+        )
+    task.report = TaskReport(
+        summary="Opening the avatar should announce Room avatar.", validations=runs
+    )
+    manifest = ArtifactManifest(checked_base="base", paths={"test_deleted.py": None})
+    handoff = collect_worker_tests(store, task, manifest, "worker-commit")
+    assert handoff.worker_note == task.report.summary
+    assert handoff.test_files == ("ui/avatar.test.js",)
+    assert [(r.call_id, r.exit_code) for r in handoff.local_runs] == [
+        (r.call_id, r.exit_code) for r in runs[:3]
+    ]
+    shell, yarn, missing = handoff.local_runs
+    assert "sh" in shell.command_display and shell.workdir == yarn.workdir == "ui"
+    assert missing.workdir is None
+    assert "private" not in handoff.model_dump_json()
 
 
 @pytest.mark.parametrize("version", ["legacy_v1", "recovery_v1"])
