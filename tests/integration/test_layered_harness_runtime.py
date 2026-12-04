@@ -869,8 +869,12 @@ def test_wide_tools_todo_reproduction_and_paid_checkpoint_recovery(tmp_path, mon
                     "status": "completed",
                 },
             )
-        elif step <= 6:
+        elif step <= 5:
             name, args = "read_file", {"path": "large.txt", "max_chars": 8000}
+        elif step == 6:
+            # Three large reads force the paid checkpoint. Keep the follow-up small so the
+            # subsequent reproduction cannot legitimately trigger a second checkpoint.
+            name, args = "read_file", {"path": "large.txt", "max_chars": 1024}
         elif step == 7:
             name, args = "create_file", {"path": "repro_case.py", "content": "assert 2 + 2 == 4\n"}
         elif step == 8:
