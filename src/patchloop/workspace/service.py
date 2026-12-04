@@ -98,7 +98,7 @@ class WorkspaceService:
         try:
             self.store.get_baseline(handle.id)
             project = self.store.projects.for_session(handle.session_id)
-            verify_workspace_identity(handle, self.git, check_source_revision=project is None)
+            verify_workspace_identity(handle, self.git, check_source_identity=project is None)
             if project and handle.managed_worktree:
                 self.check_managed_identity(handle)
             if project and handle.session_id != project.session_id:
@@ -235,11 +235,7 @@ class WorkspaceService:
             # Creation reads an immutable commit. Only the repository binding and policy
             # can affect authorization; edits in the source checkout are independent.
             source = self.git.discover(handle.effective_root)
-            if (
-                source.identity != handle.repository.identity
-                or source.git_dir != handle.repository.git_dir
-                or source.repository_root != handle.repository.repository_root
-            ):
+            if not source.same_checkout(handle.repository):
                 raise WorkspaceConflict(
                     "source repository identity changed during worktree creation"
                 )

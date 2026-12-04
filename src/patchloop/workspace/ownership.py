@@ -48,7 +48,7 @@ def is_run_output(path: str) -> bool:
 
 
 def verify_workspace_identity(
-    handle: WorkspaceHandle, git: GitAdapter, *, check_source_revision: bool = True
+    handle: WorkspaceHandle, git: GitAdapter, *, check_source_identity: bool = True
 ) -> None:
     if handle.active_effect_id is not None or handle.cleanup_status in {"creating", "failed"}:
         raise WorkspaceConflict("interrupted workspace operation requires reconciliation")
@@ -61,19 +61,21 @@ def verify_workspace_identity(
     ):
         raise WorkspaceConflict("workspace branch changed")
     if handle.managed_worktree:
+        if info.repository_root != handle.effective_root or not info.revision.detached:
+            raise WorkspaceConflict("managed worktree must remain at its detached checkout")
         marker = info.git_dir / "patchloop-owner"
         if (
             info.git_dir != handle.worktree_git_dir
+            or marker.is_symlink()
             or not marker.is_file()
             or marker.read_text(encoding="ascii") != handle.owner_nonce
         ):
             raise WorkspaceConflict("managed worktree ownership marker mismatch")
-    if (
-        check_source_revision
-        and handle.mode == WorkspaceMode.WORKTREE
-        and git.revision(handle.repository.repository_root) != handle.repository.revision
-    ):
-        raise WorkspaceConflict("source repository HEAD or branch changed")
+    if check_source_identity and handle.mode == WorkspaceMode.WORKTREE:
+        # The detached checkout owns the pinned commit. The user can advance the source.
+        source = git.discover(handle.repository.repository_root)
+        if not source.same_checkout(handle.repository):
+            raise WorkspaceConflict("source repository identity changed")
 
 
 def safe_path(root: Path, relative: str) -> Path:

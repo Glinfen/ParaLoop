@@ -375,6 +375,21 @@ def test_worktree_keeps_requested_commit_across_source_changes(service: Workspac
     assert reopened.store.get_workspace(handle.id).status == "recovery_required"
 
 
+def test_managed_worktree_rejects_attached_branch_at_pinned_commit(service: WorkspaceService):
+    from patchloop.workspace.ownership import verify_workspace_identity
+
+    task = service.store.get_task(service.ownership.execution.task_id)
+    root = Path(task.repository)
+    with pytest.raises(ApprovalPending) as pending:
+        service.open(task.session_id, root, mode=WorkspaceMode.WORKTREE)
+    approve_pending(service, pending.value)
+    handle = service.open(task.session_id, root, mode=WorkspaceMode.WORKTREE)
+    git(handle.effective_root, "switch", "-c", "external-branch")
+    assert git(handle.effective_root, "rev-parse", "HEAD").decode().strip() == handle.base_revision
+    with pytest.raises(WorkspaceConflict, match="detached"):
+        verify_workspace_identity(handle, service.git)
+
+
 def test_worktree_creation_rechecks_policy_after_approval(service: WorkspaceService) -> None:
     from patchloop.execution.policy import PolicyAction, PolicyRule, PolicyRuleEffect, ResourceKind
 
@@ -454,6 +469,8 @@ def test_registered_worktree_is_rechecked_on_resume_and_cancel(service: Workspac
     assert result.runtime_condition is TaskRuntimeCondition.RECOVERY_REQUIRED
     assert service.store.get_workspace(handle.id).status == "recovery_required"
     assert not provider.requests
+    # Restore the worker's pinned checkout after the user advances the source independently.
+    git(root, "commit", "--allow-empty", "-m", "advance source during recovery")
     if cancel:
         request = session.request_cancel(task.session_id)
         blocked = service.store.get_task(task.id)

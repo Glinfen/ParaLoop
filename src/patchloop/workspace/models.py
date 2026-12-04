@@ -47,6 +47,15 @@ class RepositoryInfo(WorkspaceModel):
     identity: str
     revision: RevisionRef
 
+    def same_checkout(self, other: RepositoryInfo) -> bool:
+        """Compare the repository and checkout independently of the checked-out revision."""
+        return (
+            self.identity == other.identity
+            and self.common_dir == other.common_dir
+            and self.git_dir == other.git_dir
+            and self.repository_root == other.repository_root
+        )
+
 
 class PathStatus(WorkspaceModel):
     path: str
