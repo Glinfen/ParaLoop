@@ -2,10 +2,10 @@
 
 import pytest
 
-from patchloop.domain import TaskExecutionConfig, TaskStatus
-from patchloop.events import EventLogger
-from patchloop.providers.base import ModelResponse
-from patchloop.providers.contracts import ProviderBinding
+from paraloop.domain import TaskExecutionConfig, TaskStatus
+from paraloop.events import EventLogger
+from paraloop.providers.base import ModelResponse
+from paraloop.providers.contracts import ProviderBinding
 from tests.support.fragment_fixtures import setup_fragment_runtime
 from tests.support.runtime_hooks import WriterHookRuntime
 

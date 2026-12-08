@@ -2,21 +2,21 @@
 
 import json
 
-from patchloop.domain import Task, TaskBudget, TaskExecutionConfig, TaskRuntimeCondition, ToolCall
-from patchloop.events import EventLogger
-from patchloop.execution.approvals import ApprovalService
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import FakeProvider, ModelResponse
-from patchloop.security import RiskLevel
-from patchloop.session.models import Turn, TurnRole
-from patchloop.tools import PermissionLevel, ReadFileTool, ToolContext, ToolGateway, ToolPolicy
+from paraloop.domain import Task, TaskBudget, TaskExecutionConfig, TaskRuntimeCondition, ToolCall
+from paraloop.events import EventLogger
+from paraloop.execution.approvals import ApprovalService
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import FakeProvider, ModelResponse
+from paraloop.security import RiskLevel
+from paraloop.session.models import Turn, TurnRole
+from paraloop.tools import PermissionLevel, ReadFileTool, ToolContext, ToolGateway, ToolPolicy
 from tests.support.layered_harness_fixtures import bound_fake
-from tests.support.runtime_equivalence import trace
+from tests.support.runtime_equivalence import FROZEN_SANDBOX_IMAGE, trace
 from tests.support.session_faults import AuditedExternalWriteTool, FaultBarrier
 
 
 def freeze_boundary_environment(monkeypatch):
-    from patchloop.context import layered_workflow
+    from paraloop.context import layered_workflow
 
     environment = layered_workflow.ExecutionEnvironmentV1
 
@@ -86,6 +86,7 @@ def boundary_trace(runtime_type, root, scenario):
         repository=str(repository),
         budget=TaskBudget(max_steps=6, max_logical_tool_calls=1),
         execution=TaskExecutionConfig(
+            sandbox_image=FROZEN_SANDBOX_IMAGE,
             prompt_cache_layout="append_only" if bounded else "legacy",
             append_only_optimization="layered_v1" if bounded else "baseline_v1",
             tool_contract_version="recovery_v1" if bounded else "legacy_v1",
@@ -151,8 +152,8 @@ def boundary_trace(runtime_type, root, scenario):
     # Approval identity includes the workspace path. Recompute only these known
     # derived values from normalized input, validating the real binding first.
     # No arbitrary hash or identity is dropped from the trace.
-    from patchloop.execution.approvals import stable_approval_id
-    from patchloop.execution.models import Effect
+    from paraloop.execution.approvals import stable_approval_id
+    from paraloop.execution.models import Effect
 
     identities = {}
     for approval in store.list_approvals(task.id):

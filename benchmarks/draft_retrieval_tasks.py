@@ -7,7 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from patchloop.intelligence.models import RepositorySnapshot
+from paraloop.intelligence.models import RepositorySnapshot
 
 
 def _evidence(root: Path, snapshot: RepositorySnapshot, anchor: dict) -> dict:

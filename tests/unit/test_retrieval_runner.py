@@ -18,7 +18,7 @@ from benchmarks.run_retrieval_experiment import (
     agent_report,
     verify_manifest_lock,
 )
-from patchloop.evaluation.retrieval_lock import (
+from paraloop.evaluation.retrieval_lock import (
     verify_agent_budget_revision,
     verify_gold_review,
     verify_holdout_overlap,
@@ -29,10 +29,10 @@ from patchloop.evaluation.retrieval_lock import (
 
 
 def test_agent_budget_revision_preserves_offline_source_and_other_settings(tmp_path, monkeypatch):
-    from patchloop.evaluation import retrieval_lock
+    from paraloop.evaluation import retrieval_lock
 
-    allowed = tmp_path / "src/patchloop/evaluation/retrieval_agent.py"
-    offline = tmp_path / "src/patchloop/intelligence/search.py"
+    allowed = tmp_path / "src/paraloop/evaluation/retrieval_agent.py"
+    offline = tmp_path / "src/paraloop/intelligence/search.py"
     for path in (allowed, offline):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("original source\n")
@@ -722,7 +722,7 @@ def test_compression_diagnostics_counts_failed_attempt_not_unsent_intent(tmp_pat
     import sqlite3
 
     from benchmarks.run_retrieval_improvement_agent import compression_diagnostics
-    from patchloop.events import Event, EventLogger
+    from paraloop.events import Event, EventLogger
 
     with sqlite3.connect(tmp_path / "state.sqlite") as conn:
         conn.execute(
@@ -751,10 +751,10 @@ def test_compression_diagnostics_counts_failed_attempt_not_unsent_intent(tmp_pat
 @pytest.mark.parametrize("stage", ["E1a", "E1b"])
 def test_v2_offline_check_freezes_scope_and_parent(tmp_path, monkeypatch, stage):
     from benchmarks import run_retrieval_improvement_agent as runner
-    from patchloop.domain import TaskBudget
-    from patchloop.evaluation.retrieval_cny import CNY_RATES
-    from patchloop.evaluation.retrieval_improvement import draft_schedule
-    from patchloop.providers.config import ProfileResolver
+    from paraloop.domain import TaskBudget
+    from paraloop.evaluation.retrieval_cny import CNY_RATES
+    from paraloop.evaluation.retrieval_improvement import draft_schedule
+    from paraloop.providers.config import ProfileResolver
 
     root = Path(__file__).parents[2]
     binding = ProfileResolver().resolve("deepseek", config_path=root / "providers.toml")

@@ -9,11 +9,11 @@ import pytest
 from pydantic import ValidationError
 from typer.testing import CliRunner
 
-from patchloop.cli import app
-from patchloop.domain import ErrorKind, TaskExecutionConfig, ToolCall, ToolResult
-from patchloop.execution.models import Effect
-from patchloop.tools import ListFilesTool, ReadFileTool, SearchTextTool, ToolContext, ToolGateway
-from patchloop.tools.contracts import ERROR_KINDS
+from paraloop.cli import app
+from paraloop.domain import ErrorKind, TaskExecutionConfig, ToolCall, ToolResult
+from paraloop.execution.models import Effect
+from paraloop.tools import ListFilesTool, ReadFileTool, SearchTextTool, ToolContext, ToolGateway
+from paraloop.tools.contracts import ERROR_KINDS
 
 
 def gateway(repository: Path) -> ToolGateway:

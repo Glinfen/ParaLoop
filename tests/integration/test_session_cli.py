@@ -11,19 +11,19 @@ import pytest
 import typer
 from typer.testing import CliRunner
 
-import patchloop.cli as cli_module
-from patchloop.cli import CliExitCode, WorkspaceServices, _task_exit_code, _workspace_services, app
-from patchloop.domain import Task, TaskRuntimeCondition, ToolCall
-from patchloop.execution.approvals import ApprovalService
-from patchloop.execution.effects import arguments_fingerprint
-from patchloop.execution.models import ApprovalStatus, ControlKind, Effect, Execution
-from patchloop.persistence import SQLiteStore
-from patchloop.persistence_contracts import LeaseGuard
-from patchloop.providers import FakeProvider, ModelResponse
-from patchloop.runtime import AgentRuntime
-from patchloop.security import PolicyDecision
-from patchloop.session import SessionService
-from patchloop.tools import ListFilesTool, ToolContext, ToolGateway
+import paraloop.cli as cli_module
+from paraloop.cli import CliExitCode, WorkspaceServices, _task_exit_code, _workspace_services, app
+from paraloop.domain import Task, TaskRuntimeCondition, ToolCall
+from paraloop.execution.approvals import ApprovalService
+from paraloop.execution.effects import arguments_fingerprint
+from paraloop.execution.models import ApprovalStatus, ControlKind, Effect, Execution
+from paraloop.persistence import SQLiteStore
+from paraloop.persistence_contracts import LeaseGuard
+from paraloop.providers import FakeProvider, ModelResponse
+from paraloop.runtime import AgentRuntime
+from paraloop.security import PolicyDecision
+from paraloop.session import SessionService
+from paraloop.tools import ListFilesTool, ToolContext, ToolGateway
 
 runner = CliRunner()
 
@@ -90,7 +90,7 @@ def test_session_start_persists_sandbox_capacity_configuration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recovery_policy
 ) -> None:
     monkeypatch.setattr(
-        "patchloop.cli._provider_from_env",
+        "paraloop.cli._provider_from_env",
         lambda: FakeProvider([ModelResponse(content="Done")]),
     )
     prefix = ["session", "--repo", str(tmp_path)]
@@ -124,7 +124,7 @@ def test_session_start_rejects_local_backend_with_workspace_limit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
-        "patchloop.cli._provider_from_env",
+        "paraloop.cli._provider_from_env",
         lambda: FakeProvider([ModelResponse(content="unused")]),
     )
     prefix = ["session", "--repo", str(tmp_path)]
@@ -191,7 +191,7 @@ def _run_cli_process(
         [
             sys.executable,
             "-m",
-            "patchloop",
+            "paraloop",
             group,
             "--repo",
             str(repository),
@@ -315,7 +315,7 @@ def test_competing_resume_returns_machine_readable_conflict(
         expected_version=task.version,
     )
     monkeypatch.setattr(
-        "patchloop.cli._provider_from_env",
+        "paraloop.cli._provider_from_env",
         lambda: FakeProvider([ModelResponse(content="must not run")]),
     )
 
@@ -607,7 +607,7 @@ def test_session_start_and_approval_commands_use_persisted_services(
             ),
         ]
     )
-    monkeypatch.setattr("patchloop.cli._provider_from_env", lambda: provider)
+    monkeypatch.setattr("paraloop.cli._provider_from_env", lambda: provider)
     prefix = ["session", "--repo", str(tmp_path)]
     created = runner.invoke(app, [*prefix, "create"])
     session_id = json.loads(created.stdout)["id"]
@@ -724,7 +724,7 @@ def test_session_recover_requires_separate_duplicate_risk_acknowledgement(
         lease_guard=guard,
     )
     store.release_execution(guard, now=datetime.now(UTC))
-    monkeypatch.setattr("patchloop.cli._provider_from_env", lambda: FakeProvider([]))
+    monkeypatch.setattr("paraloop.cli._provider_from_env", lambda: FakeProvider([]))
     prefix = ["session", "--repo", str(tmp_path)]
 
     status = runner.invoke(app, ["status", task.id, "--repo", str(tmp_path)])

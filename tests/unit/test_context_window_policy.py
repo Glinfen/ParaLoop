@@ -1,11 +1,11 @@
 import pytest
 from pydantic import ValidationError
 
-from patchloop.domain import Task, TaskBudget, TaskExecutionConfig
-from patchloop.execution.model_calls import binding_for_provider
-from patchloop.providers.base import ModelMessage, ProviderRequest
-from patchloop.providers.context_budget import admit_context
-from patchloop.providers.contracts import ProviderBinding, validate_context_window
+from paraloop.domain import Task, TaskBudget, TaskExecutionConfig
+from paraloop.execution.model_calls import binding_for_provider
+from paraloop.providers.base import ModelMessage, ProviderRequest
+from paraloop.providers.context_budget import admit_context
+from paraloop.providers.contracts import ProviderBinding, validate_context_window
 
 
 def binding(capacity=128000):
@@ -59,7 +59,7 @@ def test_compaction_can_exceed_history_limit_in_shared_token_units(text):
 
 
 def v2_config():
-    from patchloop.compaction_config import tiered_experiment_profile
+    from paraloop.compaction_config import tiered_experiment_profile
 
     return tiered_experiment_profile("tiers-1024-2048-4096-evidence-window-v2")
 
@@ -73,8 +73,8 @@ def wide_binding(g=65536, capacity=128000):
 
 
 def test_v2_request_input_and_model_limits_are_independent():
-    from patchloop.prompt_cache.coordinator import compute_prefix_budget
-    from patchloop.providers.context_budget import window_budget
+    from paraloop.prompt_cache.coordinator import compute_prefix_budget
+    from paraloop.providers.context_budget import window_budget
 
     config = v2_config()
     snapshot = window_budget(32000, wide_binding(), config)
@@ -140,8 +140,8 @@ def test_v2_configuration_roundtrip_and_legacy_omission():
 
 
 def test_v2_partition_preserves_parallel_tools_and_latest_correction():
-    from patchloop.context.compaction import partition_history
-    from patchloop.domain import ToolCall as ModelToolCall
+    from paraloop.context.compaction import partition_history
+    from paraloop.domain import ToolCall as ModelToolCall
 
     messages = [
         ModelMessage(role="system", content="root"),

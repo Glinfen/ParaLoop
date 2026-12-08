@@ -11,16 +11,16 @@ from pathlib import Path
 from time import perf_counter
 from tokenize import open as open_python
 
-from patchloop.context.tool_batch import bound_tool_batch
-from patchloop.domain import ToolResult
-from patchloop.evaluation.manifest import repository_tree_sha256
-from patchloop.evaluation.retrieval_experiment import EvidenceAlternative, OfflineGold, verify_gold
-from patchloop.evaluation.retrieval_lock import source_digest
-from patchloop.evaluation.retrieval_scoring import _visible_in_event
-from patchloop.intelligence.cache import RepositorySearchSession
-from patchloop.security import SecretRedactor
-from patchloop.tools.base import ToolContext
-from patchloop.tools.readonly import SearchTextInput, SearchTextTool
+from paraloop.context.tool_batch import bound_tool_batch
+from paraloop.domain import ToolResult
+from paraloop.evaluation.manifest import repository_tree_sha256
+from paraloop.evaluation.retrieval_experiment import EvidenceAlternative, OfflineGold, verify_gold
+from paraloop.evaluation.retrieval_lock import source_digest
+from paraloop.evaluation.retrieval_scoring import _visible_in_event
+from paraloop.intelligence.cache import RepositorySearchSession
+from paraloop.security import SecretRedactor
+from paraloop.tools.base import ToolContext
+from paraloop.tools.readonly import SearchTextInput, SearchTextTool
 
 
 def visible(output: object, alternative: dict, tool_name: str = "search_code") -> bool:

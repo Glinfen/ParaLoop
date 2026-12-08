@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from patchloop.domain import (
+from paraloop.domain import (
     ContextFeaturesV1,
     Task,
     TaskBudget,
@@ -14,17 +14,17 @@ from patchloop.domain import (
     TaskStatus,
     ToolCall,
 )
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import FakeProvider, ModelResponse
-from patchloop.runtime import AgentRuntime
-from patchloop.tools import (
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import FakeProvider, ModelResponse
+from paraloop.runtime import AgentRuntime
+from paraloop.tools import (
     ReadHistoryTool,
     RewriteTodoListTool,
     ToolContext,
     ToolGateway,
     WriteTaskNoteTool,
 )
-from patchloop.tools.readonly import ReadFileTool
+from paraloop.tools.readonly import ReadFileTool
 
 
 @pytest.mark.parametrize("switch", ["all_on", "all_off", *ContextFeaturesV1.model_fields])
@@ -165,7 +165,7 @@ def test_same_path_and_named_notes_are_isolated_between_tasks_and_workspaces(tmp
 
 
 def test_long_task_preserves_todo_note_failure_and_history_across_compression(tmp_path):
-    from patchloop.events import EventLogger
+    from paraloop.events import EventLogger
     from tests.integration.test_runtime_reliability import reliability_gateway
 
     (tmp_path / "safe.txt").write_text("current unverified evidence " * 700, encoding="utf-8")

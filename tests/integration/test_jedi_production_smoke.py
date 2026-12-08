@@ -1,8 +1,8 @@
 import pytest
 
 from benchmarks.jedi_production_smoke import run_case
-from patchloop.domain import ToolCall
-from patchloop.providers import FakeProvider, ModelResponse
+from paraloop.domain import ToolCall
+from paraloop.providers import FakeProvider, ModelResponse
 
 
 @pytest.mark.parametrize("case", ["alias_and_references", "resource_limit_fallback"])

@@ -11,8 +11,8 @@ from benchmarks.tier_choice_experiment import (
     validate_review,
 )
 from benchmarks.tier_choice_fixtures import synthetic_sources
-from patchloop.providers.base import ModelResponse
-from patchloop.providers.contracts import ProviderBinding
+from paraloop.providers.base import ModelResponse
+from paraloop.providers.contracts import ProviderBinding
 
 
 def binding():

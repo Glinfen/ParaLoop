@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-import patchloop.persistence.journal as journal
-from patchloop.domain import (
+import paraloop.persistence.journal as journal
+from paraloop.domain import (
     ErrorKind,
     Task,
     TaskRuntimeCondition,
@@ -17,9 +17,9 @@ from patchloop.domain import (
     ToolCall,
     ToolResult,
 )
-from patchloop.events import SessionEvent
-from patchloop.execution.approvals import build_approval
-from patchloop.execution.models import (
+from paraloop.events import SessionEvent
+from paraloop.execution.approvals import build_approval
+from paraloop.execution.models import (
     Approval,
     ApprovalStatus,
     Effect,
@@ -28,8 +28,8 @@ from patchloop.execution.models import (
     RecoveryDisposition,
     RecoveryDispositionKind,
 )
-from patchloop.persistence import SQLiteStore
-from patchloop.persistence_contracts import (
+from paraloop.persistence import SQLiteStore
+from paraloop.persistence_contracts import (
     LeaseConflict,
     LeaseGuard,
     LeaseLost,
@@ -39,9 +39,9 @@ from patchloop.persistence_contracts import (
     ProviderRequestRecord,
     StaleVersion,
 )
-from patchloop.providers.base import ProviderRequestPurpose
-from patchloop.security import CredentialBinding
-from patchloop.session.models import Session, SessionCheckpoint, Turn, TurnRole
+from paraloop.providers.base import ProviderRequestPurpose
+from paraloop.security import CredentialBinding
+from paraloop.session.models import Session, SessionCheckpoint, Turn, TurnRole
 from tests.support.fake_store import FakeStore
 
 
@@ -728,12 +728,12 @@ def test_confirm_recovery_rolls_back_when_event_insert_fails(
     "kind,failure", [("note", "memory"), ("note", "history"), ("plan", "history")]
 )
 def test_tool_mutation_failure_restores_all_related_tables(tmp_path, monkeypatch, kind, failure):
-    from patchloop.context.mutations import PreparedTaskMutation
-    from patchloop.domain import Plan, PlanItem, TaskExecutionConfig
-    from patchloop.memory.notes import TaskNoteContentV1
-    from patchloop.memory.store import SQLiteMemoryStore
-    from patchloop.persistence import RuntimeCheckpoint, history
-    from patchloop.sqlite_support import connect
+    from paraloop.context.mutations import PreparedTaskMutation
+    from paraloop.domain import Plan, PlanItem, TaskExecutionConfig
+    from paraloop.memory.notes import TaskNoteContentV1
+    from paraloop.memory.store import SQLiteMemoryStore
+    from paraloop.persistence import RuntimeCheckpoint, history
+    from paraloop.sqlite_support import connect
 
     store = SQLiteStore(tmp_path / "mutation.db")
     task = store.create_task(

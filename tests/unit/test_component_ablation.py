@@ -101,12 +101,12 @@ def test_trigger_exposure_keeps_failures_and_nonuse_distinct(runner, tmp_path):
 
 @pytest.mark.parametrize("optimization", ["harness_v1", "layered_v1"])
 def test_uncapped_runtime_still_accounts_usage_and_enforces_tokens(tmp_path, optimization):
-    from patchloop.domain import Task, TaskBudget, TaskExecutionConfig, TaskStatus
-    from patchloop.persistence import SQLiteStore
-    from patchloop.providers.base import ModelResponse, ModelUsage
-    from patchloop.providers.contracts import ProviderProtocol
-    from patchloop.runtime import AgentRuntime
-    from patchloop.tools import ToolContext, ToolGateway
+    from paraloop.domain import Task, TaskBudget, TaskExecutionConfig, TaskStatus
+    from paraloop.persistence import SQLiteStore
+    from paraloop.providers.base import ModelResponse, ModelUsage
+    from paraloop.providers.contracts import ProviderProtocol
+    from paraloop.runtime import AgentRuntime
+    from paraloop.tools import ToolContext, ToolGateway
     from tests.integration.test_provider_runtime import _binding, _ScriptedGateway, _without_pricing
 
     binding = _without_pricing(_binding(ProviderProtocol.CHAT_COMPLETIONS))
@@ -361,7 +361,7 @@ def test_scope_cell_resume_verifies_evidence_and_incomplete_tasks(scope_driver, 
 
 
 def test_layered_component_observations_use_report_semantics(runner, tmp_path):
-    from patchloop.domain import TaskReport
+    from paraloop.domain import TaskReport
 
     trace = tmp_path / "trace.jsonl"
     trace.write_text('{"type":"context.compacted","data":{}}\n')

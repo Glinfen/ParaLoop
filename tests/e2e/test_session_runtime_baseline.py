@@ -7,11 +7,11 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.domain import Task, ToolResult
-from patchloop.events import EventLogger
-from patchloop.memory.manager import MemoryManagerSnapshot
-from patchloop.persistence import RUNTIME_SCHEMA_VERSION, RuntimeCheckpoint, SQLiteStore
-from patchloop.prompt_cache import CacheEpochSnapshot
+from paraloop.domain import Task, ToolResult
+from paraloop.events import EventLogger
+from paraloop.memory.manager import MemoryManagerSnapshot
+from paraloop.persistence import RUNTIME_SCHEMA_VERSION, RuntimeCheckpoint, SQLiteStore
+from paraloop.prompt_cache import CacheEpochSnapshot
 from tests.support.session_faults import FaultPoint, run_runtime_fault_worker
 
 FIXTURE_ROOT = Path(__file__).parents[1] / "fixtures" / "session_legacy"

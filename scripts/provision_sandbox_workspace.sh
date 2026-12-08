@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Provision a dedicated, fixed-capacity ext4 workspace for PatchLoop.
+Provision a dedicated, fixed-capacity ext4 workspace for ParaLoop.
 
 Usage:
   provision_sandbox_workspace.sh --root DIR --name NAME --size-mb N --inodes N \

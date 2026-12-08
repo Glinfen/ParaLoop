@@ -12,7 +12,7 @@ from pathlib import Path
 
 import lab
 
-from patchloop.evaluation.retrieval_cny import BEIJING, offpeak_window
+from paraloop.evaluation.retrieval_cny import BEIJING, offpeak_window
 
 
 def main(root: Path) -> None:

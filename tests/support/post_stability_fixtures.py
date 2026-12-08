@@ -5,9 +5,9 @@ from pathlib import Path
 
 from benchmarks.post_stability_common import REVISION, output_root
 from benchmarks.run_post_stability_diagnostics import make_repair
-from patchloop.domain import ContextFeaturesV1, Task, TaskBudget, TaskExecutionConfig
-from patchloop.evaluation.swebench import write_json
-from patchloop.providers.base import ModelMessage, ModelResponse, ModelUsage, ProviderRequest
+from paraloop.domain import ContextFeaturesV1, Task, TaskBudget, TaskExecutionConfig
+from paraloop.evaluation.swebench import write_json
+from paraloop.providers.base import ModelMessage, ModelResponse, ModelUsage, ProviderRequest
 
 
 def summary(oversized=False):

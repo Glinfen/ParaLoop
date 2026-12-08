@@ -13,17 +13,17 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.domain import (
+from paraloop.domain import (
     Task,
     TaskExecutionConfig,
     TaskRuntimeCondition,
     ToolCall,
 )
-from patchloop.execution.ownership import ExecutionOwnershipManager, LeasePolicy
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import FakeProvider, ModelResponse
-from patchloop.runtime import AgentRuntime
-from patchloop.sandbox import (
+from paraloop.execution.ownership import ExecutionOwnershipManager, LeasePolicy
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import FakeProvider, ModelResponse
+from paraloop.runtime import AgentRuntime
+from paraloop.sandbox import (
     DockerSandbox,
     DockerSandboxConfig,
     ManagedCommandIdentity,
@@ -31,7 +31,7 @@ from patchloop.sandbox import (
     SandboxTimeoutError,
     _inspect_docker_container,
 )
-from patchloop.tools import PermissionLevel, ReplaceTextTool, ToolContext, ToolGateway, ToolPolicy
+from paraloop.tools import PermissionLevel, ReplaceTextTool, ToolContext, ToolGateway, ToolPolicy
 
 
 class _InterruptAfterReplaceGateway(ToolGateway):
@@ -86,7 +86,7 @@ def _manager(store: SQLiteStore, clock: _Clock, execution_id: str) -> ExecutionO
 
 
 def _sandbox() -> DockerSandbox:
-    image = os.environ.get("PATCHLOOP_ACCEPTANCE_DOCKER_IMAGE", "patchloop-sandbox:py313")
+    image = os.environ.get("PATCHLOOP_ACCEPTANCE_DOCKER_IMAGE", "paraloop-sandbox:py313")
     return DockerSandbox(DockerSandboxConfig(image=image))
 
 
@@ -360,7 +360,7 @@ def test_docker_recovery_preserves_user_modified_file(tmp_path: Path) -> None:
     target.write_text("# Before\n", encoding="utf-8")
     marker = repository / "effect-started.txt"
     store = SQLiteStore(tmp_path / "state.db")
-    image = os.environ.get("PATCHLOOP_ACCEPTANCE_DOCKER_IMAGE", "patchloop-sandbox:py313")
+    image = os.environ.get("PATCHLOOP_ACCEPTANCE_DOCKER_IMAGE", "paraloop-sandbox:py313")
     task = Task(
         id="task-docker-user-edit",
         goal="Preserve the user's edit during recovery",

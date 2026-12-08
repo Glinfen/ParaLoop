@@ -4,7 +4,7 @@ from threading import Lock
 
 import pytest
 
-from patchloop.evaluation import (
+from paraloop.evaluation import (
     Difficulty,
     EvaluationCandidate,
     EvaluationManifest,
@@ -17,7 +17,7 @@ from patchloop.evaluation import (
     load_evaluation_manifest,
     repository_tree_sha256,
 )
-from patchloop.evaluation.runner import RepositoryRevisionError
+from paraloop.evaluation.runner import RepositoryRevisionError
 
 
 def test_week08_manifest_has_fixed_balanced_task_protocol() -> None:
@@ -43,7 +43,7 @@ def test_week08_manifest_has_fixed_balanced_task_protocol() -> None:
 
 
 class FlakyExecutor:
-    variant = EvaluationVariant.PATCHLOOP
+    variant = EvaluationVariant.PARALOOP
 
     def __init__(self) -> None:
         self.calls: Counter[str] = Counter()

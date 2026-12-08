@@ -1,9 +1,9 @@
-from patchloop.domain import PromptCacheLayout, Task, TaskExecutionConfig, ToolCall
-from patchloop.events import EventLogger
-from patchloop.prompt_cache import APPEND_ONLY_MEMORY_PROTOCOL, PromptLayout
-from patchloop.providers import FakeProvider, ModelMessage, ModelResponse, ToolSpec
-from patchloop.runtime import SYSTEM_PROMPT, AgentRuntime
-from patchloop.tools import ListFilesTool, ToolContext, ToolGateway
+from paraloop.domain import PromptCacheLayout, Task, TaskExecutionConfig, ToolCall
+from paraloop.events import EventLogger
+from paraloop.prompt_cache import APPEND_ONLY_MEMORY_PROTOCOL, PromptLayout
+from paraloop.providers import FakeProvider, ModelMessage, ModelResponse, ToolSpec
+from paraloop.runtime import SYSTEM_PROMPT, AgentRuntime
+from paraloop.tools import ListFilesTool, ToolContext, ToolGateway
 
 
 def test_prompt_layout_has_explicit_rollback_and_stable_modes() -> None:

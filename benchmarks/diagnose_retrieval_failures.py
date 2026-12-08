@@ -8,13 +8,13 @@ import json
 from copy import deepcopy
 from pathlib import Path
 
-from patchloop.evaluation.retrieval_experiment import EvidenceAlternative
-from patchloop.evaluation.retrieval_scoring import (
+from paraloop.evaluation.retrieval_experiment import EvidenceAlternative
+from paraloop.evaluation.retrieval_scoring import (
     _safe_path,
     _visible_in_event,
     committed_visibility,
 )
-from patchloop.events import EventLogger
+from paraloop.events import EventLogger
 
 
 def digest(path: Path) -> str:

@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.domain import ErrorKind, Plan, PlanItem, StepStatus, Task, ToolCall, ToolResult
-from patchloop.memory import (
+from paraloop.domain import ErrorKind, Plan, PlanItem, StepStatus, Task, ToolCall, ToolResult
+from paraloop.memory import (
     CompressionOperation,
     CompressionReport,
     EpisodicMemoryManager,
@@ -21,8 +21,8 @@ from patchloop.memory import (
     SQLiteMemoryStore,
     validate_supersession_chain,
 )
-from patchloop.persistence import SQLiteStore
-from patchloop.storage import TaskNotFoundError
+from paraloop.persistence import SQLiteStore
+from paraloop.storage import TaskNotFoundError
 
 NOW = datetime(2026, 8, 30, tzinfo=UTC)
 
@@ -98,7 +98,7 @@ def table_count(path: Path, table: str) -> int:
 def test_memory_store_requires_existing_runtime_database(tmp_path: Path) -> None:
     missing = tmp_path / "missing.db"
 
-    with pytest.raises(MemoryStoreError, match="existing PatchLoop database"):
+    with pytest.raises(MemoryStoreError, match="existing ParaLoop database"):
         SQLiteMemoryStore(missing)
 
     assert not missing.exists()

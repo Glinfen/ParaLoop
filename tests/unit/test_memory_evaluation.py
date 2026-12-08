@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.evaluation import (
+from paraloop.evaluation import (
     MemoryAblationRunner,
     MemoryBenchmarkMode,
     MemoryBenchmarkRunner,
@@ -14,7 +14,7 @@ from patchloop.evaluation import (
     MemoryTaskManifest,
     load_memory_manifest,
 )
-from patchloop.providers import FakeProvider, ModelResponse, ModelUsage
+from paraloop.providers import FakeProvider, ModelResponse, ModelUsage
 
 
 def memory_task(*, fact_step: int = 1) -> MemoryTaskDefinition:

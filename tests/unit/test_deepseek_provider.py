@@ -4,8 +4,8 @@ from typing import Any
 import pytest
 from pydantic import SecretStr
 
-from patchloop.domain import ToolCall
-from patchloop.providers import (
+from paraloop.domain import ToolCall
+from paraloop.providers import (
     DeepSeekConfig,
     DeepSeekProvider,
     ModelMessage,
@@ -14,7 +14,7 @@ from patchloop.providers import (
     ProviderErrorKind,
     ToolSpec,
 )
-from patchloop.providers.deepseek import ProviderRequestError
+from paraloop.providers.deepseek import ProviderRequestError
 
 
 class FakeTransport:

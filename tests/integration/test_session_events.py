@@ -6,10 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.domain import Task
-from patchloop.events import SessionEvent, SessionEventExporter
-from patchloop.persistence import SQLiteStore
-from patchloop.session.models import Session, Turn, TurnRole
+from paraloop.domain import Task
+from paraloop.events import SessionEvent, SessionEventExporter
+from paraloop.persistence import SQLiteStore
+from paraloop.session.models import Session, Turn, TurnRole
 
 
 def _store_with_events(tmp_path: Path) -> tuple[SQLiteStore, str]:

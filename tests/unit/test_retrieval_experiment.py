@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.evaluation.retrieval_experiment import (
+from paraloop.evaluation.retrieval_experiment import (
     EvidenceAlternative,
     EvidenceGroup,
     EvidenceHit,
@@ -19,7 +19,7 @@ from patchloop.evaluation.retrieval_experiment import (
     summarize_offline_results,
     verify_gold,
 )
-from patchloop.intelligence.search import RepositorySearch
+from paraloop.intelligence.search import RepositorySearch
 
 
 def _task() -> OfflineTask:

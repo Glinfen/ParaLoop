@@ -9,13 +9,13 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
 
-import patchloop.persistence.task_mutations as task_mutations
-from patchloop.context.tool_batch import bound_tool_batch
-from patchloop.domain import Plan, PlanItem, Task, ToolCall
-from patchloop.persistence import SQLiteStore, StateConsistencyError, connect_write
-from patchloop.security import SecretRedactor
-from patchloop.tools import ReadFileTool, ToolContext, ToolGateway
-from patchloop.tools.plan import PlanRevisionService, TodoInputError, UpdateTodoStatusInput
+import paraloop.persistence.task_mutations as task_mutations
+from paraloop.context.tool_batch import bound_tool_batch
+from paraloop.domain import Plan, PlanItem, Task, ToolCall
+from paraloop.persistence import SQLiteStore, StateConsistencyError, connect_write
+from paraloop.security import SecretRedactor
+from paraloop.tools import ReadFileTool, ToolContext, ToolGateway
+from paraloop.tools.plan import PlanRevisionService, TodoInputError, UpdateTodoStatusInput
 
 
 @settings(max_examples=50, derandomize=True)

@@ -2,13 +2,13 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.evaluation import (
+from paraloop.evaluation import (
     ExperimentConfig,
     ExperimentFeatures,
     ExperimentRunner,
     load_evaluation_manifest,
 )
-from patchloop.evaluation.experiments import AblationExecutor
+from paraloop.evaluation.experiments import AblationExecutor
 
 
 def test_planning_ablation_changes_plan_without_changing_candidate_paths() -> None:

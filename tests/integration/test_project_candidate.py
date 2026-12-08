@@ -6,11 +6,11 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.project.checks import CheckFailure, bind_check_sources, check_result
-from patchloop.project.models import CheckSource, JointCheck, ProjectTask, TaskSpec, identifier
-from patchloop.project.rework import same_failure
-from patchloop.workspace.git import GitAdapter, GitCommandError, GitError, MergeConflict
-from patchloop.workspace.models import VerificationRecord
+from paraloop.project.checks import CheckFailure, bind_check_sources, check_result
+from paraloop.project.models import CheckSource, JointCheck, ProjectTask, TaskSpec, identifier
+from paraloop.project.rework import same_failure
+from paraloop.workspace.git import GitAdapter, GitCommandError, GitError, MergeConflict
+from paraloop.workspace.models import VerificationRecord
 
 
 def init_repository(root: Path) -> tuple[Path, str]:

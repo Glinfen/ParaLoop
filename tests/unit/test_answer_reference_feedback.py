@@ -1,6 +1,6 @@
 import json
 
-from patchloop.evaluation.retrieval_scoring import draft_reference_feedback
+from paraloop.evaluation.retrieval_scoring import draft_reference_feedback
 
 
 def observation_events(*, committed=True):

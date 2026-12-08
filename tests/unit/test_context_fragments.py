@@ -2,16 +2,16 @@ import json
 
 import pytest
 
-from patchloop.context.fragments import (
+from paraloop.context.fragments import (
     build_catalog,
     segment_source,
     verify_catalog,
     verify_fragment,
     visible_catalog_records,
 )
-from patchloop.context.history import content_hash
-from patchloop.context.reduction import visible_text_units
-from patchloop.context.summary_evidence import Source
+from paraloop.context.history import content_hash
+from paraloop.context.reduction import visible_text_units
+from paraloop.context.summary_evidence import Source
 
 
 def source(text, *, version="v1", index=0, entry=None):
@@ -78,13 +78,13 @@ def test_small_exception_block_stays_intact_between_large_log_records():
 
 
 def test_fragment_protocol_checks_visibility_without_semantic_inference():
-    from patchloop.context.fragments import (
+    from paraloop.context.fragments import (
         FragmentEvidenceState,
         render_fragment_summary,
         validate_fragment_candidate,
         verify_fragment_state,
     )
-    from patchloop.context.summary_evidence import FragmentCandidate
+    from paraloop.context.summary_evidence import FragmentCandidate
 
     derived = source("historical summary observation").model_copy(
         update={"source_kind": "prior_summary"}
@@ -140,9 +140,9 @@ def test_catalog_aliases_are_scoped_and_visible_ids_are_explicit():
 
 
 def test_sparse_publication_preserves_facts_warnings_and_reference_identity():
-    from patchloop.context.compaction import measure_summary
-    from patchloop.context.fragments import FragmentEvidenceState, render_fragment_summary
-    from patchloop.context.summary_evidence import FragmentCandidate
+    from paraloop.context.compaction import measure_summary
+    from paraloop.context.fragments import FragmentEvidenceState, render_fragment_summary
+    from paraloop.context.summary_evidence import FragmentCandidate
 
     observed = source("a fact").model_copy(
         update={"capture_incomplete": True, "origin": {"prior_evidence_refs": ["history:original"]}}
@@ -195,9 +195,9 @@ def test_sparse_publication_preserves_facts_warnings_and_reference_identity():
 
 
 def test_fragment_store_atomic_quota_idempotency_and_task_scope(tmp_path, monkeypatch):
-    import patchloop.persistence.history as persistence
-    from patchloop.domain import Task
-    from patchloop.persistence import SQLiteStore
+    import paraloop.persistence.history as persistence
+    from paraloop.domain import Task
+    from paraloop.persistence import SQLiteStore
 
     store = SQLiteStore(tmp_path / "state.db")
     task = store.create_task(Task(goal="fragments", repository=str(tmp_path)))
@@ -232,8 +232,8 @@ def test_fragment_store_atomic_quota_idempotency_and_task_scope(tmp_path, monkey
 
 
 def test_fragment_store_keeps_redacted_json_slices_byte_stable(tmp_path):
-    from patchloop.domain import Task
-    from patchloop.persistence import SQLiteStore
+    from paraloop.domain import Task
+    from paraloop.persistence import SQLiteStore
 
     store = SQLiteStore(tmp_path / "state.db")
     task = store.create_task(Task(goal="fragments", repository=str(tmp_path)))
@@ -249,10 +249,10 @@ def test_fragment_store_keeps_redacted_json_slices_byte_stable(tmp_path):
 
 
 def test_reduced_view_reuses_original_fragment_without_recursive_wrappers(tmp_path):
-    from patchloop.context.fragments import freeze_fragment_sources, verify_frozen_sources
-    from patchloop.domain import Task
-    from patchloop.persistence import SQLiteStore
-    from patchloop.providers.base import ModelMessage
+    from paraloop.context.fragments import freeze_fragment_sources, verify_frozen_sources
+    from paraloop.domain import Task
+    from paraloop.persistence import SQLiteStore
+    from paraloop.providers.base import ModelMessage
 
     store = SQLiteStore(tmp_path / "state.db")
     task = store.create_task(Task(goal="reuse fragments", repository=str(tmp_path)))
@@ -304,12 +304,12 @@ def test_reduced_view_reuses_original_fragment_without_recursive_wrappers(tmp_pa
 
 
 def test_folded_logs_keep_original_refs_and_are_derived_on_next_cycle(tmp_path):
-    from patchloop.compaction_config import tiered_experiment_profile
-    from patchloop.context.fragments import freeze_fragment_sources
-    from patchloop.context.reduction import plan_reduction
-    from patchloop.domain import Task, ToolCall
-    from patchloop.persistence import SQLiteStore
-    from patchloop.providers.base import ModelMessage, ProviderRequest
+    from paraloop.compaction_config import tiered_experiment_profile
+    from paraloop.context.fragments import freeze_fragment_sources
+    from paraloop.context.reduction import plan_reduction
+    from paraloop.domain import Task, ToolCall
+    from paraloop.persistence import SQLiteStore
+    from paraloop.providers.base import ModelMessage, ProviderRequest
 
     store = SQLiteStore(tmp_path / "state.db")
     task = store.create_task(Task(goal="log provenance", repository=str(tmp_path)))
@@ -371,10 +371,10 @@ def test_folded_logs_keep_original_refs_and_are_derived_on_next_cycle(tmp_path):
 
 @pytest.mark.parametrize("shared", [False, True])
 def test_prior_summary_preserves_reference_chain_without_expanding_source_bodies(tmp_path, shared):
-    from patchloop.context.builder import context_block
-    from patchloop.context.fragments import freeze_fragment_sources
-    from patchloop.domain import Task
-    from patchloop.persistence import SQLiteStore
+    from paraloop.context.builder import context_block
+    from paraloop.context.fragments import freeze_fragment_sources
+    from paraloop.domain import Task
+    from paraloop.persistence import SQLiteStore
 
     store = SQLiteStore(tmp_path / "state.db")
     task = store.create_task(Task(goal="summary chain", repository=str(tmp_path)))
@@ -462,9 +462,9 @@ def test_prior_summary_preserves_reference_chain_without_expanding_source_bodies
 
 
 def test_shared_reference_groups_preserve_expanded_mapping_without_repeated_chains():
-    from patchloop.context.compaction import measure_summary
-    from patchloop.context.fragments import FragmentEvidenceState, render_fragment_summary
-    from patchloop.context.summary_evidence import FragmentCandidate
+    from paraloop.context.compaction import measure_summary
+    from paraloop.context.fragments import FragmentEvidenceState, render_fragment_summary
+    from paraloop.context.summary_evidence import FragmentCandidate
 
     chain = ["history:h-" + str(index).zfill(64) for index in range(30)]
     observed = source("observed line\n" * 200).model_copy(
@@ -541,8 +541,8 @@ def test_shared_reference_groups_preserve_expanded_mapping_without_repeated_chai
 
 
 def test_store_rejects_tampered_source_before_writing(tmp_path):
-    from patchloop.domain import Task
-    from patchloop.persistence import SQLiteStore
+    from paraloop.domain import Task
+    from paraloop.persistence import SQLiteStore
 
     store = SQLiteStore(tmp_path / "state.db")
     task = store.create_task(Task(goal="fragments", repository=str(tmp_path)))
@@ -559,7 +559,7 @@ def test_store_rejects_tampered_source_before_writing(tmp_path):
 
 
 def test_path_index_keeps_exact_unique_paths_and_bounds_program_overhead():
-    from patchloop.context.fragments import (
+    from paraloop.context.fragments import (
         FragmentCandidate,
         FragmentEvidenceState,
         render_fragment_summary,

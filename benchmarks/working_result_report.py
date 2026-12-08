@@ -12,8 +12,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from patchloop.domain import Task
-from patchloop.evaluation.retrieval_scoring import (
+from paraloop.domain import Task
+from paraloop.evaluation.retrieval_scoring import (
     assess_trial,
     draft_reference_feedback,
     parse_answer,

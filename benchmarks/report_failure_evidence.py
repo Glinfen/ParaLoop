@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from patchloop.evaluation.evidence import write_failure_evidence
+from paraloop.evaluation.evidence import write_failure_evidence
 
 
 def main() -> None:

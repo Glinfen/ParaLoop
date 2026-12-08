@@ -12,16 +12,16 @@ from pathlib import Path
 import pytest
 from pydantic import BaseModel
 
-from patchloop.domain import AgentStep, StepStatus, Task, TaskStatus, ToolCall, ToolResult
-from patchloop.execution.models import Effect, EffectStatus, ExecutionStatus
-from patchloop.execution.ownership import ExecutionOwnershipManager, LeasePolicy
-from patchloop.memory.models import MemorySource, MemorySourceKind
-from patchloop.persistence import RuntimeCheckpoint, SQLiteStore
-from patchloop.persistence_contracts import LeaseConflict, LeaseLost
-from patchloop.providers import FakeProvider, ModelResponse
-from patchloop.runtime import AgentRuntime
-from patchloop.tools.base import PermissionLevel, Tool, ToolContext, ToolInputModel
-from patchloop.tools.gateway import ToolGateway
+from paraloop.domain import AgentStep, StepStatus, Task, TaskStatus, ToolCall, ToolResult
+from paraloop.execution.models import Effect, EffectStatus, ExecutionStatus
+from paraloop.execution.ownership import ExecutionOwnershipManager, LeasePolicy
+from paraloop.memory.models import MemorySource, MemorySourceKind
+from paraloop.persistence import RuntimeCheckpoint, SQLiteStore
+from paraloop.persistence_contracts import LeaseConflict, LeaseLost
+from paraloop.providers import FakeProvider, ModelResponse
+from paraloop.runtime import AgentRuntime
+from paraloop.tools.base import PermissionLevel, Tool, ToolContext, ToolInputModel
+from paraloop.tools.gateway import ToolGateway
 
 
 class _NoInput(ToolInputModel):

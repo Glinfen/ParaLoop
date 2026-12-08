@@ -11,7 +11,7 @@ import threading
 import urllib.request
 from pathlib import PurePosixPath
 
-from patchloop.project.shared_work import SharedWork, text_merge
+from paraloop.project.shared_work import SharedWork, text_merge
 
 MODES = ("serial", "free", "split", "sense", "refs")
 

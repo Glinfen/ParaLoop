@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from patchloop.cli import app
+from paraloop.cli import app
 
 
 @pytest.mark.full_evaluation
@@ -45,7 +45,7 @@ def test_one_command_runs_fixed_evaluation_suite(tmp_path: Path) -> None:
         "single_shot": {"passed": 21, "total": 30, "success_rate": 0.7},
         "no_plan": {"passed": 24, "total": 30, "success_rate": 0.8},
         "text_only": {"passed": 24, "total": 30, "success_rate": 0.8},
-        "patchloop": {"passed": 30, "total": 30, "success_rate": 1.0},
+        "paraloop": {"passed": 30, "total": 30, "success_rate": 1.0},
     }
     assert json.loads(result.output)["suite_revision"] == "week08-v1"
 

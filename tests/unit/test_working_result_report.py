@@ -3,7 +3,7 @@ import json
 import pytest
 
 from benchmarks.working_result_report import report, sha
-from patchloop.domain import ErrorKind, Task, TaskReport, TaskStatus
+from paraloop.domain import ErrorKind, Task, TaskReport, TaskStatus
 
 
 def fixture(tmp_path, *, capacity=False, unknown=False, internal=False):

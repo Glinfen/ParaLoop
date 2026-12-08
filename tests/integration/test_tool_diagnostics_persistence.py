@@ -7,10 +7,10 @@ from pathlib import Path
 
 import pytest
 
-import patchloop.persistence.history as history
-from patchloop.domain import ErrorKind, Task, TaskExecutionConfig, ToolCall, ToolResult
-from patchloop.persistence import SQLiteStore
-from patchloop.tools.contracts import argument_failure, backend_failure
+import paraloop.persistence.history as history
+from paraloop.domain import ErrorKind, Task, TaskExecutionConfig, ToolCall, ToolResult
+from paraloop.persistence import SQLiteStore
+from paraloop.tools.contracts import argument_failure, backend_failure
 
 
 def task_for(repository: Path) -> Task:

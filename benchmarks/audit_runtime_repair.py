@@ -9,10 +9,10 @@ import xml.etree.ElementTree as ET
 from datetime import UTC, datetime
 from pathlib import Path
 
-from patchloop.evaluation.manifest import repository_tree_sha256
-from patchloop.evaluation.retrieval_lock import source_digest
-from patchloop.evaluation.retrieval_runtime_repair import inventory, read, sha
-from patchloop.evaluation.swebench import write_json
+from paraloop.evaluation.manifest import repository_tree_sha256
+from paraloop.evaluation.retrieval_lock import source_digest
+from paraloop.evaluation.retrieval_runtime_repair import inventory, read, sha
+from paraloop.evaluation.swebench import write_json
 
 
 def audit(root: Path, artifacts: Path) -> Path:

@@ -5,14 +5,14 @@ import json
 import pytest
 from pydantic import ValidationError
 
-from patchloop.context import ContextEngine
-from patchloop.domain import (
+from paraloop.context import ContextEngine
+from paraloop.domain import (
     AppendOnlyOptimizationVersion,
     PromptCacheLayout,
     TaskBudget,
     ToolCall,
 )
-from patchloop.prompt_cache import (
+from paraloop.prompt_cache import (
     COMPRESSION_INSTRUCTION,
     MEMORY_SNAPSHOT_PREFIX,
     AppendOnlyOptimizationPolicy,
@@ -33,8 +33,8 @@ from patchloop.prompt_cache import (
     decide_append_only_compression,
     estimate_append_only_mandatory_rebase_tokens,
 )
-from patchloop.prompt_cache.coordinator import retained_compression_tail
-from patchloop.providers import ModelMessage, ModelUsage, ToolSpec
+from paraloop.prompt_cache.coordinator import retained_compression_tail
+from paraloop.providers import ModelMessage, ModelUsage, ToolSpec
 
 
 def _messages() -> list[ModelMessage]:
@@ -189,7 +189,7 @@ def _compression_decision(
 
 
 def test_harness_budget_has_independent_publication_cap_and_simple_prompt():
-    from patchloop.execution.model_calls import binding_for_provider
+    from paraloop.execution.model_calls import binding_for_provider
 
     binding = binding_for_provider(None, None)
     budget = compute_prefix_budget(

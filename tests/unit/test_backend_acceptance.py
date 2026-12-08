@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from patchloop.evaluation.backend_acceptance import (
+from paraloop.evaluation.backend_acceptance import (
     AcceptanceBackend,
     AcceptanceCapability,
     AcceptanceStatus,

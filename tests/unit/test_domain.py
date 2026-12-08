@@ -1,7 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
-from patchloop.domain import (
+from paraloop.domain import (
     Plan,
     PlanItem,
     PromptCacheLayout,
@@ -124,7 +124,7 @@ def test_task_execution_workspace_limits_round_trip_and_default_compatibility() 
 
 
 def test_tool_recovery_policy_defaults_roundtrip_and_frozen():
-    from patchloop.domain import TaskReport
+    from paraloop.domain import TaskReport
 
     old = TaskExecutionConfig.model_validate_json("{}")
     assert old.legacy_limits_enforced
@@ -159,7 +159,7 @@ def test_tool_recovery_policy_defaults_roundtrip_and_frozen():
     ],
 )
 def test_capabilities_are_opt_in_frozen_and_round_trip(field, value):
-    from patchloop.domain import CAPABILITY_DEFAULTS, TaskExecutionConfig
+    from paraloop.domain import CAPABILITY_DEFAULTS, TaskExecutionConfig
 
     assert not (CAPABILITY_DEFAULTS.keys() & TaskExecutionConfig().model_dump().keys())
     assert not TaskExecutionConfig.for_new_task().enabled_capabilities
@@ -182,7 +182,7 @@ def test_capabilities_are_opt_in_frozen_and_round_trip(field, value):
     ],
 )
 def test_capabilities_reject_unsupported_configuration(options):
-    from patchloop.domain import TaskExecutionConfig
+    from paraloop.domain import TaskExecutionConfig
 
     with pytest.raises(ValueError):
         TaskExecutionConfig(**options)

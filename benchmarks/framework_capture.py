@@ -3,10 +3,10 @@
 from pathlib import Path
 
 from benchmarks.post_stability_common import digest, read, sha
-from patchloop.context.presentation import semantic_hash
-from patchloop.evaluation.swebench import write_json
-from patchloop.providers.continuation import ContinuationCodec
-from patchloop.runtime import AgentRuntime
+from paraloop.context.presentation import semantic_hash
+from paraloop.evaluation.swebench import write_json
+from paraloop.providers.continuation import ContinuationCodec
+from paraloop.runtime import AgentRuntime
 
 
 class AttributionRuntime(AgentRuntime):

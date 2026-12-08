@@ -3,7 +3,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from pydantic import ValidationError
 
-from patchloop.memory import (
+from paraloop.memory import (
     MEMORY_SCHEMA_VERSION,
     CompressionOperation,
     CompressionReport,

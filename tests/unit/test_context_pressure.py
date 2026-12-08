@@ -1,5 +1,5 @@
-from patchloop.providers.base import ModelMessage, ProviderRequest
-from patchloop.providers.context_budget import (
+from paraloop.providers.base import ModelMessage, ProviderRequest
+from paraloop.providers.context_budget import (
     input_schema_fingerprint,
     message_fingerprint,
     soft_context_pressure,

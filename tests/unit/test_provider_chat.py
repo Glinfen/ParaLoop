@@ -6,8 +6,8 @@ from typing import Any
 
 import pytest
 
-from patchloop.domain import ToolCall
-from patchloop.providers import (
+from paraloop.domain import ToolCall
+from paraloop.providers import (
     ChatCompletionsAdapter,
     ChatDialect,
     ModelMessage,
@@ -26,8 +26,8 @@ from patchloop.providers import (
     ToolSpec,
     ValidatedResponseItem,
 )
-from patchloop.providers.chat import ChatStreamReducer
-from patchloop.providers.sse import SSEDecoder, SSEFrame
+from paraloop.providers.chat import ChatStreamReducer
+from paraloop.providers.sse import SSEDecoder, SSEFrame
 
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "providers" / "chat"
 
@@ -143,7 +143,7 @@ def test_empty_tools_are_omitted_and_structured_schema_is_sent_strictly() -> Non
     assert encoded.body["stream"] is False
     assert encoded.body["response_format"] == {
         "type": "json_schema",
-        "json_schema": {"name": "patchloop_response", "strict": True, "schema": schema},
+        "json_schema": {"name": "paraloop_response", "strict": True, "schema": schema},
     }
     assert encoded.body["response_format"]["json_schema"]["schema"] == schema
 

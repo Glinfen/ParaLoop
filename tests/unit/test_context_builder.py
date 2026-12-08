@@ -1,8 +1,8 @@
-from patchloop.context.builder import ContextBuilder, parse_context_block
-from patchloop.context.models import ExecutionStateV1, ExecutionTodoV1
-from patchloop.domain import ToolCall
-from patchloop.memory.notes import TaskNoteContentV1
-from patchloop.providers import ModelMessage
+from paraloop.context.builder import ContextBuilder, parse_context_block
+from paraloop.context.models import ExecutionStateV1, ExecutionTodoV1
+from paraloop.domain import ToolCall
+from paraloop.memory.notes import TaskNoteContentV1
+from paraloop.providers import ModelMessage
 
 
 def _root() -> list[ModelMessage]:

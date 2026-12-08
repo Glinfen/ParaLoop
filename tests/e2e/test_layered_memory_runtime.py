@@ -3,13 +3,13 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from patchloop.domain import PromptCacheLayout, Task, TaskExecutionConfig, TaskStatus, ToolCall
-from patchloop.events import EventLogger
-from patchloop.observability import TaskMetrics, TaskReplay
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import ModelMessage, ModelResponse, ToolSpec
-from patchloop.runtime import AgentRuntime
-from patchloop.tools import (
+from paraloop.domain import PromptCacheLayout, Task, TaskExecutionConfig, TaskStatus, ToolCall
+from paraloop.events import EventLogger
+from paraloop.observability import TaskMetrics, TaskReplay
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import ModelMessage, ModelResponse, ToolSpec
+from paraloop.runtime import AgentRuntime
+from paraloop.tools import (
     ApplyPatchTool,
     PermissionLevel,
     ReadFileTool,

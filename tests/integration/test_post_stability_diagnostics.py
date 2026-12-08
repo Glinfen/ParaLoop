@@ -8,11 +8,11 @@ import pytest
 
 from benchmarks.post_stability_common import account, read
 from benchmarks.run_post_stability_diagnostics import _run_locked
-from patchloop.evaluation.swebench import EvaluationBudgetLedger
-from patchloop.providers.config import ProfileResolver
-from patchloop.providers.contracts import ProviderBinding
-from patchloop.providers.factory import ProviderFactory
-from patchloop.providers.transport import HttpxTransport
+from paraloop.evaluation.swebench import EvaluationBudgetLedger
+from paraloop.providers.config import ProfileResolver
+from paraloop.providers.contracts import ProviderBinding
+from paraloop.providers.factory import ProviderFactory
+from paraloop.providers.transport import HttpxTransport
 from tests.support.post_stability_fixtures import setup_batch, summary
 from tests.support.provider_http_server import ProviderHTTPServer
 
@@ -142,8 +142,8 @@ def test_v3_agent_sixth_failure_blocks_seventh_http_and_reservation(tmp_path, mo
 
     from benchmarks import run_retrieval_improvement_agent as runner
     from benchmarks.post_stability_common import REVISION, ref
-    from patchloop.domain import TaskBudget
-    from patchloop.evaluation.swebench import write_json
+    from paraloop.domain import TaskBudget
+    from paraloop.evaluation.swebench import write_json
 
     with ProviderHTTPServer() as server:
         selected = ProfileResolver().resolve("deepseek", config_path=Path("providers.toml"))

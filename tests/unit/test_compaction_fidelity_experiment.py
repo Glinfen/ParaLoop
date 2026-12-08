@@ -8,14 +8,14 @@ import pytest
 from benchmarks import compaction_fidelity_review as review
 from benchmarks.post_stability_common import read, ref
 from benchmarks.tiered_compaction_experiment import capture_source
-from patchloop.compaction_config import tiered_experiment_profile
-from patchloop.evaluation.swebench import write_json
-from patchloop.providers.config import ProfileResolver
+from paraloop.compaction_config import tiered_experiment_profile
+from paraloop.evaluation.swebench import write_json
+from paraloop.providers.config import ProfileResolver
 from tests.support.compaction_fidelity_fixtures import fixture
 
 
 def test_window_v2_diagnostic_preflight_inherits_generation_and_has_reader(tmp_path):
-    from patchloop.providers.contracts import ProviderBinding
+    from paraloop.providers.contracts import ProviderBinding
 
     source = copy.deepcopy(fixture("full-source-1"))
     source["task"]["budget"].update(
@@ -266,9 +266,9 @@ def test_complete_frozen_sources_preflight_without_provider(number, arm):
 
 def test_diagnostic_import_preserves_refs_and_note_revisions_in_own_task(tmp_path):
     from benchmarks.tiered_compaction_experiment import install_diagnostic_evidence
-    from patchloop.domain import Task
-    from patchloop.memory.notes import TaskNoteContentV1
-    from patchloop.persistence import SQLiteStore
+    from paraloop.domain import Task
+    from paraloop.memory.notes import TaskNoteContentV1
+    from paraloop.persistence import SQLiteStore
 
     source = fixture("full-source-1")
     note = TaskNoteContentV1(
@@ -346,7 +346,7 @@ def test_framework_preflight_is_offline_and_reproducible(tmp_path, monkeypatch, 
         framework_configurations,
         prepare_framework,
     )
-    from patchloop.providers.factory import ProviderFactory
+    from paraloop.providers.factory import ProviderFactory
     from tests.unit.test_context_window_policy import wide_binding
 
     def forbidden(*args, **kwargs):
@@ -398,7 +398,7 @@ def test_framework_preflight_is_offline_and_reproducible(tmp_path, monkeypatch, 
     altered = binding.model_dump(mode="json")
     altered["generation"]["max_output_tokens"] = 4096
     altered["fingerprint"] = ""
-    from patchloop.providers.contracts import ProviderBinding
+    from paraloop.providers.contracts import ProviderBinding
 
     with pytest.raises(ValueError, match="binding changed"):
         check_framework(lock, source, ProviderBinding.model_validate(altered), tmp_path)
@@ -463,7 +463,7 @@ def test_framework_cli_prepares_and_checks_all_configurations_offline(
     import socket
     import sys
 
-    from patchloop.providers.factory import ProviderFactory
+    from paraloop.providers.factory import ProviderFactory
     from tests.unit.test_context_window_policy import wide_binding
 
     def forbidden(*args, **kwargs):

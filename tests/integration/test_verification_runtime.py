@@ -4,21 +4,21 @@ import json
 
 import pytest
 
-import patchloop.persistence.history as history
-from patchloop.context.history import history_id
-from patchloop.domain import (
+import paraloop.persistence.history as history
+from paraloop.context.history import history_id
+from paraloop.domain import (
     ContextFeaturesV1,
     PromptCacheLayout,
     Task,
     TaskExecutionConfig,
     ToolCall,
 )
-from patchloop.events import EventLogger
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import FakeProvider, ModelResponse
-from patchloop.runtime import AgentRuntime
-from patchloop.sandbox import LocalProcessSandbox, SandboxResult
-from patchloop.tools import (
+from paraloop.events import EventLogger
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import FakeProvider, ModelResponse
+from paraloop.runtime import AgentRuntime
+from paraloop.sandbox import LocalProcessSandbox, SandboxResult
+from paraloop.tools import (
     PermissionLevel,
     ReplaceTextTool,
     RunCommandTool,
@@ -239,8 +239,8 @@ def test_report_uses_only_readable_archive_references(tmp_path, monkeypatch, quo
         "bounded_output" if quota_exhausted else "archived_result_or_capture"
     )
 
-    from patchloop.context.builder import parse_context_block
-    from patchloop.tools.history import ReadHistoryInput, ReadHistoryTool
+    from paraloop.context.builder import parse_context_block
+    from paraloop.tools.history import ReadHistoryInput, ReadHistoryTool
 
     states = [parse_context_block(m) for m in provider.requests[-1][0]]
     states = [b for b in states if b and b["kind"] == "execution_state"]
@@ -268,8 +268,8 @@ def test_report_uses_only_readable_archive_references(tmp_path, monkeypatch, quo
 
 @pytest.mark.parametrize("max_steps", [3, 5])
 def test_completed_plan_does_not_finish_or_extend_budget(tmp_path, max_steps):
-    from patchloop.domain import TaskStatus
-    from patchloop.tools import UpdatePlanTool
+    from paraloop.domain import TaskStatus
+    from paraloop.tools import UpdatePlanTool
 
     runtime, task, provider, _store = setup_runtime(
         tmp_path,
@@ -320,10 +320,10 @@ def test_completed_plan_does_not_finish_or_extend_budget(tmp_path, max_steps):
     "mode,soft_mid", [("harness_v1", None), ("harness_v1", 128), ("layered_v1", None)]
 )
 def test_large_batch_then_change_test_plan_and_model_final(tmp_path, mode, soft_mid):
-    from patchloop.context.engine import ContextEngine
-    from patchloop.domain import TaskStatus
-    from patchloop.tools import ReadFileTool, UpdatePlanTool
-    from patchloop.tools.history import ReadHistoryTool
+    from paraloop.context.engine import ContextEngine
+    from paraloop.domain import TaskStatus
+    from paraloop.tools import ReadFileTool, UpdatePlanTool
+    from paraloop.tools.history import ReadHistoryTool
 
     calls = [
         ToolCall(id=f"large-{i}", name="read_file", arguments={"path": f"{i}.txt"})

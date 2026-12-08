@@ -15,18 +15,18 @@ from typing import Any
 import pytest
 from typer.testing import CliRunner
 
-from patchloop import cli, locking
-from patchloop.cli import app
-from patchloop.domain import Task, TaskBudget, ToolCall
-from patchloop.events import journal_event_id
-from patchloop.execution.approvals import ApprovalService
-from patchloop.persistence import SQLiteStore
-from patchloop.persistence.project_delivery import DeliveryStore
-from patchloop.persistence.projects import ProjectStore
-from patchloop.project import integration
-from patchloop.project.behavior import ACCEPTANCE_TEST_GUIDANCE
-from patchloop.project.delivery import ProjectIntegrator
-from patchloop.project.models import (
+from paraloop import cli, locking
+from paraloop.cli import app
+from paraloop.domain import Task, TaskBudget, ToolCall
+from paraloop.events import journal_event_id
+from paraloop.execution.approvals import ApprovalService
+from paraloop.persistence import SQLiteStore
+from paraloop.persistence.project_delivery import DeliveryStore
+from paraloop.persistence.projects import ProjectStore
+from paraloop.project import integration
+from paraloop.project.behavior import ACCEPTANCE_TEST_GUIDANCE
+from paraloop.project.delivery import ProjectIntegrator
+from paraloop.project.models import (
     ArtifactManifest,
     Dispatcher,
     IntentScope,
@@ -37,11 +37,11 @@ from patchloop.project.models import (
     ProjectTask,
     TaskSpec,
 )
-from patchloop.project.runner import ProjectRunner
-from patchloop.project.service import ProjectService
-from patchloop.providers.base import ModelMessage, ModelResponse, ModelUsage, ToolSpec
-from patchloop.providers.fake import FakeProvider
-from patchloop.sandbox import (
+from paraloop.project.runner import ProjectRunner
+from paraloop.project.service import ProjectService
+from paraloop.providers.base import ModelMessage, ModelResponse, ModelUsage, ToolSpec
+from paraloop.providers.fake import FakeProvider
+from paraloop.sandbox import (
     DockerSandbox,
     DockerSandboxConfig,
     LocalProcessSandbox,
@@ -49,11 +49,11 @@ from patchloop.sandbox import (
     ManagedCommandStatus,
     SandboxResult,
 )
-from patchloop.session.service import SessionService
-from patchloop.sqlite_support import connect
-from patchloop.workspace.git import GitAdapter, GitError
-from patchloop.workspace.ownership import WorkspaceConflict
-from patchloop.workspace.service import WorkspaceService
+from paraloop.session.service import SessionService
+from paraloop.sqlite_support import connect
+from paraloop.workspace.git import GitAdapter, GitError
+from paraloop.workspace.ownership import WorkspaceConflict
+from paraloop.workspace.service import WorkspaceService
 
 
 def git(repo: Path, *args: str) -> str:
@@ -146,7 +146,7 @@ def initialization(
 
 
 def test_project_init_freezes_multilingual_code_index(repo: Path, monkeypatch) -> None:
-    from patchloop.project import cli as project_cli
+    from paraloop.project import cli as project_cli
 
     loaded = []
     monkeypatch.setattr(project_cli, "load_tree_sitter", lambda: loaded.append(True))
@@ -154,6 +154,15 @@ def test_project_init_freezes_multilingual_code_index(repo: Path, monkeypatch) -
     project = SQLiteStore(repo / ".patchloop" / "patchloop.db").projects.get(result["project_id"])
     assert loaded and result["multilingual_code_index"]
     assert project.execution.multilingual_code_index
+
+
+@pytest.mark.parametrize("prefix", ["PARALOOP", "PATCHLOOP"])
+def test_project_init_budget_environment(repo: Path, monkeypatch, prefix: str) -> None:
+    budget = repo.parent / "budget.json"
+    budget.write_text(json.dumps({"max_steps": 37}), encoding="utf-8")
+    monkeypatch.setenv(f"{prefix}_PROJECT_TASK_BUDGET", str(budget))
+    result = command(repo, "init", "--sandbox", "local", expected=(10,))
+    assert result["task_budget"]["max_steps"] == 37
 
 
 def test_project_init_freezes_the_native_command_environment(repo: Path) -> None:
@@ -500,7 +509,7 @@ def test_second_cli_submits_while_first_worker_holds_writer(
                 [
                     sys.executable,
                     "-m",
-                    "patchloop",
+                    "paraloop",
                     "session",
                     "--repo",
                     str(linked if label == "B" else repo),
@@ -535,7 +544,7 @@ def test_second_cli_submits_while_first_worker_holds_writer(
             [
                 sys.executable,
                 "-m",
-                "patchloop",
+                "paraloop",
                 "project",
                 "--repo",
                 str(repo),
@@ -607,7 +616,7 @@ def test_second_cli_submits_while_first_worker_holds_writer(
                 [
                     sys.executable,
                     "-m",
-                    "patchloop",
+                    "paraloop",
                     "project",
                     "--repo",
                     str(repo),
@@ -1819,7 +1828,7 @@ def test_parallact_preflight_requires_private_worker_receipt(repo, monkeypatch, 
     import parallact_sandbox
     from parallact_preflight import probe_worker, run_preflight
 
-    from patchloop.workspace.native_commands import NativeCommandWorkspace
+    from paraloop.workspace.native_commands import NativeCommandWorkspace
 
     pin = git(repo, "rev-parse", "HEAD")
     git(repo, "update-index", "--add", "--cacheinfo", f"160000,{pin},e")
@@ -1950,10 +1959,12 @@ def test_native_large_deletion_is_held_as_one_group_until_exact_review(repo):
 def test_go_package_with_both_submodule_mount_aliases(repo, monkeypatch):
     import os
 
-    image = os.environ.get("PATCHLOOP_PARALLACT_GO_TEST_IMAGE")
+    image = os.getenv("PARALOOP_PARALLACT_GO_TEST_IMAGE") or os.getenv(
+        "PATCHLOOP_PARALLACT_GO_TEST_IMAGE"
+    )
     if not image:
         pytest.skip(
-            "Set PATCHLOOP_PARALLACT_GO_TEST_IMAGE to a local Go image for live Docker mounts"
+            "Set PARALOOP_PARALLACT_GO_TEST_IMAGE to a local Go image for live Docker mounts"
         )
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from parallact_preflight import run_preflight
@@ -2111,8 +2122,8 @@ def test_formatted_worker_source_has_an_exact_delivery_receipt(repo, external, m
 def test_native_proposal_isolated_until_accepted_and_recovers_after_partial_install(
     repo, monkeypatch, outage
 ):
-    from patchloop.persistence import native_writes
-    from patchloop.workspace.native_commands import private_root
+    from paraloop.persistence import native_writes
+    from paraloop.workspace.native_commands import private_root
 
     data, _ = initialization(repo, [], native_image="native:fixture")
     store = SQLiteStore(repo / ".patchloop" / "patchloop.db")
@@ -2449,8 +2460,8 @@ def test_conflict_repair_reads_each_workers_frozen_test_only_on_request(
 def test_joint_check_blocks_clean_merge_in_either_order_and_keeps_user_input(
     repo: Path, first: str
 ) -> None:
-    from patchloop.project.models import JointCheck
-    from patchloop.project.rework import _user_excerpts
+    from paraloop.project.models import JointCheck
+    from paraloop.project.rework import _user_excerpts
 
     script = "joint-check.py"
     (repo / script).write_text(
@@ -2976,13 +2987,13 @@ import os, sys
 from datetime import timedelta
 from functools import partial
 from pathlib import Path
-from patchloop.execution.ownership import ExecutionOwnershipManager, LeasePolicy
-from patchloop.persistence import SQLiteStore
-from patchloop.project import workspaces
-from patchloop.project.delivery import ProjectIntegrator
-from patchloop.project.models import Dispatcher
-from patchloop.project.service import ProjectService
-from patchloop.workspace.git import GitAdapter
+from paraloop.execution.ownership import ExecutionOwnershipManager, LeasePolicy
+from paraloop.persistence import SQLiteStore
+from paraloop.project import workspaces
+from paraloop.project.delivery import ProjectIntegrator
+from paraloop.project.models import Dispatcher
+from paraloop.project.service import ProjectService
+from paraloop.workspace.git import GitAdapter
 service = ProjectService(SQLiteStore(Path(sys.argv[1])))
 lease = Dispatcher.model_validate_json(sys.argv[2])
 workspaces.ExecutionOwnershipManager = partial(ExecutionOwnershipManager, policy=LeasePolicy(
@@ -3020,7 +3031,7 @@ if sys.argv[3] == "ack_lost":
         )
         git(repo, "update-ref", project.ref, external, base)
     if intervention == "unknown_check":
-        from patchloop.sqlite_support import connect_write
+        from paraloop.sqlite_support import connect_write
 
         with connect_write(store.path) as db:
             db.execute(

@@ -8,10 +8,10 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from patchloop.providers.base import EncodedRequest
-from patchloop.providers.contracts import ProviderError, ProviderErrorKind, ProviderTransportConfig
-from patchloop.providers.sse import SSEDecoder, SSEFrame
-from patchloop.providers.transport import HttpxTransport, TransportControlError
+from paraloop.providers.base import EncodedRequest
+from paraloop.providers.contracts import ProviderError, ProviderErrorKind, ProviderTransportConfig
+from paraloop.providers.sse import SSEDecoder, SSEFrame
+from paraloop.providers.transport import HttpxTransport, TransportControlError
 from tests.support.provider_http_server import ProviderHTTPServer
 
 

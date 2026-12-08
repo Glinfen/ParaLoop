@@ -2,8 +2,8 @@
 
 import pytest
 
-from patchloop.domain import PromptCacheLayout
-from patchloop.evaluation.cache import (
+from paraloop.domain import PromptCacheLayout
+from paraloop.evaluation.cache import (
     CacheBenchmarkRunner,
     CacheEvaluationReport,
     CacheEvaluationScenario,
@@ -13,7 +13,7 @@ from patchloop.evaluation.cache import (
     append_only_overhead_fixture_fingerprint,
     summarize_cache_run,
 )
-from patchloop.evaluation.gates import (
+from paraloop.evaluation.gates import (
     AopEvidenceFile,
     AopOptimizationEvidence,
     CacheAcceptanceEvaluator,
@@ -416,13 +416,13 @@ def test_append_only_overhead_fixture_uses_structured_memory_and_fixed_actions(t
 
 @pytest.mark.parametrize("case", ["ordinary", "compression", "restore"])
 def test_prefix_fixture_uses_runtime_without_a_cache_simulator(tmp_path, monkeypatch, case):
-    from patchloop.evaluation.cache import CacheBenchmarkRunner
+    from paraloop.evaluation.cache import CacheBenchmarkRunner
 
     def reject_simulator(*args, **kwargs):
         raise AssertionError("PPS runtime suite must not use simulated cache usage")
 
     monkeypatch.setattr(
-        "patchloop.evaluation.cache.DeterministicPrefixCacheSimulator", reject_simulator
+        "paraloop.evaluation.cache.DeterministicPrefixCacheSimulator", reject_simulator
     )
     run = CacheBenchmarkRunner().run_runtime_fixture(
         tmp_path,

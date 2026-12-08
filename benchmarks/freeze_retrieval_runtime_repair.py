@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from patchloop.evaluation.retrieval_runtime_repair import (
+from paraloop.evaluation.retrieval_runtime_repair import (
     freeze,
     freeze_diagnostic,
     freeze_recovery,

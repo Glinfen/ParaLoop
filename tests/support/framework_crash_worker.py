@@ -8,9 +8,9 @@ from pathlib import Path
 
 from benchmarks.framework_execution import run
 from benchmarks.post_stability_common import read
-from patchloop.evaluation import swebench
-from patchloop.execution.model_calls import ModelCallService
-from patchloop.providers.contracts import ProviderBinding
+from paraloop.evaluation import swebench
+from paraloop.execution.model_calls import ModelCallService
+from paraloop.providers.contracts import ProviderBinding
 from tests.integration.test_framework_execution import FakeGateway
 
 

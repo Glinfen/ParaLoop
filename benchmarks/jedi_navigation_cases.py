@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from benchmarks.jedi_navigation_probe import Query, probe
-from patchloop.intelligence.index import RepositoryIndexer
+from paraloop.intelligence.index import RepositoryIndexer
 
 LIB = "def work():\n    return 1\n"
 CLASSES = "class A:\n    def run(self):\n        pass\nclass B:\n    def run(self):\n        pass\n"

@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from patchloop.domain import (
+from paraloop.domain import (
     AgentStep,
     PromptCacheLayout,
     StepStatus,
@@ -15,19 +15,19 @@ from patchloop.domain import (
     ToolCall,
     ToolResult,
 )
-from patchloop.execution.models import Execution
-from patchloop.persistence import (
+from paraloop.execution.models import Execution
+from paraloop.persistence import (
     CheckpointSchemaError,
     RuntimeCheckpoint,
     SQLiteStore,
 )
-from patchloop.persistence.codec import _decode_task_payload
-from patchloop.persistence_contracts import LeaseGuard
-from patchloop.prompt_cache import AppendOnlyPromptState, CacheEpoch, PromptCacheCoordinator
-from patchloop.providers import ModelMessage
-from patchloop.session.models import Session, SessionCheckpoint
-from patchloop.sqlite_support import connect_write
-from patchloop.storage import ArtifactStore, JsonTaskStore, TaskNotFoundError
+from paraloop.persistence.codec import _decode_task_payload
+from paraloop.persistence_contracts import LeaseGuard
+from paraloop.prompt_cache import AppendOnlyPromptState, CacheEpoch, PromptCacheCoordinator
+from paraloop.providers import ModelMessage
+from paraloop.session.models import Session, SessionCheckpoint
+from paraloop.sqlite_support import connect_write
+from paraloop.storage import ArtifactStore, JsonTaskStore, TaskNotFoundError
 
 
 def test_task_store_rejects_path_like_id(tmp_path: Path) -> None:

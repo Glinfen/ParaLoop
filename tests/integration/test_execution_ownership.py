@@ -9,18 +9,18 @@ from typing import Protocol
 
 import pytest
 
-from patchloop.domain import Task, TaskRuntimeCondition
-from patchloop.execution.models import ExecutionStatus
-from patchloop.execution.ownership import (
+from paraloop.domain import Task, TaskRuntimeCondition
+from paraloop.execution.models import ExecutionStatus
+from paraloop.execution.ownership import (
     DEFAULT_HEARTBEAT_INTERVAL,
     DEFAULT_LEASE_TTL,
     ExecutionOwnershipManager,
     LeasePolicy,
     workspace_id_for,
 )
-from patchloop.persistence import SQLiteStore
-from patchloop.persistence_contracts import LeaseConflict, LeaseLost
-from patchloop.session.models import Session
+from paraloop.persistence import SQLiteStore
+from paraloop.persistence_contracts import LeaseConflict, LeaseLost
+from paraloop.session.models import Session
 from tests.support.fake_store import FakeStore
 
 

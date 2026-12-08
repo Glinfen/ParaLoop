@@ -2,13 +2,13 @@
 
 import pytest
 
-from patchloop.agent_loop import AgentRuntime
-from patchloop.agent_loop.loop import AgentLoop
-from patchloop.domain import Task, TaskStatus
-from patchloop.events import EventLogger
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import FakeProvider, ModelResponse, ModelUsage
-from patchloop.tools import ToolContext, ToolGateway
+from paraloop.agent_loop import AgentRuntime
+from paraloop.agent_loop.loop import AgentLoop
+from paraloop.domain import Task, TaskStatus
+from paraloop.events import EventLogger
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import FakeProvider, ModelResponse, ModelUsage
+from paraloop.tools import ToolContext, ToolGateway
 from tests.support.runtime_hooks import intercept_model_calls
 
 

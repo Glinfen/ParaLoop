@@ -8,11 +8,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from patchloop.evaluation.retrieval_cny import CnyTrialProvider, offpeak_window, usage_cny
-from patchloop.evaluation.swebench import EvaluationBudgetError, EvaluationBudgetLedger
-from patchloop.providers.base import ModelMessage, ModelResponse, ModelUsage, ProviderRequest
-from patchloop.providers.config import ProfileResolver
-from patchloop.providers.contracts import ProviderError, ProviderErrorKind
+from paraloop.evaluation.retrieval_cny import CnyTrialProvider, offpeak_window, usage_cny
+from paraloop.evaluation.swebench import EvaluationBudgetError, EvaluationBudgetLedger
+from paraloop.providers.base import ModelMessage, ModelResponse, ModelUsage, ProviderRequest
+from paraloop.providers.config import ProfileResolver
+from paraloop.providers.contracts import ProviderError, ProviderErrorKind
 
 
 def trial_binding():
@@ -166,7 +166,7 @@ def test_runner_advances_only_unstarted_trials_and_stops_at_failure_threshold(
         runner.ProviderFactory, "create", lambda *a, **k: SimpleNamespace(complete_request=complete)
     )
     monkeypatch.setattr(runner, "offpeak_window", lambda *a: True)
-    monkeypatch.setattr("patchloop.evaluation.retrieval_cny.offpeak_window", lambda *a: True)
+    monkeypatch.setattr("paraloop.evaluation.retrieval_cny.offpeak_window", lambda *a: True)
     monkeypatch.setattr(runner, "repository_tree_sha256", lambda *a: "digest")
     monkeypatch.setattr(
         runner,
@@ -249,7 +249,7 @@ def test_cny_restart_restores_spend_and_never_resends(tmp_path, crash):
 )
 def test_v2_mock_batch_continuous_budget_and_gate(tmp_path, monkeypatch, scenario, expected):
     from benchmarks import run_retrieval_improvement_agent as runner
-    from patchloop.evaluation.retrieval_scoring import TrialAssessment
+    from paraloop.evaluation.retrieval_scoring import TrialAssessment
 
     binding = trial_binding()
     sent = []
@@ -266,7 +266,7 @@ def test_v2_mock_batch_continuous_budget_and_gate(tmp_path, monkeypatch, scenari
         lambda *a, **kw: SimpleNamespace(complete_request=complete),
     )
     monkeypatch.setattr(runner, "offpeak_window", lambda *a: True)
-    monkeypatch.setattr("patchloop.evaluation.retrieval_cny.offpeak_window", lambda *a: True)
+    monkeypatch.setattr("paraloop.evaluation.retrieval_cny.offpeak_window", lambda *a: True)
     monkeypatch.setattr(runner, "repository_tree_sha256", lambda *a: "frozen")
     monkeypatch.setattr(
         runner,
@@ -300,8 +300,8 @@ def test_v2_mock_batch_continuous_budget_and_gate(tmp_path, monkeypatch, scenari
     monkeypatch.setattr(runner, "assess_trial", assess)
     if scenario == "runtime_unknown":
         from benchmarks.run_retrieval_agent import _result_row
-        from patchloop.domain import Task, TaskReport
-        from patchloop.evaluation.retrieval_scoring import assess_trial
+        from paraloop.domain import Task, TaskReport
+        from paraloop.evaluation.retrieval_scoring import assess_trial
 
         def paused_trial(provider, **kw):
             try:

@@ -1,1 +1,1 @@
-"""PatchLoop test package."""
+"""ParaLoop test package."""

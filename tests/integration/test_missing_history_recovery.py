@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from patchloop.domain import (
+from paraloop.domain import (
     Plan,
     PlanItem,
     Task,
@@ -13,11 +13,11 @@ from patchloop.domain import (
     TaskStatus,
     ToolCall,
 )
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import FakeProvider, ModelResponse
-from patchloop.runtime import AgentRuntime
-from patchloop.tools import ReadHistoryTool, RewriteTodoListTool, ToolContext, ToolGateway
-from patchloop.tools.plan import UpdateTodoStatusTool
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import FakeProvider, ModelResponse
+from paraloop.runtime import AgentRuntime
+from paraloop.tools import ReadHistoryTool, RewriteTodoListTool, ToolContext, ToolGateway
+from paraloop.tools.plan import UpdateTodoStatusTool
 
 
 @pytest.mark.parametrize("contract", ["legacy_v1", "recovery_v1"])

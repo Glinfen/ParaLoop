@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from patchloop.evaluation.real_provider_trial import (
+from paraloop.evaluation.real_provider_trial import (
     RealProviderTrialManifest,
     RealProviderTrialRunner,
     TrialStatus,

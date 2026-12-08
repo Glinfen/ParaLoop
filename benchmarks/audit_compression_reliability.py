@@ -8,16 +8,16 @@ import json
 import sqlite3
 from pathlib import Path
 
-from patchloop.domain import Task
-from patchloop.evaluation.retrieval_experiment import AgentGold
-from patchloop.evaluation.retrieval_scoring import (
+from paraloop.domain import Task
+from paraloop.evaluation.retrieval_experiment import AgentGold
+from paraloop.evaluation.retrieval_scoring import (
     _visible_in_event,
     assess_trial,
     committed_visibility,
     parse_answer,
     stage_assessment,
 )
-from patchloop.evaluation.swebench import write_json
+from paraloop.evaluation.swebench import write_json
 
 
 def audit(root: Path, output: Path) -> dict:

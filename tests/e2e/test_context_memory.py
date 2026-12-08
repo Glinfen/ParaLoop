@@ -1,8 +1,8 @@
 import json
 from pathlib import Path
 
-from patchloop.context import ContextEngine
-from patchloop.domain import (
+from paraloop.context import ContextEngine
+from paraloop.domain import (
     PromptCacheLayout,
     Task,
     TaskBudget,
@@ -10,10 +10,10 @@ from patchloop.domain import (
     TaskStatus,
     ToolCall,
 )
-from patchloop.events import EventLogger
-from patchloop.providers import ModelMessage, ModelResponse, ToolSpec
-from patchloop.runtime import AgentRuntime
-from patchloop.tools import ReadFileTool, ToolContext, ToolGateway
+from paraloop.events import EventLogger
+from paraloop.providers import ModelMessage, ModelResponse, ToolSpec
+from paraloop.runtime import AgentRuntime
+from paraloop.tools import ReadFileTool, ToolContext, ToolGateway
 
 
 class MemoryAwareProvider:

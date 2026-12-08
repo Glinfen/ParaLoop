@@ -12,11 +12,11 @@ from pathlib import Path
 
 import pytest
 
-import patchloop.persistence.migrations
-from patchloop.execution.models import Effect
-from patchloop.persistence import RUNTIME_SCHEMA_VERSION, RuntimeSchemaError, SQLiteStore
-from patchloop.session.models import Session
-from patchloop.sqlite_support import restore_migration_backup, runtime_schema_version
+import paraloop.persistence.migrations
+from paraloop.execution.models import Effect
+from paraloop.persistence import RUNTIME_SCHEMA_VERSION, RuntimeSchemaError, SQLiteStore
+from paraloop.session.models import Session
+from paraloop.sqlite_support import restore_migration_backup, runtime_schema_version
 
 FIXTURE_ROOT = Path(__file__).parents[1] / "fixtures" / "session_legacy"
 
@@ -120,7 +120,7 @@ def test_failed_migration_keeps_backup_and_rolls_database_back(
     def fail_mapping(_connection: sqlite3.Connection, _task: object) -> list[Effect]:
         raise RuntimeError("injected mapping failure")
 
-    monkeypatch.setattr(patchloop.persistence.migrations, "_legacy_effects", fail_mapping)
+    monkeypatch.setattr(paraloop.persistence.migrations, "_legacy_effects", fail_mapping)
     with pytest.raises(RuntimeSchemaError, match="injected mapping failure"):
         SQLiteStore(database)
 

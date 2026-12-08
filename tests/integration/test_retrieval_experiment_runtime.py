@@ -9,16 +9,16 @@ from types import SimpleNamespace
 import pytest
 from pydantic import BaseModel
 
-from patchloop.domain import ErrorKind, TaskBudget, TaskStatus, ToolCall
-from patchloop.evaluation.retrieval_agent import (
+from paraloop.domain import ErrorKind, TaskBudget, TaskStatus, ToolCall
+from paraloop.evaluation.retrieval_agent import (
     ExperimentToolGateway,
     StopOnUnknownUsageProvider,
     _within_budget,
     run_agent_trial,
     successful_read_paths,
 )
-from patchloop.events import EventLogger
-from patchloop.providers.base import (
+from paraloop.events import EventLogger
+from paraloop.providers.base import (
     ModelResponse,
     ModelUsage,
     ProviderEvent,
@@ -26,7 +26,7 @@ from patchloop.providers.base import (
     ProviderRequest,
     ProviderRequestPurpose,
 )
-from patchloop.providers.contracts import (
+from paraloop.providers.contracts import (
     ProviderAuth,
     ProviderBinding,
     ProviderCapabilities,
@@ -35,9 +35,9 @@ from patchloop.providers.contracts import (
     ProviderPricing,
     ProviderProtocol,
 )
-from patchloop.providers.fake import FakeProvider
-from patchloop.tools.base import Tool, ToolContext, ToolInputModel
-from patchloop.tools.readonly import ListFilesTool
+from paraloop.providers.fake import FakeProvider
+from paraloop.tools.base import Tool, ToolContext, ToolInputModel
+from paraloop.tools.readonly import ListFilesTool
 
 
 def test_agent_trial_uses_supplied_budget_in_the_production_runtime(tmp_path: Path) -> None:
@@ -68,8 +68,8 @@ def test_agent_trial_uses_supplied_budget_in_the_production_runtime(tmp_path: Pa
 
 
 def test_window_v2_trial_transmits_policy_and_larger_tool_budget(tmp_path):
-    from patchloop.compaction_config import tiered_experiment_profile
-    from patchloop.providers.config import ProfileResolver
+    from paraloop.compaction_config import tiered_experiment_profile
+    from paraloop.providers.config import ProfileResolver
 
     corpus = tmp_path / "corpus"
     corpus.mkdir()
@@ -271,7 +271,7 @@ def test_bounded_batch_crossing_limit_records_rejections_and_finalizes(tmp_path)
 
 @pytest.mark.parametrize("arm", ["B0", "B1"])
 def test_new_arms_use_frozen_corpus_and_profile_specific_schema(tmp_path, arm):
-    from patchloop.evaluation.manifest import repository_tree_sha256
+    from paraloop.evaluation.manifest import repository_tree_sha256
 
     corpus = tmp_path / "corpus"
     corpus.mkdir()
@@ -312,10 +312,10 @@ def test_new_arms_use_frozen_corpus_and_profile_specific_schema(tmp_path, arm):
 
 
 def test_bounded_recovery_counts_durable_results_without_replaying_tools(tmp_path, monkeypatch):
-    from patchloop.evaluation import retrieval_agent
-    from patchloop.evaluation.retrieval_agent import build_gateway
-    from patchloop.persistence import SQLiteStore
-    from patchloop.runtime import AgentRuntime
+    from paraloop.evaluation import retrieval_agent
+    from paraloop.evaluation.retrieval_agent import build_gateway
+    from paraloop.persistence import SQLiteStore
+    from paraloop.runtime import AgentRuntime
 
     class Crash(SQLiteStore):
         armed = True
@@ -373,8 +373,8 @@ def test_bounded_recovery_counts_durable_results_without_replaying_tools(tmp_pat
 def test_completion_review_continues_with_tools_once_and_survives_resume(
     tmp_path, monkeypatch, crash, policy
 ):
-    from patchloop.evaluation import retrieval_agent
-    from patchloop.persistence import SQLiteStore
+    from paraloop.evaluation import retrieval_agent
+    from paraloop.persistence import SQLiteStore
 
     class Crash(SQLiteStore):
         armed = crash
@@ -409,8 +409,8 @@ def test_completion_review_continues_with_tools_once_and_survives_resume(
     if crash:
         with pytest.raises(KeyboardInterrupt, match="completion review checkpoint"):
             run_agent_trial(provider, **options)
-        from patchloop.evaluation.retrieval_agent import build_gateway
-        from patchloop.runtime import AgentRuntime
+        from paraloop.evaluation.retrieval_agent import build_gateway
+        from paraloop.runtime import AgentRuntime
 
         store = SQLiteStore(tmp_path / "state" / "state.sqlite")
         trace = EventLogger(tmp_path / "state" / "trace.jsonl")
@@ -446,10 +446,10 @@ def test_completion_review_continues_with_tools_once_and_survives_resume(
 def test_review_policy_scales_reminders_and_does_not_review_forced_finalization(
     tmp_path, limit, batches, reminders, policy
 ):
-    from patchloop.domain import Task, TaskExecutionConfig
-    from patchloop.evaluation.retrieval_agent import build_gateway
-    from patchloop.persistence import SQLiteStore
-    from patchloop.runtime import AgentRuntime
+    from paraloop.domain import Task, TaskExecutionConfig
+    from paraloop.evaluation.retrieval_agent import build_gateway
+    from paraloop.persistence import SQLiteStore
+    from paraloop.runtime import AgentRuntime
 
     corpus = tmp_path / "corpus"
     corpus.mkdir()
@@ -523,7 +523,7 @@ def test_bounded_frozen_limits_and_reminder_cursors(tmp_path, batch_sizes, expec
 def test_bounded_cost_reserve_uses_last_affordable_request_to_finalize(tmp_path, monkeypatch):
 
     monkeypatch.setattr(
-        "patchloop.execution.model_calls.ModelCallService.reservation", lambda *_: 1.0
+        "paraloop.execution.model_calls.ModelCallService.reservation", lambda *_: 1.0
     )
     corpus = tmp_path / "corpus"
     corpus.mkdir()
@@ -704,8 +704,8 @@ def test_runtime_does_not_send_second_request_after_unknown_usage(tmp_path: Path
 def test_observation_review_repairs_twice_at_most_and_resume_keeps_count(
     tmp_path, monkeypatch, crash, valid_final
 ):
-    from patchloop.evaluation import retrieval_agent
-    from patchloop.persistence import SQLiteStore
+    from paraloop.evaluation import retrieval_agent
+    from paraloop.persistence import SQLiteStore
 
     class Crash(SQLiteStore):
         armed = crash
@@ -732,7 +732,7 @@ def test_observation_review_repairs_twice_at_most_and_resume_keeps_count(
     if crash:
         with pytest.raises(KeyboardInterrupt, match="second evidence review saved"):
             run_agent_trial(provider, **options)
-        from patchloop.runtime import AgentRuntime
+        from paraloop.runtime import AgentRuntime
 
         store = SQLiteStore(tmp_path / "state" / "state.sqlite")
         trace = EventLogger(tmp_path / "state" / "trace.jsonl")

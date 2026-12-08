@@ -3,7 +3,7 @@ import json
 import pytest
 from pydantic import ValidationError
 
-from patchloop.providers import (
+from paraloop.providers import (
     ChatDialect,
     ModelMessage,
     ModelResponse,

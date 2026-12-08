@@ -8,10 +8,10 @@ from uuid import uuid4
 
 import pytest
 
-from patchloop.domain import TaskBudget, TaskExecutionConfig, TaskRuntimeCondition, TaskStatus
-from patchloop.persistence import SQLiteStore
-from patchloop.persistence_contracts import ProviderAttemptStatus, ProviderRequestStatus
-from patchloop.providers.base import (
+from paraloop.domain import TaskBudget, TaskExecutionConfig, TaskRuntimeCondition, TaskStatus
+from paraloop.persistence import SQLiteStore
+from paraloop.persistence_contracts import ProviderAttemptStatus, ProviderRequestStatus
+from paraloop.providers.base import (
     ModelMessage,
     ModelResponse,
     ModelUsage,
@@ -21,9 +21,9 @@ from patchloop.providers.base import (
     ProviderRequest,
     ToolSpec,
 )
-from patchloop.providers.chat import ChatCompletionsAdapter
-from patchloop.providers.continuation import ContinuationCodec
-from patchloop.providers.contracts import (
+from paraloop.providers.chat import ChatCompletionsAdapter
+from paraloop.providers.continuation import ContinuationCodec
+from paraloop.providers.contracts import (
     ChatDialect,
     ProviderAuth,
     ProviderBinding,
@@ -36,11 +36,11 @@ from patchloop.providers.contracts import (
     ProviderTransportConfig,
     ReasoningTransport,
 )
-from patchloop.providers.responses import ResponsesAdapter
-from patchloop.providers.transport import TransportControlError
-from patchloop.runtime import AgentRuntime
-from patchloop.session import SessionService
-from patchloop.tools import ListFilesTool, ToolContext, ToolGateway
+from paraloop.providers.responses import ResponsesAdapter
+from paraloop.providers.transport import TransportControlError
+from paraloop.runtime import AgentRuntime
+from paraloop.session import SessionService
+from paraloop.tools import ListFilesTool, ToolContext, ToolGateway
 
 
 def _binding(protocol: ProviderProtocol) -> ProviderBinding:
@@ -602,7 +602,7 @@ def test_interrupted_step_restores_reported_usage_and_plain_deepseek_history(
 
     from typer.testing import CliRunner
 
-    import patchloop.cli as cli
+    import paraloop.cli as cli
 
     payload = _binding(ProviderProtocol.CHAT_COMPLETIONS).model_dump(exclude={"fingerprint"})
     payload["dialect"] = ChatDialect.DEEPSEEK
@@ -873,7 +873,7 @@ def test_recovered_request_can_use_both_handoff_corrections(tmp_path):
 
 @pytest.mark.parametrize("legacy_receipt", [False, True], ids=["new", "previous-version"])
 def test_http_authentication_refusal_can_resume_with_default_budget(tmp_path, legacy_receipt):
-    from patchloop.sqlite_support import connect_write
+    from paraloop.sqlite_support import connect_write
     from tests.unit.test_provider_gateway import FakeResponse, FakeTransport, make_gateway
 
     binding = _billable(_binding(ProviderProtocol.CHAT_COMPLETIONS))
@@ -931,7 +931,7 @@ def test_http_authentication_refusal_can_resume_with_default_budget(tmp_path, le
 
 @pytest.mark.parametrize("arrival", ["before_resume", "before_registration"])
 def test_new_turn_does_not_transfer_explicit_retry_authorization(tmp_path, monkeypatch, arrival):
-    import patchloop.cli as cli
+    import paraloop.cli as cli
 
     binding = _binding(ProviderProtocol.CHAT_COMPLETIONS)
     first = _ScriptedGateway(
@@ -987,7 +987,7 @@ def test_new_turn_does_not_transfer_explicit_retry_authorization(tmp_path, monke
 def test_human_resume_only_prints_the_committed_answer(tmp_path, monkeypatch):
     from typer.testing import CliRunner
 
-    import patchloop.cli as cli
+    import paraloop.cli as cli
 
     store = SQLiteStore(tmp_path / ".patchloop" / "patchloop.db")
     service = SessionService(store)
@@ -1082,7 +1082,7 @@ def test_header_tracks_effective_responses_adapter_defaults(tmp_path):
 def test_cli_retries_only_the_named_ambiguous_request(tmp_path, monkeypatch, entry):
     from typer.testing import CliRunner
 
-    import patchloop.cli as cli
+    import paraloop.cli as cli
 
     store = SQLiteStore(tmp_path / ".patchloop" / "patchloop.db")
     binding = _binding(ProviderProtocol.CHAT_COMPLETIONS)

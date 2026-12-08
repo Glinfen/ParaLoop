@@ -9,15 +9,15 @@ from pathlib import Path
 
 from benchmarks.engineering_closeout_smoke import write_new
 from benchmarks.harness_baseline_smoke import CaptureRuntime
-from patchloop.cli import _all_tools
-from patchloop.domain import Task, TaskBudget, TaskExecutionConfig
-from patchloop.events import EventLogger
-from patchloop.persistence import SQLiteStore
-from patchloop.providers.config import CredentialResolver
-from patchloop.providers.contracts import ProviderBinding
-from patchloop.providers.factory import ProviderFactory
-from patchloop.providers.transport import HttpxTransport
-from patchloop.tools import ToolContext, ToolGateway
+from paraloop.cli import _all_tools
+from paraloop.domain import Task, TaskBudget, TaskExecutionConfig
+from paraloop.events import EventLogger
+from paraloop.persistence import SQLiteStore
+from paraloop.providers.config import CredentialResolver
+from paraloop.providers.contracts import ProviderBinding
+from paraloop.providers.factory import ProviderFactory
+from paraloop.providers.transport import HttpxTransport
+from paraloop.tools import ToolContext, ToolGateway
 
 CASES = ("alias_and_references", "resource_limit_fallback")
 

@@ -9,17 +9,17 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.domain import Task, TaskRuntimeCondition
-from patchloop.execution.models import ExecutionStatus
-from patchloop.execution.ownership import ExecutionOwnershipManager, LeasePolicy
-from patchloop.persistence import SQLiteStore
-from patchloop.persistence_contracts import RecoveryRequired
-from patchloop.sandbox import (
+from paraloop.domain import Task, TaskRuntimeCondition
+from paraloop.execution.models import ExecutionStatus
+from paraloop.execution.ownership import ExecutionOwnershipManager, LeasePolicy
+from paraloop.persistence import SQLiteStore
+from paraloop.persistence_contracts import RecoveryRequired
+from paraloop.sandbox import (
     LocalProcessSandbox,
     ManagedCommandIdentity,
     ManagedCommandStatus,
 )
-from patchloop.session import SessionService
+from paraloop.session import SessionService
 
 
 class _Clock:
@@ -205,7 +205,7 @@ def test_unverifiable_cleanup_blocks_takeover_and_requires_recovery(
             "worker-3",
         )
 
-    from patchloop.execution import ownership
+    from paraloop.execution import ownership
 
     # The backend is available again and can establish that this identity has exited.
     monkeypatch.setattr(
@@ -349,7 +349,7 @@ def test_late_finish_cannot_regress_a_terminal_managed_command(tmp_path: Path) -
 
 @pytest.mark.parametrize("verifiable", [True, False])
 def test_cross_database_takeover_checks_registered_command(tmp_path, monkeypatch, verifiable):
-    from patchloop.locking import command_refs
+    from paraloop.locking import command_refs
 
     monkeypatch.setenv("PATCHLOOP_LOCK_DIR", str(tmp_path / ("long-user-profile-" * 6) / "locks"))
     repo = tmp_path / "shared"
@@ -384,7 +384,7 @@ def test_cross_database_takeover_checks_registered_command(tmp_path, monkeypatch
         assert identity.id in a.get_task(old.id).error
         # A later verification can now prove that the resource has stopped.
         monkeypatch.setattr(
-            "patchloop.execution.ownership.reconcile_managed_command",
+            "paraloop.execution.ownership.reconcile_managed_command",
             lambda item: item.model_copy(update={"status": ManagedCommandStatus.TERMINATED}),
         )
         previous = ExecutionOwnershipManager(a)
@@ -397,8 +397,8 @@ def test_cross_database_takeover_checks_registered_command(tmp_path, monkeypatch
 def test_unreadable_workspace_reference_records_reason_before_any_claim(
     tmp_path, monkeypatch, invalid_reference
 ):
-    from patchloop.execution.ownership import workspace_id_for
-    from patchloop.locking import workspace_path
+    from paraloop.execution.ownership import workspace_id_for
+    from paraloop.locking import workspace_path
 
     monkeypatch.setenv("PATCHLOOP_LOCK_DIR", str(tmp_path / "locks"))
     repo = tmp_path / "repo"

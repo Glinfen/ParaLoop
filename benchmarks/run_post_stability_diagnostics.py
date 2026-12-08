@@ -23,20 +23,20 @@ from benchmarks.post_stability_common import (
     verify_lock,
 )
 from benchmarks.prepare_post_stability_experiment import RecordingProvider, capture_repair
-from patchloop.context.compaction import check_publication
-from patchloop.context.models import ContextCompactionIntent
-from patchloop.domain import Task
-from patchloop.evaluation.retrieval_cny import CNY_RATES, CnyTrialProvider, offpeak_window
-from patchloop.evaluation.swebench import EvaluationBudgetLedger, write_json
-from patchloop.providers.base import ModelResponse, ProviderRequest
-from patchloop.providers.chat import ChatCompletionsAdapter
-from patchloop.providers.config import ProfileResolver
-from patchloop.providers.context_budget import admit_context, context_safety_units
-from patchloop.providers.contracts import ProviderError
-from patchloop.providers.factory import ProviderFactory
-from patchloop.providers.transport import HttpxTransport
-from patchloop.runtime import AgentRuntime
-from patchloop.tools import ToolContext, ToolGateway
+from paraloop.context.compaction import check_publication
+from paraloop.context.models import ContextCompactionIntent
+from paraloop.domain import Task
+from paraloop.evaluation.retrieval_cny import CNY_RATES, CnyTrialProvider, offpeak_window
+from paraloop.evaluation.swebench import EvaluationBudgetLedger, write_json
+from paraloop.providers.base import ModelResponse, ProviderRequest
+from paraloop.providers.chat import ChatCompletionsAdapter
+from paraloop.providers.config import ProfileResolver
+from paraloop.providers.context_budget import admit_context, context_safety_units
+from paraloop.providers.contracts import ProviderError
+from paraloop.providers.factory import ProviderFactory
+from paraloop.providers.transport import HttpxTransport
+from paraloop.runtime import AgentRuntime
+from paraloop.tools import ToolContext, ToolGateway
 
 
 def make_repair(fixture, response, binding):

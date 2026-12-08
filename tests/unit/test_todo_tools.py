@@ -3,11 +3,11 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.domain import Plan, PlanItem, StepStatus, ToolCall
-from patchloop.tools import CreateFileTool, PermissionLevel, ToolPolicy, WriteFileTool
-from patchloop.tools.base import ToolContext
-from patchloop.tools.gateway import ToolGateway
-from patchloop.tools.plan import (
+from paraloop.domain import Plan, PlanItem, StepStatus, ToolCall
+from paraloop.tools import CreateFileTool, PermissionLevel, ToolPolicy, WriteFileTool
+from paraloop.tools.base import ToolContext
+from paraloop.tools.gateway import ToolGateway
+from paraloop.tools.plan import (
     PlanRevisionService,
     RemovedTodoInput,
     RewriteTodoItemInput,
@@ -74,8 +74,8 @@ def test_adaptive_local_path_correction_does_not_require_plan(tmp_path):
 
 
 def test_adaptive_backend_failure_still_requires_replanning(tmp_path):
-    from patchloop.domain import ErrorKind, ToolResult
-    from patchloop.tools.contracts import backend_failure
+    from paraloop.domain import ErrorKind, ToolResult
+    from paraloop.tools.contracts import backend_failure
 
     context = ToolContext(tmp_path)
     context.todo_policy = "adaptive_v1"
@@ -184,8 +184,8 @@ def test_completed_todo_reopen_requires_reason_and_conflicts(tmp_path: Path) -> 
 @pytest.mark.parametrize("contract", ["legacy_v1", "recovery_v1"])
 @pytest.mark.parametrize("error", ["revision_conflict", "unknown_todo_id", "invalid_evidence_ref"])
 def test_todo_errors_are_correctable_and_have_no_effect(tmp_path, contract, error):
-    from patchloop.domain import Task
-    from patchloop.persistence import SQLiteStore
+    from paraloop.domain import Task
+    from paraloop.persistence import SQLiteStore
 
     store = SQLiteStore(tmp_path / "state.sqlite")
     plan = Plan(items=[PlanItem(id="returned-id", description="Inspect")])
@@ -280,8 +280,8 @@ def test_omitted_todo_returns_actionable_feedback_without_mutation(tmp_path, con
 def test_large_removal_feedback_fits_recovery_observation(tmp_path):
     import json
 
-    from patchloop.context.presentation import recovery_tool_observation
-    from patchloop.domain import ContextFeaturesV1, Task, utc_now
+    from paraloop.context.presentation import recovery_tool_observation
+    from paraloop.domain import ContextFeaturesV1, Task, utc_now
 
     context = ToolContext(tmp_path)
     context.layered_context = True
@@ -376,8 +376,8 @@ def test_custom_new_id_is_rejected_and_noop_keeps_revision(tmp_path):
 def test_todo_preconditions_return_bounded_repair_and_can_be_corrected(tmp_path, contract, case):
     import json
 
-    from patchloop.context.presentation import recovery_tool_observation
-    from patchloop.domain import ContextFeaturesV1, Task, utc_now
+    from paraloop.context.presentation import recovery_tool_observation
+    from paraloop.domain import ContextFeaturesV1, Task, utc_now
 
     context = ToolContext(tmp_path)
     context.layered_context = True

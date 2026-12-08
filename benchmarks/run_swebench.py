@@ -1,6 +1,6 @@
 """Prepare and run a fixed SWE-bench subset. Model execution is explicitly opt-in.
 
-Run from the packaged PatchLoop checkout. All benchmark state belongs outside it.
+Run from the packaged ParaLoop checkout. All benchmark state belongs outside it.
 """
 
 from __future__ import annotations
@@ -20,18 +20,18 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from patchloop.context.prompts import layered_system_prompt, system_prompt
-from patchloop.domain import (
+from paraloop.context.prompts import layered_system_prompt, system_prompt
+from paraloop.domain import (
     ContextFeaturesV1,
     PromptCacheLayout,
     Task,
     TaskBudget,
     TaskExecutionConfig,
 )
-from patchloop.evaluation.coding import _coding_tools
-from patchloop.evaluation.evidence import write_failure_evidence
-from patchloop.evaluation.public_checks import PublicChecks, run_public_checks
-from patchloop.evaluation.swebench import (
+from paraloop.evaluation.coding import _coding_tools
+from paraloop.evaluation.evidence import write_failure_evidence
+from paraloop.evaluation.public_checks import PublicChecks, run_public_checks
+from paraloop.evaluation.swebench import (
     DATASET,
     DATASET_REVISION,
     HARNESS_REVISION,
@@ -46,14 +46,14 @@ from patchloop.evaluation.swebench import (
     verify_base_checkout,
     write_json,
 )
-from patchloop.events import Event, EventLogger
-from patchloop.execution.approvals import ApprovalService
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import CredentialResolver, ProfileResolver, ProviderFactory
-from patchloop.providers.transport import HttpxTransport
-from patchloop.runtime import AgentRuntime
-from patchloop.sandbox import DockerSandboxConfig, GeneralCommandSandbox
-from patchloop.tools import PermissionLevel, ToolContext, ToolGateway, ToolPolicy
+from paraloop.events import Event, EventLogger
+from paraloop.execution.approvals import ApprovalService
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import CredentialResolver, ProfileResolver, ProviderFactory
+from paraloop.providers.transport import HttpxTransport
+from paraloop.runtime import AgentRuntime
+from paraloop.sandbox import DockerSandboxConfig, GeneralCommandSandbox
+from paraloop.tools import PermissionLevel, ToolContext, ToolGateway, ToolPolicy
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCK_PATH = ROOT / "benchmarks/swebench/verified-first.lock.json"
@@ -318,10 +318,10 @@ def prepare_workspace(
     verify_base_checkout(workspace, instance.base_commit)
     shutil.rmtree(git_path)
     if (workspace / ".patchloop").exists():
-        raise ValueError("base image unexpectedly contains PatchLoop state")
+        raise ValueError("base image unexpectedly contains ParaLoop state")
     command(["git", "init", "-q"], cwd=workspace)
-    command(["git", "config", "user.name", "PatchLoop Evaluation"], cwd=workspace)
-    command(["git", "config", "user.email", "evaluation@patchloop.invalid"], cwd=workspace)
+    command(["git", "config", "user.name", "ParaLoop Evaluation"], cwd=workspace)
+    command(["git", "config", "user.email", "evaluation@paraloop.invalid"], cwd=workspace)
     command(["git", "config", "core.autocrlf", "false"], cwd=workspace)
     command(["git", "add", "-A"], cwd=workspace)
     command(["git", "commit", "-qm", "chore:固定评测初始代码"], cwd=workspace)
@@ -1200,9 +1200,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.context_features is None
         else ContextFeaturesV1.model_validate_json(args.context_features)
     )
-    from patchloop.domain import parse_token_limit
-    from patchloop.execution.reporting import capacity_configuration
-    from patchloop.prompt_cache.epoch import WIDE_HARNESS_TIERS
+    from paraloop.agent_loop.reporting import capacity_configuration
+    from paraloop.domain import parse_token_limit
+    from paraloop.prompt_cache.epoch import WIDE_HARNESS_TIERS
 
     execution = TaskExecutionConfig.for_new_task(
         allowed_permissions=["read", "write", "execute"],
@@ -1372,7 +1372,7 @@ def main(argv: list[str] | None = None) -> int:
         image_reference(instance, args.image_registry)
     root = args.work_root.resolve()
     if root == ROOT or ROOT in root.parents or root in ROOT.parents:
-        raise ValueError("benchmark work root must be separate from the PatchLoop checkout")
+        raise ValueError("benchmark work root must be separate from the ParaLoop checkout")
     root.mkdir(parents=True, exist_ok=True)
     host = check_host(root, initial=True)
     write_json(root / "preflight.json", host)
@@ -1428,7 +1428,7 @@ def main(argv: list[str] | None = None) -> int:
             for label, patch in (("gold", row["patch"]), ("noop", noop)):
                 prediction = {
                     "instance_id": instance.instance_id,
-                    "model_name_or_path": "patchloop",
+                    "model_name_or_path": "paraloop",
                     "model_patch": patch,
                 }
                 statuses[label] = grade(
@@ -1723,7 +1723,7 @@ def main(argv: list[str] | None = None) -> int:
             patch = export_patch(workspace)
             prediction = {
                 "instance_id": instance.instance_id,
-                "model_name_or_path": "patchloop",
+                "model_name_or_path": "paraloop",
                 "model_patch": patch,
             }
             with (run_dir / "predictions.jsonl").open(

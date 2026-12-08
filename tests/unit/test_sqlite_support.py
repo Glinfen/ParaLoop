@@ -8,16 +8,16 @@ from pathlib import Path
 
 import pytest
 
-import patchloop.persistence.schema
-from patchloop.domain import Task
-from patchloop.memory.store import MemoryStoreError, initialize_memory_schema
-from patchloop.persistence import (
+import paraloop.persistence.schema
+from paraloop.domain import Task
+from paraloop.memory.store import MemoryStoreError, initialize_memory_schema
+from paraloop.persistence import (
     RUNTIME_SCHEMA_VERSION,
     RuntimeSchemaError,
     SQLiteStore,
     initialize_runtime_schema,
 )
-from patchloop.sqlite_support import (
+from paraloop.sqlite_support import (
     BUSY_TIMEOUT_SECONDS,
     SQLiteConfigurationError,
     connect,
@@ -115,7 +115,7 @@ def test_memory_migration_still_requires_runtime_tables(tmp_path: Path) -> None:
 
     with (
         closing(open_connection(database)) as connection,
-        pytest.raises(MemoryStoreError, match="initialized PatchLoop tasks table"),
+        pytest.raises(MemoryStoreError, match="initialized ParaLoop tasks table"),
     ):
         initialize_memory_schema(connection)
 
@@ -158,7 +158,7 @@ def test_incomplete_task_projection_columns_refuse_to_start(tmp_path: Path) -> N
 def _migration_with_trailing_failure() -> tuple[str, ...]:
     """Run the complete real migration, then fail on the final statement."""
 
-    return (*patchloop.persistence.schema._RUNTIME_MIGRATION_V1, "CREATE TABLE broken (")
+    return (*paraloop.persistence.schema._RUNTIME_MIGRATION_V1, "CREATE TABLE broken (")
 
 
 def test_runtime_migration_failure_rolls_back_fresh_schema(
@@ -166,7 +166,7 @@ def test_runtime_migration_failure_rolls_back_fresh_schema(
 ) -> None:
     database = tmp_path / "failing.db"
     monkeypatch.setattr(
-        patchloop.persistence.schema, "_RUNTIME_MIGRATION_V1", _migration_with_trailing_failure()
+        paraloop.persistence.schema, "_RUNTIME_MIGRATION_V1", _migration_with_trailing_failure()
     )
 
     with pytest.raises(RuntimeSchemaError, match="runtime schema migration failed"):
@@ -198,7 +198,7 @@ def test_runtime_migration_failure_preserves_legacy_task_rows(
             ("legacy-task", "created", "{}", "2026-01-01T00:00:00+00:00"),
         )
     monkeypatch.setattr(
-        patchloop.persistence.schema, "_RUNTIME_MIGRATION_V1", _migration_with_trailing_failure()
+        paraloop.persistence.schema, "_RUNTIME_MIGRATION_V1", _migration_with_trailing_failure()
     )
 
     with pytest.raises(RuntimeSchemaError, match="runtime schema migration failed"):
@@ -271,9 +271,9 @@ def test_runtime_v5_migration_failure_rolls_back_only_new_schema(
             "UPDATE patchloop_schema_migrations SET version = 4 WHERE component = 'runtime'"
         )
     monkeypatch.setattr(
-        patchloop.persistence.schema,
+        paraloop.persistence.schema,
         "_RUNTIME_MIGRATION_V5",
-        (*patchloop.persistence.schema._RUNTIME_MIGRATION_V5, "CREATE TABLE broken_v5 ("),
+        (*paraloop.persistence.schema._RUNTIME_MIGRATION_V5, "CREATE TABLE broken_v5 ("),
     )
 
     with pytest.raises(RuntimeSchemaError, match="runtime schema migration failed"):

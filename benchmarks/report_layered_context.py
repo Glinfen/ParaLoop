@@ -9,13 +9,13 @@ import random
 from datetime import UTC, datetime
 from pathlib import Path
 
-from patchloop.context.builder import ContextBuilder, parse_context_block
-from patchloop.context.engine import ContextEngine
-from patchloop.context.models import ExecutionStateV1
-from patchloop.domain import ToolCall
-from patchloop.memory.notes import TaskNoteContentV1
-from patchloop.providers.base import ModelMessage, ToolSpec
-from patchloop.runtime import LAYERED_SYSTEM_PROMPT
+from paraloop.context.builder import ContextBuilder, parse_context_block
+from paraloop.context.engine import ContextEngine
+from paraloop.context.models import ExecutionStateV1
+from paraloop.context.prompts import LAYERED_SYSTEM_PROMPT
+from paraloop.domain import ToolCall
+from paraloop.memory.notes import TaskNoteContentV1
+from paraloop.providers.base import ModelMessage, ToolSpec
 
 SEED = 30202
 FIXED_TIME = datetime(2026, 1, 1, tzinfo=UTC)

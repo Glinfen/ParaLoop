@@ -8,13 +8,13 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.domain import TaskExecutionConfig
-from patchloop.execution.models import ControlStatus, Effect
-from patchloop.execution.ownership import ExecutionOwnershipManager
-from patchloop.execution.policy import PolicyAction, PolicyRule, PolicyRuleEffect, ResourceKind
-from patchloop.persistence import SQLiteStore
-from patchloop.project.intent import startup_observation
-from patchloop.project.models import (
+from paraloop.domain import TaskExecutionConfig
+from paraloop.execution.models import ControlStatus, Effect
+from paraloop.execution.ownership import ExecutionOwnershipManager
+from paraloop.execution.policy import PolicyAction, PolicyRule, PolicyRuleEffect, ResourceKind
+from paraloop.persistence import SQLiteStore
+from paraloop.project.intent import startup_observation
+from paraloop.project.models import (
     ArtifactManifest,
     Checks,
     IntegrationAttempt,
@@ -25,12 +25,12 @@ from patchloop.project.models import (
     TaskSpec,
     WorkerTestHandoff,
 )
-from patchloop.project.rework import _worker_test_evidence, repair_spec
-from patchloop.project.runner import ProjectRunner
-from patchloop.project.service import ProjectService
-from patchloop.sandbox import create_command_sandbox
-from patchloop.session.service import SessionService
-from patchloop.sqlite_support import connect_write
+from paraloop.project.rework import _worker_test_evidence, repair_spec
+from paraloop.project.runner import ProjectRunner
+from paraloop.project.service import ProjectService
+from paraloop.sandbox import create_command_sandbox
+from paraloop.session.service import SessionService
+from paraloop.sqlite_support import connect_write
 
 
 def active(store: SQLiteStore, root: Path) -> Project:
@@ -228,7 +228,7 @@ def test_both_published_v12_schemas_keep_their_existing_data(tmp_path: Path, leg
 
 
 def test_startup_observation_uses_only_earlier_unfinished_originals(tmp_path: Path) -> None:
-    from patchloop.project.models import IntentScope
+    from paraloop.project.models import IntentScope
 
     service = ProjectService(SQLiteStore(tmp_path / "state.db"))
     project = active(service.store, tmp_path)

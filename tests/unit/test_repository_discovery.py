@@ -4,11 +4,11 @@ from threading import Event
 
 import pytest
 
-from patchloop.domain import TaskExecutionConfig, ToolCall
-from patchloop.intelligence import discovery
-from patchloop.tools import ToolContext, ToolGateway
-from patchloop.tools.base import ReadCancelled
-from patchloop.tools.catalog import repository_tools
+from paraloop.domain import TaskExecutionConfig, ToolCall
+from paraloop.intelligence import discovery
+from paraloop.tools import ToolContext, ToolGateway
+from paraloop.tools.base import ReadCancelled
+from paraloop.tools.catalog import repository_tools
 
 
 def gateway(root):
@@ -105,8 +105,8 @@ def test_rg_cancellation_timeout_and_output_bound(tmp_path, monkeypatch):
 
 
 def test_new_defaults_and_explicit_python_opt_in():
-    from patchloop.cli import _all_tools
-    from patchloop.evaluation.coding import _coding_tools
+    from paraloop.cli import _all_tools
+    from paraloop.evaluation.coding import _coding_tools
 
     old = TaskExecutionConfig.model_validate({})
     new = TaskExecutionConfig.for_new_task()
@@ -124,7 +124,7 @@ def test_new_defaults_and_explicit_python_opt_in():
 
 def test_portable_read_respects_requested_body_limit_without_python_ast(tmp_path, monkeypatch):
     monkeypatch.setattr(
-        "patchloop.intelligence.index.python_scopes", lambda *args: pytest.fail("AST enabled")
+        "paraloop.intelligence.index.python_scopes", lambda *args: pytest.fail("AST enabled")
     )
     (tmp_path / "large.py").write_text(
         "# " + "x" * 58 + "\n" + ("# " + "y" * 58 + "\n") * 99, encoding="utf-8"

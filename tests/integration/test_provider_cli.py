@@ -3,8 +3,8 @@ from pathlib import Path
 
 from typer.testing import CliRunner
 
-from patchloop.cli import _ProviderEventWriter, app
-from patchloop.providers import ProviderEvent, ProviderEventType
+from paraloop.cli import _ProviderEventWriter, app
+from paraloop.providers import ProviderEvent, ProviderEventType
 
 runner = CliRunner()
 

@@ -1,7 +1,7 @@
 import pytest
 
-from patchloop.context import tiered
-from patchloop.domain import TaskStatus
+from paraloop.context import tiered
+from paraloop.domain import TaskStatus
 from tests.support.fragment_fixtures import setup_fragment_runtime
 from tests.support.runtime_hooks import RuntimeHookRuntime, WriterHookRuntime
 
@@ -67,7 +67,7 @@ def test_practical_digest_completes_three_cycles_and_keeps_history_readable(
     assert "TASK_DIGEST_TARGET_V2" in frozen.requests[0].request.messages[-1].content
     assert task.goal in frozen.requests[0].request.messages[1].content
     if index_policy == "lookup_paths_v2":
-        from patchloop.context.fragments import render_fragment_summary
+        from paraloop.context.fragments import render_fragment_summary
 
         summary = render_fragment_summary(
             frozen.fragment_state.accepted_candidate, frozen.fragment_state
@@ -104,7 +104,7 @@ def test_practical_digest_completes_three_cycles_and_keeps_history_readable(
     ],
 )
 def test_active_exploration_control_survives_epoch_compaction(tmp_path, instruction, key):
-    from patchloop.providers.base import ModelMessage
+    from paraloop.providers.base import ModelMessage
 
     class AtControlBoundary(RuntimeHookRuntime):
         def configure_context_service(self, service):
@@ -195,7 +195,7 @@ def test_reduction_only_commits_without_provider_receipt(tmp_path):
 
 @pytest.mark.parametrize("point", ["prepared", "committed"])
 def test_reduction_resume_does_not_recommit(tmp_path, point):
-    from patchloop.runtime import AgentRuntime
+    from paraloop.runtime import AgentRuntime
 
     class CrashReduction(WriterHookRuntime):
         def _persist_checkpoint(self, checkpoint):
@@ -224,7 +224,7 @@ def test_reduction_resume_does_not_recommit(tmp_path, point):
 
 
 def test_three_fragment_compactions_with_middle_receipt_crash(tmp_path):
-    from patchloop.runtime import AgentRuntime
+    from paraloop.runtime import AgentRuntime
 
     class CrashSecond(RuntimeHookRuntime):
         def configure_model_calls(self, calls):
@@ -271,7 +271,7 @@ def test_three_fragment_compactions_with_middle_receipt_crash(tmp_path):
 
 @pytest.mark.parametrize("gate", ["below_trigger", "always_summarize"])
 def test_same_epoch_without_ordinary_progress_pauses_before_second_publication(tmp_path, gate):
-    from patchloop.domain import TaskRuntimeCondition
+    from paraloop.domain import TaskRuntimeCondition
 
     class RepeatPublication(RuntimeHookRuntime):
         def configure_context_service(self, service):
@@ -301,8 +301,8 @@ def test_same_epoch_without_ordinary_progress_pauses_before_second_publication(t
 
 
 def test_preparation_storage_failure_is_terminal_and_never_retried(tmp_path, monkeypatch):
-    from patchloop.domain import TaskRuntimeCondition
-    from patchloop.runtime import AgentRuntime
+    from paraloop.domain import TaskRuntimeCondition
+    from paraloop.runtime import AgentRuntime
 
     runtime, task, provider, store, counts = setup_fragment_runtime(tmp_path)
     attempts = []
@@ -328,7 +328,7 @@ def test_preparation_storage_failure_is_terminal_and_never_retried(tmp_path, mon
     assert attempts == [1] and len(provider.requests) == sent
     assert counts["summaries"] == 0
     assert store.get_checkpoint(task.id).context_compactions == 0
-    from patchloop.session.models import Turn, TurnRole
+    from paraloop.session.models import Turn, TurnRole
 
     monkeypatch.setattr(store, "store_evidence_catalog", original_store_catalog)
     new_input = "New requirement: preserve this instruction before making another summary."
@@ -358,9 +358,9 @@ def test_preparation_storage_failure_is_terminal_and_never_retried(tmp_path, mon
 
 @pytest.mark.parametrize("point", ["prepared", "response", "summary_publish", "reduction_publish"])
 def test_new_input_race_never_publishes_stale_framework_view(tmp_path, point):
-    from patchloop.domain import TaskRuntimeCondition
-    from patchloop.runtime import AgentRuntime
-    from patchloop.session.models import Turn, TurnRole
+    from paraloop.domain import TaskRuntimeCondition
+    from paraloop.runtime import AgentRuntime
+    from paraloop.session.models import Turn, TurnRole
 
     text = "New authoritative requirement arriving during compaction."
 
@@ -437,7 +437,7 @@ def test_new_input_race_never_publishes_stale_framework_view(tmp_path, point):
 
 
 def test_reduction_publication_conflict_restores_saved_epoch(tmp_path, monkeypatch):
-    from patchloop.domain import TaskRuntimeCondition
+    from paraloop.domain import TaskRuntimeCondition
 
     runtime, task, _provider, store, counts = setup_fragment_runtime(
         tmp_path, after_reduction="below_trigger"
@@ -496,8 +496,8 @@ def test_fragment_production_dialogue_publish_read_and_continue(tmp_path, mode, 
 def test_fragment_resume_reuses_frozen_catalog_and_paid_response(
     tmp_path, point, monkeypatch, render_version
 ):
-    from patchloop.context import fragments
-    from patchloop.runtime import AgentRuntime
+    from paraloop.context import fragments
+    from paraloop.runtime import AgentRuntime
 
     monkeypatch.setattr(fragments, "SUMMARY_RENDER_VERSION", render_version)
 

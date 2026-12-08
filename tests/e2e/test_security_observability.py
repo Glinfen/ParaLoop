@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from patchloop.domain import (
+from paraloop.domain import (
     ErrorKind,
     Plan,
     PlanItem,
@@ -10,13 +10,13 @@ from patchloop.domain import (
     TaskStatus,
     ToolCall,
 )
-from patchloop.events import EventLogger
-from patchloop.observability import TaskMetrics, TaskReplay
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import FakeProvider, ModelMessage, ModelResponse, ToolSpec
-from patchloop.runtime import AgentRuntime
-from patchloop.sandbox import DockerSandbox, LocalProcessSandbox
-from patchloop.tools import (
+from paraloop.events import EventLogger
+from paraloop.observability import TaskMetrics, TaskReplay
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import FakeProvider, ModelMessage, ModelResponse, ToolSpec
+from paraloop.runtime import AgentRuntime
+from paraloop.sandbox import DockerSandbox, LocalProcessSandbox
+from paraloop.tools import (
     PermissionLevel,
     ReadFileTool,
     RunCommandTool,

@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.domain import (
+from paraloop.domain import (
     AppendOnlyOptimizationVersion,
     PromptCacheLayout,
     Task,
@@ -12,14 +12,14 @@ from patchloop.domain import (
     TaskStatus,
     ToolCall,
 )
-from patchloop.execution.approvals import ApprovalService
-from patchloop.execution.models import ApprovalStatus, EffectStatus
-from patchloop.persistence import SQLiteStore
-from patchloop.persistence_contracts import ApprovalConflict
-from patchloop.providers import FakeProvider, ModelResponse
-from patchloop.runtime import AgentRuntime
-from patchloop.security import PolicyDecision, RiskLevel
-from patchloop.tools import (
+from paraloop.execution.approvals import ApprovalService
+from paraloop.execution.models import ApprovalStatus, EffectStatus
+from paraloop.persistence import SQLiteStore
+from paraloop.persistence_contracts import ApprovalConflict
+from paraloop.providers import FakeProvider, ModelResponse
+from paraloop.runtime import AgentRuntime
+from paraloop.security import PolicyDecision, RiskLevel
+from paraloop.tools import (
     PermissionLevel,
     ReadFileTool,
     ReplaceTextTool,

@@ -7,9 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.context import ContextEngine
-from patchloop.domain import Plan, PlanItem, StepStatus
-from patchloop.memory import (
+from paraloop.context import ContextEngine
+from paraloop.domain import Plan, PlanItem, StepStatus
+from paraloop.memory import (
     CrossLayerMemoryRetriever,
     MemoryKind,
     MemoryProjectionBudgetError,
@@ -26,7 +26,7 @@ from patchloop.memory import (
     WorkingMemorySnapshot,
     evaluate_retrieval,
 )
-from patchloop.prompt_cache.publication import MemoryDeltaPublisher
+from paraloop.prompt_cache.publication import MemoryDeltaPublisher
 
 NOW = datetime(2026, 8, 30, tzinfo=UTC)
 

@@ -1,4 +1,4 @@
-"""PatchLoop worker inside a Harbor-owned container; no evaluation or scoring loop."""
+"""ParaLoop worker inside a Harbor-owned container; no evaluation or scoring loop."""
 
 from __future__ import annotations
 
@@ -17,11 +17,11 @@ from urllib.parse import urlsplit, urlunsplit
 from harbor_protocol import protocol_digest
 from pydantic import BaseModel
 
-from patchloop.domain import TaskBudget, TaskExecutionConfig
-from patchloop.evaluation.swebench import write_json
-from patchloop.providers.config import ProfileResolver
-from patchloop.providers.contracts import ProviderBinding
-from patchloop.sandbox import LocalProcessSandbox, SandboxError, resolve_command_workdir
+from paraloop.domain import TaskBudget, TaskExecutionConfig
+from paraloop.evaluation.swebench import write_json
+from paraloop.providers.config import ProfileResolver
+from paraloop.providers.contracts import ProviderBinding
+from paraloop.sandbox import LocalProcessSandbox, SandboxError, resolve_command_workdir
 
 
 class HarborEnvironmentConfig(BaseModel):

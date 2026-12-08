@@ -2,14 +2,14 @@ import json
 
 import pytest
 
-from patchloop.agent_loop.lifecycle import repository_instruction_message
-from patchloop.context.engine import ContextEngine
-from patchloop.domain import Task, TaskExecutionConfig
-from patchloop.execution.policy import PolicyRule
-from patchloop.intelligence.instructions import load_repository_instructions
-from patchloop.security import SecretRedactor
-from patchloop.tools import ToolContext, ToolGateway, ToolPolicy
-from patchloop.tools.readonly import ReadFileTool
+from paraloop.agent_loop.lifecycle import repository_instruction_message
+from paraloop.context.engine import ContextEngine
+from paraloop.domain import Task, TaskExecutionConfig
+from paraloop.execution.policy import PolicyRule
+from paraloop.intelligence.instructions import load_repository_instructions
+from paraloop.security import SecretRedactor
+from paraloop.tools import ToolContext, ToolGateway, ToolPolicy
+from paraloop.tools.readonly import ReadFileTool
 
 
 def load(root, **kwargs):

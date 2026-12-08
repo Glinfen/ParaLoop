@@ -10,8 +10,8 @@ from typing import Any
 
 import pytest
 
-from patchloop.domain import ToolCall
-from patchloop.providers.base import (
+from paraloop.domain import ToolCall
+from paraloop.providers.base import (
     EncodedRequest,
     ModelMessage,
     ModelResponse,
@@ -22,7 +22,7 @@ from patchloop.providers.base import (
     ProviderRequestPurpose,
     ToolSpec,
 )
-from patchloop.providers.contracts import (
+from paraloop.providers.contracts import (
     ChatDialect,
     ProviderAuth,
     ProviderBinding,
@@ -33,10 +33,10 @@ from patchloop.providers.contracts import (
     ProviderProtocol,
     ProviderTransportConfig,
 )
-from patchloop.providers.fake import FakeProvider
-from patchloop.providers.gateway import LegacyProviderAdapter, ProviderGateway
-from patchloop.providers.sse import SSEFrame
-from patchloop.providers.transport import TransportControlError
+from paraloop.providers.fake import FakeProvider
+from paraloop.providers.gateway import LegacyProviderAdapter, ProviderGateway
+from paraloop.providers.sse import SSEFrame
+from paraloop.providers.transport import TransportControlError
 
 
 class FakeClock:
@@ -477,7 +477,7 @@ def test_authentication_error_is_not_retried() -> None:
 def test_explicit_retry_waits_one_minute_and_stops_after_three_attempts(failure, succeeds):
     import httpx
 
-    from patchloop.providers.transport import _provider_error_for_httpx
+    from paraloop.providers.transport import _provider_error_for_httpx
 
     clock = FakeClock()
     binding = make_binding(total_timeout=720).model_copy(update={"transport":

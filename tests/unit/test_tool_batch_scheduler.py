@@ -4,11 +4,11 @@ import threading
 
 import pytest
 
-from patchloop.domain import Task, TaskBudget, TaskExecutionConfig, TaskStatus, ToolCall
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import FakeProvider, ModelResponse
-from patchloop.runtime import AgentRuntime
-from patchloop.tools import (
+from paraloop.domain import Task, TaskBudget, TaskExecutionConfig, TaskStatus, ToolCall
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import FakeProvider, ModelResponse
+from paraloop.runtime import AgentRuntime
+from paraloop.tools import (
     PermissionLevel,
     ReadFileTool,
     ToolContext,
@@ -50,10 +50,10 @@ def read_call(index):
 def test_revalidation_rejection_waits_for_earlier_read(
     tmp_path, monkeypatch, contract, error_kind, lose_lease
 ):
-    from patchloop.execution import tool_execution
-    from patchloop.execution.policy import PolicyAction, PolicyRule, PolicyRuleEffect, ResourceKind
-    from patchloop.persistence_contracts import LeaseLost
-    from patchloop.tools import readonly
+    from paraloop.execution import tool_execution
+    from paraloop.execution.policy import PolicyAction, PolicyRule, PolicyRuleEffect, ResourceKind
+    from paraloop.persistence_contracts import LeaseLost
+    from paraloop.tools import readonly
 
     (tmp_path / "b.txt").write_text("second")
     first_started = threading.Event()
@@ -154,7 +154,7 @@ def test_revalidation_rejection_waits_for_earlier_read(
 
 
 def test_parallel_overlap_order_error_isolation_and_write_barrier(tmp_path, monkeypatch):
-    from patchloop.tools import readonly
+    from paraloop.tools import readonly
 
     original = readonly._read_bytes
     barrier = threading.Barrier(4)
@@ -202,7 +202,7 @@ def test_parallel_overlap_order_error_isolation_and_write_barrier(tmp_path, monk
 
 
 def test_parallel_budget_reservation_never_overstarts(tmp_path, monkeypatch):
-    from patchloop.tools import readonly
+    from paraloop.tools import readonly
 
     original = readonly._read_bytes
     barrier = threading.Barrier(2)
@@ -224,7 +224,7 @@ def test_parallel_budget_reservation_never_overstarts(tmp_path, monkeypatch):
 
 
 def test_read_snapshot_retains_known_secret_redactor(tmp_path):
-    from patchloop.security import SecretRedactor
+    from paraloop.security import SecretRedactor
 
     class Redactor(SecretRedactor):
         def redact_text(self, value):
@@ -242,9 +242,9 @@ def test_read_snapshot_retains_known_secret_redactor(tmp_path):
 
 
 def test_parallel_input_cancels_running_reads_and_pairs_unstarted_calls(tmp_path, monkeypatch):
-    from patchloop.execution.tool_execution import ToolExecutionService
-    from patchloop.session.models import Turn, TurnRole
-    from patchloop.tools import readonly
+    from paraloop.execution.tool_execution import ToolExecutionService
+    from paraloop.session.models import Turn, TurnRole
+    from paraloop.tools import readonly
 
     started = []
     both = threading.Event()
@@ -300,8 +300,8 @@ def test_parallel_input_cancels_running_reads_and_pairs_unstarted_calls(tmp_path
 def test_uncooperative_read_blocks_cleanup_and_never_reaches_write(tmp_path, monkeypatch):
     import pytest
 
-    from patchloop.sandbox import SandboxCleanupError
-    from patchloop.tools import readonly
+    from paraloop.sandbox import SandboxCleanupError
+    from paraloop.tools import readonly
 
     release = threading.Event()
     entered = threading.Event()
@@ -337,7 +337,7 @@ def test_parallel_recovery_replays_receipts_but_does_not_retry_unknown_reads(
     monkeypatch,
     crash_before_commit,
 ):
-    from patchloop.tools import readonly
+    from paraloop.tools import readonly
 
     class Store(SQLiteStore):
         armed = True
@@ -381,7 +381,7 @@ def test_parallel_recovery_replays_receipts_but_does_not_retry_unknown_reads(
 
 
 def test_permission_denial_never_dispatches_a_read_worker(tmp_path, monkeypatch):
-    from patchloop.tools import readonly
+    from paraloop.tools import readonly
 
     def unexpected(*args):
         pytest.fail("permission denied read reached a worker")
@@ -396,8 +396,8 @@ def test_permission_denial_never_dispatches_a_read_worker(tmp_path, monkeypatch)
 
 
 def test_lease_loss_waits_for_reads_and_forbids_result_commits(tmp_path, monkeypatch):
-    from patchloop.persistence_contracts import LeaseLost
-    from patchloop.tools import readonly
+    from paraloop.persistence_contracts import LeaseLost
+    from paraloop.tools import readonly
 
     both = threading.Event()
     barrier = threading.Barrier(2)

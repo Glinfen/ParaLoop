@@ -7,9 +7,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from patchloop.domain import TaskExecutionConfig
-from patchloop.persistence import SQLiteStore
-from patchloop.sandbox import (
+from paraloop.domain import TaskExecutionConfig
+from paraloop.persistence import SQLiteStore
+from paraloop.sandbox import (
     GeneralCommandSandbox,
     LocalProcessSandbox,
     SandboxError,
@@ -145,8 +145,8 @@ def test_managed_runtime_uses_exact_approval_and_external_state(
 def test_worker_uses_none_on_wire_and_shared_instructions(harbor, monkeypatch):
     from harbor_protocol import configured_protocol, request_matches_protocol
 
-    from patchloop.providers.base import ModelMessage, ProviderRequest
-    from patchloop.providers.chat import ChatCompletionsAdapter
+    from paraloop.providers.base import ModelMessage, ProviderRequest
+    from paraloop.providers.chat import ChatCompletionsAdapter
 
     monkeypatch.setenv("OPENAI_MODEL", "gpt-6.1-sol")
     monkeypatch.setenv("OPENAI_REASONING_EFFORT", "high")

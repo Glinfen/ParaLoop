@@ -67,7 +67,7 @@ def saved_failure(agent_case, modules, monkeypatch, tmp_path):
         json.dumps(
             {
                 "instance_id": c.instance.instance_id,
-                "model_name_or_path": "patchloop",
+                "model_name_or_path": "paraloop",
                 "model_patch": patch,
             }
         )

@@ -4,15 +4,15 @@ from itertools import pairwise
 import pytest
 from pydantic import ValidationError
 
-from patchloop.compaction_config import tiered_experiment_profile
-from patchloop.context import tiered
-from patchloop.context.builder import ContextBuilder, context_block
-from patchloop.context.engine import ContextEngine
-from patchloop.context.models import ExecutionStateV1, TieredCompactionState
-from patchloop.context.presentation import semantic_hash
-from patchloop.domain import TaskExecutionConfig
-from patchloop.execution.model_calls import binding_for_provider
-from patchloop.providers.base import ModelMessage, ProviderRequest
+from paraloop.compaction_config import tiered_experiment_profile
+from paraloop.context import tiered
+from paraloop.context.builder import ContextBuilder, context_block
+from paraloop.context.engine import ContextEngine
+from paraloop.context.models import ExecutionStateV1, TieredCompactionState
+from paraloop.context.presentation import semantic_hash
+from paraloop.domain import TaskExecutionConfig
+from paraloop.execution.model_calls import binding_for_provider
+from paraloop.providers.base import ModelMessage, ProviderRequest
 from tests.support.tiered_fixtures import config, selected, summary
 
 
@@ -80,7 +80,7 @@ def test_potential_prefix_stops_at_first_changed_message():
 
 
 def test_fragment_request_breakdown_measures_complete_local_projection():
-    from patchloop.providers.contracts import ProviderContinuation
+    from paraloop.providers.contracts import ProviderContinuation
 
     request = ProviderRequest(
         request_id="lengths",
@@ -110,7 +110,7 @@ def test_fragment_request_breakdown_measures_complete_local_projection():
 
 
 def test_fragment_profile_and_all_strategy_combinations():
-    from patchloop.compaction_config import TieredCompactionConfig
+    from paraloop.compaction_config import TieredCompactionConfig
 
     profile = tiered_experiment_profile("fragment-framework-v1")
     assert profile.generation_mode == "direct"
@@ -136,7 +136,7 @@ def test_fragment_profile_and_all_strategy_combinations():
 
 
 def test_framework_fields_do_not_change_legacy_configuration_identity():
-    from patchloop.compaction_config import TieredCompactionConfig
+    from paraloop.compaction_config import TieredCompactionConfig
 
     original = {
         "tier_limits_local_units": {"small": 1024, "medium": 2048, "large": 4096},
@@ -312,7 +312,7 @@ def test_precise_feedback():
 
 
 def test_guard_can_exclude_a_tier_that_estimated_units_allow():
-    from patchloop.providers.contracts import ProviderBinding
+    from paraloop.providers.contracts import ProviderBinding
 
     original = binding_for_provider(None, None)
     data = original.model_dump(mode="json")
@@ -326,7 +326,7 @@ def test_guard_can_exclude_a_tier_that_estimated_units_allow():
 
 
 def test_publication_wrapper_is_included_in_measurement():
-    from patchloop.context.compaction import measure_summary
+    from paraloop.context.compaction import measure_summary
     from tests.support.tiered_fixtures import SUMMARY
 
     measured = measure_summary(json.dumps(SUMMARY), epoch_id="long-epoch" * 10, limit=200)
@@ -337,8 +337,8 @@ def test_publication_wrapper_is_included_in_measurement():
 
 @pytest.mark.parametrize("part", ["tier-select", "summary-1", "summary-2", "summary-3"])
 def test_new_request_parts_round_trip_without_changing_old_digests(part):
-    from patchloop.persistence_contracts import ProviderRequestRecord
-    from patchloop.providers.continuation import ContinuationCodec
+    from paraloop.persistence_contracts import ProviderRequestRecord
+    from paraloop.providers.continuation import ContinuationCodec
 
     request = ProviderRequest(
         request_id="new",
@@ -369,7 +369,7 @@ def test_new_request_parts_round_trip_without_changing_old_digests(part):
 
 @pytest.mark.parametrize("change", ["retries", "output"])
 def test_bound_provider_limits_cannot_be_clamped(change):
-    from patchloop.providers.contracts import ProviderBinding
+    from paraloop.providers.contracts import ProviderBinding
 
     data = binding_for_provider(None, None).model_dump(mode="json")
     data["fingerprint"] = ""
@@ -388,8 +388,8 @@ def test_bound_provider_limits_cannot_be_clamped(change):
 
 @pytest.mark.parametrize("text", ["中文" * 100, '\\"\n' * 100])
 def test_v2_publication_guard_covers_wrapping_and_full_target(text):
-    from patchloop.context.compaction import measure_summary
-    from patchloop.providers.context_budget import projection_units, window_budget
+    from paraloop.context.compaction import measure_summary
+    from paraloop.providers.context_budget import projection_units, window_budget
     from tests.support.tiered_fixtures import SUMMARY
     from tests.unit.test_context_window_policy import v2_config, wide_binding
 

@@ -5,8 +5,8 @@ from contextlib import asynccontextmanager
 
 import pytest
 
-from patchloop.domain import ToolCall
-from patchloop.providers import (
+from paraloop.domain import ToolCall
+from paraloop.providers import (
     ChatCompletionsAdapter,
     ChatDialect,
     ModelMessage,
@@ -17,7 +17,7 @@ from patchloop.providers import (
     ToolSpec,
     ValidatedResponseItem,
 )
-from patchloop.providers.gateway import ProviderGateway
+from paraloop.providers.gateway import ProviderGateway
 from tests.unit.test_provider_chat import make_binding as chat_binding
 from tests.unit.test_provider_responses import _JsonResponse
 from tests.unit.test_provider_responses import make_binding as responses_binding

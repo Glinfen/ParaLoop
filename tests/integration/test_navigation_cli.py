@@ -3,10 +3,10 @@ import json
 import pytest
 from typer.testing import CliRunner
 
-from patchloop.cli import _all_tools, _session_runtime_service, _workspace_services, app
-from patchloop.domain import ToolCall
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import FakeProvider, ModelResponse
+from paraloop.cli import _all_tools, _session_runtime_service, _workspace_services, app
+from paraloop.domain import ToolCall
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import FakeProvider, ModelResponse
 
 
 @pytest.mark.parametrize("entry", ["run", "session"])
@@ -34,7 +34,7 @@ def test_opt_in_navigation_flows_through_cli_and_restored_service(tmp_path, monk
             ModelResponse(content="Definition verified in lib.py:1"),
         ]
     )
-    monkeypatch.setattr("patchloop.cli._provider_from_env", lambda: provider)
+    monkeypatch.setattr("paraloop.cli._provider_from_env", lambda: provider)
     runner = CliRunner()
     if entry == "run":
         args = ["run", "Locate and read work", "--repo", str(tmp_path)]

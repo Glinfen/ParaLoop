@@ -44,7 +44,7 @@ def imported_modules(source: str, *, package: str = ""):
 
 def imports(path: Path):
     parts = path.parts
-    package = ".".join(parts[parts.index("patchloop") : -1])
+    package = ".".join(parts[parts.index("paraloop") : -1])
     return imported_modules(path.read_text(encoding="utf-8"), package=package)
 
 

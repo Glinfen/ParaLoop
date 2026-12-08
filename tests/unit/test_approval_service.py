@@ -1,12 +1,12 @@
 import pytest
 
-from patchloop.domain import Task
-from patchloop.execution.approvals import (
+from paraloop.domain import Task
+from paraloop.execution.approvals import (
     EffectPreauthorization,
     build_approval,
     match_exact_preauthorization,
 )
-from patchloop.execution.models import Effect
+from paraloop.execution.models import Effect
 
 
 def _effect() -> Effect:

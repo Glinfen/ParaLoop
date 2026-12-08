@@ -20,15 +20,15 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from patchloop.domain import Task, TaskOutcome, TaskRuntimeCondition
-from patchloop.evaluation.cache import (
+from paraloop.domain import Task, TaskOutcome, TaskRuntimeCondition
+from paraloop.evaluation.cache import (
     aop_source_fingerprint,
     append_only_overhead_fixture_fingerprint,
 )
-from patchloop.evaluation.gates import AopReadinessReport, GateStatus
-from patchloop.persistence import SQLiteStore
-from patchloop.providers.config import _load_env_file
-from patchloop.session import SessionService
+from paraloop.evaluation.gates import AopReadinessReport, GateStatus
+from paraloop.persistence import SQLiteStore
+from paraloop.providers.config import _load_env_file
+from paraloop.session import SessionService
 
 
 @dataclass(frozen=True)
@@ -450,7 +450,7 @@ def _build_run_command(
     command = [
         sys.executable,
         "-m",
-        "patchloop",
+        "paraloop",
         "run",
         goal,
         "--repo",
@@ -562,7 +562,7 @@ def _resume(
             [
                 sys.executable,
                 "-m",
-                "patchloop",
+                "paraloop",
                 "session",
                 "--repo",
                 str(repo),
@@ -645,7 +645,7 @@ def _approve_and_resume(
                     [
                         sys.executable,
                         "-m",
-                        "patchloop",
+                        "paraloop",
                         "approval",
                         "--repo",
                         str(repo),

@@ -3,13 +3,13 @@ requires = ["setuptools>=75"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "patchloop"
+name = "paraloop"
 version = "0.1.0"
-description = "A local-first coding agent runtime for real repositories."
+description = "A local-first coding agent for parallel development in isolated Git worktrees."
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
-authors = [{ name = "PatchLoop contributors" }]
+authors = [{ name = "ParaLoop contributors" }]
 dependencies = [
     "httpx>=0.28,<1",
     "jsonschema>=4.23,<5",
@@ -37,7 +37,7 @@ dev = [
 ]
 
 [project.scripts]
-patchloop = "patchloop.cli:app"
+paraloop = "paraloop.cli:app"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -60,5 +60,5 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 [tool.mypy]
 python_version = "3.12"
 strict = true
-packages = ["patchloop"]
+packages = ["paraloop"]
 mypy_path = "src"

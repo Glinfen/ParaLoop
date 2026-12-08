@@ -6,10 +6,10 @@ from pathlib import Path
 
 import pytest
 
-import patchloop.persistence.journal as session_journal
-import patchloop.persistence.sessions as session_rows
-from patchloop.context.engine import ContextEngine
-from patchloop.domain import (
+import paraloop.persistence.journal as session_journal
+import paraloop.persistence.sessions as session_rows
+from paraloop.context.engine import ContextEngine
+from paraloop.domain import (
     PromptCacheLayout,
     StepStatus,
     TaskBudget,
@@ -19,16 +19,16 @@ from patchloop.domain import (
     ToolAdditionalContext,
     ToolCall,
 )
-from patchloop.events import SessionEvent
-from patchloop.execution.models import ControlStatus
-from patchloop.execution.ownership import ExecutionOwnershipManager
-from patchloop.execution.tool_batch import ToolBatchScheduler
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import FakeProvider, ModelResponse, ModelUsage
-from patchloop.runtime import AgentRuntime
-from patchloop.session import SessionService
-from patchloop.session.models import TurnRole
-from patchloop.tools import ListFilesTool, ReadFileTool, ToolContext, ToolGateway
+from paraloop.events import SessionEvent
+from paraloop.execution.models import ControlStatus
+from paraloop.execution.ownership import ExecutionOwnershipManager
+from paraloop.execution.tool_batch import ToolBatchScheduler
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import FakeProvider, ModelResponse, ModelUsage
+from paraloop.runtime import AgentRuntime
+from paraloop.session import SessionService
+from paraloop.session.models import TurnRole
+from paraloop.tools import ListFilesTool, ReadFileTool, ToolContext, ToolGateway
 
 
 def _service(store, repository, provider, tools=()):
@@ -99,7 +99,7 @@ def test_new_input_after_transport_interruption_accounts_the_previous_attempt(
 
 @pytest.mark.parametrize("operation", ["retry", "abandon"])
 def test_legacy_resolution_during_a_new_tool_call(tmp_path, monkeypatch, operation):
-    from patchloop.session.recovery import RecoveryService
+    from paraloop.session.recovery import RecoveryService
 
     store = SQLiteStore(tmp_path / "legacy.db")
 
@@ -560,7 +560,7 @@ def test_compacted_tool_context_remains_labelled_and_cannot_create_an_orphan_rep
 
 
 def test_parallel_reads_deliver_context_in_call_order_on_the_next_step(tmp_path, monkeypatch):
-    from patchloop.tools import readonly
+    from paraloop.tools import readonly
 
     store = SQLiteStore(tmp_path / "reads.db")
     calls = [
@@ -839,7 +839,7 @@ def test_unsent_tool_declaration_never_enters_session_history(tmp_path, monkeypa
 def test_cancel_arriving_during_release_is_returned_to_the_caller(tmp_path, monkeypatch):
     from typer.testing import CliRunner
 
-    from patchloop.cli import app
+    from paraloop.cli import app
 
     store = SQLiteStore(tmp_path / ".patchloop" / "patchloop.db")
     provider = FakeProvider([ModelResponse(content="candidate")])
@@ -998,7 +998,7 @@ def test_response_ready_before_a_new_turn_is_paired_without_running_its_tool(
     assert result.status is TaskStatus.COMPLETED, result.report
     assert calls == (["list_files"] if prime else [])
     ((request, _),) = second.requests
-    from patchloop.persistence_contracts import ProviderRequestConflict
+    from paraloop.persistence_contracts import ProviderRequestConflict
 
     original = _events(store, session.id, "provider.request.started")[int(prime)].data["request_id"]
     with pytest.raises(ProviderRequestConflict, match="redaction"):
@@ -1050,7 +1050,7 @@ def test_session_projects_exact_model_input(tmp_path, layout):
     records = [e for e in store.list_events(session.id) if e.type == "provider.request.started"]
     reopened = SQLiteStore(store.path)
     assert len(records) == len(provider.requests) == 2
-    from patchloop.sqlite_support import connect
+    from paraloop.sqlite_support import connect
 
     with connect(reopened.path) as db:
         boundaries = [
@@ -1183,9 +1183,9 @@ def test_quota_failure_pairs_every_call_and_closes_step(tmp_path):
 
 @pytest.mark.parametrize("rollback_repair", [False, True])
 def test_missing_write_receipt_followed_by_new_instruction(tmp_path, monkeypatch, rollback_repair):
-    from patchloop.tools import PermissionLevel, ToolPolicy, WriteFileTool, write
-    from patchloop.workspace.git import GitAdapter
-    from patchloop.workspace.ownership import ChangeOwnershipLedger
+    from paraloop.tools import PermissionLevel, ToolPolicy, WriteFileTool, write
+    from paraloop.workspace.git import GitAdapter
+    from paraloop.workspace.ownership import ChangeOwnershipLedger
     from tests.integration.test_workspace_service import git
 
     db = tmp_path / "session.db"
@@ -1253,7 +1253,7 @@ def test_missing_write_receipt_followed_by_new_instruction(tmp_path, monkeypatch
 
     with monkeypatch.context() as patch:
         if rollback_repair:
-            from patchloop.workspace import store as workspace_store
+            from paraloop.workspace import store as workspace_store
 
             publish_change = workspace_store.save_change_tx
 
@@ -1275,7 +1275,7 @@ def test_missing_write_receipt_followed_by_new_instruction(tmp_path, monkeypatch
     last = FakeProvider([ModelResponse(content="The read completed. The write result is unknown.")])
     reopened, resumed = open_session(last)
     if rollback_repair:
-        from patchloop.persistence import sessions
+        from paraloop.persistence import sessions
 
         record = sessions._record_step_tx
 

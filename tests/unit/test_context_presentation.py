@@ -4,18 +4,18 @@ from datetime import UTC, datetime
 
 import pytest
 
-from patchloop.context.builder import ContextBuilder
-from patchloop.context.engine import ContextEngine
-from patchloop.context.presentation import project_execution_state, tool_observation_envelope
-from patchloop.domain import ContextFeaturesV1, Plan, PlanItem, StepStatus, Task, ToolResult
-from patchloop.providers import ModelMessage
+from paraloop.context.builder import ContextBuilder
+from paraloop.context.engine import ContextEngine
+from paraloop.context.presentation import project_execution_state, tool_observation_envelope
+from paraloop.domain import ContextFeaturesV1, Plan, PlanItem, StepStatus, Task, ToolResult
+from paraloop.providers import ModelMessage
 
 
 @pytest.mark.parametrize("revision,changed", [(8, [{"id": "b", "status": "completed"}]), (7, [])])
 def test_compact_todo_receipt_only_shows_changed_item(revision, changed):
-    from patchloop.context.tool_batch import bound_tool_batch
-    from patchloop.domain import ToolCall
-    from patchloop.security import SecretRedactor
+    from paraloop.context.tool_batch import bound_tool_batch
+    from paraloop.domain import ToolCall
+    from paraloop.security import SecretRedactor
 
     raw = json.dumps(
         {
@@ -59,8 +59,8 @@ def test_compact_todo_receipt_only_shows_changed_item(revision, changed):
 
 
 def test_compact_command_projection_preserves_archive_and_short_envelope():
-    from patchloop.context.tool_batch import bound_tool_batch
-    from patchloop.security import SecretRedactor
+    from paraloop.context.tool_batch import bound_tool_batch
+    from paraloop.security import SecretRedactor
 
     raw = json.dumps(
         {
@@ -93,8 +93,8 @@ def test_compact_command_projection_preserves_archive_and_short_envelope():
 
 @pytest.mark.parametrize("long_output", [False, True], ids=["short", "long"])
 def test_head_tail_batch_preserves_each_stream_under_shared_budget(long_output):
-    from patchloop.context.tool_batch import bound_tool_batch, rebound_tool_batch
-    from patchloop.security import SecretRedactor
+    from paraloop.context.tool_batch import bound_tool_batch, rebound_tool_batch
+    from paraloop.security import SecretRedactor
 
     streams = {
         "stdout": "OUT_START\n" + ("[stderr]\n" * 600 if long_output else "") + "OUT_END",
@@ -238,8 +238,8 @@ def test_detailed_error_keeps_cause_and_bounds_large_arguments() -> None:
 
 
 def test_verification_identity_is_stable_across_recovery_and_archive_availability():
-    from patchloop.context.presentation import project_execution_facts
-    from patchloop.verification import command_fact
+    from paraloop.context.presentation import project_execution_facts
+    from paraloop.verification import command_fact
 
     task = Task(goal="Check", repository="repo")
     result = ToolResult(call_id="check", tool_name="run_tests", success=True, output="ok")

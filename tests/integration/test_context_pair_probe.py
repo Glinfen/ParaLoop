@@ -6,10 +6,10 @@ import pytest
 
 from benchmarks import context_pair_probe as probe
 from benchmarks.post_stability_common import read, sha
-from patchloop.context.presentation import semantic_hash
-from patchloop.evaluation.swebench import write_json
-from patchloop.providers.base import ModelMessage, ModelResponse, ModelUsage
-from patchloop.providers.contracts import ProviderBinding
+from paraloop.context.presentation import semantic_hash
+from paraloop.evaluation.swebench import write_json
+from paraloop.providers.base import ModelMessage, ModelResponse, ModelUsage
+from paraloop.providers.contracts import ProviderBinding
 from tests.support.fragment_fixtures import deepseek_binding
 
 

@@ -1,19 +1,19 @@
 """Offline production-path fragment runtime fixture; no semantic correctness claim."""
 
-from patchloop.compaction_config import tiered_experiment_profile
-from patchloop.domain import Task, TaskBudget, TaskExecutionConfig, ToolCall
-from patchloop.events import EventLogger
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import FakeProvider
-from patchloop.runtime import AgentRuntime
-from patchloop.tools import ReadFileTool, ToolContext, ToolGateway
-from patchloop.tools.history import ReadHistoryTool
+from paraloop.compaction_config import tiered_experiment_profile
+from paraloop.domain import Task, TaskBudget, TaskExecutionConfig, ToolCall
+from paraloop.events import EventLogger
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import FakeProvider
+from paraloop.runtime import AgentRuntime
+from paraloop.tools import ReadFileTool, ToolContext, ToolGateway
+from paraloop.tools.history import ReadHistoryTool
 from tests.support.tiered_fixtures import response as fixture_response
 from tests.unit.test_context_window_policy import wide_binding
 
 
 def deepseek_binding():
-    from patchloop.providers.contracts import ProviderBinding
+    from paraloop.providers.contracts import ProviderBinding
 
     data = wide_binding(g=8192).model_dump(mode="json")
     data.update(protocol="chat_completions", dialect="deepseek", fingerprint="")
@@ -70,7 +70,7 @@ def setup_fragment_runtime(
     binding = deepseek_binding() if deepseek else wide_binding(g=8192)
 
     def response(value, **kwargs):
-        from patchloop.providers.contracts import ProviderContinuation
+        from paraloop.providers.contracts import ProviderContinuation
 
         if deepseek:
             kwargs["continuation"] = ProviderContinuation(
@@ -81,8 +81,8 @@ def setup_fragment_runtime(
     def complete(messages, tools):
         nonlocal oldest_ref
         if deepseek:
-            from patchloop.providers.base import ProviderRequest
-            from patchloop.providers.chat import ChatCompletionsAdapter
+            from paraloop.providers.base import ProviderRequest
+            from paraloop.providers.chat import ChatCompletionsAdapter
 
             ChatCompletionsAdapter("deepseek").encode(
                 ProviderRequest(

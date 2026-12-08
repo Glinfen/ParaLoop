@@ -5,8 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
-import patchloop.sandbox_storage as storage
-from patchloop.sandbox_storage import WorkspaceCapacityError, verify_workspace_capacity
+import paraloop.sandbox_storage as storage
+from paraloop.sandbox_storage import WorkspaceCapacityError, verify_workspace_capacity
 
 
 def _mount(

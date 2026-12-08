@@ -1,5 +1,5 @@
-from patchloop.events import Event
-from patchloop.observability import TaskMetrics, TaskReplay
+from paraloop.events import Event
+from paraloop.observability import TaskMetrics, TaskReplay
 
 
 def test_metrics_and_replay_locate_failed_tool_step() -> None:

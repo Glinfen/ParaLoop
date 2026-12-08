@@ -9,7 +9,7 @@ from functools import wraps
 from threading import RLock
 from typing import Concatenate, TypeVar
 
-from patchloop.domain import (
+from paraloop.domain import (
     AgentStep,
     SessionStatus,
     Task,
@@ -19,20 +19,20 @@ from patchloop.domain import (
     ToolCall,
     ToolResult,
 )
-from patchloop.events import (
+from paraloop.events import (
     SessionEvent,
     effect_commit_event_id,
     journal_event_id,
     lease_owner_summary,
 )
-from patchloop.execution.approvals import (
+from paraloop.execution.approvals import (
     ApprovalResolution,
     evaluate_claim_policy,
     scope_approval,
     supersede_approval,
     validate_grant_consumption,
 )
-from patchloop.execution.models import (
+from paraloop.execution.models import (
     Approval,
     ApprovalStatus,
     ControlRequest,
@@ -45,15 +45,15 @@ from patchloop.execution.models import (
     RecoveryDispositionKind,
     WorkspaceLease,
 )
-from patchloop.execution.policy import (
+from paraloop.execution.policy import (
     ActionDescriptor,
     ApprovalGrant,
     ApprovalScopeKind,
     PolicyEvaluation,
     PolicyRule,
 )
-from patchloop.execution.recovery import validate_recovery_resolution
-from patchloop.persistence_contracts import (
+from paraloop.execution.recovery import validate_recovery_resolution
+from paraloop.persistence_contracts import (
     ApprovalConflict,
     ControlRequested,
     EffectIdentityConflict,
@@ -74,12 +74,12 @@ from patchloop.persistence_contracts import (
     WorkspaceLeaseGuard,
     has_accounted_interruption,
 )
-from patchloop.providers.base import ModelResponse, ModelUsage, ProviderRequestPurpose
-from patchloop.providers.contracts import termination_details
-from patchloop.sandbox import ManagedCommandIdentity, ManagedCommandStatus
-from patchloop.security import SecretRedactor
-from patchloop.session.models import Session, SessionCheckpoint, Turn
-from patchloop.workspace.store import WorkspaceStore as WorkspaceStore
+from paraloop.providers.base import ModelResponse, ModelUsage, ProviderRequestPurpose
+from paraloop.providers.contracts import termination_details
+from paraloop.sandbox import ManagedCommandIdentity, ManagedCommandStatus
+from paraloop.security import SecretRedactor
+from paraloop.session.models import Session, SessionCheckpoint, Turn
+from paraloop.workspace.store import WorkspaceStore as WorkspaceStore
 
 _T = TypeVar("_T")
 
@@ -1159,7 +1159,7 @@ class FakeStore:
         *,
         lease_guard: LeaseGuard,
     ) -> ProviderRequestRecord:
-        from patchloop.providers.continuation import ContinuationCodec
+        from paraloop.providers.continuation import ContinuationCodec
 
         request = self.get_provider_request(request_id)
         self._assert_provider_guard(request.task_id, lease_guard)
@@ -1221,7 +1221,7 @@ class FakeStore:
         return self._copy(updated)
 
     def get_provider_request(self, request_id: str) -> ProviderRequestRecord:
-        from patchloop.providers.continuation import ContinuationCodec
+        from paraloop.providers.continuation import ContinuationCodec
 
         request = self.provider_requests.get(request_id)
         if request is None:
@@ -1345,7 +1345,7 @@ class FakeStore:
 
     @staticmethod
     def _safe_provider_value(value: object) -> object:
-        from patchloop.providers.continuation import ContinuationCodec
+        from paraloop.providers.continuation import ContinuationCodec
 
         return ContinuationCodec().to_storage(value)
 
@@ -1391,7 +1391,7 @@ class FakeStore:
         expected_version: int,
         lease_guard: LeaseGuard,
     ) -> tuple[Effect, Approval, Task]:
-        from patchloop.execution.approvals import validate_replacement
+        from paraloop.execution.approvals import validate_replacement
 
         self._assert_guard(lease_guard)
         original = self.get_effect(effect_id)
@@ -2294,7 +2294,7 @@ class FakeStore:
                 self._copy(confirmed_result),
             )
         if disposition.kind is RecoveryDispositionKind.CREATE_RETRY:
-            from patchloop.session.recovery import missing_tool_result
+            from paraloop.session.recovery import missing_tool_result
 
             _, result = missing_tool_result(unknown)
             call = ToolCall(

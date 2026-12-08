@@ -12,7 +12,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-from patchloop.evaluation.swebench import write_json
+from paraloop.evaluation.swebench import write_json
 
 _PART = re.compile(r"^(.*)-(tier-select|summary-[1-3])$")
 

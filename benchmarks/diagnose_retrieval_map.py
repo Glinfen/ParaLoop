@@ -8,11 +8,11 @@ from time import perf_counter
 
 from pydantic import TypeAdapter
 
-from patchloop.context.engine import ContextEngine
-from patchloop.evaluation.retrieval_experiment import AgentGold, AgentTask, load_snapshot
-from patchloop.intelligence.repo_map import build_repo_map
-from patchloop.intelligence.search import RepositorySearch
-from patchloop.providers.base import ModelMessage
+from paraloop.context.engine import ContextEngine
+from paraloop.evaluation.retrieval_experiment import AgentGold, AgentTask, load_snapshot
+from paraloop.intelligence.repo_map import build_repo_map
+from paraloop.intelligence.search import RepositorySearch
+from paraloop.providers.base import ModelMessage
 
 
 def diagnose(root: Path) -> Path:

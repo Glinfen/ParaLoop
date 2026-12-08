@@ -5,12 +5,12 @@ import json
 
 import pytest
 
-from patchloop.domain import Task, TaskBudget, TaskExecutionConfig, ToolCall
-from patchloop.events import EventLogger
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import FakeProvider, ModelResponse, ModelUsage
-from patchloop.runtime import AgentRuntime
-from patchloop.tools import ReadFileTool, ToolContext, ToolGateway
+from paraloop.domain import Task, TaskBudget, TaskExecutionConfig, ToolCall
+from paraloop.events import EventLogger
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import FakeProvider, ModelResponse, ModelUsage
+from paraloop.runtime import AgentRuntime
+from paraloop.tools import ReadFileTool, ToolContext, ToolGateway
 
 
 @pytest.mark.parametrize("soft_mid", [None, 128])

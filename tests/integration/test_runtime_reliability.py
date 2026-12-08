@@ -6,13 +6,13 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.domain import Task, TaskBudget, TaskExecutionConfig, ToolCall
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import FakeProvider, ModelResponse
-from patchloop.runtime import AgentRuntime
-from patchloop.tools import RewriteTodoListTool, ToolContext, ToolGateway
-from patchloop.tools.plan import UpdateTodoStatusTool
-from patchloop.tools.readonly import ReadFileTool
+from paraloop.domain import Task, TaskBudget, TaskExecutionConfig, ToolCall
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import FakeProvider, ModelResponse
+from paraloop.runtime import AgentRuntime
+from paraloop.tools import RewriteTodoListTool, ToolContext, ToolGateway
+from paraloop.tools.plan import UpdateTodoStatusTool
+from paraloop.tools.readonly import ReadFileTool
 from tests.support.runtime_hooks import WriterHookRuntime
 
 SUMMARY = (
@@ -24,8 +24,8 @@ SUMMARY = (
 def reliability_gateway(
     agent_responses, *, window=32000, compression_summary=SUMMARY, generation_output_limit=512
 ):
-    from patchloop.providers.base import EncodedRequest, ModelUsage
-    from patchloop.providers.contracts import (
+    from paraloop.providers.base import EncodedRequest, ModelUsage
+    from paraloop.providers.contracts import (
         ProviderAuth,
         ProviderBinding,
         ProviderCapabilities,
@@ -34,7 +34,7 @@ def reliability_gateway(
         ProviderProtocol,
         ProviderTransportConfig,
     )
-    from patchloop.providers.gateway import ProviderGateway
+    from paraloop.providers.gateway import ProviderGateway
 
     usage = ModelUsage(
         input_tokens=100, output_tokens=20, input_tokens_reported=True, output_tokens_reported=True
@@ -65,8 +65,8 @@ def reliability_gateway(
 
         @asynccontextmanager
         async def open(self, encoded, timeouts, *, control=None):
-            from patchloop.providers.base import ProviderRequest
-            from patchloop.providers.context_budget import admit_context
+            from paraloop.providers.base import ProviderRequest
+            from paraloop.providers.context_budget import admit_context
 
             request = ProviderRequest.model_validate(encoded.body)
             assert admit_context(request, binding).fits
@@ -192,7 +192,7 @@ def test_r1_committed_plan_survives_read_and_legal_update(tmp_path: Path) -> Non
 @pytest.mark.parametrize("method", ["save_task", "update_task"])
 @pytest.mark.parametrize("same_revision", [False, True])
 def test_layered_snapshot_cannot_replace_committed_plan(tmp_path, method, same_revision):
-    from patchloop.domain import Plan, PlanItem
+    from paraloop.domain import Plan, PlanItem
 
     store = SQLiteStore(tmp_path / "state.sqlite")
     task = Task(
@@ -219,7 +219,7 @@ def test_layered_snapshot_cannot_replace_committed_plan(tmp_path, method, same_r
 
 
 def test_consecutive_rewrites_sequential_conflict_and_noop_keep_one_committed_plan(tmp_path):
-    from patchloop.domain import TaskStatus
+    from paraloop.domain import TaskStatus
 
     store = SQLiteStore(tmp_path / "state.sqlite")
     gateway = ToolGateway(
@@ -331,7 +331,7 @@ def test_consecutive_rewrites_sequential_conflict_and_noop_keep_one_committed_pl
 
 
 def test_legacy_plan_without_store_syncs_at_the_ordinary_step_boundary(tmp_path):
-    from patchloop.tools.plan import UpdatePlanTool
+    from paraloop.tools.plan import UpdatePlanTool
 
     gateway = ToolGateway(ToolContext(tmp_path), [UpdatePlanTool()])
 
@@ -360,10 +360,10 @@ def test_legacy_plan_without_store_syncs_at_the_ordinary_step_boundary(tmp_path)
 
 @pytest.mark.parametrize("window", [14000, 24000])
 def test_r2_r3_batch_and_local_capacity_recover_with_real_gateway(tmp_path, window):
-    from patchloop.context.engine import ContextEngine
-    from patchloop.domain import TaskStatus
-    from patchloop.events import EventLogger
-    from patchloop.providers.context_budget import admit_context
+    from paraloop.context.engine import ContextEngine
+    from paraloop.domain import TaskStatus
+    from paraloop.events import EventLogger
+    from paraloop.providers.context_budget import admit_context
 
     calls = []
     for index in range(3):
@@ -412,10 +412,10 @@ def test_r2_r3_batch_and_local_capacity_recover_with_real_gateway(tmp_path, wind
 
 
 def test_layered_compression_accepts_summary_above_target_when_epoch_fits(tmp_path):
-    from patchloop.context.engine import ContextEngine
-    from patchloop.domain import TaskStatus
-    from patchloop.events import EventLogger
-    from patchloop.providers.base import ModelMessage
+    from paraloop.context.engine import ContextEngine
+    from paraloop.domain import TaskStatus
+    from paraloop.events import EventLogger
+    from paraloop.providers.base import ModelMessage
 
     summary = json.dumps(
         {
@@ -469,9 +469,9 @@ def test_layered_compression_accepts_summary_above_target_when_epoch_fits(tmp_pa
 
 
 def test_shared_admission_exact_boundary_and_zero_transport_on_reject(tmp_path):
-    from patchloop.providers.base import ModelMessage, ProviderRequest, ProviderRequestPurpose
-    from patchloop.providers.context_budget import admit_context
-    from patchloop.providers.contracts import ProviderError, ProviderErrorKind
+    from paraloop.providers.base import ModelMessage, ProviderRequest, ProviderRequestPurpose
+    from paraloop.providers.context_budget import admit_context
+    from paraloop.providers.contracts import ProviderError, ProviderErrorKind
 
     provider, transport, binding = reliability_gateway([])
     request = ProviderRequest(
@@ -505,8 +505,8 @@ def test_shared_admission_exact_boundary_and_zero_transport_on_reject(tmp_path):
 
 
 def test_large_backend_failure_preserves_readable_diagnostic_and_valid_batch(tmp_path):
-    from patchloop.domain import TaskStatus
-    from patchloop.tools.base import Tool, ToolInputModel
+    from paraloop.domain import TaskStatus
+    from paraloop.tools.base import Tool, ToolInputModel
 
     class Explode(Tool):
         name = "explode"
@@ -551,9 +551,9 @@ def test_large_backend_failure_preserves_readable_diagnostic_and_valid_batch(tmp
 
 
 def test_r3_shared_token_units_and_invalid_configuration_reject_before_transport(tmp_path):
-    from patchloop.context.engine import ContextEngine
-    from patchloop.providers.base import ModelMessage, ProviderRequest, ProviderRequestPurpose
-    from patchloop.providers.context_budget import admit_context
+    from paraloop.context.engine import ContextEngine
+    from paraloop.providers.base import ModelMessage, ProviderRequest, ProviderRequestPurpose
+    from paraloop.providers.context_budget import admit_context
 
     _provider, transport, binding = reliability_gateway([], window=8000)
     goal = '中文路径 /very/long/path/ \\" ' * 230
@@ -579,7 +579,7 @@ def test_r3_shared_token_units_and_invalid_configuration_reject_before_transport
 def test_v10_provider_receipts_and_attempts_survive_compression_identity_migration(tmp_path):
     import sqlite3
 
-    from patchloop.persistence.schema import _RUNTIME_MIGRATION_V5, RUNTIME_SCHEMA_VERSION
+    from paraloop.persistence.schema import _RUNTIME_MIGRATION_V5, RUNTIME_SCHEMA_VERSION
 
     provider, transport, binding = reliability_gateway(
         [ModelResponse(content="Done.")], window=24000
@@ -638,8 +638,8 @@ def test_v10_provider_receipts_and_attempts_survive_compression_identity_migrati
 
 @pytest.mark.parametrize("reason", ["mandatory", "segments", "tokens", "fees"])
 def test_unrecoverable_capacity_and_budget_pause_with_bounded_attempts(tmp_path, reason):
-    from patchloop.domain import TaskRuntimeCondition
-    from patchloop.events import EventLogger
+    from paraloop.domain import TaskRuntimeCondition
+    from paraloop.events import EventLogger
 
     content = "quoted evidence " * 18000 if reason == "segments" else ""
     (tmp_path / "sample.txt").write_text("evidence", encoding="utf-8")
@@ -714,7 +714,7 @@ def test_unrecoverable_capacity_and_budget_pause_with_bounded_attempts(tmp_path,
 def test_plan_transaction_crash_keeps_authoritative_revision_and_replays_once(
     tmp_path, boundary, recovery_policy
 ):
-    from patchloop.domain import TaskStatus
+    from paraloop.domain import TaskStatus
 
     class CrashStore(SQLiteStore):
         armed = True
@@ -785,10 +785,10 @@ def test_plan_transaction_crash_keeps_authoritative_revision_and_replays_once(
 
 
 def test_internal_plan_conflict_preserves_checkpoint_and_reports_state_error(tmp_path, monkeypatch):
-    from patchloop.domain import ErrorKind
-    from patchloop.events import EventLogger
-    from patchloop.persistence import task_mutations
-    from patchloop.persistence_contracts import StateConsistencyError
+    from paraloop.domain import ErrorKind
+    from paraloop.events import EventLogger
+    from paraloop.persistence import task_mutations
+    from paraloop.persistence_contracts import StateConsistencyError
 
     original = task_mutations.apply_task_mutation_tx
 
@@ -836,10 +836,10 @@ def test_internal_plan_conflict_preserves_checkpoint_and_reports_state_error(tmp
 def test_thirty_step_script_recovers_compression_receipt_without_repaying(tmp_path, crash_part):
     import os
 
-    from patchloop.domain import TaskStatus
-    from patchloop.events import EventLogger
-    from patchloop.providers.context_budget import admit_context
-    from patchloop.tools.notes import WriteTaskNoteTool
+    from paraloop.domain import TaskStatus
+    from paraloop.events import EventLogger
+    from paraloop.providers.context_budget import admit_context
+    from paraloop.tools.notes import WriteTaskNoteTool
 
     class CrashStore(SQLiteStore):
         armed = True
@@ -1030,8 +1030,8 @@ def test_thirty_step_script_recovers_compression_receipt_without_repaying(tmp_pa
 
 @pytest.mark.parametrize("merge_overflow", [False, True])
 def test_bounded_segments_share_one_repair_allowance(tmp_path, merge_overflow):
-    from patchloop.domain import TaskRuntimeCondition, TaskStatus
-    from patchloop.events import EventLogger
+    from paraloop.domain import TaskRuntimeCondition, TaskStatus
+    from paraloop.events import EventLogger
 
     fixture = Path(__file__).parents[1] / "fixtures/context_builder/compression_overflow/A.json"
     overflow = json.loads(fixture.read_text(encoding="utf-8"))["content"]

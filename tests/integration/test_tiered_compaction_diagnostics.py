@@ -5,11 +5,11 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.domain import TaskRuntimeCondition, TaskStatus
-from patchloop.providers.config import ProfileResolver
-from patchloop.providers.contracts import ProviderBinding
-from patchloop.providers.factory import ProviderFactory
-from patchloop.providers.transport import HttpxTransport
+from paraloop.domain import TaskRuntimeCondition, TaskStatus
+from paraloop.providers.config import ProfileResolver
+from paraloop.providers.contracts import ProviderBinding
+from paraloop.providers.factory import ProviderFactory
+from paraloop.providers.transport import HttpxTransport
 from tests.support.provider_http_server import ProviderHTTPServer
 from tests.support.runtime_hooks import WriterHookRuntime
 from tests.support.tiered_fixtures import selected, setup_runtime, summary
@@ -132,7 +132,7 @@ def test_real_adapter_receipts_and_append_prefix(tmp_path, scenario, count, reas
             requests = [r.request for r in value.requests]
             from itertools import pairwise
 
-            from patchloop.context.tiered import encoded_prefix
+            from paraloop.context.tiered import encoded_prefix
 
             for previous, current in pairwise(requests):
                 prior = encoded_prefix(previous, binding)
@@ -154,7 +154,7 @@ def test_real_adapter_receipts_and_append_prefix(tmp_path, scenario, count, reas
 
 @pytest.mark.parametrize("point", ["settlement", "transition"])
 def test_known_truncation_crash_recovery_never_resends(tmp_path, point):
-    from patchloop.runtime import AgentRuntime
+    from paraloop.runtime import AgentRuntime
     from tests.integration.test_tiered_compaction_recovery import Crash
 
     class CrashRuntime(WriterHookRuntime):
@@ -185,8 +185,8 @@ def test_known_truncation_crash_recovery_never_resends(tmp_path, point):
         server.enqueue_json("/chat/completions", body("Done."))
         provider = ProviderFactory().create(binding, HttpxTransport(server.base_url))
         _, task, _, store = setup_runtime(tmp_path, [])
-        from patchloop.tools import ToolContext, ToolGateway
-        from patchloop.tools.readonly import ReadFileTool
+        from paraloop.tools import ToolContext, ToolGateway
+        from paraloop.tools.readonly import ReadFileTool
 
         gateway = ToolGateway(ToolContext(Path(task.repository)), [ReadFileTool()])
         task.execution = task.execution.model_copy(update={"provider": binding})
@@ -202,8 +202,8 @@ def test_known_truncation_crash_recovery_never_resends(tmp_path, point):
 
 
 def diagnostic_source():
-    from patchloop.domain import Task, TaskBudget, TaskExecutionConfig
-    from patchloop.providers.base import ModelMessage
+    from paraloop.domain import Task, TaskBudget, TaskExecutionConfig
+    from paraloop.providers.base import ModelMessage
 
     task = Task(
         id="historical-source",
@@ -245,16 +245,16 @@ def diagnostic_source():
 def setup_tiered_batch(root, binding, monkeypatch, *, revision="tiered-compaction-v1"):
     from benchmarks import tiered_compaction_experiment as experiment
     from benchmarks.post_stability_common import TIERED_REVISION, output_root, ref
-    from patchloop.compaction_config import tiered_experiment_profile
-    from patchloop.context.tiered import template_hash
-    from patchloop.evaluation.retrieval_cny import CNY_RATES
-    from patchloop.evaluation.swebench import write_json
+    from paraloop.compaction_config import tiered_experiment_profile
+    from paraloop.context.tiered import template_hash
+    from paraloop.evaluation.retrieval_cny import CNY_RATES
+    from paraloop.evaluation.swebench import write_json
 
     cfg = tiered_experiment_profile("tiers-1024-2048-4096-v1")
     monkeypatch.setattr(experiment, "inventory", lambda _root: {"source_sha256": "frozen"})
     monkeypatch.setattr(ProfileResolver, "resolve", lambda *args, **kwargs: binding)
     # Loopback diagnostics must not depend on the wall-clock paid-service window.
-    monkeypatch.setattr("patchloop.evaluation.retrieval_cny.offpeak_window", lambda *args: True)
+    monkeypatch.setattr("paraloop.evaluation.retrieval_cny.offpeak_window", lambda *args: True)
     out = output_root(root, revision)
     out.mkdir(parents=True)
     parent = root / "parent.json"
@@ -449,8 +449,8 @@ def test_production_compaction_uses_derived_window_above_context_limit(
 ):
     from benchmarks import tiered_compaction_experiment as experiment
     from benchmarks.post_stability_common import read
-    from patchloop.providers.base import ProviderRequest
-    from patchloop.providers.context_budget import projection_units
+    from paraloop.providers.base import ProviderRequest
+    from paraloop.providers.context_budget import projection_units
 
     source = diagnostic_source()
     source["messages"][2]["content"] = "quoted evidence " * repeats
@@ -487,9 +487,9 @@ def test_fidelity_paired_diagnostic_exports_and_human_gates(tmp_path, monkeypatc
     from benchmarks import compaction_fidelity_review as fidelity
     from benchmarks import tiered_compaction_experiment as experiment
     from benchmarks.post_stability_common import read, ref
-    from patchloop.compaction_config import tiered_experiment_profile
-    from patchloop.context.tiered import template_hash
-    from patchloop.evaluation.swebench import write_json
+    from paraloop.compaction_config import tiered_experiment_profile
+    from paraloop.context.tiered import template_hash
+    from paraloop.evaluation.swebench import write_json
     from tests.support.compaction_fidelity_fixtures import evidence_response, fixture
 
     with ProviderHTTPServer() as server:
@@ -569,7 +569,7 @@ def test_fidelity_paired_diagnostic_exports_and_human_gates(tmp_path, monkeypatc
                 "next-context",
             }
             if cases[index]["arm"] == "B":
-                from patchloop.persistence import SQLiteStore
+                from paraloop.persistence import SQLiteStore
 
                 store = SQLiteStore(directory / "state.sqlite")
                 catalog = read(directory / "source-catalog.json")["catalog"]

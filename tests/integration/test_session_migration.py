@@ -15,12 +15,12 @@ from pathlib import Path
 
 import pytest
 
-import patchloop.persistence.migrations
-import patchloop.persistence.schema
-from patchloop.domain import Task, TaskRuntimeCondition
-from patchloop.execution.models import Effect, EffectStatus
-from patchloop.persistence import RUNTIME_SCHEMA_VERSION, RuntimeSchemaError, SQLiteStore
-from patchloop.session.models import Session
+import paraloop.persistence.migrations
+import paraloop.persistence.schema
+from paraloop.domain import Task, TaskRuntimeCondition
+from paraloop.execution.models import Effect, EffectStatus
+from paraloop.persistence import RUNTIME_SCHEMA_VERSION, RuntimeSchemaError, SQLiteStore
+from paraloop.session.models import Session
 
 FIXTURE_ROOT = Path(__file__).parents[1] / "fixtures" / "session_legacy"
 
@@ -222,7 +222,7 @@ def test_legacy_mapping_failure_rolls_back_all_runtime_changes(
     def fail_mapping(_connection: sqlite3.Connection, _task: object) -> list[Effect]:
         raise RuntimeError("injected legacy mapping failure")
 
-    monkeypatch.setattr(patchloop.persistence.migrations, "_legacy_effects", fail_mapping)
+    monkeypatch.setattr(paraloop.persistence.migrations, "_legacy_effects", fail_mapping)
     with pytest.raises(RuntimeSchemaError, match="injected legacy mapping failure"):
         SQLiteStore(database)
 
@@ -272,7 +272,7 @@ def test_runtime_v1_database_receives_the_v2_legacy_session_mapping(tmp_path: Pa
     database = _copy_legacy_database(tmp_path)
     with closing(sqlite3.connect(database)) as connection, connection:
         connection.execute("PRAGMA foreign_keys = ON")
-        for statement in patchloop.persistence.schema._RUNTIME_MIGRATION_V1:
+        for statement in paraloop.persistence.schema._RUNTIME_MIGRATION_V1:
             connection.execute(statement)
         connection.execute(
             """
@@ -291,11 +291,11 @@ def test_runtime_v1_database_receives_the_v2_legacy_session_mapping(tmp_path: Pa
 
 
 def test_first_owned_read_upgrades_legacy_checkpoint_atomically(tmp_path, monkeypatch):
-    from patchloop.execution.ownership import ExecutionOwnershipManager
-    from patchloop.persistence import RuntimeCheckpoint
-    from patchloop.persistence.projection import SessionArchive
-    from patchloop.providers.base import ModelMessage
-    from patchloop.sqlite_support import connect_write
+    from paraloop.execution.ownership import ExecutionOwnershipManager
+    from paraloop.persistence import RuntimeCheckpoint
+    from paraloop.persistence.projection import SessionArchive
+    from paraloop.providers.base import ModelMessage
+    from paraloop.sqlite_support import connect_write
 
     store = SQLiteStore(tmp_path / "v1-checkpoint.db")
     task = store.prepare_task_execution(Task(goal="continue", repository=str(tmp_path)))

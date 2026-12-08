@@ -12,7 +12,7 @@ from tests.support.module_boundaries import (
     imports,
 )
 
-ROOT = Path(__file__).resolve().parents[2] / "src" / "patchloop"
+ROOT = Path(__file__).resolve().parents[2] / "src" / "paraloop"
 AGENT_LOOP_FILES = sorted(
     str(path.relative_to(ROOT)).replace("\\", "/") for path in (ROOT / "agent_loop").rglob("*.py")
 )
@@ -69,14 +69,14 @@ def test_runtime_does_not_write_context_private_state(relative):
 @pytest.mark.parametrize("relative", SERVICE_FILES)
 def test_services_do_not_import_execution_owner_or_application_entries(relative):
     forbidden = (
-        "patchloop.runtime",
-        "patchloop.agent_loop",
-        "patchloop.cli",
-        "patchloop.evaluation",
+        "paraloop.runtime",
+        "paraloop.agent_loop",
+        "paraloop.cli",
+        "paraloop.evaluation",
         "benchmarks",
-        "patchloop.persistence",
-        "patchloop.tools.gateway",
-        "patchloop.tools.base.ToolContext",
+        "paraloop.persistence",
+        "paraloop.tools.gateway",
+        "paraloop.tools.base.ToolContext",
     )
     for module in imports(ROOT / relative):
         assert not any(module == name or module.startswith(name + ".") for name in forbidden), (
@@ -85,12 +85,12 @@ def test_services_do_not_import_execution_owner_or_application_entries(relative)
         )
         if relative.startswith("execution/model_"):
             assert module not in {
-                "patchloop.context.service",
-                "patchloop.context.harness_workflow",
-                "patchloop.context.layered_workflow",
-                "patchloop.context.tiered_workflow",
-                "patchloop.context.compaction",
-                "patchloop.context.tiered",
+                "paraloop.context.service",
+                "paraloop.context.harness_workflow",
+                "paraloop.context.layered_workflow",
+                "paraloop.context.tiered_workflow",
+                "paraloop.context.compaction",
+                "paraloop.context.tiered",
             }, (relative, module)
 
 
@@ -98,9 +98,9 @@ def test_services_do_not_import_execution_owner_or_application_entries(relative)
     "relative", EXECUTION_ADAPTERS + PURE_EXECUTION + AGENT_LOOP_FILES + ["runtime.py"]
 )
 def test_execution_dependencies_and_owner_privacy(relative):
-    forbidden = ("patchloop.runtime", "patchloop.cli", "patchloop.evaluation", "benchmarks")
+    forbidden = ("paraloop.runtime", "paraloop.cli", "paraloop.evaluation", "benchmarks")
     if relative in EXECUTION_ADAPTERS + PURE_EXECUTION:
-        forbidden += ("patchloop.agent_loop",)
+        forbidden += ("paraloop.agent_loop",)
     for module in imports(ROOT / relative):
         assert not any(module == name or module.startswith(name + ".") for name in forbidden)
         if relative in PURE_EXECUTION:
@@ -112,9 +112,9 @@ def test_execution_dependencies_and_owner_privacy(relative):
                     "subprocess",
                     "pathlib",
                     "os",
-                    "patchloop.persistence.",
-                    "patchloop.tools.gateway",
-                    "patchloop.providers.gateway",
+                    "paraloop.persistence.",
+                    "paraloop.tools.gateway",
+                    "paraloop.providers.gateway",
                 )
             )
     tree = ast.parse((ROOT / relative).read_text(encoding="utf-8"))
@@ -146,7 +146,7 @@ def test_lower_packages_never_import_or_dynamically_load_the_loop():
     for directory in ("execution", "context", "providers", "tools", "persistence", "prompt_cache"):
         for path in (ROOT / directory).rglob("*.py"):
             for module in imports(path):
-                assert not module.startswith(("patchloop.agent_loop", "patchloop.runtime")), path
+                assert not module.startswith(("paraloop.agent_loop", "paraloop.runtime")), path
 
 
 def test_agent_loop_dependencies_follow_the_directed_graph():
@@ -166,12 +166,12 @@ def test_agent_loop_dependencies_follow_the_directed_graph():
         path = ROOT / relative
         assert path.stem in allowed, relative
         for module in imports(path):
-            assert module != "patchloop.project" and not module.startswith("patchloop.project."), (
+            assert module != "paraloop.project" and not module.startswith("paraloop.project."), (
                 relative, "project coordination belongs at task admission"
             )
-            if module == "patchloop.agent_loop":
+            if module == "paraloop.agent_loop":
                 pytest.fail(f"internal import through package facade: {relative}")
-            if module.startswith("patchloop.agent_loop."):
+            if module.startswith("paraloop.agent_loop."):
                 dependency = module.split(".")[2]
                 assert dependency in allowed[path.stem], (relative, module)
 
@@ -180,10 +180,10 @@ def test_compatibility_entry_contains_only_explicit_exports():
     tree = ast.parse((ROOT / "runtime.py").read_text(encoding="utf-8"))
     assert all(isinstance(node, (ast.Expr, ast.ImportFrom, ast.Assign)) for node in tree.body)
     assert {name for name in imports(ROOT / "runtime.py")} == {
-        "patchloop.agent_loop",
-        "patchloop.agent_loop.AgentRuntime",
-        "patchloop.context.prompts",
-        "patchloop.context.prompts.SYSTEM_PROMPT",
+        "paraloop.agent_loop",
+        "paraloop.agent_loop.AgentRuntime",
+        "paraloop.context.prompts",
+        "paraloop.context.prompts.SYSTEM_PROMPT",
     }
     definitions = [
         node
@@ -198,21 +198,21 @@ def test_agent_loop_contracts_only_depend_on_value_types():
     allowed = {
         "dataclasses",
         "dataclasses.dataclass",
-        "patchloop.context",
-        "patchloop.context.ContextWindow",
-        "patchloop.domain",
-        "patchloop.domain.Task",
+        "paraloop.context",
+        "paraloop.context.ContextWindow",
+        "paraloop.domain",
+        "paraloop.domain.Task",
         "__future__",
         "__future__.annotations",
         "dataclasses.field",
-        "patchloop.domain.ErrorKind",
-        "patchloop.providers.base",
-        "patchloop.providers.base.ModelMessage",
-        "patchloop.providers.base.ToolSpec",
-        "patchloop.execution.models",
-        "patchloop.execution.models.PreparedStep",
-        "patchloop.persistence.checkpoint_models",
-        "patchloop.persistence.checkpoint_models.RuntimeCheckpoint",
+        "paraloop.domain.ErrorKind",
+        "paraloop.providers.base",
+        "paraloop.providers.base.ModelMessage",
+        "paraloop.providers.base.ToolSpec",
+        "paraloop.execution.models",
+        "paraloop.execution.models.PreparedStep",
+        "paraloop.persistence.checkpoint_models",
+        "paraloop.persistence.checkpoint_models.RuntimeCheckpoint",
     }
     for module in imports(ROOT / "agent_loop/contracts.py"):
         assert module in allowed, module
@@ -242,17 +242,17 @@ def test_agent_loop_contracts_only_depend_on_value_types():
 @pytest.mark.parametrize(
     "source",
     [
-        "import patchloop.agent_loop.loop",
-        "from patchloop import agent_loop",
+        "import paraloop.agent_loop.loop",
+        "from paraloop import agent_loop",
         "from ..agent_loop import AgentRuntime",
-        "__import__('patchloop.agent_loop.model_phase')",
-        "from importlib import import_module as load\nload('patchloop.agent_loop.loop')",
-        "import importlib as il\nil.import_module('.agent_loop', 'patchloop')",
+        "__import__('paraloop.agent_loop.model_phase')",
+        "from importlib import import_module as load\nload('paraloop.agent_loop.loop')",
+        "import importlib as il\nil.import_module('.agent_loop', 'paraloop')",
     ],
 )
 def test_dependency_gate_rejects_reverse_imports(source):
     with pytest.raises(AssertionError):
-        assert_no_imports(source, ("patchloop.agent_loop",), package="patchloop.execution")
+        assert_no_imports(source, ("paraloop.agent_loop",), package="paraloop.execution")
 
 
 @pytest.mark.parametrize(
@@ -311,10 +311,10 @@ def test_pure_context_algorithms_have_no_io_dependencies(relative):
         "httpx",
         "requests",
         "subprocess",
-        "patchloop.persistence",
-        "patchloop.providers.gateway",
-        "patchloop.providers.transport",
-        "patchloop.tools.gateway",
+        "paraloop.persistence",
+        "paraloop.providers.gateway",
+        "paraloop.providers.transport",
+        "paraloop.tools.gateway",
     )
     for module in imports(ROOT / relative):
         assert not any(module == name or module.startswith(name + ".") for name in forbidden), (

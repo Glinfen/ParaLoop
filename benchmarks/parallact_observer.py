@@ -1,4 +1,4 @@
-"""Drive a disposable ParallACT container through public PatchLoop commands."""
+"""Drive a disposable ParallACT container through public ParaLoop commands."""
 
 import json
 import os
@@ -10,10 +10,10 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-from patchloop import locking
-from patchloop.domain import TaskBudget
-from patchloop.execution.approvals import ApprovalService
-from patchloop.persistence import SQLiteStore
+from paraloop import locking
+from paraloop.domain import TaskBudget
+from paraloop.execution.approvals import ApprovalService
+from paraloop.persistence import SQLiteStore
 
 BUDGET = Path(__file__).with_name("repository_task_budget.json")
 DB = Path.cwd() / ".patchloop" / "patchloop.db"
@@ -49,7 +49,7 @@ def emit(event, **data):
 
 
 def project(*args, expected=(0,)):
-    cmd = [sys.executable, "-m", "patchloop", "project", *args]
+    cmd = [sys.executable, "-m", "paraloop", "project", *args]
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
     if p.returncode not in expected:
         raise RuntimeError(
@@ -221,7 +221,7 @@ def drive(pid, n, resume=False, paused_session=None):
                             [
                                 sys.executable,
                                 "-m",
-                                "patchloop",
+                                "paraloop",
                                 "session",
                                 "resume",
                                 paused_session,

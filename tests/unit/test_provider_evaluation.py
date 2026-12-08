@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from patchloop.evaluation.provider import (
+from paraloop.evaluation.provider import (
     ProviderAcceptanceAttempt,
     ProviderAcceptanceCase,
     ProviderAcceptanceManifest,
@@ -13,7 +13,7 @@ from patchloop.evaluation.provider import (
     ProviderAcceptanceStatus,
     ProviderExpectedOutcome,
 )
-from patchloop.providers.contracts import ProviderProtocol
+from paraloop.providers.contracts import ProviderProtocol
 
 
 def _fixture_profile(profile_id: str, protocol: ProviderProtocol) -> ProviderAcceptanceProfile:

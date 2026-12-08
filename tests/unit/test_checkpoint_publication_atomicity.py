@@ -4,16 +4,16 @@ import json
 
 import pytest
 
-from patchloop.context.builder import CONTEXT_PREFIX
-from patchloop.context.models import ContextPublicationSnapshot
-from patchloop.domain import Task, TaskExecutionConfig, ToolResult
-from patchloop.persistence import RuntimeCheckpoint, SQLiteStore, history
-from patchloop.providers.base import ModelMessage
-from patchloop.sqlite_support import connect
+from paraloop.context.builder import CONTEXT_PREFIX
+from paraloop.context.models import ContextPublicationSnapshot
+from paraloop.domain import Task, TaskExecutionConfig, ToolResult
+from paraloop.persistence import RuntimeCheckpoint, SQLiteStore, history
+from paraloop.providers.base import ModelMessage
+from paraloop.sqlite_support import connect
 
 
 def test_checkpoint_append_reuses_committed_prefix_and_detects_mutation(tmp_path, monkeypatch):
-    from patchloop.persistence import projection
+    from paraloop.persistence import projection
 
     store = SQLiteStore(tmp_path / "delta.sqlite")
     task = store.create_task(Task(goal="append observations", repository=str(tmp_path)))

@@ -2,9 +2,9 @@ import json
 
 import pytest
 
-from patchloop.context import ContextBudgetError, ContextEngine
-from patchloop.domain import Plan, PlanItem, StepStatus, ToolCall, ToolResult
-from patchloop.providers import ModelMessage, ProviderContinuation, ToolSpec, ValidatedResponseItem
+from paraloop.context import ContextBudgetError, ContextEngine
+from paraloop.domain import Plan, PlanItem, StepStatus, ToolCall, ToolResult
+from paraloop.providers import ModelMessage, ProviderContinuation, ToolSpec, ValidatedResponseItem
 
 
 def tool_group(step: int, output: str) -> list[ModelMessage]:

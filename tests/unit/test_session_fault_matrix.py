@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from patchloop.evaluation.fault_matrix import (
+from paraloop.evaluation.fault_matrix import (
     FaultAttemptResult,
     FaultMatrixRunner,
     write_fault_matrix_report,

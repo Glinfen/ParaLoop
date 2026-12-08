@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.domain import (
+from paraloop.domain import (
     Task,
     TaskBudget,
     TaskExecutionConfig,
@@ -10,23 +10,23 @@ from patchloop.domain import (
     TaskStatus,
     ToolCall,
 )
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import FakeProvider, ModelResponse
-from patchloop.providers.base import ModelUsage
-from patchloop.runtime import AgentRuntime
-from patchloop.tools import (
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import FakeProvider, ModelResponse
+from paraloop.providers.base import ModelUsage
+from paraloop.runtime import AgentRuntime
+from paraloop.tools import (
     ReadHistoryTool,
     RewriteTodoListTool,
     ToolContext,
     ToolGateway,
     WriteTaskNoteTool,
 )
-from patchloop.tools.readonly import ReadFileTool
+from paraloop.tools.readonly import ReadFileTool
 from tests.support.runtime_hooks import RuntimeHookRuntime, WriterHookRuntime
 
 
 def test_evidence_two_compactions_keep_user_revision_and_refs(tmp_path):
-    from patchloop.session.models import Turn, TurnRole
+    from paraloop.session.models import Turn, TurnRole
     from tests.support.compaction_fidelity_fixtures import evidence_response, setup_evidence_runtime
     from tests.support.tiered_fixtures import USAGE, selected
 
@@ -352,7 +352,7 @@ def test_changed_note_dependency_is_invalidated_before_next_request(
 def test_on_demand_notes_check_dependencies_at_changes_and_read_boundaries(tmp_path):
     import json
 
-    from patchloop.tools import PermissionLevel, ToolPolicy, WriteFileTool
+    from paraloop.tools import PermissionLevel, ToolPolicy, WriteFileTool
     from tests.support.layered_harness_fixtures import bound_fake
 
     class CountRuntime(AgentRuntime):
@@ -439,7 +439,7 @@ def test_on_demand_notes_check_dependencies_at_changes_and_read_boundaries(tmp_p
 def test_real_overflow_repairs_once_or_pauses(tmp_path, arm, exhausted, hard):
     import json
 
-    from patchloop.events import EventLogger
+    from paraloop.events import EventLogger
 
     fixture = Path(__file__).parents[1] / "fixtures/context_builder/compression_overflow"
     overflow = ModelResponse.model_validate_json((fixture / f"{arm}.json").read_bytes())

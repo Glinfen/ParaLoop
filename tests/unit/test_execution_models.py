@@ -2,8 +2,8 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from patchloop.domain import TaskRuntimeCondition
-from patchloop.execution.models import (
+from paraloop.domain import TaskRuntimeCondition
+from paraloop.execution.models import (
     Approval,
     ApprovalStatus,
     ControlKind,
@@ -15,7 +15,7 @@ from patchloop.execution.models import (
     RecoveryDisposition,
     RecoveryDispositionKind,
 )
-from patchloop.persistence_contracts import ApprovalConflict, EffectIdentityConflict
+from paraloop.persistence_contracts import ApprovalConflict, EffectIdentityConflict
 
 
 def _execution() -> Execution:

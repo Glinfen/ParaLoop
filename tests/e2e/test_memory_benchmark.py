@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from patchloop.evaluation import (
+from paraloop.evaluation import (
     MemoryBenchmarkMode,
     MemoryBenchmarkRunner,
     MemoryBenchmarkVariant,

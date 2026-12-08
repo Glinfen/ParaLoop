@@ -8,11 +8,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from patchloop.agent_loop.run_policies import review_final
-from patchloop.domain import Task, TaskReport, ToolCall, ToolResult, ValidationRecord
-from patchloop.execution.models import PolicyFacts
-from patchloop.persistence import SQLiteStore
-from patchloop.project.behavior import (
+from paraloop.agent_loop.run_policies import review_final
+from paraloop.domain import Task, TaskReport, ToolCall, ToolResult, ValidationRecord
+from paraloop.execution.models import PolicyFacts
+from paraloop.persistence import SQLiteStore
+from paraloop.project.behavior import (
     DeclareBehaviorTool,
     _local_evidence,
     check_behavior_record,
@@ -22,24 +22,24 @@ from patchloop.project.behavior import (
     result_status,
     run_feedback,
 )
-from patchloop.project.behavior import test_kind as classify_test
-from patchloop.project.behavior_models import (
+from paraloop.project.behavior import test_kind as classify_test
+from paraloop.project.behavior_models import (
     BehaviorExample,
     BehaviorObservation,
     BehaviorSource,
     DeclareBehavior,
     missing_joint,
 )
-from patchloop.project.behavior_models import test_digest as content_digest
-from patchloop.project.behavior_replay import verification_view
-from patchloop.project.checks import CheckFailure
-from patchloop.project.models import ArtifactManifest
-from patchloop.project.worker_tests import collect_worker_tests
-from patchloop.tools.base import ToolContext
-from patchloop.tools.gateway import ToolGateway
-from patchloop.workspace.git import GitAdapter
-from patchloop.workspace.models import VerificationRecord
-from patchloop.workspace.ownership import VerificationChangedWorkspace
+from paraloop.project.behavior_models import test_digest as content_digest
+from paraloop.project.behavior_replay import verification_view
+from paraloop.project.checks import CheckFailure
+from paraloop.project.models import ArtifactManifest
+from paraloop.project.worker_tests import collect_worker_tests
+from paraloop.tools.base import ToolContext
+from paraloop.tools.gateway import ToolGateway
+from paraloop.workspace.git import GitAdapter
+from paraloop.workspace.models import VerificationRecord
+from paraloop.workspace.ownership import VerificationChangedWorkspace
 
 
 def test_advisory_handoff_includes_shell_and_yarn_receipts_without_replay(tmp_path):

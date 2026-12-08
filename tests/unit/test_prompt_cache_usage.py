@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import pytest
 
-from patchloop.prompt_cache import CacheUsageAccumulator, CacheUsageAccumulatorSnapshot
-from patchloop.providers import ModelUsage
+from paraloop.prompt_cache import CacheUsageAccumulator, CacheUsageAccumulatorSnapshot
+from paraloop.providers import ModelUsage
 
 
 def test_accumulator_distinguishes_unreported_usage_from_reported_zero() -> None:

@@ -16,9 +16,9 @@ from pathlib import Path
 
 from pydantic import TypeAdapter
 
-from patchloop.evaluation.manifest import repository_tree_sha256
-from patchloop.evaluation.retrieval_corpus import EXCLUDED_PARTS, freeze_corpus, write_manifest
-from patchloop.evaluation.retrieval_experiment import (
+from paraloop.evaluation.manifest import repository_tree_sha256
+from paraloop.evaluation.retrieval_corpus import EXCLUDED_PARTS, freeze_corpus, write_manifest
+from paraloop.evaluation.retrieval_experiment import (
     OFFLINE_DISTRIBUTION,
     AgentGold,
     AgentTask,
@@ -31,7 +31,7 @@ from patchloop.evaluation.retrieval_experiment import (
     validate_task_sets,
     verify_gold,
 )
-from patchloop.evaluation.retrieval_lock import (
+from paraloop.evaluation.retrieval_lock import (
     source_digest,
     verify_agent_budget_revision,
     verify_gold_review,
@@ -40,8 +40,8 @@ from patchloop.evaluation.retrieval_lock import (
     verify_offline_holdout,
     verify_query_provenance,
 )
-from patchloop.intelligence.search import RepositorySearch
-from patchloop.providers import ProfileResolver
+from paraloop.intelligence.search import RepositorySearch
+from paraloop.providers import ProfileResolver
 
 REVISIONS = {
     "patchloop": "6cf045d0539e985816c66922b600c11e9fb6ef74",

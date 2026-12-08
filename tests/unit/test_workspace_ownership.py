@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.workspace.ownership import WorkspaceConflict, file_state, safe_path
+from paraloop.workspace.ownership import WorkspaceConflict, file_state, safe_path
 
 
 @pytest.mark.parametrize(

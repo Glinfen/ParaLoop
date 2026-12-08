@@ -1,8 +1,8 @@
 import subprocess
 from pathlib import Path
 
-import patchloop.evaluation.safety_audit as audit_module
-from patchloop.evaluation.safety_audit import (
+import paraloop.evaluation.safety_audit as audit_module
+from paraloop.evaluation.safety_audit import (
     SafetyAuditRunner,
     SafetyMetric,
     load_safety_audit_matrix,

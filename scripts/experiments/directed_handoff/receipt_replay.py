@@ -19,16 +19,16 @@ from unittest.mock import Mock
 
 from lab import read, save
 
-from patchloop.context.history import history_id
-from patchloop.context.presentation import recovery_tool_observation
-from patchloop.context.tool_batch import bound_tool_batch
-from patchloop.domain import ContextFeaturesV1, ErrorKind, ToolCall, ToolResult
-from patchloop.evaluation.retrieval_cny import offpeak_window
-from patchloop.project.interface_coordination import InterfaceCoordination, InterfaceReceipt
-from patchloop.project.interfaces import InterfaceChange
-from patchloop.providers.base import ModelMessage
-from patchloop.security import SecretRedactor
-from patchloop.tools.contracts import backend_failure
+from paraloop.context.history import history_id
+from paraloop.context.presentation import recovery_tool_observation
+from paraloop.context.tool_batch import bound_tool_batch
+from paraloop.domain import ContextFeaturesV1, ErrorKind, ToolCall, ToolResult
+from paraloop.evaluation.retrieval_cny import offpeak_window
+from paraloop.project.interface_coordination import InterfaceCoordination, InterfaceReceipt
+from paraloop.project.interfaces import InterfaceChange
+from paraloop.providers.base import ModelMessage
+from paraloop.security import SecretRedactor
+from paraloop.tools.contracts import backend_failure
 
 
 def decoded(path):

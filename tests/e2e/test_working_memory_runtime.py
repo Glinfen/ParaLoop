@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from patchloop.domain import (
+from paraloop.domain import (
     PromptCacheLayout,
     Task,
     TaskBudget,
@@ -11,19 +11,19 @@ from patchloop.domain import (
     TaskStatus,
     ToolCall,
 )
-from patchloop.events import EventLogger
-from patchloop.memory import (
+from paraloop.events import EventLogger
+from paraloop.memory import (
     MemoryKind,
     MemoryProjectionBudgetError,
     MemoryQuery,
     WorkingMemoryItemKind,
 )
-from patchloop.observability import TaskMetrics
-from patchloop.persistence import SQLiteStore
-from patchloop.prompt_cache import MemoryDeltaPublisher
-from patchloop.providers import FakeProvider, ModelMessage, ModelResponse, ToolSpec
-from patchloop.runtime import AgentRuntime
-from patchloop.tools import ReadFileTool, ToolContext, ToolGateway, UpdatePlanTool
+from paraloop.observability import TaskMetrics
+from paraloop.persistence import SQLiteStore
+from paraloop.prompt_cache import MemoryDeltaPublisher
+from paraloop.providers import FakeProvider, ModelMessage, ModelResponse, ToolSpec
+from paraloop.runtime import AgentRuntime
+from paraloop.tools import ReadFileTool, ToolContext, ToolGateway, UpdatePlanTool
 from tests.support.runtime_hooks import RuntimeHookRuntime
 
 

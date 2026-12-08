@@ -29,7 +29,7 @@ jobs:
           uv run --frozen pytest -p pytest_cov.plugin -p tests.support.integration_stability_evidence
           --stability-evidence-dir=.patchloop/integration-stability-v1/ci-linux
           --junitxml=.patchloop/integration-stability-v1/ci-linux/pytest.xml
-          --cov=patchloop --cov-branch --cov-report=term-missing --cov-fail-under=80
+          --cov=paraloop --cov-branch --cov-report=term-missing --cov-fail-under=80
 
       - name: Verify multilingual code index
         if: always()

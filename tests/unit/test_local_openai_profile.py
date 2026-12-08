@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.providers import (
+from paraloop.providers import (
     ChatCompletionsAdapter,
     ModelMessage,
     ProfileResolver,
@@ -66,7 +66,7 @@ def test_local_profile_resolves_env_and_encodes_high(tmp_path, monkeypatch):
     assert "max_tokens" not in body
     assert "thinking" not in body
     # Exercise gateway capability validation as well as adapter encoding.
-    from patchloop.providers.gateway import ProviderGateway
+    from paraloop.providers.gateway import ProviderGateway
     from tests.unit.test_prompt_prefix_transport import _CaptureTransport
 
     transport = _CaptureTransport(responses=False)
@@ -95,7 +95,7 @@ def test_env_url_still_uses_loopback_restriction(monkeypatch):
 
 
 def test_cli_uses_config_default_without_explicit_profile(tmp_path, monkeypatch):
-    from patchloop.cli import _selected_provider
+    from paraloop.cli import _selected_provider
 
     for name in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL", "OPENAI_REASONING_EFFORT"):
         monkeypatch.delenv(name, raising=False)

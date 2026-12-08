@@ -11,12 +11,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from patchloop.domain import TaskBudget, TaskExecutionConfig, ToolCall
-from patchloop.events import EventLogger
-from patchloop.persistence import SQLiteStore
-from patchloop.providers.base import ModelResponse, ModelUsage
-from patchloop.providers.contracts import ProviderError, ProviderErrorKind, ProviderProtocol
-from patchloop.sandbox import DockerSandboxConfig, SandboxResult
+from paraloop.domain import TaskBudget, TaskExecutionConfig, ToolCall
+from paraloop.events import EventLogger
+from paraloop.persistence import SQLiteStore
+from paraloop.providers.base import ModelResponse, ModelUsage
+from paraloop.providers.contracts import ProviderError, ProviderErrorKind, ProviderProtocol
+from paraloop.sandbox import DockerSandboxConfig, SandboxResult
 from tests.integration.test_provider_runtime import _binding, _ScriptedGateway, _without_pricing
 
 ROOT = Path(__file__).parents[2]
@@ -822,7 +822,7 @@ def test_maintenance_accepts_only_runner_changes(
     root = tmp_path / "experiment"
     files = ["benchmarks/run_swebench.py", "benchmarks/run_component_ablation.py", "src/prompts.py"]
     if provider_resume:
-        files.append("src/patchloop/execution/model_calls.py")
+        files.append("src/paraloop/execution/model_calls.py")
     for name in files:
         p = source / name
         p.parent.mkdir(parents=True, exist_ok=True)

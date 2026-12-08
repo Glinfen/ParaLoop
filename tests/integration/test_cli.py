@@ -4,17 +4,17 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from patchloop.cli import app
-from patchloop.domain import PromptCacheLayout, Task, TaskExecutionConfig, TaskStatus, ToolCall
-from patchloop.execution.models import ApprovalStatus
-from patchloop.memory import (
+from paraloop.cli import app
+from paraloop.domain import PromptCacheLayout, Task, TaskExecutionConfig, TaskStatus, ToolCall
+from paraloop.execution.models import ApprovalStatus
+from paraloop.memory import (
     MemoryKind,
     MemoryRecord,
     MemorySource,
     MemorySourceKind,
 )
-from patchloop.persistence import RuntimeCheckpoint, SQLiteStore
-from patchloop.providers import FakeProvider, ModelMessage, ModelResponse, ModelUsage
+from paraloop.persistence import RuntimeCheckpoint, SQLiteStore
+from paraloop.providers import FakeProvider, ModelMessage, ModelResponse, ModelUsage
 
 runner = CliRunner()
 
@@ -244,7 +244,7 @@ def test_run_uses_provider_and_persists_result(
         ]
     )
     monkeypatch.setattr(  # type: ignore[attr-defined]
-        "patchloop.cli._provider_from_env",
+        "paraloop.cli._provider_from_env",
         lambda *_: provider,
     )
 
@@ -330,7 +330,7 @@ def test_cli_resumes_running_task(tmp_path: Path, monkeypatch: object) -> None:
         )
     )
     monkeypatch.setattr(  # type: ignore[attr-defined]
-        "patchloop.cli._provider_from_env",
+        "paraloop.cli._provider_from_env",
         lambda *_: FakeProvider([ModelResponse(content="Resumed successfully.")]),
     )
 
@@ -376,7 +376,7 @@ def test_legacy_run_requires_persisted_approval_before_non_interactive_write(
         ]
     )
     monkeypatch.setattr(  # type: ignore[attr-defined]
-        "patchloop.cli._provider_from_env",
+        "paraloop.cli._provider_from_env",
         lambda *_: provider,
     )
 
@@ -505,7 +505,7 @@ def test_run_freezes_wide_configuration_and_explicit_cumulative_limit(tmp_path, 
             )
         ]
     )
-    monkeypatch.setattr("patchloop.cli._provider_from_env", lambda *_: provider)
+    monkeypatch.setattr("paraloop.cli._provider_from_env", lambda *_: provider)
     result = runner.invoke(
         app,
         [
@@ -552,7 +552,7 @@ def test_cli_rejects_unknown_recovery_policy(tmp_path):
 
 def test_run_freezes_explicit_capability_flags(tmp_path, monkeypatch):
     provider = FakeProvider([ModelResponse(content="Done")])
-    monkeypatch.setattr("patchloop.cli._provider_from_env", lambda *_: provider)
+    monkeypatch.setattr("paraloop.cli._provider_from_env", lambda *_: provider)
     result = runner.invoke(
         app,
         [
@@ -600,7 +600,7 @@ def test_tools_preview_only_exposes_workdir_when_enabled(tmp_path):
 
 def test_recovery_flags_archive_and_expose_restore_file(tmp_path, monkeypatch):
     provider = FakeProvider([ModelResponse(content="Done")])
-    monkeypatch.setattr("patchloop.cli._provider_from_env", lambda *_: provider)
+    monkeypatch.setattr("paraloop.cli._provider_from_env", lambda *_: provider)
     flags = [
         "--tool-contract-version",
         "recovery_v1",

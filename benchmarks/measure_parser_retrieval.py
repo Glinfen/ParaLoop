@@ -21,17 +21,17 @@ from unittest.mock import patch
 from tree_sitter import Language, Parser
 from tree_sitter_python import language
 
-from patchloop.evaluation.manifest import repository_tree_sha256
-from patchloop.intelligence.index import (
+from paraloop.evaluation.manifest import repository_tree_sha256
+from paraloop.intelligence.index import (
     RepositoryIndexer,
     decode_python,
     is_test_path,
     module_name,
 )
-from patchloop.intelligence.models import CodeSymbol, IndexedFile, SymbolKind
-from patchloop.tools.base import ToolContext
-from patchloop.tools.intelligence import SearchCodeInput, SearchCodeTool
-from patchloop.tools.readonly import (
+from paraloop.intelligence.models import CodeSymbol, IndexedFile, SymbolKind
+from paraloop.tools.base import ToolContext
+from paraloop.tools.intelligence import SearchCodeInput, SearchCodeTool
+from paraloop.tools.readonly import (
     PortableSearchTextInput,
     SearchTextTool,
     _files_under,
@@ -342,7 +342,7 @@ def _case(
     with ExitStack() as stack:
         if isinstance(tool, SearchCodeTool):
             stack.enter_context(
-                patch("patchloop.tools.intelligence.repository_index_path", return_value=cache_path)
+                patch("paraloop.tools.intelligence.repository_index_path", return_value=cache_path)
             )
         if arm in {"ast-definitions", "tree-sitter-definitions"}:
             backend = "ast" if arm == "ast-definitions" else "tree-sitter"
@@ -351,7 +351,7 @@ def _case(
                 identity += f"-{version('tree-sitter')}-{version('tree-sitter-python')}"
             stack.enter_context(
                 patch(
-                    "patchloop.intelligence.cache.RepositoryIndexer",
+                    "paraloop.intelligence.cache.RepositoryIndexer",
                     partial(
                         _PythonDefinitionsIndexer,
                         backend=backend,

@@ -13,10 +13,10 @@ from pathlib import Path
 from time import perf_counter
 
 from benchmarks.measure_retrieval_lifecycle import frozen_l0_tool, peak_working_set_bytes
-from patchloop.evaluation.manifest import repository_tree_sha256
-from patchloop.intelligence import RepositoryIndexer, RepositorySearch, RepositorySnapshot
-from patchloop.intelligence.cache import RepositorySearchSession
-from patchloop.tools.base import ToolContext
+from paraloop.evaluation.manifest import repository_tree_sha256
+from paraloop.intelligence import RepositoryIndexer, RepositorySearch, RepositorySnapshot
+from paraloop.intelligence.cache import RepositorySearchSession
+from paraloop.tools.base import ToolContext
 
 
 def worker(

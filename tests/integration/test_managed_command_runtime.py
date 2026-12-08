@@ -12,26 +12,26 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.domain import Task, TaskRuntimeCondition, TaskStatus, ToolCall
-from patchloop.execution.models import (
+from paraloop.domain import Task, TaskRuntimeCondition, TaskStatus, ToolCall
+from paraloop.execution.models import (
     ControlKind,
     ControlRequest,
     ControlStatus,
     ExecutionStatus,
 )
-from patchloop.execution.ownership import ExecutionOwnershipManager, LeasePolicy
-from patchloop.persistence import SQLiteStore
-from patchloop.persistence_contracts import LeaseLost
-from patchloop.providers import FakeProvider, ModelResponse
-from patchloop.runtime import AgentRuntime
-from patchloop.sandbox import (
+from paraloop.execution.ownership import ExecutionOwnershipManager, LeasePolicy
+from paraloop.persistence import SQLiteStore
+from paraloop.persistence_contracts import LeaseLost
+from paraloop.providers import FakeProvider, ModelResponse
+from paraloop.runtime import AgentRuntime
+from paraloop.sandbox import (
     LocalProcessSandbox,
     ManagedCommandStatus,
     SandboxCleanupError,
     SandboxError,
 )
-from patchloop.sqlite_support import connect
-from patchloop.tools import PermissionLevel, RunTestsTool, ToolContext, ToolGateway, ToolPolicy
+from paraloop.sqlite_support import connect
+from paraloop.tools import PermissionLevel, RunTestsTool, ToolContext, ToolGateway, ToolPolicy
 
 
 def _gateway(repository: Path, sandbox: LocalProcessSandbox) -> ToolGateway:
@@ -330,8 +330,8 @@ def test_runtime_exit_cleanup_failure_requires_recovery_without_control(
 
 @pytest.mark.parametrize("stage", ["spawn", "job", "registration"])
 def test_local_process_clears_reservation_after_failed_launch(tmp_path, monkeypatch, stage):
-    from patchloop import sandbox as sandbox_module
-    from patchloop.locking import command_refs
+    from paraloop import sandbox as sandbox_module
+    from paraloop.locking import command_refs
 
     if stage == "job" and os.name != "nt":
         pytest.skip("Windows Job Object failure")
@@ -343,7 +343,7 @@ def test_local_process_clears_reservation_after_failed_launch(tmp_path, monkeypa
         session_id=task.session_id, task_id=task.id, repository=tmp_path, owner_id="runtime"
     )
     sandbox = LocalProcessSandbox()
-    from patchloop.execution.ownership import bind_command_sandbox
+    from paraloop.execution.ownership import bind_command_sandbox
 
     bind_command_sandbox(store, sandbox, owner, lambda: None)
 

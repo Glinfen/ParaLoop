@@ -400,7 +400,7 @@ def test_worker_uses_frozen_provider_catalog_instead_of_host_defaults(
 
     runner = importlib.import_module("run_swe_rebench")
     existing = importlib.import_module("run_swebench")
-    provider = importlib.import_module("patchloop.providers.config")
+    provider = importlib.import_module("paraloop.providers.config")
     monkeypatch.setattr(provider, "DEFAULT_PROVIDER_CONFIG", tmp_path / "missing-home-config.toml")
     monkeypatch.setattr(os, "environ", dict(os.environ))
     (tmp_path / "source").mkdir()
@@ -416,7 +416,7 @@ def test_worker_uses_frozen_provider_catalog_instead_of_host_defaults(
     bindings = []
 
     def run_agent(*args, **kwargs):
-        from patchloop.providers.transport import HttpxTransport
+        from paraloop.providers.transport import HttpxTransport
 
         # Exercise the real constructor's TLS/loopback validation before any network call.
         HttpxTransport(args[4].base_url, config=args[4].transport)

@@ -4,8 +4,8 @@ Rubrics and reviews never enter Runtime or Provider inputs.
 """
 
 from benchmarks.post_stability_common import read, ref, verified_ref
-from patchloop.context.builder import context_block, parse_context_block
-from patchloop.evaluation.swebench import write_json
+from paraloop.context.builder import context_block, parse_context_block
+from paraloop.evaluation.swebench import write_json
 
 REVISION = "compaction-fidelity-v1"
 AGENT_REVISION = "compaction-fidelity-agent-v1"
@@ -91,13 +91,13 @@ def verify_facts(root, case, *, reviewer_type="human"):
         raise ValueError("confirmed canonical facts.json from the authorized reviewer required")
     seen = set()
     source = read(verified_ref(root, case["source"]))
-    from patchloop.context.history import HistoryEntry
-    from patchloop.context.summary_evidence import freeze_sources
-    from patchloop.memory.notes import TaskNoteContentV1
-    from patchloop.providers.base import ModelMessage
+    from paraloop.context.history import HistoryEntry
+    from paraloop.context.summary_evidence import freeze_sources
+    from paraloop.memory.notes import TaskNoteContentV1
+    from paraloop.providers.base import ModelMessage
 
     if source.get("kind") == "runtime_frozen_evidence_v1":
-        from patchloop.context.summary_evidence import EvidenceState, verify_state
+        from paraloop.context.summary_evidence import EvidenceState, verify_state
 
         frozen = EvidenceState.model_validate(source["evidence_state"])
         verify_state(frozen)

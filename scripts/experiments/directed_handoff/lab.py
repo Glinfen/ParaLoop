@@ -19,8 +19,8 @@ from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
-from patchloop.evaluation.retrieval_cny import offpeak_window
-from patchloop.project.models import RECEIPT_MODES, WORK_SHARING_MODES
+from paraloop.evaluation.retrieval_cny import offpeak_window
+from paraloop.project.models import RECEIPT_MODES, WORK_SHARING_MODES
 
 DATA = Path("/data/PatchLoop")
 CLICK = DATA / "parallel-click-20261113"
@@ -93,7 +93,7 @@ def name(root, arm):
 
 
 def prepare(root):
-    if not (root / "code/src/patchloop/project/coordination.py").is_file():
+    if not (root / "code/src/paraloop/project/coordination.py").is_file():
         raise ValueError("deploy the committed feature tree under RUN/code first")
     for file, pin in PINS.items():
         if hashlib.sha256(file.read_bytes()).hexdigest() != pin:
@@ -157,7 +157,7 @@ def prepare(root):
     broker = broker.replace(
         location,
         "        from datetime import UTC, datetime\n"
-        "        from patchloop.evaluation.retrieval_cny import offpeak_window\n"
+        "        from paraloop.evaluation.retrieval_cny import offpeak_window\n"
         "        if not offpeak_window(datetime.now(UTC), 1200):\n"
         '            self.send_error(503, "off-peak window too short");return\n' + location,
     )
@@ -346,7 +346,7 @@ def make(root, case, mode):
         container,
         "/pilot/runtime/bin/python",
         "-c",
-        "import patchloop.project.coordination as c;print(c.__file__)",
+        "import paraloop.project.coordination as c;print(c.__file__)",
     )
     assert feature.startswith("/pilot/code/src/")
     save(

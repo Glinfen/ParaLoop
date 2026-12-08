@@ -3,17 +3,17 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.domain import ErrorKind, ToolCall
-from patchloop.intelligence import RepositoryIndexer
-from patchloop.runtime import SYSTEM_PROMPT
-from patchloop.sandbox import (
+from paraloop.domain import ErrorKind, ToolCall
+from paraloop.intelligence import RepositoryIndexer
+from paraloop.runtime import SYSTEM_PROMPT
+from paraloop.sandbox import (
     LocalProcessSandbox,
     SandboxInterruptedError,
     SandboxResult,
     SandboxTimeoutError,
 )
-from patchloop.sandbox_output import CapturedOutput
-from patchloop.tools import (
+from paraloop.sandbox_output import CapturedOutput
+from paraloop.tools import (
     ApplyPatchTool,
     CreateFileTool,
     GetDiffTool,
@@ -84,8 +84,8 @@ def test_search_text_accepts_a_single_file_scope(tmp_path, bounded):
 
 
 def test_bounded_read_presentation_never_skips_an_unfit_middle_line(tmp_path):
-    from patchloop.context.tool_batch import bound_tool_batch
-    from patchloop.security import SecretRedactor
+    from paraloop.context.tool_batch import bound_tool_batch
+    from paraloop.security import SecretRedactor
 
     repository = make_repository(tmp_path)
     (repository / "sample.txt").write_text("first\n" + "x" * 900 + "\nlast", encoding="utf-8")
@@ -112,7 +112,7 @@ def test_bounded_read_presentation_never_skips_an_unfit_middle_line(tmp_path):
 def test_read_and_search_share_the_indexed_file_version_after_redaction(tmp_path, newline):
     import hashlib
 
-    from patchloop.intelligence import RepositoryIndexer
+    from paraloop.intelligence import RepositoryIndexer
 
     repository = make_repository(tmp_path)
     path = repository / "src" / "versioned.py"
@@ -159,8 +159,8 @@ def test_readonly_path_globs_find_immediate_and_nested_files(tmp_path, pattern):
 
 
 def test_bounded_read_fits_a_moderate_function_without_losing_its_middle(tmp_path):
-    from patchloop.context.tool_batch import bound_tool_batch
-    from patchloop.security import SecretRedactor
+    from paraloop.context.tool_batch import bound_tool_batch
+    from paraloop.security import SecretRedactor
 
     repository = make_repository(tmp_path)
     lines = [f"    value_{i} = input_value + {i}" for i in range(40)]
@@ -332,8 +332,8 @@ def test_bounded_list_preserves_count_and_capture(tmp_path):
 
 
 def test_bounded_complete_search_does_not_claim_display_loss(tmp_path):
-    from patchloop.context.tool_batch import bound_tool_batch
-    from patchloop.security import SecretRedactor
+    from paraloop.context.tool_batch import bound_tool_batch
+    from paraloop.security import SecretRedactor
 
     repository = make_repository(tmp_path)
     (repository / "small.txt").write_text("unique needle\nother needle", encoding="utf-8")
@@ -842,10 +842,10 @@ def test_execute_tool_fails_closed_when_sandbox_is_missing(tmp_path: Path) -> No
 
 
 def test_harness_reallocation_preserves_lines_receipts_and_is_idempotent():
-    from patchloop.context.engine import ContextEngine
-    from patchloop.context.tool_batch import bound_tool_batch, rebound_tool_batch
-    from patchloop.domain import ToolResult
-    from patchloop.security import SecretRedactor
+    from paraloop.context.engine import ContextEngine
+    from paraloop.context.tool_batch import bound_tool_batch, rebound_tool_batch
+    from paraloop.domain import ToolResult
+    from paraloop.security import SecretRedactor
 
     results = [
         ToolResult(
@@ -889,9 +889,9 @@ def test_harness_reallocation_preserves_lines_receipts_and_is_idempotent():
 def test_command_batch_preserves_source_truncation(
     tool_name, source_truncated, trim_body, head_tail
 ):
-    from patchloop.context.tool_batch import bound_tool_batch, rebound_tool_batch
-    from patchloop.domain import ToolResult
-    from patchloop.security import SecretRedactor
+    from paraloop.context.tool_batch import bound_tool_batch, rebound_tool_batch
+    from paraloop.domain import ToolResult
+    from paraloop.security import SecretRedactor
 
     result = ToolResult(
         call_id="command",
@@ -950,8 +950,8 @@ def test_command_batch_preserves_source_truncation(
 def test_general_command_dispatch_requires_claim_and_keeps_exact_argv(tmp_path, monkeypatch, argv):
     from types import SimpleNamespace
 
-    import patchloop.tools.execute as execute
-    from patchloop.sandbox import DockerSandbox, DockerSandboxConfig
+    import paraloop.tools.execute as execute
+    from paraloop.sandbox import DockerSandbox, DockerSandboxConfig
 
     sandbox = DockerSandbox(DockerSandboxConfig(user="1000:1000"))
     monkeypatch.setattr(sandbox, "_resolve_image_id", lambda: "sha256:fixture")
@@ -1038,7 +1038,7 @@ def test_post_edit_unchanged_and_checker_error_do_not_fail_write(tmp_path, monke
         "task", ToolCall(name="write_file", arguments={"path": "a.py", "content": "unchanged"})
     )
     assert result.post_edit_diagnostics.reason == "unchanged"
-    from patchloop.tools import syntax
+    from paraloop.tools import syntax
 
     def broken(*args, **kwargs):
         raise RuntimeError("internal failure")
@@ -1055,9 +1055,9 @@ def test_post_edit_unchanged_and_checker_error_do_not_fail_write(tmp_path, monke
 def test_command_workdir_schema_approval_fingerprint_and_execution(
     tmp_path, monkeypatch, benchmark
 ):
-    from patchloop.evaluation.swebench import SWEBenchSandbox
-    from patchloop.sandbox import DockerSandbox, DockerSandboxConfig
-    from patchloop.tools.execute import WorkdirCommandInput
+    from paraloop.evaluation.swebench import SWEBenchSandbox
+    from paraloop.sandbox import DockerSandbox, DockerSandboxConfig
+    from paraloop.tools.execute import WorkdirCommandInput
 
     (tmp_path / "sub folder").mkdir()
     sandbox_type = SWEBenchSandbox if benchmark else DockerSandbox
@@ -1105,7 +1105,7 @@ def test_command_workdir_schema_approval_fingerprint_and_execution(
         "t", ToolCall(name="run_command", arguments=root.model_dump()), approval_consumed=True
     )
     assert root_result.validation.effective_cwd == command_root
-    from patchloop.verification import verification_summary
+    from paraloop.verification import verification_summary
 
     summary = verification_summary([result, root_result])
     assert len(summary["observations"]) == 2
@@ -1113,9 +1113,9 @@ def test_command_workdir_schema_approval_fingerprint_and_execution(
 
 @pytest.mark.parametrize("termination", ["normal", "nonzero", "oom", "timeout", "cancel"])
 def test_head_tail_command_history_keeps_independent_display_fragment(tmp_path, termination):
-    from patchloop.context.engine import ContextEngine
-    from patchloop.context.tool_batch import bound_tool_batch, rebound_tool_batch
-    from patchloop.security import SecretRedactor
+    from paraloop.context.engine import ContextEngine
+    from paraloop.context.tool_batch import bound_tool_batch, rebound_tool_batch
+    from paraloop.security import SecretRedactor
 
     capture = CapturedOutput(
         stdout_head="FIRST" + "x" * 8000,

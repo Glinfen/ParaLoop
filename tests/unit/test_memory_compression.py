@@ -3,8 +3,8 @@ import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from patchloop.domain import Task
-from patchloop.memory import (
+from paraloop.domain import Task
+from paraloop.memory import (
     CompressionLevel,
     CompressionOperation,
     MemoryCompressor,
@@ -14,7 +14,7 @@ from patchloop.memory import (
     MemorySourceKind,
     MemoryStatus,
 )
-from patchloop.persistence import SQLiteStore
+from paraloop.persistence import SQLiteStore
 
 NOW = datetime(2026, 8, 30, tzinfo=UTC)
 

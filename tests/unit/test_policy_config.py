@@ -4,11 +4,11 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-import patchloop.cli as cli
-from patchloop.domain import Task
-from patchloop.execution.policy import PolicyAction, PolicyEngine, PolicyRuleEffect
-from patchloop.execution.policy_config import PolicyConfigurationError, load_policy_configuration
-from patchloop.tools import ReplaceTextTool, ToolContext
+import paraloop.cli as cli
+from paraloop.domain import Task
+from paraloop.execution.policy import PolicyAction, PolicyEngine, PolicyRuleEffect
+from paraloop.execution.policy_config import PolicyConfigurationError, load_policy_configuration
+from paraloop.tools import ReplaceTextTool, ToolContext
 
 
 def config(path: Path, **overrides: object) -> None:
@@ -74,6 +74,16 @@ def test_invalid_or_forged_rules_fail_closed(tmp_path: Path, entry: dict[str, ob
     )
     with pytest.raises(PolicyConfigurationError):
         load_policy_configuration(tmp_path)
+
+
+@pytest.mark.parametrize("prefix", ["PARALOOP", "PATCHLOOP"])
+def test_policy_environment_names(tmp_path: Path, monkeypatch, prefix: str) -> None:
+    for source in ("system", "user"):
+        path = tmp_path / f"{source}.json"
+        config(path)
+        monkeypatch.setenv(f"{prefix}_{source.upper()}_POLICY", str(path))
+    snapshot = load_policy_configuration(tmp_path)
+    assert [rule.source for rule in snapshot.rules] == ["system", "user"]
 
 
 def test_system_deny_survives_project_allow(tmp_path: Path) -> None:

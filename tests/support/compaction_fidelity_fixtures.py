@@ -3,10 +3,10 @@
 import json
 from pathlib import Path
 
-from patchloop.context.history import HistoryEntry, content_hash, history_id
-from patchloop.context.summary_evidence import PROMPT_VERSION, freeze_sources
-from patchloop.domain import utc_now
-from patchloop.providers.base import ModelMessage
+from paraloop.context.history import HistoryEntry, content_hash, history_id
+from paraloop.context.summary_evidence import PROMPT_VERSION, freeze_sources
+from paraloop.domain import utc_now
+from paraloop.providers.base import ModelMessage
 from tests.support.tiered_fixtures import config, response, setup_runtime
 
 FIXTURES = Path(__file__).parents[1] / "fixtures" / "compaction_fidelity"
@@ -62,9 +62,9 @@ def evidence_response(value=None, tier="small"):
 
 
 def setup_evidence_runtime(tmp_path, candidates, *, runtime_class=None, reader=True):
-    from patchloop.tools import ToolContext, ToolGateway
-    from patchloop.tools.history import ReadHistoryTool
-    from patchloop.tools.readonly import ReadFileTool
+    from paraloop.tools import ToolContext, ToolGateway
+    from paraloop.tools.history import ReadHistoryTool
+    from paraloop.tools.readonly import ReadFileTool
 
     runtime, task, provider, store = setup_runtime(
         tmp_path,

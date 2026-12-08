@@ -11,20 +11,20 @@ import json
 from pathlib import Path
 
 from benchmarks.working_result_report import report as layered_report
-from patchloop.compaction_config import tiered_experiment_profile
-from patchloop.domain import Plan, PlanItem, StepStatus, Task, TaskBudget, TaskExecutionConfig
-from patchloop.events import EventLogger
-from patchloop.persistence import SQLiteStore
-from patchloop.providers.config import CredentialResolver
-from patchloop.providers.contracts import ProviderBinding
-from patchloop.providers.factory import ProviderFactory
-from patchloop.providers.transport import HttpxTransport
-from patchloop.runtime import AgentRuntime
-from patchloop.security import SecretRedactor
-from patchloop.tools import ReadFileTool, ToolContext, ToolGateway
-from patchloop.tools.history import ReadHistoryTool
-from patchloop.tools.notes import WriteTaskNoteTool
-from patchloop.tools.plan import RewriteTodoListTool, UpdateTodoStatusTool
+from paraloop.compaction_config import tiered_experiment_profile
+from paraloop.domain import Plan, PlanItem, StepStatus, Task, TaskBudget, TaskExecutionConfig
+from paraloop.events import EventLogger
+from paraloop.persistence import SQLiteStore
+from paraloop.providers.config import CredentialResolver
+from paraloop.providers.contracts import ProviderBinding
+from paraloop.providers.factory import ProviderFactory
+from paraloop.providers.transport import HttpxTransport
+from paraloop.runtime import AgentRuntime
+from paraloop.security import SecretRedactor
+from paraloop.tools import ReadFileTool, ToolContext, ToolGateway
+from paraloop.tools.history import ReadHistoryTool
+from paraloop.tools.notes import WriteTaskNoteTool
+from paraloop.tools.plan import RewriteTodoListTool, UpdateTodoStatusTool
 
 
 def write_new(path: Path, value) -> None:

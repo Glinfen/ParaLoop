@@ -2,15 +2,15 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from patchloop.domain import Task, TaskRuntimeCondition
-from patchloop.execution.models import (
+from paraloop.domain import Task, TaskRuntimeCondition
+from paraloop.execution.models import (
     Effect,
     EffectStatus,
     Execution,
     RecoveryDisposition,
     RecoveryDispositionKind,
 )
-from patchloop.persistence_contracts import (
+from paraloop.persistence_contracts import (
     EffectIdentityConflict,
     InputRevisionConflict,
     LeaseConflict,
@@ -19,7 +19,7 @@ from patchloop.persistence_contracts import (
     StaleVersion,
     SubmissionConflict,
 )
-from patchloop.session.models import Session, Turn, TurnRole
+from paraloop.session.models import Session, Turn, TurnRole
 from tests.support.fake_store import FakeStore
 
 

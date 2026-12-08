@@ -9,7 +9,7 @@ from pathlib import Path
 
 from pydantic import TypeAdapter
 
-from patchloop.evaluation.retrieval_experiment import (
+from paraloop.evaluation.retrieval_experiment import (
     OfflineGold,
     OfflineResult,
     OfflineTask,
@@ -18,7 +18,7 @@ from patchloop.evaluation.retrieval_experiment import (
     _interleave,
     load_snapshot,
 )
-from patchloop.intelligence.search import RepositorySearch
+from paraloop.intelligence.search import RepositorySearch
 
 
 def diagnose(root: Path, run_path: Path) -> Path:

@@ -8,17 +8,17 @@ from pathlib import Path
 
 from benchmarks.post_stability_common import digest, read
 from benchmarks.tiered_compaction_experiment import check_framework, prepare_framework
-from patchloop.compaction_config import TieredCompactionConfig
-from patchloop.context.fragments import FragmentEvidenceState, build_catalog
-from patchloop.context.history import content_hash
-from patchloop.context.reduction import plan_reduction, reduction_probe_report
-from patchloop.evaluation.swebench import write_json
-from patchloop.providers.base import ModelMessage, ProviderRequest, ToolSpec
-from patchloop.providers.contracts import ProviderBinding, ProviderContinuation
+from paraloop.compaction_config import TieredCompactionConfig
+from paraloop.context.fragments import FragmentEvidenceState, build_catalog
+from paraloop.context.history import content_hash
+from paraloop.context.reduction import plan_reduction, reduction_probe_report
+from paraloop.evaluation.swebench import write_json
+from paraloop.providers.base import ModelMessage, ProviderRequest, ToolSpec
+from paraloop.providers.contracts import ProviderBinding, ProviderContinuation
 
 
 def export_probe(output: Path):
-    from patchloop.compaction_config import tiered_experiment_profile
+    from paraloop.compaction_config import tiered_experiment_profile
     from tests.unit.test_context_reduction import reduction_fixture
 
     output = output.resolve()

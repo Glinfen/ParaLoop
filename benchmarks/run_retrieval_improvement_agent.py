@@ -18,23 +18,23 @@ from pydantic import SecretStr
 from benchmarks.post_stability_common import TIERED_REVISIONS
 from benchmarks.run_retrieval_agent import _result_row
 from benchmarks.run_retrieval_improvement import identity_errors
-from patchloop.domain import TaskBudget
-from patchloop.evaluation.manifest import repository_tree_sha256
-from patchloop.evaluation.retrieval_agent import run_agent_trial
-from patchloop.evaluation.retrieval_cny import CNY_RATES, CnyTrialProvider, offpeak_window
-from patchloop.evaluation.retrieval_improvement import batch_gate, draft_schedule
-from patchloop.evaluation.retrieval_lock import source_digest
-from patchloop.evaluation.retrieval_scoring import (
+from paraloop.domain import TaskBudget
+from paraloop.evaluation.manifest import repository_tree_sha256
+from paraloop.evaluation.retrieval_agent import run_agent_trial
+from paraloop.evaluation.retrieval_cny import CNY_RATES, CnyTrialProvider, offpeak_window
+from paraloop.evaluation.retrieval_improvement import batch_gate, draft_schedule
+from paraloop.evaluation.retrieval_lock import source_digest
+from paraloop.evaluation.retrieval_scoring import (
     assess_trial,
     committed_visibility,
     stage_assessment,
 )
-from patchloop.evaluation.swebench import EvaluationBudgetLedger, write_json
-from patchloop.events import EventLogger
-from patchloop.providers.base import ModelUsage
-from patchloop.providers.config import ProfileResolver
-from patchloop.providers.factory import ProviderFactory
-from patchloop.providers.transport import HttpxTransport
+from paraloop.evaluation.swebench import EvaluationBudgetLedger, write_json
+from paraloop.events import EventLogger
+from paraloop.providers.base import ModelUsage
+from paraloop.providers.config import ProfileResolver
+from paraloop.providers.factory import ProviderFactory
+from paraloop.providers.transport import HttpxTransport
 
 
 def trial_identity(item, *, v2=False, v3=False):
@@ -49,8 +49,8 @@ def trial_identity(item, *, v2=False, v3=False):
 
 def compression_protocol(*, revision=None, profile=None):
     if revision in TIERED_REVISIONS:
-        from patchloop.compaction_config import tiered_experiment_profile
-        from patchloop.context.tiered import SYSTEM_TEMPLATE, system_instruction, template_hash
+        from paraloop.compaction_config import tiered_experiment_profile
+        from paraloop.context.tiered import SYSTEM_TEMPLATE, system_instruction, template_hash
 
         config = tiered_experiment_profile(profile)
         return {
@@ -65,8 +65,8 @@ def compression_protocol(*, revision=None, profile=None):
             "maximum_selection_requests": 1,
             "maximum_summary_requests": 3,
         }
-    from patchloop.context.compaction import REPAIR_INSTRUCTION, SUMMARY_REPAIR_INSTRUCTION
-    from patchloop.context.models import ContextCompactionIntent
+    from paraloop.context.compaction import REPAIR_INSTRUCTION, SUMMARY_REPAIR_INSTRUCTION
+    from paraloop.context.models import ContextCompactionIntent
 
     return {
         "policy": "summary_repair_v1",

@@ -6,11 +6,11 @@ from pathlib import Path
 import pytest
 
 from benchmarks.harness_baseline_smoke import run, scenario_files
-from patchloop.domain import ToolCall
-from patchloop.execution.model_calls import binding_for_provider
-from patchloop.providers import FakeProvider, ModelResponse, ModelUsage
-from patchloop.providers.contracts import ProviderBinding
-from patchloop.runtime import AgentRuntime
+from paraloop.domain import ToolCall
+from paraloop.execution.model_calls import binding_for_provider
+from paraloop.providers import FakeProvider, ModelResponse, ModelUsage
+from paraloop.providers.contracts import ProviderBinding
+from paraloop.runtime import AgentRuntime
 from tests.support.runtime_hooks import intercept_model_calls
 
 
@@ -100,19 +100,19 @@ def test_live_runner_requires_compaction_and_reuses_durable_summary(
 def test_eight_reads_rebudget_and_resume_without_reexecution(
     tmp_path, monkeypatch, soft_mid, interrupt
 ):
-    from patchloop.context.engine import ContextEngine
-    from patchloop.domain import (
+    from paraloop.context.engine import ContextEngine
+    from paraloop.domain import (
         PromptCacheLayout,
         Task,
         TaskBudget,
         TaskExecutionConfig,
         TaskStatus,
     )
-    from patchloop.events import EventLogger
-    from patchloop.persistence import SQLiteStore
-    from patchloop.prompt_cache.coordinator import compute_prefix_budget
-    from patchloop.tools import ReadFileTool, ToolContext, ToolGateway
-    from patchloop.tools.history import ReadHistoryTool
+    from paraloop.events import EventLogger
+    from paraloop.persistence import SQLiteStore
+    from paraloop.prompt_cache.coordinator import compute_prefix_budget
+    from paraloop.tools import ReadFileTool, ToolContext, ToolGateway
+    from paraloop.tools.history import ReadHistoryTool
 
     text = "".join(f"line {i:04}: " + "evidence " * 12 + "\n" for i in range(300))
     for i in range(8):
@@ -146,7 +146,7 @@ def test_eight_reads_rebudget_and_resume_without_reexecution(
 
     monkeypatch.setattr(gateway, "execute", counted)
     if interrupt == "committed":
-        import patchloop.context.service as module
+        import paraloop.context.service as module
 
         bound = module.bound_tool_batch
 
@@ -233,17 +233,17 @@ def test_eight_reads_rebudget_and_resume_without_reexecution(
 def test_irreducible_batch_pauses_without_summary_request(
     tmp_path, root_repeats, action_text, reason
 ):
-    from patchloop.domain import (
+    from paraloop.domain import (
         PromptCacheLayout,
         Task,
         TaskBudget,
         TaskExecutionConfig,
         TaskStatus,
     )
-    from patchloop.events import EventLogger
-    from patchloop.persistence import SQLiteStore
-    from patchloop.tools import ReadFileTool, ToolContext, ToolGateway
-    from patchloop.tools.history import ReadHistoryTool
+    from paraloop.events import EventLogger
+    from paraloop.persistence import SQLiteStore
+    from paraloop.tools import ReadFileTool, ToolContext, ToolGateway
+    from paraloop.tools.history import ReadHistoryTool
 
     for i in range(8):
         (tmp_path / f"large-{i}.txt").write_text("evidence " * 12 + "\n" + "line\n" * 900)

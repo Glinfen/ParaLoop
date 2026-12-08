@@ -77,8 +77,8 @@ def capture(source_root, output):
     sys.path[:0] = [str(source_root / "src"), str(ROOT)]
     import pytest
 
-    import patchloop
-    from patchloop.runtime import AgentRuntime
+    import paraloop
+    from paraloop.runtime import AgentRuntime
     from tests.integration.test_runtime_equivalence import capture_runtime_trace
     from tests.support.runtime_boundary_scenarios import (
         boundary_trace,
@@ -86,7 +86,7 @@ def capture(source_root, output):
     )
     from tests.support.runtime_equivalence import freeze_runtime_sources
 
-    assert Path(patchloop.__file__).resolve().is_relative_to(source_root)
+    assert Path(paraloop.__file__).resolve().is_relative_to(source_root)
     for scenario in SCENARIOS:
         with (
             tempfile.TemporaryDirectory(dir=output) as directory,
@@ -110,8 +110,16 @@ def capture(source_root, output):
                 )
             fixture = ROOT / f"tests/fixtures/runtime_equivalence/{scenario}.json"
             expected = json.loads(fixture.read_text("utf-8"))
-            # The layered_harness fixture intentionally records an existing failed task.
-            assert observed["task"]["status"] == expected["task"]["status"]
+            # As in test_frozen_boundary_trace, an interrupted write now gets an
+            # uncertain receipt and the model finishes without repeating the write.
+            if scenario == "transaction_before":
+                assert observed["task"]["status"] == "completed"
+                assert observed["task"]["result"] == "Finished."
+                (receipt,) = observed["results"]
+                assert not receipt["success"]
+                assert receipt["recovery_source"] == "interrupted_unknown"
+            else:
+                assert observed["task"]["status"] == expected["task"]["status"]
             write_json(output / f"{scenario}.raw.json", observed)
             write_json(output / f"{scenario}.json", normalize_timeout(observed))
 
@@ -133,14 +141,15 @@ def main():
     baseline = args.baseline.resolve()
     manifest_path = baseline / "source-manifest.json"
     manifest = json.loads(manifest_path.read_text("utf-8"))
+    package = "paraloop" if (baseline / "source/src/paraloop").is_dir() else "patchloop"
     baseline_files = {
         name: digest
         for name, digest in manifest["files"].items()
-        if name.startswith("src/patchloop/")
+        if name.startswith(f"src/{package}/")
     }
     actual_names = {
         path.relative_to(baseline / "source").as_posix()
-        for path in (baseline / "source/src/patchloop").rglob("*.py")
+        for path in (baseline / "source/src" / package).rglob("*.py")
     }
     if not baseline_files or actual_names != set(baseline_files):
         raise ValueError("baseline source inventory does not match its manifest")
@@ -149,7 +158,7 @@ def main():
             raise ValueError(f"archived source hash mismatch: {name}")
     current_files = {
         path.relative_to(ROOT).as_posix(): sha256(path)
-        for path in sorted((ROOT / "src/patchloop").rglob("*.py"))
+        for path in sorted((ROOT / "src/paraloop").rglob("*.py"))
     }
     harness_paths = [
         Path(__file__).resolve(),
@@ -186,11 +195,24 @@ def main():
     for label, source in (("baseline", baseline / "source"), ("current", snapshot)):
         destination = output / label
         destination.mkdir()
+        driver = Path(__file__).resolve()
+        if label == "baseline" and package == "patchloop":
+            # Adapt only the test harness imports. Never rewrite the verified source archive.
+            legacy = output / "legacy-harness"
+            for path in harness_paths:
+                target = legacy / path.relative_to(ROOT)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                data = path.read_bytes()
+                if path.suffix == ".py":
+                    data = data.replace(b"paraloop.", b"patchloop.")
+                    data = data.replace(b"import paraloop", b"import patchloop")
+                target.write_bytes(data)
+            driver = legacy / driver.relative_to(ROOT)
         subprocess.run(
             [
                 sys.executable,
                 "-B",
-                str(Path(__file__).resolve()),
+                str(driver),
                 "--capture-source",
                 str(source),
                 "--output",

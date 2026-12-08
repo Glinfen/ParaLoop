@@ -3,17 +3,17 @@ from pathlib import Path
 
 import pytest
 
-import patchloop.persistence.task_mutations as task_mutations
-from patchloop.context.builder import ContextBuilder, parse_context_block
-from patchloop.context.engine import ContextEngine
-from patchloop.context.history import HistoryPage, content_hash
-from patchloop.context.models import ContextPublicationSnapshot, ExecutionStateV1
-from patchloop.domain import Task, TaskExecutionConfig, ToolCall, ToolResult
-from patchloop.memory.notes import TaskNoteContentV1
-from patchloop.persistence import SQLiteStore, connect_write
-from patchloop.providers.base import ModelMessage
-from patchloop.tools import ReadHistoryTool, ToolContext, ToolGateway, WriteTaskNoteTool
-from patchloop.tools.notes import WriteTaskNoteInput
+import paraloop.persistence.task_mutations as task_mutations
+from paraloop.context.builder import ContextBuilder, parse_context_block
+from paraloop.context.engine import ContextEngine
+from paraloop.context.history import HistoryPage, content_hash
+from paraloop.context.models import ContextPublicationSnapshot, ExecutionStateV1
+from paraloop.domain import Task, TaskExecutionConfig, ToolCall, ToolResult
+from paraloop.memory.notes import TaskNoteContentV1
+from paraloop.persistence import SQLiteStore, connect_write
+from paraloop.providers.base import ModelMessage
+from paraloop.tools import ReadHistoryTool, ToolContext, ToolGateway, WriteTaskNoteTool
+from paraloop.tools.notes import WriteTaskNoteInput
 
 
 def _task(repository: Path) -> Task:
@@ -85,7 +85,7 @@ def test_note_revision_archive_scope_and_old_body_readback(tmp_path: Path) -> No
 
 
 def test_archived_note_publishes_notice_only_when_old_revision_was_exposed() -> None:
-    from patchloop.memory.notes import TaskNoteContentV1
+    from paraloop.memory.notes import TaskNoteContentV1
 
     builder = ContextBuilder(ordinary_limit=2_400)
     root = [
@@ -150,7 +150,7 @@ def test_explicit_successful_tool_source_marks_only_evidence_link_supported(
 
 
 def test_note_uses_task_local_tool_numbers_and_recovers_from_bad_sources(tmp_path, monkeypatch):
-    from patchloop.execution.ownership import ExecutionOwnershipManager
+    from paraloop.execution.ownership import ExecutionOwnershipManager
 
     monkeypatch.setenv("PATCHLOOP_LOCK_DIR", str(tmp_path / "locks"))
     store = SQLiteStore(tmp_path / "state.db")
@@ -185,7 +185,7 @@ def test_note_uses_task_local_tool_numbers_and_recovers_from_bad_sources(tmp_pat
 
 
 def test_on_demand_index_is_bounded_and_unchanged_bodies_are_not_republished():
-    from patchloop.memory.notes import TaskNoteContentV1
+    from paraloop.memory.notes import TaskNoteContentV1
 
     notes = [
         TaskNoteContentV1(note_id=f"note-{i}", kind="decision", text="large detail " * 150)
@@ -225,8 +225,8 @@ def test_on_demand_index_is_bounded_and_unchanged_bodies_are_not_republished():
 
 
 def test_on_demand_short_related_note_and_invalidation_notice():
-    from patchloop.context.models import ExecutionTodoV1
-    from patchloop.memory.notes import TaskNoteContentV1
+    from paraloop.context.models import ExecutionTodoV1
+    from paraloop.memory.notes import TaskNoteContentV1
 
     note = TaskNoteContentV1(
         note_id="decision",
@@ -271,7 +271,7 @@ def test_on_demand_short_related_note_and_invalidation_notice():
 
 
 def test_on_demand_optional_tag_and_paginated_legacy_revision_readback(tmp_path):
-    from patchloop.memory.notes import file_hash
+    from paraloop.memory.notes import file_hash
 
     repository = tmp_path / "repo"
     repository.mkdir()

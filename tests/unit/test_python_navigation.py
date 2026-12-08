@@ -5,11 +5,11 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.domain import TaskExecutionConfig, ToolCall
-from patchloop.execution.policy import PolicyRule
-from patchloop.intelligence import jedi_navigation as navigation
-from patchloop.intelligence.jedi_navigation import Query, probe
-from patchloop.tools import NavigatePythonTool, ReadFileTool, ToolContext, ToolGateway, ToolPolicy
+from paraloop.domain import TaskExecutionConfig, ToolCall
+from paraloop.execution.policy import PolicyRule
+from paraloop.intelligence import jedi_navigation as navigation
+from paraloop.intelligence.jedi_navigation import Query, probe
+from paraloop.tools import NavigatePythonTool, ReadFileTool, ToolContext, ToolGateway, ToolPolicy
 
 
 def source(root):
@@ -61,7 +61,7 @@ def test_navigation_indirect_file_deny_prevents_worker(tmp_path, monkeypatch, ve
         ),
     )
     monkeypatch.setattr(
-        "patchloop.tools.navigation.probe", lambda *a, **kw: pytest.fail("worker started")
+        "paraloop.tools.navigation.probe", lambda *a, **kw: pytest.fail("worker started")
     )
     result = ToolGateway(context, [NavigatePythonTool()], policy=policy).execute(
         "task", ToolCall(id="nav", name="navigate_python", arguments=query.model_dump())
@@ -153,7 +153,7 @@ def test_missing_dependency_is_explicit(monkeypatch, tmp_path):
 def test_navigation_failures_do_not_block_read_fallback(tmp_path, monkeypatch, status):
     query = source(tmp_path)
     monkeypatch.setattr(
-        "patchloop.tools.navigation.probe",
+        "paraloop.tools.navigation.probe",
         lambda *a, **kw: {
             "status": status,
             "reason": status,

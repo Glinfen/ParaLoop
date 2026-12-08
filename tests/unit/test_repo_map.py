@@ -7,13 +7,13 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.domain import ToolCall
-from patchloop.intelligence.index import RepositoryIndexer
-from patchloop.intelligence.repo_map import build_repo_map
-from patchloop.intelligence.search import RepositorySearch
-from patchloop.tools.base import ToolContext
-from patchloop.tools.gateway import ToolGateway
-from patchloop.tools.intelligence import ExperimentSearchCodeTool, GetRepoMapTool
+from paraloop.domain import ToolCall
+from paraloop.intelligence.index import RepositoryIndexer
+from paraloop.intelligence.repo_map import build_repo_map
+from paraloop.intelligence.search import RepositorySearch
+from paraloop.tools.base import ToolContext
+from paraloop.tools.gateway import ToolGateway
+from paraloop.tools.intelligence import ExperimentSearchCodeTool, GetRepoMapTool
 
 
 def test_repo_map_scope_budget_and_orientation(tmp_path: Path) -> None:

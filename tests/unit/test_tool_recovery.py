@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from patchloop.domain import (
+from paraloop.domain import (
     ArgumentFailureDetails,
     EditMatchDetails,
     ErrorKind,
@@ -10,7 +10,7 @@ from patchloop.domain import (
     ToolFailureV1,
     ToolResult,
 )
-from patchloop.execution.tool_feedback import (
+from paraloop.execution.tool_feedback import (
     RecoveryEvidenceV1,
     ToolRecoveryStateV1,
     observe_committed_result,

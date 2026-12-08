@@ -6,14 +6,14 @@ import os
 
 import pytest
 
-from patchloop.context.history import history_id
-from patchloop.context.tool_batch import bound_tool_batch
-from patchloop.domain import TaskBudget, TaskExecutionConfig, ToolResult
-from patchloop.evaluation.retrieval_scoring import committed_visibility
-from patchloop.intelligence import RepositoryIndexer, RepositorySearch
-from patchloop.intelligence.cache import RepositorySearchSession
-from patchloop.intelligence.index import RepositoryChangedError
-from patchloop.security import SecretRedactor
+from paraloop.context.history import history_id
+from paraloop.context.tool_batch import bound_tool_batch
+from paraloop.domain import TaskBudget, TaskExecutionConfig, ToolResult
+from paraloop.evaluation.retrieval_scoring import committed_visibility
+from paraloop.intelligence import RepositoryIndexer, RepositorySearch
+from paraloop.intelligence.cache import RepositorySearchSession
+from paraloop.intelligence.index import RepositoryChangedError
+from paraloop.security import SecretRedactor
 
 
 def test_warm_session_never_builds_ast_and_invalidates_same_stat(tmp_path, monkeypatch):
@@ -289,7 +289,7 @@ def test_python_coverage_negatives_and_scope_errors_are_explicit(tmp_path):
 
 
 def test_session_switch_rejects_frozen_drift_and_rebuilds_unknown_cache(tmp_path):
-    from patchloop.evaluation.manifest import repository_tree_sha256
+    from paraloop.evaluation.manifest import repository_tree_sha256
 
     first = tmp_path / "one"
     second = tmp_path / "two"
@@ -314,7 +314,7 @@ def test_session_switch_rejects_frozen_drift_and_rebuilds_unknown_cache(tmp_path
 def test_ledger_deduplicates_and_unknowns_keep_full_reservation(tmp_path):
     from decimal import Decimal
 
-    from patchloop.evaluation.retrieval_improvement import aggregate_ledgers, batch_gate
+    from paraloop.evaluation.retrieval_improvement import aggregate_ledgers, batch_gate
 
     a = tmp_path / "a.json"
     b = tmp_path / "b.json"
@@ -336,7 +336,7 @@ def test_ledger_deduplicates_and_unknowns_keep_full_reservation(tmp_path):
 
 
 def test_history_offset_maps_only_complete_numbered_rows_with_escapes():
-    from patchloop.tools.history import visible_source_output
+    from paraloop.tools.history import visible_source_output
 
     output = '98: earlier\n99: 中文 "quoted" \\ path\n100: later\n'
     content = json.dumps({"tool_name": "read_file", "output": output}, ensure_ascii=False)

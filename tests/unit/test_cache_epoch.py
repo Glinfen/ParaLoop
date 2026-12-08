@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from patchloop.prompt_cache import (
+from paraloop.prompt_cache import (
     BALANCED_COMPRESSION_INSTRUCTION_VERSION,
     COMPRESSION_INSTRUCTION,
     SUMMARY_PREFIX,
@@ -13,7 +13,7 @@ from patchloop.prompt_cache import (
     compression_instruction,
     validate_compression_summary,
 )
-from patchloop.providers import ModelMessage, ToolSpec
+from paraloop.providers import ModelMessage, ToolSpec
 
 
 def _history() -> list[ModelMessage]:

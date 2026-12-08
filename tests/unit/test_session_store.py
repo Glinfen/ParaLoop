@@ -18,11 +18,11 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.domain import Task, TaskRuntimeCondition, TaskStatus
-from patchloop.persistence import SQLiteStore
-from patchloop.persistence_contracts import LeaseConflict, StaleVersion, SubmissionConflict
-from patchloop.session.models import Session, Turn, TurnRole
-from patchloop.sqlite_support import connect
+from paraloop.domain import Task, TaskRuntimeCondition, TaskStatus
+from paraloop.persistence import SQLiteStore
+from paraloop.persistence_contracts import LeaseConflict, StaleVersion, SubmissionConflict
+from paraloop.session.models import Session, Turn, TurnRole
+from paraloop.sqlite_support import connect
 from tests.support.fake_store import FakeStore
 
 SESSION_RUNTIME_TABLES = {

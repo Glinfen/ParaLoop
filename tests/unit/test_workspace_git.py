@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.workspace.git import (
+from paraloop.workspace.git import (
     GitAdapter,
     GitCommandError,
     GitError,
@@ -73,6 +73,15 @@ def test_worktree_gitfile_and_source_isolation(repository: Path, tmp_path: Path)
     (target / "tracked.txt").write_text("baseline\n")
     adapter.remove_worktree(repository, target)
     assert not target.exists()
+
+
+@pytest.mark.parametrize("branch", ["paraloop/task", "patchloop/task"])
+def test_managed_branch_names(repository: Path, branch: str) -> None:
+    adapter = GitAdapter()
+    target = repository / "isolated"
+    info = adapter.create_worktree(repository, target, "HEAD", branch=branch)
+    assert info.branch == f"refs/heads/{branch}"
+    adapter.remove_worktree(repository, target)
 
 
 @pytest.mark.parametrize("worktree_config", ["true", "false"])
@@ -171,7 +180,7 @@ def test_bounded_workspace_observation_tracks_dirty_detached_and_unborn(reposito
 
 
 def test_bounded_workspace_observation_never_counts_truncated_status(repository, monkeypatch):
-    from patchloop import sandbox_output
+    from paraloop import sandbox_output
 
     collect = sandbox_output.collect_process_output
 
@@ -186,7 +195,7 @@ def test_bounded_workspace_observation_never_counts_truncated_status(repository,
 def test_bounded_workspace_observation_timeout_and_non_repository_are_unknown(
     tmp_path, monkeypatch
 ):
-    from patchloop import sandbox_output
+    from paraloop import sandbox_output
 
     # A broken gitdir prevents parent discovery when pytest's base lives in a repo.
     (tmp_path / ".git").write_text("gitdir: missing\n")

@@ -1,11 +1,11 @@
 from pathlib import Path
 
-from patchloop.evaluation.backend_acceptance import BackendAcceptanceReport
-from patchloop.evaluation.fault_matrix import FaultMatrix, FaultMatrixReport
-from patchloop.evaluation.ownership_contention import OwnershipContentionReport
-from patchloop.evaluation.real_provider_trial import RealProviderTrialReport
-from patchloop.evaluation.safety_audit import SafetyAuditReport
-from patchloop.evaluation.srf07_acceptance import (
+from paraloop.evaluation.backend_acceptance import BackendAcceptanceReport
+from paraloop.evaluation.fault_matrix import FaultMatrix, FaultMatrixReport
+from paraloop.evaluation.ownership_contention import OwnershipContentionReport
+from paraloop.evaluation.real_provider_trial import RealProviderTrialReport
+from paraloop.evaluation.safety_audit import SafetyAuditReport
+from paraloop.evaluation.srf07_acceptance import (
     ComponentStatus,
     GateStatus,
     QualityGateReport,

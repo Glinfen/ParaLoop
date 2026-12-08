@@ -10,14 +10,14 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.domain import Task
-from patchloop.execution.approvals import ApprovalPending, ApprovalService
-from patchloop.execution.ownership import ExecutionOwnershipManager
-from patchloop.persistence import RUNTIME_SCHEMA_VERSION, SQLiteStore
-from patchloop.persistence_contracts import LeaseLost
-from patchloop.workspace.models import OwnershipKind, VerificationInput, WorkspaceMode
-from patchloop.workspace.ownership import WorkspaceConflict, file_state
-from patchloop.workspace.service import WorkspaceService
+from paraloop.domain import Task
+from paraloop.execution.approvals import ApprovalPending, ApprovalService
+from paraloop.execution.ownership import ExecutionOwnershipManager
+from paraloop.persistence import RUNTIME_SCHEMA_VERSION, SQLiteStore
+from paraloop.persistence_contracts import LeaseLost
+from paraloop.workspace.models import OwnershipKind, VerificationInput, WorkspaceMode
+from paraloop.workspace.ownership import WorkspaceConflict, file_state
+from paraloop.workspace.service import WorkspaceService
 
 
 def git(root: Path, *args: str) -> bytes:
@@ -55,11 +55,11 @@ def open_direct(service: WorkspaceService) -> str:
 
 
 def test_committed_tool_receipt_publishes_workspace_ownership(service: WorkspaceService):
-    from patchloop.domain import TaskStatus, ToolCall
-    from patchloop.providers import FakeProvider, ModelResponse
-    from patchloop.runtime import AgentRuntime
-    from patchloop.session import SessionService
-    from patchloop.tools import PermissionLevel, ToolContext, ToolGateway, ToolPolicy, WriteFileTool
+    from paraloop.domain import TaskStatus, ToolCall
+    from paraloop.providers import FakeProvider, ModelResponse
+    from paraloop.runtime import AgentRuntime
+    from paraloop.session import SessionService
+    from paraloop.tools import PermissionLevel, ToolContext, ToolGateway, ToolPolicy, WriteFileTool
 
     task = service.store.get_task(service.ownership.execution.task_id)
     workspace_id = open_direct(service)
@@ -211,7 +211,7 @@ def test_approval_bound_to_current_diff(service: WorkspaceService) -> None:
 
 
 def test_lease_lost_fences_ledger(service: WorkspaceService) -> None:
-    from patchloop.persistence_contracts import LeaseLost
+    from paraloop.persistence_contracts import LeaseLost
 
     workspace_id = open_direct(service)
     ledger = service.ledger(workspace_id)
@@ -222,8 +222,8 @@ def test_lease_lost_fences_ledger(service: WorkspaceService) -> None:
 
 
 def test_schema6_migration_preserves_session_and_workspace_roundtrip(tmp_path: Path) -> None:
-    from patchloop.session.service import SessionService
-    from patchloop.sqlite_support import connect, connect_write, runtime_schema_version
+    from paraloop.session.service import SessionService
+    from paraloop.sqlite_support import connect, connect_write, runtime_schema_version
 
     path = tmp_path / "state.db"
     store = SQLiteStore(path)
@@ -246,7 +246,7 @@ def test_schema6_migration_preserves_session_and_workspace_roundtrip(tmp_path: P
 
 
 def test_policy_denial_prevents_git_or_file_mutation(service: WorkspaceService) -> None:
-    from patchloop.execution.policy import PolicyAction, PolicyRule, PolicyRuleEffect, ResourceKind
+    from paraloop.execution.policy import PolicyAction, PolicyRule, PolicyRuleEffect, ResourceKind
 
     workspace_id = open_direct(service)
     edit(service, workspace_id, "agent.txt", b"agent")
@@ -376,7 +376,7 @@ def test_worktree_keeps_requested_commit_across_source_changes(service: Workspac
 
 
 def test_managed_worktree_rejects_attached_branch_at_pinned_commit(service: WorkspaceService):
-    from patchloop.workspace.ownership import verify_workspace_identity
+    from paraloop.workspace.ownership import verify_workspace_identity
 
     task = service.store.get_task(service.ownership.execution.task_id)
     root = Path(task.repository)
@@ -391,7 +391,7 @@ def test_managed_worktree_rejects_attached_branch_at_pinned_commit(service: Work
 
 
 def test_worktree_creation_rechecks_policy_after_approval(service: WorkspaceService) -> None:
-    from patchloop.execution.policy import PolicyAction, PolicyRule, PolicyRuleEffect, ResourceKind
+    from paraloop.execution.policy import PolicyAction, PolicyRule, PolicyRuleEffect, ResourceKind
 
     assert service.ownership is not None
     task = service.store.get_task(service.ownership.execution.task_id)
@@ -435,12 +435,12 @@ def test_binary_tracked_file_restored_from_git_blob(service: WorkspaceService) -
 
 @pytest.mark.parametrize("cancel", [False, True])
 def test_registered_worktree_is_rechecked_on_resume_and_cancel(service: WorkspaceService, cancel):
-    from patchloop.domain import TaskRuntimeCondition
-    from patchloop.providers import FakeProvider, ModelResponse
-    from patchloop.runtime import AgentRuntime
-    from patchloop.session import SessionService
-    from patchloop.tools import PermissionLevel, ToolContext, ToolGateway, ToolPolicy, WriteFileTool
-    from patchloop.workspace.models import WorkspaceMode
+    from paraloop.domain import TaskRuntimeCondition
+    from paraloop.providers import FakeProvider, ModelResponse
+    from paraloop.runtime import AgentRuntime
+    from paraloop.session import SessionService
+    from paraloop.tools import PermissionLevel, ToolContext, ToolGateway, ToolPolicy, WriteFileTool
+    from paraloop.workspace.models import WorkspaceMode
 
     task = service.store.get_task(service.ownership.execution.task_id)
     root = Path(task.repository)
@@ -491,7 +491,7 @@ def test_registered_worktree_is_rechecked_on_resume_and_cancel(service: Workspac
 
 
 def test_dirty_worktree_cleanup_failure_preserves_directory(service: WorkspaceService) -> None:
-    from patchloop.workspace.git import GitCommandError
+    from paraloop.workspace.git import GitCommandError
 
     assert service.ownership is not None
     task = service.store.get_task(service.ownership.execution.task_id)

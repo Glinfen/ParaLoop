@@ -1,6 +1,6 @@
 """Compatibility imports for the SRF-07 fault-matrix test helpers."""
 
-from patchloop.evaluation.fault_matrix import (
+from paraloop.evaluation.fault_matrix import (
     EventIntegrity,
     ExpectedState,
     FaultArea,

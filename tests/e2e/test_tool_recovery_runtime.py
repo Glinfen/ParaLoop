@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.domain import (
+from paraloop.domain import (
     ContextFeaturesV1,
     ErrorKind,
     Task,
@@ -16,13 +16,13 @@ from patchloop.domain import (
     TaskStatus,
     ToolCall,
 )
-from patchloop.execution.approvals import ApprovalService
-from patchloop.execution.models import ApprovalStatus
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import FakeProvider, ModelResponse
-from patchloop.runtime import AgentRuntime
-from patchloop.security import RiskLevel
-from patchloop.tools import (
+from paraloop.execution.approvals import ApprovalService
+from paraloop.execution.models import ApprovalStatus
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import FakeProvider, ModelResponse
+from paraloop.runtime import AgentRuntime
+from paraloop.security import RiskLevel
+from paraloop.tools import (
     PermissionLevel,
     ReadFileTool,
     ReadHistoryTool,
@@ -637,8 +637,8 @@ def test_feedback_persistent_errors_stop_at_real_step_budget(tmp_path):
 @pytest.mark.parametrize("contract", ["legacy_v1", "recovery_v1"])
 def test_feedback_red_edit_red_edit_red_edit_green_with_memory(tmp_path, contract):
     """R1/R4: the same command actually runs against four implementations, without TODO."""
-    from patchloop.sandbox import SandboxResult
-    from patchloop.tools import RunTestsTool, WriteFileTool
+    from paraloop.sandbox import SandboxResult
+    from paraloop.tools import RunTestsTool, WriteFileTool
 
     target = tmp_path / "implementation.py"
     target.write_text("0")
@@ -709,9 +709,9 @@ def test_feedback_red_edit_red_edit_red_edit_green_with_memory(tmp_path, contrac
 
 def test_feedback_invalid_todos_do_not_block_code_or_change_plan(tmp_path):
     """R3: invalid IDs retain correction evidence and the committed plan."""
-    from patchloop.domain import Plan, PlanItem
-    from patchloop.tools import WriteFileTool
-    from patchloop.tools.plan import UpdateTodoStatusTool
+    from paraloop.domain import Plan, PlanItem
+    from paraloop.tools import WriteFileTool
+    from paraloop.tools.plan import UpdateTodoStatusTool
 
     (tmp_path / "a.py").write_text("before")
     plan = Plan(items=[PlanItem(description="Repair")])
@@ -795,7 +795,7 @@ def test_feedback_more_than_five_plan_revisions_do_not_control_completion(tmp_pa
 
 def test_feedback_crash_after_third_failure_replays_batch_and_write_once(tmp_path):
     """R6: third failure committed mid-batch; earlier write and receipts survive."""
-    from patchloop.tools import CreateFileTool
+    from paraloop.tools import CreateFileTool
 
     store = _InterruptAfterDiagnosticCommit(tmp_path / "state.db")
     calls = [
@@ -852,7 +852,7 @@ def test_feedback_crash_after_third_failure_replays_batch_and_write_once(tmp_pat
 
 
 def test_recovery_policy_mismatch_fails_before_provider_or_tools(tmp_path):
-    from patchloop.persistence import CheckpointSchemaError, RuntimeCheckpoint
+    from paraloop.persistence import CheckpointSchemaError, RuntimeCheckpoint
 
     task = Task(
         goal="Inspect",
@@ -875,9 +875,9 @@ def test_recovery_policy_mismatch_fails_before_provider_or_tools(tmp_path):
 def test_feedback_new_input_invalidates_old_write_without_requiring_todo(
     tmp_path, contract, crash_after_cancel
 ):
-    from patchloop.execution.models import EffectStatus
-    from patchloop.session.models import Turn, TurnRole
-    from patchloop.tools import WriteFileTool
+    from paraloop.execution.models import EffectStatus
+    from paraloop.session.models import Turn, TurnRole
+    from paraloop.tools import WriteFileTool
 
     target = tmp_path / "a.py"
     target.write_text("before")
@@ -978,7 +978,7 @@ def test_feedback_new_input_invalidates_old_write_without_requiring_todo(
 
 
 def test_feedback_gateway_rebinding_does_not_inherit_legacy_gate(tmp_path):
-    from patchloop.tools import WriteFileTool
+    from paraloop.tools import WriteFileTool
 
     (tmp_path / "a.py").write_text("old")
     gateway = ToolGateway(
@@ -1019,7 +1019,7 @@ def test_feedback_gateway_rebinding_does_not_inherit_legacy_gate(tmp_path):
         execution=TaskExecutionConfig(tool_recovery_policy="legacy_limits_v1"),
     )
     # Bootstrap itself is also used by callers reusing a Gateway across Tasks.
-    from patchloop.agent_loop.lifecycle import reset_tool_context
+    from paraloop.agent_loop.lifecycle import reset_tool_context
 
     reset_tool_context(legacy, gateway, task.id)
     assert (

@@ -15,19 +15,19 @@ from pathlib import Path
 
 from benchmarks.engineering_closeout_smoke import write_new
 from benchmarks.tier_choice_fixtures import real_sources, synthetic_sources
-from patchloop.context.engine import ContextEngine
-from patchloop.prompt_cache.epoch import (
+from paraloop.context.engine import ContextEngine
+from paraloop.prompt_cache.epoch import (
     SUMMARY_PREFIX,
     harness_compression_instruction,
     validate_compression_summary,
 )
-from patchloop.providers.base import ModelMessage, ModelResponse, ProviderRequest, ToolSpec
-from patchloop.providers.config import CredentialResolver
-from patchloop.providers.context_budget import admit_context, context_safety_units
-from patchloop.providers.continuation import ContinuationCodec
-from patchloop.providers.contracts import ProviderBinding
-from patchloop.providers.factory import ProviderFactory
-from patchloop.providers.transport import HttpxTransport
+from paraloop.providers.base import ModelMessage, ModelResponse, ProviderRequest, ToolSpec
+from paraloop.providers.config import CredentialResolver
+from paraloop.providers.context_budget import admit_context, context_safety_units
+from paraloop.providers.continuation import ContinuationCodec
+from paraloop.providers.contracts import ProviderBinding
+from paraloop.providers.factory import ProviderFactory
+from paraloop.providers.transport import HttpxTransport
 
 SEED = 20261012
 RATIOS = {"low": 0.5, "mid_low": 0.75, "mid": 1, "mid_high": 1.25, "high": 1.5}

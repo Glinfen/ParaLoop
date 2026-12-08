@@ -1,11 +1,11 @@
 import pytest
 
-from patchloop.context.compaction import history_records, slice_history
-from patchloop.context.engine import ContextEngine
-from patchloop.domain import ToolCall
-from patchloop.providers.base import ModelMessage, ProviderRequest, ToolSpec
-from patchloop.providers.context_budget import admit_context
-from patchloop.providers.contracts import (
+from paraloop.context.compaction import history_records, slice_history
+from paraloop.context.engine import ContextEngine
+from paraloop.domain import ToolCall
+from paraloop.providers.base import ModelMessage, ProviderRequest, ToolSpec
+from paraloop.providers.context_budget import admit_context
+from paraloop.providers.contracts import (
     ProviderAuth,
     ProviderBinding,
     ProviderCapabilities,
@@ -97,9 +97,9 @@ def test_history_slicing_prefers_whole_tool_groups_and_covers_oversized_text():
 
 
 def test_separated_responses_native_items_are_measured_once():
-    from patchloop.providers.base import ModelMessage, ProviderRequest
-    from patchloop.providers.context_budget import input_fingerprint, projection_units
-    from patchloop.providers.contracts import ProviderContinuation, ValidatedResponseItem
+    from paraloop.providers.base import ModelMessage, ProviderRequest
+    from paraloop.providers.context_budget import input_fingerprint, projection_units
+    from paraloop.providers.contracts import ProviderContinuation, ValidatedResponseItem
 
     text = "visible " * 2000
     native = ValidatedResponseItem(
@@ -135,8 +135,8 @@ def test_separated_responses_native_items_are_measured_once():
 
 
 def test_request_freezes_estimator_without_changing_legacy_serialization():
-    from patchloop.providers.base import ModelMessage, ProviderRequest
-    from patchloop.providers.context_budget import admit_context
+    from paraloop.providers.base import ModelMessage, ProviderRequest
+    from paraloop.providers.context_budget import admit_context
     from tests.unit.test_context_window_policy import wide_binding
 
     request = ProviderRequest(

@@ -4,11 +4,11 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from patchloop.cli import app
-from patchloop.domain import DEFAULT_PROMPT_CACHE_LAYOUT, PromptCacheLayout
-from patchloop.evaluation import aop_source_fingerprint
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import ModelResponse
+from paraloop.cli import app
+from paraloop.domain import DEFAULT_PROMPT_CACHE_LAYOUT, PromptCacheLayout
+from paraloop.evaluation import aop_source_fingerprint
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import ModelResponse
 from tests.support.layered_harness_fixtures import bound_fake as FakeProvider
 
 
@@ -20,7 +20,7 @@ def test_cli_task_entries_share_layout_selection(tmp_path, monkeypatch, layout, 
     binding = provider.binding.model_dump(exclude={"fingerprint"})
     binding["capabilities"]["context_window_tokens"] = 200000
     provider.binding = type(provider.binding).model_validate(binding)
-    monkeypatch.setattr("patchloop.cli._provider_from_env", lambda: provider)
+    monkeypatch.setattr("paraloop.cli._provider_from_env", lambda: provider)
     runner = CliRunner()
     if entry == "run":
         arguments = ["run", "Inspect the repository", "--repo", str(tmp_path)]
@@ -53,7 +53,7 @@ def test_cli_creates_explicit_append_only_tasks_without_changing_resume_options(
     tmp_path, monkeypatch, entry, optimization
 ):
     provider = FakeProvider([ModelResponse(content="done")])
-    monkeypatch.setattr("patchloop.cli._provider_from_env", lambda: provider)
+    monkeypatch.setattr("paraloop.cli._provider_from_env", lambda: provider)
     runner = CliRunner()
     if entry == "run":
         arguments = ["run", "Inspect the repository", "--repo", str(tmp_path)]
@@ -84,7 +84,7 @@ def test_cli_creates_explicit_append_only_tasks_without_changing_resume_options(
 
 def test_run_cli_persists_explicit_time_budget(tmp_path, monkeypatch):
     provider = FakeProvider([ModelResponse(content="done")])
-    monkeypatch.setattr("patchloop.cli._provider_from_env", lambda: provider)
+    monkeypatch.setattr("paraloop.cli._provider_from_env", lambda: provider)
 
     result = CliRunner().invoke(
         app,
@@ -118,7 +118,7 @@ def test_layered_harness_cli_compression_axis(
     tmp_path, monkeypatch, entry, optimization, policy, valid
 ):
     provider = FakeProvider([ModelResponse(content="done")])
-    monkeypatch.setattr("patchloop.cli._provider_from_env", lambda: provider)
+    monkeypatch.setattr("paraloop.cli._provider_from_env", lambda: provider)
     runner = CliRunner()
     if entry == "run":
         arguments = ["run", "Inspect", "--repo", str(tmp_path)]
@@ -141,8 +141,8 @@ def test_layered_harness_cli_compression_axis(
 
 
 def test_layered_harness_session_new_default_keeps_explicit_tasks(tmp_path):
-    from patchloop.domain import Task, TaskExecutionConfig
-    from patchloop.session import SessionService
+    from paraloop.domain import Task, TaskExecutionConfig
+    from paraloop.session import SessionService
 
     store = SQLiteStore(tmp_path / "state.db")
     service = SessionService(store)
@@ -157,8 +157,8 @@ def test_layered_harness_session_new_default_keeps_explicit_tasks(tmp_path):
 
 
 def test_layered_harness_evaluation_configuration_selects_layered_tools(tmp_path):
-    from patchloop.domain import TaskExecutionConfig
-    from patchloop.evaluation.coding import CodingBenchmarkRunner, _coding_tools
+    from paraloop.domain import TaskExecutionConfig
+    from paraloop.evaluation.coding import CodingBenchmarkRunner, _coding_tools
 
     # Inspect construction only: this acceptance does not execute a benchmark.
     runner = CodingBenchmarkRunner(tmp_path, tmp_path / "runs", lambda: None, lambda: None)
@@ -183,7 +183,7 @@ def test_layered_harness_evaluation_configuration_selects_layered_tools(tmp_path
 @pytest.mark.parametrize("entry", ["run", "session"])
 def test_cli_persists_opt_in_harness_soft_tiers(tmp_path, monkeypatch, entry):
     monkeypatch.setattr(
-        "patchloop.cli._provider_from_env", lambda: FakeProvider([ModelResponse(content="done")])
+        "paraloop.cli._provider_from_env", lambda: FakeProvider([ModelResponse(content="done")])
     )
     runner = CliRunner()
     if entry == "run":
@@ -217,7 +217,7 @@ def test_cli_rejects_invalid_append_only_optimization_before_loading_provider(
         provider_loaded = True
         return FakeProvider([ModelResponse(content="done")])
 
-    monkeypatch.setattr("patchloop.cli._provider_from_env", provider)
+    monkeypatch.setattr("paraloop.cli._provider_from_env", provider)
     runner = CliRunner()
     if entry == "run":
         arguments = ["run", "Inspect the repository", "--repo", str(tmp_path)]
@@ -272,7 +272,7 @@ def test_pps_gate_cli_writes_unverified_report_and_cannot_enable_simulated_rollo
 
 
 def test_aop_gate_cli_writes_bounded_readiness_report(tmp_path):
-    from patchloop.cli import _git_revision
+    from paraloop.cli import _git_revision
     from tests.unit.test_prefix_acceptance import _aop_evidence_report
 
     report, _ = _aop_evidence_report()
@@ -329,8 +329,8 @@ def test_paused_compression_report_does_not_write_artifacts_after_lease_release(
             return response
 
     provider = InvalidSummaryProvider()
-    monkeypatch.setattr("patchloop.cli._provider_from_env", lambda: provider)
-    monkeypatch.setattr("patchloop.cli._all_tools", lambda **kwargs: [_Observe([], long=True)])
+    monkeypatch.setattr("paraloop.cli._provider_from_env", lambda: provider)
+    monkeypatch.setattr("paraloop.cli._all_tools", lambda **kwargs: [_Observe([], long=True)])
     runner = CliRunner()
     result = runner.invoke(
         app,

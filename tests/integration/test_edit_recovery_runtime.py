@@ -4,14 +4,14 @@ import json
 
 import pytest
 
-from patchloop.domain import Task, TaskBudget, TaskExecutionConfig, TaskStatus, ToolCall
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import FakeProvider as BaseFakeProvider
-from patchloop.providers import ModelResponse
-from patchloop.runtime import AgentRuntime
-from patchloop.sandbox import SandboxResult
-from patchloop.sandbox_output import CapturedOutput
-from patchloop.tools import (
+from paraloop.domain import Task, TaskBudget, TaskExecutionConfig, TaskStatus, ToolCall
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import FakeProvider as BaseFakeProvider
+from paraloop.providers import ModelResponse
+from paraloop.runtime import AgentRuntime
+from paraloop.sandbox import SandboxResult
+from paraloop.sandbox_output import CapturedOutput
+from paraloop.tools import (
     CreateFileTool,
     PermissionLevel,
     ReadFileTool,
@@ -111,9 +111,9 @@ def test_partial_read_cannot_replace_original_large_suite(tmp_path):
 def test_large_reduction_cumulative_exact_approval_after_restart(tmp_path, monkeypatch, outcome):
     from pathlib import Path
 
-    from patchloop.domain import TaskRuntimeCondition
-    from patchloop.execution.approvals import ApprovalService
-    from patchloop.execution.policy import ApprovalScopeKind
+    from paraloop.domain import TaskRuntimeCondition
+    from paraloop.execution.approvals import ApprovalService
+    from paraloop.execution.policy import ApprovalScopeKind
 
     source = tmp_path / "suite.txt"
     lines = [f"user line {i}\n" for i in range(400)]
@@ -192,7 +192,7 @@ def test_large_reduction_cumulative_exact_approval_after_restart(tmp_path, monke
 def test_v14_task_survives_size_reference_migration(tmp_path):
     import sqlite3
 
-    from patchloop.persistence.edit_sizes import record
+    from paraloop.persistence.edit_sizes import record
 
     database = tmp_path / "state.db"
     store = SQLiteStore(database)
@@ -216,7 +216,7 @@ def test_v14_task_survives_size_reference_migration(tmp_path):
 
 
 def test_large_deletion_thresholds():
-    from patchloop.execution.edit_size import LargeDeletion
+    from paraloop.execution.edit_size import LargeDeletion
 
     for before, after, blocked in (
         (199, 0, False),
@@ -261,7 +261,7 @@ def test_edit_observation_restore_file_combined_workflow(tmp_path, monkeypatch):
         yield response("failed", "run_tests")
         yield response("undo", "restore_file", **edit["restore_access"]["arguments"])
         assert source.read_text(encoding="utf-8") == original
-        from patchloop.verification import verification_summary
+        from paraloop.verification import verification_summary
 
         assert "needs_recheck" in json.dumps(verification_summary(runtime.gateway.history))
         assert "verification needs recheck" in json.dumps(shown(provider, "undo"))
@@ -298,7 +298,7 @@ def test_edit_observation_restore_file_combined_workflow(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("crash", ["before", "after"])
 def test_restore_file_crash_reconciliation_never_writes_twice(tmp_path, monkeypatch, crash):
-    from patchloop.tools import write
+    from paraloop.tools import write
 
     class Store(SQLiteStore):
         interrupted = False
@@ -523,7 +523,7 @@ def test_history_hint_actual_model_pagination_recovers_middle_without_execution(
 @pytest.mark.parametrize("quota_exhausted", [False, True])
 def test_repeat_check_runtime_continues_to_edit_and_success(tmp_path, monkeypatch, quota_exhausted):
     if quota_exhausted:
-        import patchloop.persistence.history as history
+        import paraloop.persistence.history as history
 
         monkeypatch.setattr(history, "HISTORY_BODY_QUOTA_BYTES", 40000)
     (tmp_path / "a.py").write_text("value=0", encoding="utf-8")
@@ -577,9 +577,9 @@ def test_repeat_check_runtime_continues_to_edit_and_success(tmp_path, monkeypatc
 
 @pytest.mark.parametrize("changed", [False, True])
 def test_restore_file_approval_revalidates_file(tmp_path, changed):
-    from patchloop.domain import TaskRuntimeCondition
-    from patchloop.execution.approvals import ApprovalService
-    from patchloop.security import RiskLevel
+    from paraloop.domain import TaskRuntimeCondition
+    from paraloop.execution.approvals import ApprovalService
+    from paraloop.security import RiskLevel
 
     source = tmp_path / "a.py"
     source.write_text("# user baseline\npass", encoding="utf-8")
@@ -739,7 +739,7 @@ def test_output_access_corrupt_history_does_not_promise_readability(tmp_path):
 def test_output_access_does_not_use_display_record_when_primary_exceeds_quota(
     tmp_path, monkeypatch
 ):
-    import patchloop.persistence.history as history
+    import paraloop.persistence.history as history
 
     monkeypatch.setattr(history, "HISTORY_BODY_QUOTA_BYTES", 40000)
     executions = []

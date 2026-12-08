@@ -12,12 +12,12 @@ from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
-from patchloop.domain import ToolCall
-from patchloop.evaluation.public_checks import PublicCheckEntry, PublicChecks, run_public_checks
-from patchloop.evaluation.swebench import InstanceLock
-from patchloop.providers import ModelResponse
-from patchloop.sandbox import DockerSandbox, DockerSandboxConfig
-from patchloop.tools import PermissionLevel, RunTestsTool, ToolContext, ToolGateway, ToolPolicy
+from paraloop.domain import ToolCall
+from paraloop.evaluation.public_checks import PublicCheckEntry, PublicChecks, run_public_checks
+from paraloop.evaluation.swebench import InstanceLock
+from paraloop.providers import ModelResponse
+from paraloop.sandbox import DockerSandbox, DockerSandboxConfig
+from paraloop.tools import PermissionLevel, RunTestsTool, ToolContext, ToolGateway, ToolPolicy
 from tests.integration.test_verification_runtime import response, setup_runtime
 from tests.support.runtime_hooks import intercept_model_calls
 
@@ -53,7 +53,7 @@ class ObservedDocker(DockerSandbox):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--image", default="patchloop-sandbox:py313")
+    parser.add_argument("--image", default="paraloop-sandbox:py313")
     args = parser.parse_args()
     if platform.system() != "Linux":
         raise RuntimeError("real Linux Docker is required")
@@ -113,7 +113,7 @@ def main():
         (workspace / name).write_text(content, encoding="utf-8")
     for argv in (
         ["init", "-q"],
-        ["config", "user.name", "PatchLoop Acceptance"],
+        ["config", "user.name", "ParaLoop Acceptance"],
         ["config", "user.email", "acceptance@example.invalid"],
         ["add", "."],
         ["commit", "-qm", "test:公开验收夹具"],

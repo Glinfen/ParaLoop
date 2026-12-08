@@ -1,12 +1,12 @@
 import pytest
 
-from patchloop.providers import (
+from paraloop.providers import (
     EncodedRequest,
     ProviderError,
     ProviderPricing,
     ProviderProtocol,
 )
-from patchloop.providers.usage import PriceSnapshot, UsageNormalizer
+from paraloop.providers.usage import PriceSnapshot, UsageNormalizer
 
 
 def pricing() -> ProviderPricing:

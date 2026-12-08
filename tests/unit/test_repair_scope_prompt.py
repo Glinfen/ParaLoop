@@ -2,7 +2,7 @@ import hashlib
 
 import pytest
 
-from patchloop.context.prompts import (
+from paraloop.context.prompts import (
     LAYERED_NOTES_V2,
     LAYERED_SYSTEM_PROMPT,
     LAYERED_TODO_V2,
@@ -34,7 +34,7 @@ def test_unknown_scope_prompt_rejected():
 
 @pytest.mark.parametrize("todo", ["legacy_v1", "adaptive_v1"])
 def test_feedback_prompt_replaces_mandatory_todo_rules_and_preserves_scope_block(todo):
-    from patchloop.context.prompts import SYSTEM_PROMPT, system_prompt
+    from paraloop.context.prompts import SYSTEM_PROMPT, system_prompt
 
     prompt = layered_system_prompt(todo, "on_demand_v1", "off", "feedback_v1")
     scoped = layered_system_prompt(todo, "on_demand_v1", "scope_check_v1", "feedback_v1")

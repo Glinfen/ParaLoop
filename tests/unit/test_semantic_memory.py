@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from patchloop.domain import ErrorKind, ToolCall, ToolResult
-from patchloop.memory.models import MemoryScope, MemoryStatus
-from patchloop.memory.semantic import (
+from paraloop.domain import ErrorKind, ToolCall, ToolResult
+from paraloop.memory.models import MemoryScope, MemoryStatus
+from paraloop.memory.semantic import (
     DeterministicSemanticExtractor,
     FactEpistemicStatus,
     SemanticExtractionEvent,

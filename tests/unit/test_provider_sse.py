@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import pytest
 
-from patchloop.providers.contracts import ProviderError, ProviderErrorKind
-from patchloop.providers.sse import SSEDecoder, SSEFrame
+from paraloop.providers.contracts import ProviderError, ProviderErrorKind
+from paraloop.providers.sse import SSEDecoder, SSEFrame
 
 
 def test_sse_decoder_handles_split_utf8_crlf_multiline_and_heartbeat() -> None:

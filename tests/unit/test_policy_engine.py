@@ -4,8 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 
-import patchloop.execution.policy as policy_module
-from patchloop.execution.policy import (
+import paraloop.execution.policy as policy_module
+from paraloop.execution.policy import (
     ActionDescriptor,
     ApprovalGrant,
     ApprovalScopeKind,
@@ -24,8 +24,8 @@ from patchloop.execution.policy import (
     normalize_path,
     normalize_skill,
 )
-from patchloop.security import PolicyDecision, RiskLevel
-from patchloop.tools.base import ToolContext
+from paraloop.security import PolicyDecision, RiskLevel
+from paraloop.tools.base import ToolContext
 
 
 def descriptor(*paths: str) -> ActionDescriptor:
@@ -239,7 +239,7 @@ def test_multiresource_deny_and_ask_aggregation() -> None:
 
 
 def test_grants_are_exact_and_deny_still_wins() -> None:
-    from patchloop.execution.edit_size import LargeDeletion
+    from paraloop.execution.edit_size import LargeDeletion
 
     action = descriptor("a.py")
     grant = ApprovalGrant(
@@ -335,7 +335,7 @@ def test_digest_is_stable_in_a_fresh_python_process() -> None:
         [
             sys.executable,
             "-c",
-            "from patchloop.execution.policy import digest; print(digest({'b':2,'a':1}))",
+            "from paraloop.execution.policy import digest; print(digest({'b':2,'a':1}))",
         ],
         check=True,
         capture_output=True,
@@ -372,9 +372,9 @@ def test_windows_junction_cannot_escape_workspace(tmp_path: Path) -> None:
 
 
 def test_general_argv_requires_exact_approval_and_preserves_denies(tmp_path, monkeypatch):
-    import patchloop.tools.execute as execute
-    from patchloop.sandbox import DockerSandbox, DockerSandboxConfig
-    from patchloop.tools import PermissionLevel, RunCommandTool, ToolPolicy
+    import paraloop.tools.execute as execute
+    from paraloop.sandbox import DockerSandbox, DockerSandboxConfig
+    from paraloop.tools import PermissionLevel, RunCommandTool, ToolPolicy
 
     sandbox = DockerSandbox(DockerSandboxConfig(user="1000:1000"))
     monkeypatch.setattr(sandbox, "_resolve_image_id", lambda: "sha256:fixture")
@@ -387,7 +387,7 @@ def test_general_argv_requires_exact_approval_and_preserves_denies(tmp_path, mon
     tool = RunCommandTool()
     args = tool.input_model_for_context(context)(command=["python", "-c", "print(';|')"])
     action = tool.policy_descriptor(args, context)
-    from patchloop.domain import ToolCall
+    from paraloop.domain import ToolCall
 
     call = ToolCall(name=tool.name, arguments=args.model_dump())
     policy = ToolPolicy(frozenset({PermissionLevel.EXECUTE}), require_plan_for_mutations=False)

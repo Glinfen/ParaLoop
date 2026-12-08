@@ -8,14 +8,14 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.domain import Task, TaskStatus, ToolCall, ToolResult
-from patchloop.events import SessionEvent, SessionEventExporter
-from patchloop.execution.models import EffectStatus
-from patchloop.execution.ownership import ExecutionOwnershipManager
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import FakeProvider, ModelResponse
-from patchloop.runtime import AgentRuntime
-from patchloop.tools import PermissionLevel, ReplaceTextTool, ToolContext, ToolGateway, ToolPolicy
+from paraloop.domain import Task, TaskStatus, ToolCall, ToolResult
+from paraloop.events import SessionEvent, SessionEventExporter
+from paraloop.execution.models import EffectStatus
+from paraloop.execution.ownership import ExecutionOwnershipManager
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import FakeProvider, ModelResponse
+from paraloop.runtime import AgentRuntime
+from paraloop.tools import PermissionLevel, ReplaceTextTool, ToolContext, ToolGateway, ToolPolicy
 
 
 class _AuditAfterMutationGateway(ToolGateway):

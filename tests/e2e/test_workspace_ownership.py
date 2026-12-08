@@ -8,14 +8,14 @@ from pathlib import Path
 import pytest
 from pydantic import BaseModel
 
-from patchloop.domain import Task, ToolCall
-from patchloop.execution.ownership import ExecutionOwnershipManager
-from patchloop.persistence import SQLiteStore
-from patchloop.persistence_contracts import LeaseConflict, LeaseLost
-from patchloop.providers import FakeProvider, ModelResponse
-from patchloop.runtime import AgentRuntime
-from patchloop.tools.base import PermissionLevel, Tool, ToolContext, ToolInputModel
-from patchloop.tools.gateway import ToolGateway, ToolPolicy
+from paraloop.domain import Task, ToolCall
+from paraloop.execution.ownership import ExecutionOwnershipManager
+from paraloop.persistence import SQLiteStore
+from paraloop.persistence_contracts import LeaseConflict, LeaseLost
+from paraloop.providers import FakeProvider, ModelResponse
+from paraloop.runtime import AgentRuntime
+from paraloop.tools.base import PermissionLevel, Tool, ToolContext, ToolInputModel
+from paraloop.tools.gateway import ToolGateway, ToolPolicy
 
 
 def _workspace_claim_worker(

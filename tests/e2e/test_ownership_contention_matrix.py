@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from patchloop.evaluation.ownership_contention import (
+from paraloop.evaluation.ownership_contention import (
     OwnershipContentionRunner,
     OwnershipScope,
 )

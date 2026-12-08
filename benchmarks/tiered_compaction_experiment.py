@@ -28,25 +28,25 @@ from benchmarks.post_stability_common import (
     sha,
     verified_ref,
 )
-from patchloop.compaction_config import tiered_experiment_profile
-from patchloop.context import tiered
-from patchloop.context.builder import ContextBuilder
-from patchloop.context.engine import ContextBudgetError, ContextEngine
-from patchloop.context.history import HistoryEntry
-from patchloop.context.models import ContextPublicationSnapshot, ExecutionStateV1
-from patchloop.context.presentation import semantic_hash
-from patchloop.context.runtime_contracts import ContextPreparationState, ContextRuntimeSnapshot
-from patchloop.context.service import ContextService
-from patchloop.domain import Task, TaskExecutionConfig, TaskRuntimeCondition
-from patchloop.evaluation.swebench import write_json
-from patchloop.events import EventLogger
-from patchloop.memory.notes import TaskNoteContentV1
-from patchloop.persistence import SQLiteStore
-from patchloop.prompt_cache import PromptCacheCoordinator, compute_prefix_budget
-from patchloop.providers.base import ModelMessage, ToolSpec
-from patchloop.providers.contracts import ProviderBinding
-from patchloop.runtime import AgentRuntime
-from patchloop.tools import ToolContext, ToolGateway
+from paraloop.compaction_config import tiered_experiment_profile
+from paraloop.context import tiered
+from paraloop.context.builder import ContextBuilder
+from paraloop.context.engine import ContextBudgetError, ContextEngine
+from paraloop.context.history import HistoryEntry
+from paraloop.context.models import ContextPublicationSnapshot, ExecutionStateV1
+from paraloop.context.presentation import semantic_hash
+from paraloop.context.runtime_contracts import ContextPreparationState, ContextRuntimeSnapshot
+from paraloop.context.service import ContextService
+from paraloop.domain import Task, TaskExecutionConfig, TaskRuntimeCondition
+from paraloop.evaluation.swebench import write_json
+from paraloop.events import EventLogger
+from paraloop.memory.notes import TaskNoteContentV1
+from paraloop.persistence import SQLiteStore
+from paraloop.prompt_cache import PromptCacheCoordinator, compute_prefix_budget
+from paraloop.providers.base import ModelMessage, ToolSpec
+from paraloop.providers.contracts import ProviderBinding
+from paraloop.runtime import AgentRuntime
+from paraloop.tools import ToolContext, ToolGateway
 
 
 class Captured(BaseException):
@@ -260,7 +260,7 @@ def capture_source(source, binding, config, identity, repository):
     captured = _capture_source(source, binding, config, identity, repository)
     if config.prompt_version != "fragment_compaction_v1":
         return captured
-    from patchloop.context.reduction import ReductionPlan, reduction_probe_report
+    from paraloop.context.reduction import ReductionPlan, reduction_probe_report
 
     state = captured.get("intent", {}).get("tiered_state", {})
     plan = state.get("reduction_plan")
@@ -391,8 +391,8 @@ def historical_source(
                 )
             ]
     if state is None:
-        from patchloop.context.presentation import project_execution_state
-        from patchloop.domain import ToolResult
+        from paraloop.context.presentation import project_execution_state
+        from paraloop.domain import ToolResult
 
         state = project_execution_state(
             Task.model_validate(task),
@@ -418,7 +418,7 @@ def historical_source(
 
 
 def diagnostic_gateway(repository, config):
-    from patchloop.tools.history import ReadHistoryTool
+    from paraloop.tools.history import ReadHistoryTool
 
     return ToolGateway(
         ToolContext(repository),
@@ -439,14 +439,14 @@ def install_diagnostic_evidence(store, task, source):
     The historical database is never opened for writing. No source is fetched or expanded;
     this only makes the diagnostic's selected refs readable in its own task scope.
     """
-    from patchloop.memory.models import (
+    from paraloop.memory.models import (
         MemoryKind,
         MemoryRecord,
         MemoryScope,
         MemorySource,
         MemorySourceKind,
     )
-    from patchloop.persistence import connect_write
+    from paraloop.persistence import connect_write
 
     with connect_write(store.path) as connection:
         offset = connection.execute(
@@ -617,10 +617,10 @@ def framework_completion_policy(configuration):
 
 def prepare_framework(source, binding, repository, *, configuration=None):
     """Offline lock material from the production Runtime; no transport or credentials."""
-    from patchloop.context.fragments import SEGMENTER_VERSION
-    from patchloop.context.reduction import FRAMEWORK_PREFLIGHT_VERSION, REDUCTION_VERSION
-    from patchloop.providers.context_budget import window_budget
-    from patchloop.tools import (
+    from paraloop.context.fragments import SEGMENTER_VERSION
+    from paraloop.context.reduction import FRAMEWORK_PREFLIGHT_VERSION, REDUCTION_VERSION
+    from paraloop.providers.context_budget import window_budget
+    from paraloop.tools import (
         ListFilesTool,
         ReadFileTool,
         ReadHistoryTool,
@@ -651,8 +651,8 @@ def prepare_framework(source, binding, repository, *, configuration=None):
     rows = []
     for key, config in configurations.items():
         if framework_retention_policy(key) == "uncompressed_v1":
-            from patchloop.providers.base import ProviderRequest
-            from patchloop.providers.context_budget import admit_context
+            from paraloop.providers.base import ProviderRequest
+            from paraloop.providers.context_budget import admit_context
 
             budget = window_budget(source["task"]["budget"]["max_context_tokens"], binding, config)
             probe = ProviderRequest(
@@ -739,7 +739,7 @@ def prepare_framework(source, binding, repository, *, configuration=None):
 
 def check_framework(lock, source, binding, repository):
     """Recompute a preflight without constructing a real Provider or accessing the network."""
-    from patchloop.context.reduction import FRAMEWORK_PREFLIGHT_VERSION
+    from paraloop.context.reduction import FRAMEWORK_PREFLIGHT_VERSION
 
     if lock.get("schema_version") != FRAMEWORK_PREFLIGHT_VERSION:
         raise ValueError("framework lock version is audit-only; prepare a new v2 lock")
@@ -871,7 +871,7 @@ def export_framework_review(store, task_id, output, *, trace_path=None):
 
 def prepare_window_configuration(binding, *, context_tokens=32000):
     """Prepare an explicit pending configuration; never infer endpoint capability."""
-    from patchloop.providers.context_budget import window_budget
+    from paraloop.providers.context_budget import window_budget
 
     config = tiered_experiment_profile("tiers-1024-2048-4096-evidence-window-v2")
     if binding.capabilities.max_output_tokens < 65536:
@@ -894,14 +894,14 @@ def prepare_window_configuration(binding, *, context_tokens=32000):
         "retention_version": "complete_tail_v1",
         "template_hash": tiered.template_hash(config),
         "estimator_hash": sha(
-            Path(__file__).parents[1] / "src/patchloop/providers/context_budget.py"
+            Path(__file__).parents[1] / "src/paraloop/providers/context_budget.py"
         ),
         "summary_guard_version": "publication_q_plus_128_v1",
     }
 
 
 def prepare(root, *, profile, revision=TIERED_REVISION):
-    from patchloop.providers.config import ProfileResolver
+    from paraloop.providers.config import ProfileResolver
 
     if profile is None:
         raise ValueError("tiered revision requires an explicit --profile")
@@ -1103,8 +1103,8 @@ def verify(root, authorization, *, check_only):
         from benchmarks.window_v2_experiment import verify as verify_window
 
         return verify_window(root, authorization, check_only=check_only)
-    from patchloop.evaluation.retrieval_cny import CNY_RATES
-    from patchloop.providers.config import ProfileResolver
+    from paraloop.evaluation.retrieval_cny import CNY_RATES
+    from paraloop.providers.config import ProfileResolver
 
     auth = authorization
     lock = read(verified_ref(root, auth["protocol_lock"]))
@@ -1205,8 +1205,8 @@ def verify_source_review(path, row):
 def run(root, authorization_path, *, check_only=False, provider=None):
     from decimal import Decimal
 
-    from patchloop.evaluation.retrieval_cny import CnyTrialProvider
-    from patchloop.evaluation.swebench import EvaluationBudgetLedger
+    from paraloop.evaluation.retrieval_cny import CnyTrialProvider
+    from paraloop.evaluation.swebench import EvaluationBudgetLedger
 
     auth = read(authorization_path)
     if auth.get("revision") == "context-budget-window-v2":
@@ -1308,9 +1308,9 @@ def run(root, authorization_path, *, check_only=False, provider=None):
         directory = out / "D1" / case["identity"]
         ledger.reserve(case["identity"], 2.75)
         if provider is None:
-            from patchloop.providers.config import CredentialResolver
-            from patchloop.providers.factory import ProviderFactory
-            from patchloop.providers.transport import HttpxTransport
+            from paraloop.providers.config import CredentialResolver
+            from paraloop.providers.factory import ProviderFactory
+            from paraloop.providers.transport import HttpxTransport
 
             credential = CredentialResolver().resolve(binding, env_file=root / ".env")
             provider = ProviderFactory().create(
@@ -1405,11 +1405,11 @@ def run_runtime_single(root, auth, lock, binding, cfg, provider):
     """Only one explicitly authorized agent-p01/A after the frozen review gates."""
     from decimal import Decimal
 
-    from patchloop.evaluation.manifest import repository_tree_sha256
-    from patchloop.evaluation.retrieval_agent import run_agent_trial
-    from patchloop.evaluation.retrieval_cny import CnyTrialProvider
-    from patchloop.evaluation.swebench import EvaluationBudgetLedger
-    from patchloop.providers.factory import ProviderFactory
+    from paraloop.evaluation.manifest import repository_tree_sha256
+    from paraloop.evaluation.retrieval_agent import run_agent_trial
+    from paraloop.evaluation.retrieval_cny import CnyTrialProvider
+    from paraloop.evaluation.swebench import EvaluationBudgetLedger
+    from paraloop.providers.factory import ProviderFactory
 
     out = output_root(root, auth["revision"])
     results = read(out / "D1/results.json")
@@ -1455,7 +1455,7 @@ def run_runtime_single(root, auth, lock, binding, cfg, provider):
             Decimal("2.75"),
             out / "runtime-single/receipt.json",
         )
-        from patchloop.domain import TaskBudget
+        from paraloop.domain import TaskBudget
 
         budget = TaskBudget.model_validate(
             read(verified_ref(root, lock["cases"][0]["source"]))["task"]["budget"]

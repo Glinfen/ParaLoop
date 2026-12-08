@@ -3,12 +3,12 @@ import json
 
 import pytest
 
-from patchloop.compaction_config import TieredCompactionConfig, tiered_experiment_profile
-from patchloop.context import summary_evidence as ev
-from patchloop.context import tiered
-from patchloop.context.builder import context_block
-from patchloop.memory.notes import TaskNoteContentV1
-from patchloop.providers.base import ModelMessage
+from paraloop.compaction_config import TieredCompactionConfig, tiered_experiment_profile
+from paraloop.context import summary_evidence as ev
+from paraloop.context import tiered
+from paraloop.context.builder import context_block
+from paraloop.memory.notes import TaskNoteContentV1
+from paraloop.providers.base import ModelMessage
 from tests.support.compaction_fidelity_fixtures import (
     candidate,
     evidence_response,

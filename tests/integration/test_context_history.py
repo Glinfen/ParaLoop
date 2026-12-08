@@ -2,16 +2,16 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.domain import Task, TaskExecutionConfig
-from patchloop.persistence import SQLiteStore
+from paraloop.domain import Task, TaskExecutionConfig
+from paraloop.persistence import SQLiteStore
 
 
 def test_search_json_redaction_preserves_history_reference_validation(tmp_path):
     import json
 
-    from patchloop.context.summary_evidence import freeze_sources
-    from patchloop.domain import ToolCall, ToolResult
-    from patchloop.providers.base import ModelMessage
+    from paraloop.context.summary_evidence import freeze_sources
+    from paraloop.domain import ToolCall, ToolResult
+    from paraloop.providers.base import ModelMessage
 
     store = SQLiteStore(tmp_path / "state.db")
     task = store.create_task(_task(tmp_path))
@@ -57,19 +57,19 @@ def test_search_json_redaction_preserves_history_reference_validation(tmp_path):
 def test_code_scope_survives_grouping_publication_and_history(tmp_path):
     import json
 
-    from patchloop.context.fragments import (
+    from paraloop.context.fragments import (
         FragmentEvidenceState,
         build_catalog,
         freeze_fragment_sources,
         render_fragment_summary,
         visible_catalog_records,
     )
-    from patchloop.context.summary_evidence import FragmentCandidate
-    from patchloop.context.tool_batch import bound_tool_batch
-    from patchloop.domain import ToolCall
-    from patchloop.providers.base import ModelMessage
-    from patchloop.security import SecretRedactor
-    from patchloop.tools import ReadFileTool, ToolContext, ToolGateway
+    from paraloop.context.summary_evidence import FragmentCandidate
+    from paraloop.context.tool_batch import bound_tool_batch
+    from paraloop.domain import ToolCall
+    from paraloop.providers.base import ModelMessage
+    from paraloop.security import SecretRedactor
+    from paraloop.tools import ReadFileTool, ToolContext, ToolGateway
 
     lines = [
         "class First:",
@@ -154,12 +154,12 @@ def test_code_scope_survives_grouping_publication_and_history(tmp_path):
 def test_framework_file_capture_survives_file_change_and_bounded_batch(tmp_path):
     import json
 
-    from patchloop.context.engine import ContextEngine
-    from patchloop.context.history import history_id
-    from patchloop.context.tool_batch import bound_tool_batch
-    from patchloop.domain import ToolCall
-    from patchloop.security import SecretRedactor
-    from patchloop.tools import ReadFileTool, ToolContext, ToolGateway
+    from paraloop.context.engine import ContextEngine
+    from paraloop.context.history import history_id
+    from paraloop.context.tool_batch import bound_tool_batch
+    from paraloop.domain import ToolCall
+    from paraloop.security import SecretRedactor
+    from paraloop.tools import ReadFileTool, ToolContext, ToolGateway
 
     repository = tmp_path / "repository"
     repository.mkdir()
@@ -198,8 +198,8 @@ def test_framework_file_capture_survives_file_change_and_bounded_batch(tmp_path)
     assert ContextEngine.estimate_messages(messages) <= 4000
     assert all(ContextEngine.estimate_message(message) <= 2000 for message in messages)
     assert all(json.loads(message.content)["next_start_offset"] > 0 for message in messages)
-    from patchloop.context.fragments import build_catalog, freeze_fragment_sources
-    from patchloop.providers.base import ModelMessage
+    from paraloop.context.fragments import build_catalog, freeze_fragment_sources
+    from paraloop.providers.base import ModelMessage
 
     frozen = freeze_fragment_sources(
         [ModelMessage(role="assistant", content="", tool_calls=calls), *messages],
@@ -227,7 +227,7 @@ def test_framework_file_capture_survives_file_change_and_bounded_batch(tmp_path)
     stored = json.loads("".join(parts))
     assert stored["capture"]["text"] == text
     assert not page.capture_incomplete
-    from patchloop.tools.history import ReadHistoryTool
+    from paraloop.tools.history import ReadHistoryTool
 
     reader = ToolGateway(context, [ReadHistoryTool()])
     replayed = []
@@ -259,10 +259,10 @@ def test_framework_file_capture_survives_file_change_and_bounded_batch(tmp_path)
 
 
 def test_framework_protected_envelope_cannot_be_silently_cut():
-    from patchloop.context.engine import ContextBudgetError
-    from patchloop.context.tool_batch import bound_tool_batch
-    from patchloop.domain import ToolCall, ToolResult
-    from patchloop.security import SecretRedactor
+    from paraloop.context.engine import ContextBudgetError
+    from paraloop.context.tool_batch import bound_tool_batch
+    from paraloop.domain import ToolCall, ToolResult
+    from paraloop.security import SecretRedactor
 
     call = ToolCall(id="test", name="run_tests", arguments={"command": ["中" * 10000]})
     result = ToolResult(call_id="test", tool_name="run_tests", success=True, output="{}")
@@ -282,8 +282,8 @@ def test_framework_protected_envelope_cannot_be_silently_cut():
 def test_command_display_tail_has_independent_immutable_reference(tmp_path):
     import json
 
-    from patchloop.context.fragments import is_evidence_record
-    from patchloop.domain import ToolCall, ToolResult
+    from paraloop.context.fragments import is_evidence_record
+    from paraloop.domain import ToolCall, ToolResult
 
     store = SQLiteStore(tmp_path / "state.db")
     task = store.create_task(_task(tmp_path))
@@ -331,8 +331,8 @@ def test_command_display_tail_has_independent_immutable_reference(tmp_path):
 def test_display_tail_quota_exhaustion_keeps_unreadable_receipt(tmp_path, monkeypatch):
     import json
 
-    import patchloop.persistence.history as persistence
-    from patchloop.domain import ToolCall, ToolResult
+    import paraloop.persistence.history as persistence
+    from paraloop.domain import ToolCall, ToolResult
 
     store = SQLiteStore(tmp_path / "state.db")
     task = store.create_task(_task(tmp_path))
@@ -442,7 +442,7 @@ def test_history_quota_omission_is_explicit_and_replay_idempotent(
     repository.mkdir()
     store = SQLiteStore(tmp_path / "state.db")
     task = store.create_task(_task(repository))
-    import patchloop.persistence.history as persistence
+    import paraloop.persistence.history as persistence
 
     used = sum(len((entry.content or "").encode()) for entry in store.list_task_history(task.id))
     monkeypatch.setattr(persistence, "HISTORY_BODY_QUOTA_BYTES", used + 5)
@@ -474,11 +474,11 @@ def test_harness_model_can_page_through_bounded_history(tmp_path):
     import hashlib
     import json
 
-    from patchloop.domain import TaskBudget, TaskStatus, ToolCall
-    from patchloop.events import EventLogger
-    from patchloop.providers import FakeProvider, ModelResponse
-    from patchloop.runtime import AgentRuntime
-    from patchloop.tools import ReadFileTool, ReadHistoryTool, ToolContext, ToolGateway
+    from paraloop.domain import TaskBudget, TaskStatus, ToolCall
+    from paraloop.events import EventLogger
+    from paraloop.providers import FakeProvider, ModelResponse
+    from paraloop.runtime import AgentRuntime
+    from paraloop.tools import ReadFileTool, ReadHistoryTool, ToolContext, ToolGateway
 
     (tmp_path / "evidence.txt").write_text(
         "".join(f'{i}: 证据 "quoted" \\path\\ with details\n' for i in range(300)),
@@ -556,11 +556,11 @@ def test_history_batch_reallocation_preserves_page_cursors(tmp_path, output_poli
     import hashlib
     import json
 
-    from patchloop.context.engine import ContextEngine
-    from patchloop.context.tool_batch import bound_tool_batch, rebound_tool_batch
-    from patchloop.domain import ToolCall
-    from patchloop.security import SecretRedactor
-    from patchloop.tools import ReadHistoryTool, ToolContext, ToolGateway
+    from paraloop.context.engine import ContextEngine
+    from paraloop.context.tool_batch import bound_tool_batch, rebound_tool_batch
+    from paraloop.domain import ToolCall
+    from paraloop.security import SecretRedactor
+    from paraloop.tools import ReadHistoryTool, ToolContext, ToolGateway
 
     store = SQLiteStore(tmp_path / "state.db")
     task = store.create_task(_task(tmp_path))

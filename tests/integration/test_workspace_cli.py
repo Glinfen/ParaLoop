@@ -8,9 +8,9 @@ from pathlib import Path
 
 from typer.testing import CliRunner
 
-from patchloop.cli import app
-from patchloop.execution.approvals import ApprovalService
-from patchloop.persistence import SQLiteStore
+from paraloop.cli import app
+from paraloop.execution.approvals import ApprovalService
+from paraloop.persistence import SQLiteStore
 
 
 def test_cli_open_review_close(tmp_path: Path) -> None:

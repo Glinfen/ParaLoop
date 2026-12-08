@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.intelligence import (
+from paraloop.intelligence import (
     RepositoryIndexer,
     RepositorySearch,
     RepositorySnapshot,

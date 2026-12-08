@@ -7,16 +7,16 @@ from types import SimpleNamespace
 import pytest
 from typer.testing import CliRunner
 
-from patchloop.cli import app
-from patchloop.intelligence import (
+from paraloop.cli import app
+from paraloop.intelligence import (
     RepositoryIndexer,
     RepositorySearch,
     RepositorySnapshot,
     SymbolKind,
     tree_sitter_index,
 )
-from patchloop.intelligence.cache import RepositorySearchSession, repository_index_path
-from patchloop.intelligence.tree_sitter_index import CodeIndexUnavailableError
+from paraloop.intelligence.cache import RepositorySearchSession, repository_index_path
+from paraloop.intelligence.tree_sitter_index import CodeIndexUnavailableError
 from tests.support.multilingual_repository import (
     DEFINITIONS,
     TEST_PAIRS,
@@ -280,7 +280,7 @@ def test_missing_bindings_fail_before_creating_a_task(tmp_path, monkeypatch):
 
     monkeypatch.setattr(tree_sitter_index, "import_module", unavailable)
     monkeypatch.setattr(
-        "patchloop.cli.load_tree_sitter", tree_sitter_index.load_tree_sitter.__wrapped__
+        "paraloop.cli.load_tree_sitter", tree_sitter_index.load_tree_sitter.__wrapped__
     )
     result = CliRunner().invoke(
         app, ["run", "Inspect repository", "--repo", str(tmp_path), "--code-index"]

@@ -1,13 +1,13 @@
 import pytest
 
-from patchloop.domain import PromptCacheLayout, TaskBudget, ToolCall
-from patchloop.prompt_cache import (
+from paraloop.domain import PromptCacheLayout, TaskBudget, ToolCall
+from paraloop.prompt_cache import (
     AppendOnlyOptimizationPolicy,
     PromptCacheCoordinator,
     PromptPrefixViolation,
     compute_prefix_budget,
 )
-from patchloop.providers import (
+from paraloop.providers import (
     ChatDialect,
     ModelMessage,
     ModelUsage,

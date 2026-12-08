@@ -12,13 +12,13 @@ from decimal import Decimal
 
 from benchmarks.framework_execution import DeferredClient
 from benchmarks.post_stability_common import digest, read, ref, sha
-from patchloop.context.presentation import semantic_hash
-from patchloop.evaluation.retrieval_cny import CnyTrialProvider
-from patchloop.evaluation.swebench import write_json
-from patchloop.providers.base import ModelMessage, ModelResponse, ProviderRequest, ToolSpec
-from patchloop.providers.context_budget import admit_context, context_safety_units
-from patchloop.providers.continuation import ContinuationCodec
-from patchloop.providers.contracts import ProviderBinding
+from paraloop.context.presentation import semantic_hash
+from paraloop.evaluation.retrieval_cny import CnyTrialProvider
+from paraloop.evaluation.swebench import write_json
+from paraloop.providers.base import ModelMessage, ModelResponse, ProviderRequest, ToolSpec
+from paraloop.providers.context_budget import admit_context, context_safety_units
+from paraloop.providers.continuation import ContinuationCodec
+from paraloop.providers.contracts import ProviderBinding
 
 PROMPT = (
     "Checkpoint diagnostic. Answer the original user task now using only the evidence "

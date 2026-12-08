@@ -6,22 +6,22 @@ from inspect import Parameter, signature
 
 import pytest
 
-from patchloop.agent_loop import AgentRuntime
-from patchloop.context.prompts import SYSTEM_PROMPT
-from patchloop.domain import PromptCacheLayout, Task, TaskExecutionConfig, TaskStatus
-from patchloop.persistence import RuntimeCheckpoint, SQLiteStore
-from patchloop.providers import FakeProvider, ModelMessage, ModelResponse
-from patchloop.runtime import SYSTEM_PROMPT as OLD_SYSTEM_PROMPT
-from patchloop.runtime import AgentRuntime as OldRuntime
-from patchloop.tools import ToolContext, ToolGateway
+from paraloop.agent_loop import AgentRuntime
+from paraloop.context.prompts import SYSTEM_PROMPT
+from paraloop.domain import PromptCacheLayout, Task, TaskExecutionConfig, TaskStatus
+from paraloop.persistence import RuntimeCheckpoint, SQLiteStore
+from paraloop.providers import FakeProvider, ModelMessage, ModelResponse
+from paraloop.runtime import SYSTEM_PROMPT as OLD_SYSTEM_PROMPT
+from paraloop.runtime import AgentRuntime as OldRuntime
+from paraloop.tools import ToolContext, ToolGateway
 
 
 @pytest.mark.parametrize("first", ["session.recovery", "execution.recovery", "execution"])
 def test_recovery_import_in_a_fresh_interpreter(first):
     script = (
-        f"import patchloop.{first}\n"
-        "from patchloop.session.recovery import RecoveryService\n"
-        "from patchloop.execution import RecoveryService as legacy\n"
+        f"import paraloop.{first}\n"
+        "from paraloop.session.recovery import RecoveryService\n"
+        "from paraloop.execution import RecoveryService as legacy\n"
         "assert RecoveryService is legacy"
     )
     subprocess.run([sys.executable, "-c", script], check=True)

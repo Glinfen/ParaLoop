@@ -17,13 +17,13 @@ from benchmarks.post_stability_common import (
     ref,
     verified_ref,
 )
-from patchloop.compaction_config import tiered_experiment_profile
-from patchloop.domain import TaskBudget
-from patchloop.evaluation.manifest import repository_tree_sha256
-from patchloop.evaluation.retrieval_cny import CNY_RATES, CnyTrialProvider
-from patchloop.evaluation.swebench import EvaluationBudgetLedger, write_json
-from patchloop.providers.base import ModelMessage, ProviderRequest, ToolSpec
-from patchloop.providers.config import ProfileResolver
+from paraloop.compaction_config import tiered_experiment_profile
+from paraloop.domain import TaskBudget
+from paraloop.evaluation.manifest import repository_tree_sha256
+from paraloop.evaluation.retrieval_cny import CNY_RATES, CnyTrialProvider
+from paraloop.evaluation.swebench import EvaluationBudgetLedger, write_json
+from paraloop.providers.base import ModelMessage, ProviderRequest, ToolSpec
+from paraloop.providers.config import ProfileResolver
 
 REVISION = "context-budget-window-v2"
 STAGES = {
@@ -51,7 +51,7 @@ def framework_preflight(
 ):
     """File-facing prepare/check-only adapter; no endpoint resolution or real client."""
     from benchmarks.tiered_compaction_experiment import check_framework, prepare_framework
-    from patchloop.providers.contracts import ProviderBinding
+    from paraloop.providers.contracts import ProviderBinding
 
     source = read(source_path)
     binding = ProviderBinding.model_validate(read(binding_path))
@@ -97,7 +97,7 @@ def framework_cli_preflight(parser, args, *, check_only=False):
 
 def prepare(root, *, profile):
     from benchmarks.tiered_compaction_experiment import capture_source, prepare_window_configuration
-    from patchloop.context import tiered
+    from paraloop.context import tiered
 
     out = output_root(root, REVISION)
     if (out / "ledger-cny.json").exists():
@@ -253,7 +253,7 @@ def prepare(root, *, profile):
 
 def verify(root, auth, *, check_only):
     from benchmarks.tiered_compaction_experiment import capture_source
-    from patchloop.context import tiered
+    from paraloop.context import tiered
 
     lock = read(verified_ref(root, auth["protocol_lock"]))
     if lock["revision"] != REVISION or auth["stage"] != STAGES.get(auth["stage_id"]):
@@ -345,7 +345,7 @@ class LimitedProvider:
         return self.metered.name
 
     def complete_request(self, request, **kwargs):
-        from patchloop.context import tiered
+        from paraloop.context import tiered
 
         if len(self.metered.requests) >= self.maximum:
             self.metered.reject("sample request cap reached")
@@ -438,8 +438,8 @@ def diagnostic(root, case, binding, cfg, provider, lock_ref):
         diagnostic_gateway,
         diagnostic_task,
     )
-    from patchloop.events import EventLogger
-    from patchloop.persistence import SQLiteStore
+    from paraloop.events import EventLogger
+    from paraloop.persistence import SQLiteStore
 
     directory = root / case["directory"]
     source = read(verified_ref(root, case["projection"]))
@@ -471,8 +471,8 @@ def diagnostic(root, case, binding, cfg, provider, lock_ref):
 
 
 def runtime_trial(root, case, lock, binding, cfg, provider, lock_ref):
-    from patchloop.evaluation.retrieval_agent import run_agent_trial
-    from patchloop.persistence import SQLiteStore
+    from paraloop.evaluation.retrieval_agent import run_agent_trial
+    from paraloop.persistence import SQLiteStore
 
     directory = root / case["directory"]
     result = run_agent_trial(
@@ -569,9 +569,9 @@ def run(root, auth, *, check_only=False, provider=None, resume=False):
                 raise ValueError("continuous budget cannot reserve sample")
             ledger.reserve(case["identity"], float(cap))
             if provider is None:
-                from patchloop.providers.config import CredentialResolver
-                from patchloop.providers.factory import ProviderFactory
-                from patchloop.providers.transport import HttpxTransport
+                from paraloop.providers.config import CredentialResolver
+                from paraloop.providers.factory import ProviderFactory
+                from paraloop.providers.transport import HttpxTransport
 
                 credential = CredentialResolver().resolve(binding, env_file=root / ".env")
                 delegate = ProviderFactory().create(

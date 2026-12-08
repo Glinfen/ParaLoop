@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from patchloop.agent_loop.run_policies import (
+from paraloop.agent_loop.run_policies import (
     ExplorationEvidence,
     PolicyFacts,
     RunPolicyState,
@@ -14,13 +14,13 @@ from patchloop.agent_loop.run_policies import (
     model_budget_decision,
     review_final,
 )
-from patchloop.domain import Task, TaskBudget, TaskExecutionConfig
-from patchloop.execution.model_call_contracts import ModelAccountingState
-from patchloop.execution.scope import RuntimeExecutionScope, ScopeStore
-from patchloop.persistence import RuntimeCheckpoint, SQLiteStore
-from patchloop.sandbox import ManagedCommandSandbox, SandboxCleanupError
-from patchloop.session.writer import SessionWriter
-from patchloop.tools import ToolContext, ToolGateway
+from paraloop.domain import Task, TaskBudget, TaskExecutionConfig
+from paraloop.execution.model_call_contracts import ModelAccountingState
+from paraloop.execution.scope import RuntimeExecutionScope, ScopeStore
+from paraloop.persistence import RuntimeCheckpoint, SQLiteStore
+from paraloop.sandbox import ManagedCommandSandbox, SandboxCleanupError
+from paraloop.session.writer import SessionWriter
+from paraloop.tools import ToolContext, ToolGateway
 
 
 class Lease:
@@ -32,9 +32,9 @@ class Lease:
 
 
 def test_wide_cumulative_limits_and_actual_generation_are_independent():
-    from patchloop.execution.model_call_contracts import ModelCallPolicy
-    from patchloop.execution.model_calls import ModelCallService
-    from patchloop.providers.contracts import ProviderError
+    from paraloop.execution.model_call_contracts import ModelCallPolicy
+    from paraloop.execution.model_calls import ModelCallService
+    from paraloop.providers.contracts import ProviderError
     from tests.support.layered_harness_fixtures import fixture_binding
 
     binding = fixture_binding()
@@ -282,10 +282,10 @@ def test_policy_snapshot_preserves_reminder_and_review_cursors_after_restore():
 
 
 def test_tool_receipt_replays_real_committed_result_without_external_action(tmp_path):
-    from patchloop.domain import ToolCall, ToolResult
-    from patchloop.events import RuntimeEvents
-    from patchloop.execution.tool_execution import ToolExecutionService
-    from patchloop.memory.runtime import RuntimeMemoryAdapter
+    from paraloop.domain import ToolCall, ToolResult
+    from paraloop.events import RuntimeEvents
+    from paraloop.execution.tool_execution import ToolExecutionService
+    from paraloop.memory.runtime import RuntimeMemoryAdapter
     from tests.support.session_faults import AuditedExternalWriteTool, FaultBarrier
 
     store = SQLiteStore(tmp_path / "state.db")
@@ -321,8 +321,8 @@ def test_tool_receipt_replays_real_committed_result_without_external_action(tmp_
 
 
 def test_context_trace_counts_deduplicate_replayed_receipts():
-    from patchloop.agent_loop.reporting import context_event_counts
-    from patchloop.events import Event
+    from paraloop.agent_loop.reporting import context_event_counts
+    from paraloop.events import Event
 
     completed = Event(
         type="context.layered_harness.completed", task_id="task", data={"request_id": "compression"}

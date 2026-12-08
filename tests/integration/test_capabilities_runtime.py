@@ -4,23 +4,23 @@ import json
 
 import pytest
 
-from patchloop.context.builder import parse_context_block
-from patchloop.domain import Task, TaskBudget, TaskExecutionConfig, TaskStatus, ToolCall
-from patchloop.evaluation.swebench import SWEBenchSandbox
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import FakeProvider, ModelResponse
-from patchloop.runtime import AgentRuntime
-from patchloop.sandbox import DockerSandbox, DockerSandboxConfig
-from patchloop.tools import PermissionLevel, ToolContext, ToolGateway, ToolPolicy, WriteFileTool
+from paraloop.context.builder import parse_context_block
+from paraloop.domain import Task, TaskBudget, TaskExecutionConfig, TaskStatus, ToolCall
+from paraloop.evaluation.swebench import SWEBenchSandbox
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import FakeProvider, ModelResponse
+from paraloop.runtime import AgentRuntime
+from paraloop.sandbox import DockerSandbox, DockerSandboxConfig
+from paraloop.tools import PermissionLevel, ToolContext, ToolGateway, ToolPolicy, WriteFileTool
 from tests.support.layered_harness_fixtures import fixture_binding
 
 
 @pytest.mark.parametrize("tool_name", ["run_command", "run_tests"])
 def test_head_tail_reaches_next_model_request(tmp_path, tool_name):
-    from patchloop.context.engine import ContextEngine
-    from patchloop.sandbox import SandboxResult
-    from patchloop.sandbox_output import CapturedOutput
-    from patchloop.tools import RunCommandTool, RunTestsTool
+    from paraloop.context.engine import ContextEngine
+    from paraloop.sandbox import SandboxResult
+    from paraloop.sandbox_output import CapturedOutput
+    from paraloop.tools import RunCommandTool, RunTestsTool
 
     class Sandbox:
         name = "local"
@@ -77,7 +77,7 @@ def test_head_tail_reaches_next_model_request(tmp_path, tool_name):
 
 @pytest.mark.parametrize("crash", [False, "after", "before"])
 def test_edit_diagnostic_delivered_and_replayed_without_rechecking(tmp_path, monkeypatch, crash):
-    from patchloop.tools import syntax
+    from paraloop.tools import syntax
 
     class Store(SQLiteStore):
         interrupted = False
@@ -173,9 +173,9 @@ def test_edit_diagnostic_delivered_and_replayed_without_rechecking(tmp_path, mon
 def test_environment_cwd_matches_default_execution_directory(
     tmp_path, monkeypatch, backend, preflight_succeeded
 ):
-    from patchloop.tools import ReadFileTool
-    from patchloop.workspace.git import GitAdapter
-    from patchloop.workspace.observation import WorkspaceObserver
+    from paraloop.tools import ReadFileTool
+    from paraloop.workspace.git import GitAdapter
+    from paraloop.workspace.observation import WorkspaceObserver
 
     sandbox = backend(DockerSandboxConfig(user="1000:1000"))
 
@@ -237,8 +237,8 @@ def test_environment_cwd_matches_default_execution_directory(
 def test_workspace_observation_refreshes_once_after_write_and_preserves_prefix(
     tmp_path, monkeypatch
 ):
-    from patchloop.tools import ReadFileTool
-    from patchloop.workspace import observation as environment
+    from paraloop.tools import ReadFileTool
+    from paraloop.workspace import observation as environment
 
     (tmp_path / "a.txt").write_text("before")
     samples = []
@@ -316,8 +316,8 @@ def test_workspace_observation_refreshes_once_after_write_and_preserves_prefix(
     ],
 )
 def test_checkpoint_capability_mismatch_rejected_before_provider(tmp_path, field, value):
-    from patchloop.persistence import CheckpointSchemaError
-    from patchloop.tools import ReadFileTool
+    from paraloop.persistence import CheckpointSchemaError
+    from paraloop.tools import ReadFileTool
     from tests.integration.test_context_recovery import _CrashAfterFirstStep
 
     (tmp_path / "a.txt").write_text("data")
@@ -349,8 +349,8 @@ def test_checkpoint_capability_mismatch_rejected_before_provider(tmp_path, field
 
 
 def test_pending_request_keeps_environment_until_next_new_request(tmp_path, monkeypatch):
-    from patchloop.tools import ReadFileTool
-    from patchloop.workspace import observation as environment
+    from paraloop.tools import ReadFileTool
+    from paraloop.workspace import observation as environment
 
     class Store(SQLiteStore):
         armed = True

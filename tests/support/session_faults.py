@@ -15,14 +15,14 @@ from typing import Any, Protocol
 
 from pydantic import BaseModel
 
-from patchloop.domain import Task, TaskBudget, ToolCall, ToolResult
-from patchloop.execution.models import Effect
-from patchloop.persistence import RuntimeCheckpoint, SQLiteStore
-from patchloop.persistence_contracts import LeaseGuard
-from patchloop.providers import FakeProvider, ModelResponse
-from patchloop.runtime import AgentRuntime
-from patchloop.tools import PermissionLevel, Tool, ToolContext, ToolGateway, ToolPolicy
-from patchloop.tools.base import ToolInputModel
+from paraloop.domain import Task, TaskBudget, ToolCall, ToolResult
+from paraloop.execution.models import Effect
+from paraloop.persistence import RuntimeCheckpoint, SQLiteStore
+from paraloop.persistence_contracts import LeaseGuard
+from paraloop.providers import FakeProvider, ModelResponse
+from paraloop.runtime import AgentRuntime
+from paraloop.tools import PermissionLevel, Tool, ToolContext, ToolGateway, ToolPolicy
+from paraloop.tools.base import ToolInputModel
 
 
 class FaultPoint(StrEnum):

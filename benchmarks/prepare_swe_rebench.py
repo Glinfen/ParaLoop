@@ -28,7 +28,7 @@ from swe_rebench_support import (
     verify_package,
 )
 
-from patchloop.evaluation.swebench import verify_base_checkout, write_json
+from paraloop.evaluation.swebench import verify_base_checkout, write_json
 
 
 def copy_directory(container: str, source: str, destination: Path, *, merge: bool = False) -> None:

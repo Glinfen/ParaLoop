@@ -3,9 +3,9 @@ import sys
 
 import pytest
 
-from patchloop.domain import TaskReport, ToolCall, ToolResult, ValidationRecord
-from patchloop.evaluation.public_checks import PublicCheckEntry, PublicChecks, run_public_checks
-from patchloop.sandbox import (
+from paraloop.domain import TaskReport, ToolCall, ToolResult, ValidationRecord
+from paraloop.evaluation.public_checks import PublicCheckEntry, PublicChecks, run_public_checks
+from paraloop.sandbox import (
     DockerSandbox,
     DockerSandboxConfig,
     LocalProcessSandbox,
@@ -14,7 +14,7 @@ from patchloop.sandbox import (
     SandboxResult,
     SandboxTimeoutError,
 )
-from patchloop.tools import (
+from paraloop.tools import (
     PermissionLevel,
     RunCommandTool,
     RunTestsTool,
@@ -22,7 +22,7 @@ from patchloop.tools import (
     ToolGateway,
     ToolPolicy,
 )
-from patchloop.verification import brief, verification_summary
+from paraloop.verification import brief, verification_summary
 
 
 class FakeSandbox:
@@ -49,8 +49,8 @@ def gateway_at(path, sandbox):
 
 
 def test_legacy_and_future_records_remain_unknown():
-    from patchloop.context.models import VerificationProjectionV1
-    from patchloop.context.presentation import VerificationEvidenceV1
+    from paraloop.context.models import VerificationProjectionV1
+    from paraloop.context.presentation import VerificationEvidenceV1
 
     assert "freshness" not in VerificationProjectionV1().model_dump()
     legacy_evidence = VerificationEvidenceV1(call_id="old", workspace_ref="repo", history_ref="ref")
@@ -323,7 +323,7 @@ def test_public_config_rejects_duplicate_and_mismatched_identity():
 def test_public_checks_gate_execution_not_baseline_correctness(
     tmp_path, monkeypatch, codes, status, blocked
 ):
-    monkeypatch.setattr("patchloop.evaluation.public_checks.public_sources", lambda *args: [])
+    monkeypatch.setattr("paraloop.evaluation.public_checks.public_sources", lambda *args: [])
     sandbox = FakeSandbox(
         [
             code
@@ -365,7 +365,7 @@ def test_known_workspace_observation_invalidates_and_unknown_environment_does_no
 def test_public_source_reads_exported_base_not_working_copy(tmp_path):
     import subprocess
 
-    from patchloop.evaluation.public_checks import public_sources
+    from paraloop.evaluation.public_checks import public_sources
 
     for args in (
         ["init"],
@@ -388,8 +388,8 @@ def test_public_source_reads_exported_base_not_working_copy(tmp_path):
 def test_runner_blocks_before_model_and_records_public_configuration(tmp_path, monkeypatch):
 
     from benchmarks import run_swebench as runner
-    from patchloop.evaluation.swebench import SuiteLock
-    from patchloop.providers.contracts import ProviderPricing, ProviderProtocol
+    from paraloop.evaluation.swebench import SuiteLock
+    from paraloop.providers.contracts import ProviderPricing, ProviderProtocol
     from tests.e2e.test_provider_session import _binding
 
     lock = SuiteLock.model_validate_json(runner.LOCK_PATH.read_text())
@@ -445,7 +445,7 @@ def test_runner_blocks_before_model_and_records_public_configuration(tmp_path, m
         return "digest", "sha256:" + "a" * 64
 
     monkeypatch.setattr(runner, "prepare_workspace", prepare)
-    monkeypatch.setattr("patchloop.evaluation.public_checks.public_sources", lambda *args: [])
+    monkeypatch.setattr("paraloop.evaluation.public_checks.public_sources", lambda *args: [])
     monkeypatch.setattr(
         runner,
         "sandbox_for",
@@ -510,6 +510,6 @@ def test_runner_blocks_before_model_and_records_public_configuration(tmp_path, m
     ],
 )
 def test_general_command_classification_is_conservative(argv, expected):
-    from patchloop.verification import command_kind
+    from paraloop.verification import command_kind
 
     assert command_kind("run_command", argv) == expected

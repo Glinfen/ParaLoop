@@ -6,9 +6,9 @@ from pathlib import Path
 
 import pytest
 
-import patchloop.sandbox as sandbox_module
-from patchloop.domain import TaskExecutionConfig
-from patchloop.sandbox import (
+import paraloop.sandbox as sandbox_module
+from paraloop.domain import TaskExecutionConfig
+from paraloop.sandbox import (
     DockerSandbox,
     DockerSandboxConfig,
     LocalProcessSandbox,
@@ -27,7 +27,7 @@ from patchloop.sandbox import (
 def test_docker_sandbox_command_is_networkless_and_resource_bounded(tmp_path: Path) -> None:
     sandbox = DockerSandbox(
         DockerSandboxConfig(
-            image="patchloop-sandbox:py313",
+            image="paraloop-sandbox:py313",
             cpus=0.5,
             memory_mb=256,
             pids_limit=64,
@@ -481,7 +481,7 @@ def test_docker_workdir_preserves_mount_root(tmp_path):
     "workdir", ["../escape", "/absolute", "C:\\absolute", ".git", ".venv", "file.txt"]
 )
 def test_workdir_rejects_escape_protected_and_non_directory(tmp_path, workdir):
-    from patchloop.sandbox import resolve_command_workdir
+    from paraloop.sandbox import resolve_command_workdir
 
     (tmp_path / ".git").mkdir()
     (tmp_path / ".venv").mkdir()

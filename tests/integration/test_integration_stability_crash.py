@@ -7,17 +7,17 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.domain import Task, TaskRuntimeCondition
-from patchloop.evaluation.retrieval_cny import CnyTrialProvider
-from patchloop.events import EventLogger
-from patchloop.execution.ownership import ExecutionOwnershipManager
-from patchloop.persistence import SQLiteStore
-from patchloop.providers.base import ProviderEventType
-from patchloop.providers.chat import ChatCompletionsAdapter
-from patchloop.providers.gateway import ProviderGateway
-from patchloop.providers.transport import HttpxTransport
-from patchloop.runtime import AgentRuntime
-from patchloop.tools import ToolContext, ToolGateway
+from paraloop.domain import Task, TaskRuntimeCondition
+from paraloop.evaluation.retrieval_cny import CnyTrialProvider
+from paraloop.events import EventLogger
+from paraloop.execution.ownership import ExecutionOwnershipManager
+from paraloop.persistence import SQLiteStore
+from paraloop.providers.base import ProviderEventType
+from paraloop.providers.chat import ChatCompletionsAdapter
+from paraloop.providers.gateway import ProviderGateway
+from paraloop.providers.transport import HttpxTransport
+from paraloop.runtime import AgentRuntime
+from paraloop.tools import ToolContext, ToolGateway
 from tests.integration.test_integration_stability_provider import binding, response_body
 from tests.support.provider_http_server import ProviderHTTPServer
 

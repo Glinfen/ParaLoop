@@ -1,15 +1,15 @@
-from patchloop.domain import Task
-from patchloop.events import EventLogger
-from patchloop.observability import TaskMetrics, TaskReplay
-from patchloop.prompt_cache import (
+from paraloop.domain import Task
+from paraloop.events import EventLogger
+from paraloop.observability import TaskMetrics, TaskReplay
+from paraloop.prompt_cache import (
     CacheDiagnostics,
     CacheLayoutReason,
     fingerprint_request,
     fingerprint_text,
 )
-from patchloop.providers import FakeProvider, ModelMessage, ModelResponse, ModelUsage, ToolSpec
-from patchloop.runtime import AgentRuntime
-from patchloop.tools import ListFilesTool, ToolContext, ToolGateway
+from paraloop.providers import FakeProvider, ModelMessage, ModelResponse, ModelUsage, ToolSpec
+from paraloop.runtime import AgentRuntime
+from paraloop.tools import ListFilesTool, ToolContext, ToolGateway
 
 
 def _tools() -> list[ToolSpec]:
@@ -176,7 +176,7 @@ def test_runtime_emits_safe_layout_trace_consumable_by_metrics_and_replay(tmp_pa
 
 
 def test_message_diagnostics_survive_restore_and_keep_compression_separate():
-    from patchloop.prompt_cache.diagnostics import CacheDiagnosticsSnapshot
+    from paraloop.prompt_cache.diagnostics import CacheDiagnosticsSnapshot
 
     diagnostics = CacheDiagnostics()
     source = _messages(history=[ModelMessage(role="assistant", content="old answer")])
@@ -212,7 +212,7 @@ def test_message_diagnostics_survive_restore_and_keep_compression_separate():
 
 
 def test_message_diagnostics_detect_raw_changes_tools_order_and_old_schema():
-    from patchloop.prompt_cache.diagnostics import CacheDiagnosticsSnapshot
+    from paraloop.prompt_cache.diagnostics import CacheDiagnosticsSnapshot
 
     diagnostics = CacheDiagnostics()
     source = _messages(
@@ -257,8 +257,8 @@ def test_prefix_comparison_in_a_new_process_and_replayed_request_keeps_cold_clas
             sys.executable,
             "-c",
             (
-                "import sys; from patchloop.prompt_cache import CacheDiagnostics; "
-                "from patchloop.prompt_cache.diagnostics import CacheDiagnosticsSnapshot; "
+                "import sys; from paraloop.prompt_cache import CacheDiagnostics; "
+                "from paraloop.prompt_cache.diagnostics import CacheDiagnosticsSnapshot; "
                 "from tests.unit.test_cache import _messages, _tools; "
                 "d=CacheDiagnostics(); "
                 "d.restore(CacheDiagnosticsSnapshot.model_validate_json(sys.stdin.read())); "
@@ -274,7 +274,7 @@ def test_prefix_comparison_in_a_new_process_and_replayed_request_keeps_cold_clas
     trace = json.loads(child.stdout)
     assert trace["previous_request_is_prefix"] is True
     assert trace["common_prefix_message_count"] == 2
-    from patchloop.prompt_cache.diagnostics import CacheDiagnosticsSnapshot
+    from paraloop.prompt_cache.diagnostics import CacheDiagnosticsSnapshot
 
     diagnostics.restore(CacheDiagnosticsSnapshot.model_validate_json(payload))
     replayed = diagnostics.observe(0, _messages(), _tools(), provider="fake", request_id="first")

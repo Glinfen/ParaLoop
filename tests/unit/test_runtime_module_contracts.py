@@ -3,17 +3,17 @@
 from datetime import UTC, datetime
 from unittest.mock import Mock
 
-from patchloop.execution.model_call_contracts import ModelAccountingState, ModelCallPort
-from patchloop.execution.model_calls import ModelCallService, adapt_provider, binding_for_provider
-from patchloop.persistence import RuntimeCheckpoint
-from patchloop.persistence_contracts import (
+from paraloop.execution.model_call_contracts import ModelAccountingState, ModelCallPort
+from paraloop.execution.model_calls import ModelCallService, adapt_provider, binding_for_provider
+from paraloop.persistence import RuntimeCheckpoint
+from paraloop.persistence_contracts import (
     ModelCallStore,
     ProviderAttemptRecord,
     ProviderAttemptStatus,
     ProviderUsageStatus,
 )
-from patchloop.providers import FakeProvider
-from patchloop.providers.base import ModelResponse, ModelUsage
+from paraloop.providers import FakeProvider
+from paraloop.providers.base import ModelResponse, ModelUsage
 
 
 def model_calls(store: ModelCallStore | None = None) -> ModelCallService:
@@ -83,7 +83,7 @@ def test_legacy_step_dedup_and_compression_request_dedup_remain_distinct():
 def test_context_commit_merges_latest_execution_and_accounting_without_leaking_conflict():
     import pytest
 
-    from patchloop.session.writer import ContextCommitAdapter
+    from paraloop.session.writer import ContextCommitAdapter
 
     base = RuntimeCheckpoint(task_id="task", next_step_index=2, messages=[])
     saved = []
@@ -105,7 +105,7 @@ def test_context_commit_merges_latest_execution_and_accounting_without_leaking_c
             update={"event_sequence": 42, "tool_contract_version": "recovery_v1"}
         ),
     )
-    from patchloop.context.runtime_contracts import ContextPreparationState
+    from paraloop.context.runtime_contracts import ContextPreparationState
 
     # Even a wider preparation projection cannot overwrite execution coordinates.
     candidate = ContextPreparationState.from_checkpoint_fields(base.model_dump()).model_copy(
@@ -146,8 +146,8 @@ def test_context_commit_merges_latest_execution_and_accounting_without_leaking_c
 
 
 def test_tool_presentation_input_does_not_share_execution_facts():
-    from patchloop.context.runtime_contracts import ToolPresentationInput
-    from patchloop.domain import TaskBudget, TaskExecutionConfig, ToolResult
+    from paraloop.context.runtime_contracts import ToolPresentationInput
+    from paraloop.domain import TaskBudget, TaskExecutionConfig, ToolResult
 
     result = ToolResult(call_id="call", tool_name="read_file", success=True, output="captured")
     execution = TaskExecutionConfig()
@@ -169,8 +169,8 @@ def test_tool_presentation_input_does_not_share_execution_facts():
 
 
 def test_context_snapshot_preserves_pending_intent_and_old_default_omission():
-    from patchloop.context.models import ContextCompactionIntent
-    from patchloop.context.runtime_contracts import ContextRuntimeSnapshot
+    from paraloop.context.models import ContextCompactionIntent
+    from paraloop.context.runtime_contracts import ContextRuntimeSnapshot
 
     pending = ContextCompactionIntent(
         request_id="compact",
@@ -205,9 +205,9 @@ def test_context_snapshot_preserves_pending_intent_and_old_default_omission():
 
 
 def test_context_snapshot_constructor_detaches_message_and_tool_arguments():
-    from patchloop.context.runtime_contracts import ContextRuntimeSnapshot
-    from patchloop.domain import ToolCall
-    from patchloop.providers.base import ModelMessage
+    from paraloop.context.runtime_contracts import ContextRuntimeSnapshot
+    from paraloop.domain import ToolCall
+    from paraloop.providers.base import ModelMessage
 
     captured = ModelMessage(
         role="assistant",

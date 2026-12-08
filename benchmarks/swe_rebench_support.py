@@ -13,8 +13,8 @@ from collections import Counter
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
-from patchloop.evaluation.swebench import SWEBenchSandbox, write_json
-from patchloop.sandbox import DockerSandbox, DockerSandboxConfig
+from paraloop.evaluation.swebench import SWEBenchSandbox, write_json
+from paraloop.sandbox import DockerSandbox, DockerSandboxConfig
 
 LANGUAGES = ("go", "java", "python", "rust", "typescript")
 
@@ -209,7 +209,7 @@ class SWERebenchSandbox(SWEBenchSandbox):
         }
 
     def _allow_workspace_link(self, path: Path, repository: Path) -> bool:
-        from patchloop.execution.policy import ResourceKind, ResourceSelector
+        from paraloop.execution.policy import ResourceKind, ResourceSelector
 
         if not path.is_symlink() or path.is_junction():
             return False

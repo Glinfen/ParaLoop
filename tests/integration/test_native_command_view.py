@@ -10,31 +10,31 @@ from types import SimpleNamespace
 
 import pytest
 
-from patchloop.domain import ToolCall
-from patchloop.execution.policy import (
+from paraloop.domain import ToolCall
+from paraloop.execution.policy import (
     ActionDescriptor,
     PolicyEngine,
     PolicyRule,
     ResourceKind,
     ResourceSelector,
 )
-from patchloop.persistence.native_writes import _install
-from patchloop.sandbox import (
+from paraloop.persistence.native_writes import _install
+from paraloop.sandbox import (
     DockerSandbox,
     DockerSandboxConfig,
     ManagedCommandIdentity,
     SandboxResult,
 )
-from patchloop.tools.base import PermissionLevel, ToolContext
-from patchloop.tools.execute import RunCommandTool, RunTestsTool
-from patchloop.tools.gateway import ToolGateway, ToolPolicy
-from patchloop.workspace.git import GitAdapter
-from patchloop.workspace.native_commands import (
+from paraloop.tools.base import PermissionLevel, ToolContext
+from paraloop.tools.execute import RunCommandTool, RunTestsTool
+from paraloop.tools.gateway import ToolGateway, ToolPolicy
+from paraloop.workspace.git import GitAdapter
+from paraloop.workspace.native_commands import (
     NativeCommandWorkspace,
     closing_native_workspace,
     declared_paths,
 )
-from patchloop.workspace.ownership import WorkspaceConflict, file_state
+from paraloop.workspace.ownership import WorkspaceConflict, file_state
 
 
 @pytest.fixture
@@ -175,8 +175,8 @@ def test_pinned_submodule_and_empty_gitlink_share_parent_private_view(native, mo
     assert native.command_workdir("modules/lib") == "modules/lib"
     gateway = ToolContext(repo, sandbox)
     gateway.native_workspace = native
-    from patchloop.tools.contracts import ToolContractError
-    from patchloop.tools.execute import command_workdir
+    from paraloop.tools.contracts import ToolContractError
+    from paraloop.tools.execute import command_workdir
 
     with pytest.raises(ToolContractError) as caught:
         command_workdir(gateway, "e/nested")

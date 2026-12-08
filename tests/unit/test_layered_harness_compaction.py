@@ -2,19 +2,19 @@ import json
 
 import pytest
 
-from patchloop.context import harness_compaction as harness
-from patchloop.context.builder import parse_context_block
-from patchloop.context.engine import ContextBudgetError, ContextEngine
-from patchloop.context.models import (
+from paraloop.context import harness_compaction as harness
+from paraloop.context.builder import parse_context_block
+from paraloop.context.engine import ContextBudgetError, ContextEngine
+from paraloop.context.models import (
     ContextCompactionIntent,
     ExecutionStateV1,
     HarnessCompactionState,
 )
-from patchloop.context.presentation import semantic_hash
-from patchloop.domain import TaskBudget, TaskExecutionConfig, ToolCall, ToolResult
-from patchloop.providers.base import ModelMessage, ModelResponse, ProviderRequest
-from patchloop.providers.continuation import ContinuationCodec
-from patchloop.providers.contracts import (
+from paraloop.context.presentation import semantic_hash
+from paraloop.domain import TaskBudget, TaskExecutionConfig, ToolCall, ToolResult
+from paraloop.providers.base import ModelMessage, ModelResponse, ProviderRequest
+from paraloop.providers.continuation import ContinuationCodec
+from paraloop.providers.contracts import (
     ProviderAuth,
     ProviderBinding,
     ProviderCapabilities,
@@ -22,7 +22,7 @@ from patchloop.providers.contracts import (
     ProviderGeneration,
     ProviderProtocol,
 )
-from patchloop.tools.contracts import backend_failure
+from paraloop.tools.contracts import backend_failure
 
 
 def test_tool_facts_hash_matches_stored_nested_command_failure():
@@ -211,8 +211,8 @@ def test_actual_generation_reservation_is_not_clamped():
 
 
 def test_wide_window_capacity_and_old_defaults():
-    from patchloop.domain import Task
-    from patchloop.prompt_cache.epoch import WIDE_HARNESS_TIERS
+    from paraloop.domain import Task
+    from paraloop.prompt_cache.epoch import WIDE_HARNESS_TIERS
 
     provider = binding().model_copy(
         update={
@@ -263,7 +263,7 @@ def test_wide_window_capacity_and_old_defaults():
 
 @pytest.mark.parametrize("soft", [False, True])
 def test_wide_summary_above_64k_is_publishable_once(soft):
-    from patchloop.prompt_cache.epoch import WIDE_HARNESS_TIERS
+    from paraloop.prompt_cache.epoch import WIDE_HARNESS_TIERS
 
     frozen = intent()
     provider = binding().model_copy(
@@ -316,7 +316,7 @@ def test_wide_summary_above_64k_is_publishable_once(soft):
 
 
 def test_effective_wide_tiers_are_clipped_without_inventing_capacity():
-    from patchloop.prompt_cache.epoch import WIDE_HARNESS_TIERS, effective_harness_tiers
+    from paraloop.prompt_cache.epoch import WIDE_HARNESS_TIERS, effective_harness_tiers
 
     assert effective_harness_tiers(WIDE_HARNESS_TIERS, 80000) == WIDE_HARNESS_TIERS
     assert effective_harness_tiers(WIDE_HARNESS_TIERS, 20000) == {
@@ -414,8 +414,8 @@ def test_intent_rejects_mixed_recovery_protocols():
     ],
 )
 def test_new_task_configuration_is_frozen_after_creation(tmp_path, field, value):
-    from patchloop.domain import Task
-    from patchloop.persistence import SQLiteStore
+    from paraloop.domain import Task
+    from paraloop.persistence import SQLiteStore
 
     store = SQLiteStore(tmp_path / "state.db")
     task = store.create_task(

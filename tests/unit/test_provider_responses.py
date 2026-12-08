@@ -9,8 +9,8 @@ from typing import Any, ClassVar
 
 import pytest
 
-from patchloop.domain import ToolCall
-from patchloop.providers import (
+from paraloop.domain import ToolCall
+from paraloop.providers import (
     ChatCompletionsAdapter,
     ChatDialect,
     ModelMessage,
@@ -30,10 +30,10 @@ from patchloop.providers import (
     ToolSpec,
     ValidatedResponseItem,
 )
-from patchloop.providers.base import EncodedRequest
-from patchloop.providers.gateway import ProviderGateway
-from patchloop.providers.responses import ResponsesStreamReducer
-from patchloop.providers.sse import SSEDecoder, SSEFrame
+from paraloop.providers.base import EncodedRequest
+from paraloop.providers.gateway import ProviderGateway
+from paraloop.providers.responses import ResponsesStreamReducer
+from paraloop.providers.sse import SSEDecoder, SSEFrame
 
 FIXTURES = Path(__file__).parent.parent / "fixtures" / "providers" / "responses"
 
@@ -166,7 +166,7 @@ def test_responses_encoding_only_sends_configured_optional_fields_and_parallel_l
     assert encoded.body["text"] == {
         "format": {
             "type": "json_schema",
-            "name": "patchloop_response",
+            "name": "paraloop_response",
             "schema": schema,
             "strict": True,
         }

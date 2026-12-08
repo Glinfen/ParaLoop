@@ -6,10 +6,10 @@ import hashlib
 import json
 from decimal import Decimal
 
-from patchloop.context.builder import ContextBuilder
-from patchloop.context.models import ExecutionStateV1
-from patchloop.memory.notes import TaskNoteContentV1
-from patchloop.providers.base import ModelMessage, ToolSpec
+from paraloop.context.builder import ContextBuilder
+from paraloop.context.models import ExecutionStateV1
+from paraloop.memory.notes import TaskNoteContentV1
+from paraloop.providers.base import ModelMessage, ToolSpec
 
 REVISION = "retrieval-improvement-deepseek-cny-v3"
 TIERED_REVISION = "tiered-compaction-v1"

@@ -22,21 +22,21 @@ from benchmarks.post_stability_common import (
     sha,
 )
 from benchmarks.run_retrieval_improvement_agent import compression_protocol
-from patchloop.context.compaction import check_publication
-from patchloop.context.engine import ContextEngine
-from patchloop.context.layered_workflow import LayeredWorkflow
-from patchloop.context.runtime_contracts import ContextRuntimeSnapshot
-from patchloop.evaluation.retrieval_agent import build_gateway
-from patchloop.evaluation.retrieval_cny import CNY_RATES
-from patchloop.evaluation.retrieval_improvement import draft_schedule
-from patchloop.evaluation.swebench import write_json
-from patchloop.persistence import SQLiteStore
-from patchloop.providers.base import ModelMessage, ModelResponse, ProviderRequest
-from patchloop.providers.chat import ChatCompletionsAdapter
-from patchloop.providers.config import ProfileResolver
-from patchloop.providers.context_budget import admit_context, context_safety_units
-from patchloop.runtime import AgentRuntime
-from patchloop.tools import ToolContext
+from paraloop.context.compaction import check_publication
+from paraloop.context.engine import ContextEngine
+from paraloop.context.layered_workflow import LayeredWorkflow
+from paraloop.context.runtime_contracts import ContextRuntimeSnapshot
+from paraloop.evaluation.retrieval_agent import build_gateway
+from paraloop.evaluation.retrieval_cny import CNY_RATES
+from paraloop.evaluation.retrieval_improvement import draft_schedule
+from paraloop.evaluation.swebench import write_json
+from paraloop.persistence import SQLiteStore
+from paraloop.providers.base import ModelMessage, ModelResponse, ProviderRequest
+from paraloop.providers.chat import ChatCompletionsAdapter
+from paraloop.providers.config import ProfileResolver
+from paraloop.providers.context_budget import admit_context, context_safety_units
+from paraloop.runtime import AgentRuntime
+from paraloop.tools import ToolContext
 
 
 class Captured(BaseException):

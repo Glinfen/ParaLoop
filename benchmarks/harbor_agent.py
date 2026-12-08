@@ -12,7 +12,7 @@ from harbor.agents.installed.base import BaseInstalledAgent
 from harbor.models.model_api_format import ModelApiFormat
 
 
-class PatchLoopAgent(BaseInstalledAgent):
+class ParaLoopAgent(BaseInstalledAgent):
     capabilities = AgentCapabilities(base_url=True)
     MODEL_CONNECTION = ModelConnectionSpec(
         default_provider="openai",
@@ -35,7 +35,7 @@ class PatchLoopAgent(BaseInstalledAgent):
 
     @staticmethod
     def name() -> str:
-        return "patchloop"
+        return "paraloop"
 
     def get_version_command(self) -> str:
         return "/opt/patchloop-runtime/bin/python3 -c 'print(\"patchloop-harbor-v1\")'"

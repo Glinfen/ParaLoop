@@ -17,7 +17,7 @@ from lab import read, save
 from receipt_replay import SocketConnection
 from slice_worker import ROUTER
 
-from patchloop.evaluation.retrieval_cny import offpeak_window
+from paraloop.evaluation.retrieval_cny import offpeak_window
 
 SCOPED = """PATCHLOOP_SCOPED_ROUTER_V1. Judge the owner of each part of B in the FINAL
 combined revision. Name B's independently implementable work and the concrete B integration

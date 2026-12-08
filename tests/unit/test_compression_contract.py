@@ -6,12 +6,12 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.context.builder import ContextBuilder
-from patchloop.context.compaction import check_publication, measure_summary
-from patchloop.context.models import ExecutionStateV1
-from patchloop.domain import TaskExecutionConfig
-from patchloop.prompt_cache.epoch import validate_compression_summary
-from patchloop.providers.base import ModelMessage, ModelResponse
+from paraloop.context.builder import ContextBuilder
+from paraloop.context.compaction import check_publication, measure_summary
+from paraloop.context.models import ExecutionStateV1
+from paraloop.domain import TaskExecutionConfig
+from paraloop.prompt_cache.epoch import validate_compression_summary
+from paraloop.providers.base import ModelMessage, ModelResponse
 
 FIXTURES = Path(__file__).parents[1] / "fixtures/context_builder/compression_overflow"
 
@@ -96,11 +96,11 @@ def test_policy_legacy_serialization_and_validation():
 def test_invalid_or_unknown_response_never_enters_repair(case):
     from types import SimpleNamespace
 
-    from patchloop.context.compaction import CompressionFailure
-    from patchloop.context.layered_workflow import LayeredWorkflow
-    from patchloop.context.models import ContextCompactionIntent
-    from patchloop.domain import ToolCall
-    from patchloop.providers.base import ModelUsage, ProviderRequest
+    from paraloop.context.compaction import CompressionFailure
+    from paraloop.context.layered_workflow import LayeredWorkflow
+    from paraloop.context.models import ContextCompactionIntent
+    from paraloop.domain import ToolCall
+    from paraloop.providers.base import ModelUsage, ProviderRequest
 
     response = ModelResponse.model_validate_json((FIXTURES / "A.json").read_bytes())
     if case == "json":

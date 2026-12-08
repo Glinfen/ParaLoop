@@ -2,13 +2,13 @@ import json
 
 import pytest
 
-from patchloop.context.engine import ContextEngine
-from patchloop.context.history import history_id
-from patchloop.context.tool_batch import bound_tool_batch, rebound_tool_batch
-from patchloop.domain import TaskExecutionConfig, ToolCall, ToolResult, ValidationRecord
-from patchloop.providers.base import ModelMessage
-from patchloop.security import SecretRedactor
-from patchloop.tools import (
+from paraloop.context.engine import ContextEngine
+from paraloop.context.history import history_id
+from paraloop.context.tool_batch import bound_tool_batch, rebound_tool_batch
+from paraloop.domain import TaskExecutionConfig, ToolCall, ToolResult, ValidationRecord
+from paraloop.providers.base import ModelMessage
+from paraloop.security import SecretRedactor
+from paraloop.tools import (
     PermissionLevel,
     RunCommandTool,
     RunTestsTool,
@@ -16,12 +16,12 @@ from patchloop.tools import (
     ToolGateway,
     ToolPolicy,
 )
-from patchloop.tools.edit_observation import edit_display, observe_edit
-from patchloop.verification import repeat_check_feedback
+from paraloop.tools.edit_observation import edit_display, observe_edit
+from paraloop.verification import repeat_check_feedback
 
 
 def test_multiline_replace_preserves_each_matched_line_ending(tmp_path):
-    from patchloop.tools.write import ReplaceTextInput, ReplaceTextTool
+    from paraloop.tools.write import ReplaceTextInput, ReplaceTextTool
 
     path = tmp_path / "mixed.txt"
     path.write_bytes(b"one\r\ntwo\r\none\ntwo\n")
@@ -89,7 +89,7 @@ def test_history_hint_schema_and_validation_prevent_backend_call(tmp_path, tool,
         calls = 0
 
         def execute(self, *args, **kwargs):
-            from patchloop.sandbox import SandboxResult
+            from paraloop.sandbox import SandboxResult
 
             self.calls += 1
             return SandboxResult(exit_code=0, output="ok", backend="local")
@@ -329,8 +329,8 @@ def test_repeat_check_shown_once_and_optional_under_budget():
 
 @pytest.mark.parametrize("timeout", [False, True])
 def test_output_access_partial_capture_independent_of_head_tail(tmp_path, timeout):
-    from patchloop.sandbox import SandboxResult, SandboxTimeoutError
-    from patchloop.sandbox_output import CapturedOutput
+    from paraloop.sandbox import SandboxResult, SandboxTimeoutError
+    from paraloop.sandbox_output import CapturedOutput
 
     class Sandbox:
         name = "local"
@@ -365,7 +365,7 @@ def test_output_access_partial_capture_independent_of_head_tail(tmp_path, timeou
 
 
 def test_edit_observation_write_failure_is_not_reported_as_completed(tmp_path, monkeypatch):
-    from patchloop.tools import WriteFileTool, write
+    from paraloop.tools import WriteFileTool, write
 
     (tmp_path / "a.py").write_text("pass", encoding="utf-8")
     context = ToolContext(tmp_path)
@@ -391,8 +391,8 @@ def test_edit_observation_write_failure_is_not_reported_as_completed(tmp_path, m
 def test_restore_file_refuses_symlink_before_loading_snapshot(tmp_path, monkeypatch):
     from pathlib import Path
 
-    from patchloop.tools.contracts import ToolContractError
-    from patchloop.tools.write import RestoreFileInput, restore_source
+    from paraloop.tools.contracts import ToolContractError
+    from paraloop.tools.write import RestoreFileInput, restore_source
 
     context = ToolContext(tmp_path)
     context.edit_recovery_policy = "last_edit_v1"
@@ -405,7 +405,7 @@ def test_restore_file_refuses_symlink_before_loading_snapshot(tmp_path, monkeypa
 
 
 def test_restore_file_write_path_requires_live_lease(tmp_path):
-    from patchloop.tools.write import _write_with_ownership
+    from paraloop.tools.write import _write_with_ownership
 
     source = tmp_path / "a.py"
     source.write_text("user text", encoding="utf-8")

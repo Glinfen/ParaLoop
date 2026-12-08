@@ -2,15 +2,15 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from patchloop.domain import Task, TaskStatus, ToolCall
-from patchloop.events import EventLogger
-from patchloop.memory import MemoryKind, MemoryQuery, MemoryStatus, validate_supersession_chain
-from patchloop.observability import TaskMetrics
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import FakeProvider, ModelResponse
-from patchloop.runtime import AgentRuntime
-from patchloop.sandbox import LocalProcessSandbox
-from patchloop.tools import (
+from paraloop.domain import Task, TaskStatus, ToolCall
+from paraloop.events import EventLogger
+from paraloop.memory import MemoryKind, MemoryQuery, MemoryStatus, validate_supersession_chain
+from paraloop.observability import TaskMetrics
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import FakeProvider, ModelResponse
+from paraloop.runtime import AgentRuntime
+from paraloop.sandbox import LocalProcessSandbox
+from paraloop.tools import (
     ApplyPatchTool,
     PermissionLevel,
     ReadFileTool,

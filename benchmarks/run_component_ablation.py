@@ -15,7 +15,7 @@ from pathlib import Path
 
 import run_swebench as runner
 
-from patchloop.evaluation.swebench import SuiteLock, sha256_file, write_json
+from paraloop.evaluation.swebench import SuiteLock, sha256_file, write_json
 
 SCOPE_PROTOCOL = Path(__file__).parent / "swebench/repair-scope-v1.protocol.json"
 
@@ -144,7 +144,7 @@ def accept_runner_maintenance(
         "benchmarks/run_component_ablation.py",
     }
     if provider_resume:
-        allowed |= {"src/patchloop/runtime.py", "src/patchloop/execution/model_calls.py"}
+        allowed |= {"src/paraloop/runtime.py", "src/paraloop/execution/model_calls.py"}
     if not changed or not set(changed) <= allowed:
         raise ValueError("maintenance changes exceed the explicitly allowed recovery files")
     carried = {}

@@ -11,13 +11,13 @@ from pathlib import Path
 import pytest
 from pydantic import SecretStr
 
-from patchloop.domain import TaskStatus
-from patchloop.events import EventLogger
-from patchloop.persistence import SQLiteStore
-from patchloop.persistence_contracts import ProviderAttemptStatus, ProviderRequestStatus
-from patchloop.providers.chat import ChatCompletionsAdapter
-from patchloop.providers.config import CredentialResolver, ProfileResolver
-from patchloop.providers.contracts import (
+from paraloop.domain import TaskStatus
+from paraloop.events import EventLogger
+from paraloop.persistence import SQLiteStore
+from paraloop.persistence_contracts import ProviderAttemptStatus, ProviderRequestStatus
+from paraloop.providers.chat import ChatCompletionsAdapter
+from paraloop.providers.config import CredentialResolver, ProfileResolver
+from paraloop.providers.contracts import (
     ChatDialect,
     ProviderAuth,
     ProviderBinding,
@@ -28,12 +28,12 @@ from patchloop.providers.contracts import (
     ProviderTransportConfig,
     ReasoningTransport,
 )
-from patchloop.providers.gateway import ProviderGateway
-from patchloop.providers.responses import ResponsesAdapter
-from patchloop.providers.transport import HttpxTransport
-from patchloop.runtime import AgentRuntime
-from patchloop.session import SessionService
-from patchloop.tools import ListFilesTool, ReadFileTool, ToolContext, ToolGateway, WriteFileTool
+from paraloop.providers.gateway import ProviderGateway
+from paraloop.providers.responses import ResponsesAdapter
+from paraloop.providers.transport import HttpxTransport
+from paraloop.runtime import AgentRuntime
+from paraloop.session import SessionService
+from paraloop.tools import ListFilesTool, ReadFileTool, ToolContext, ToolGateway, WriteFileTool
 
 
 class _JsonResponse:

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.domain import TaskBudget
+from paraloop.domain import TaskBudget
 
 
 @pytest.mark.parametrize(

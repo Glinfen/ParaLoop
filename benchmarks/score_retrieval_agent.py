@@ -12,8 +12,8 @@ from pathlib import Path
 
 from pydantic import TypeAdapter
 
-from patchloop.evaluation.retrieval_experiment import AgentGold, AgentTask
-from patchloop.evaluation.retrieval_scoring import automatically_check, parse_answer
+from paraloop.evaluation.retrieval_experiment import AgentGold, AgentTask
+from paraloop.evaluation.retrieval_scoring import automatically_check, parse_answer
 
 FAILURE_REASONS = {
     "corpus_missing",
@@ -333,7 +333,7 @@ def score_report(run_directory: Path) -> Path:
     elif (
         config["stage"] == "development" and config.get("protocol_revision") == "runtime-repair-v4"
     ):
-        from patchloop.evaluation.retrieval_runtime_repair import check_rows
+        from paraloop.evaluation.retrieval_runtime_repair import check_rows
 
         attempts = json.loads((run_directory / "results.json").read_text(encoding="utf-8"))
         try:

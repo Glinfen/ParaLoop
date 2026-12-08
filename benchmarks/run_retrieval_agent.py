@@ -12,11 +12,11 @@ from time import perf_counter
 
 from pydantic import TypeAdapter
 
-from patchloop.domain import Task, TaskBudget
-from patchloop.evaluation.manifest import repository_tree_sha256
-from patchloop.evaluation.retrieval_agent import run_agent_trial
-from patchloop.evaluation.retrieval_experiment import AgentGold, AgentTask, OfflineGold
-from patchloop.evaluation.retrieval_lock import (
+from paraloop.domain import Task, TaskBudget
+from paraloop.evaluation.manifest import repository_tree_sha256
+from paraloop.evaluation.retrieval_agent import run_agent_trial
+from paraloop.evaluation.retrieval_experiment import AgentGold, AgentTask, OfflineGold
+from paraloop.evaluation.retrieval_lock import (
     source_digest,
     verify_agent_budget_revision,
     verify_gold_review,
@@ -25,7 +25,7 @@ from patchloop.evaluation.retrieval_lock import (
     verify_offline_holdout,
     verify_query_provenance,
 )
-from patchloop.evaluation.retrieval_runtime_repair import (
+from paraloop.evaluation.retrieval_runtime_repair import (
     DIAGNOSTIC_REVISION,
     RECOVERY_REVISION,
     REVISION,
@@ -38,16 +38,16 @@ from patchloop.evaluation.retrieval_runtime_repair import (
     verify_recovery,
     verify_recovery_authorization,
 )
-from patchloop.evaluation.retrieval_runtime_repair import (
+from paraloop.evaluation.retrieval_runtime_repair import (
     verify as verify_repair,
 )
-from patchloop.evaluation.retrieval_runtime_repair import (
+from paraloop.evaluation.retrieval_runtime_repair import (
     verify_authorization as verify_repair_authorization,
 )
-from patchloop.evaluation.retrieval_scoring import runtime_failure_attribution
-from patchloop.evaluation.swebench import EvaluationBudgetLedger, write_json
-from patchloop.providers import CredentialResolver, ProfileResolver, ProviderFactory
-from patchloop.providers.transport import HttpxTransport
+from paraloop.evaluation.retrieval_scoring import runtime_failure_attribution
+from paraloop.evaluation.swebench import EvaluationBudgetLedger, write_json
+from paraloop.providers import CredentialResolver, ProfileResolver, ProviderFactory
+from paraloop.providers.transport import HttpxTransport
 
 
 def _sha(path: Path) -> str:

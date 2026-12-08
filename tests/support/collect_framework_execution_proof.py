@@ -7,13 +7,13 @@ from pathlib import Path
 
 from benchmarks.framework_execution import FrameworkManifest
 from benchmarks.post_stability_common import digest, read, ref
-from patchloop.context.reduction import FRAMEWORK_PREFLIGHT_VERSION, REDUCTION_VERSION
-from patchloop.evaluation.swebench import write_json
+from paraloop.context.reduction import FRAMEWORK_PREFLIGHT_VERSION, REDUCTION_VERSION
+from paraloop.evaluation.swebench import write_json
 
 CODE = (
-    "src/patchloop/context/reduction.py",
-    "src/patchloop/runtime.py",
-    "src/patchloop/evaluation/retrieval_agent.py",
+    "src/paraloop/context/reduction.py",
+    "src/paraloop/runtime.py",
+    "src/paraloop/evaluation/retrieval_agent.py",
     "benchmarks/framework_execution.py",
     "benchmarks/tiered_compaction_experiment.py",
     "benchmarks/window_v2_experiment.py",
@@ -59,7 +59,7 @@ def collect(root: Path, output: Path, inputs: list[Path]):
     assert runs and any(run["mode"] == "task_continuation" for run in runs)
     code = [ref(root, root / path) for path in CODE]
     code.extend(
-        ref(root, path) for path in sorted((root / "src/patchloop/persistence").glob("*.py"))
+        ref(root, path) for path in sorted((root / "src/paraloop/persistence").glob("*.py"))
     )
     manifest = {
         "schema_version": "framework-execution-proof.v1",

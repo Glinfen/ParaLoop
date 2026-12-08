@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.evaluation.retrieval_corpus import freeze_corpus
+from paraloop.evaluation.retrieval_corpus import freeze_corpus
 
 
 def _git(root: Path, *args: str) -> str:

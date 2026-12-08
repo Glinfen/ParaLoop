@@ -6,7 +6,7 @@
     "credential_environment": ["DEEPSEEK_API_KEY", "LLM_API_KEY"]
   },
   "repository": {
-    "url": "https://github.com/Glinfen/patch-loop.git",
+    "url": "https://github.com/Glinfen/ParaLoop.git",
     "revision": "0c2c2e9f8685d8f980f4b759a04ce7d18606553a",
     "python": "3.12",
     "dependencies": [
@@ -31,8 +31,8 @@
   "issue": {
     "id": "typer-09-optional-parameter-compatibility",
     "title": "Restore the declared Typer 0.9 CLI compatibility",
-    "source": "https://github.com/Glinfen/patch-loop/tree/0c2c2e9f8685d8f980f4b759a04ce7d18606553a",
-    "goal": "Fix the PatchLoop CLI at this locked revision so the session and approval commands work with the declared minimum Typer 0.9.0. Typer 0.9 raises RuntimeError when it inspects PEP 604 optional annotations on exposed command parameters. Add focused regression coverage and run the relevant tests. Do not weaken approval or recovery authorization.",
+    "source": "https://github.com/Glinfen/ParaLoop/tree/0c2c2e9f8685d8f980f4b759a04ce7d18606553a",
+    "goal": "Fix the ParaLoop CLI at this locked revision so the session and approval commands work with the declared minimum Typer 0.9.0. Typer 0.9 raises RuntimeError when it inspects PEP 604 optional annotations on exposed command parameters. Add focused regression coverage and run the relevant tests. Do not weaken approval or recovery authorization.",
     "additional_constraint": "Keep the JSON schema and exit-code contract stable. An approval decision must remain explicit, and omitting both --approve and --deny must fail without executing an action. Limit changes to src/patchloop/cli.py and relevant CLI tests."
   },
   "trial_count": 3,

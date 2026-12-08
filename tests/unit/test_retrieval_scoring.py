@@ -8,9 +8,9 @@ import json
 import pytest
 
 from benchmarks.score_retrieval_agent import _digest, finalize, score_report
-from patchloop.evaluation.retrieval_experiment import AgentGold, AgentTask
-from patchloop.evaluation.retrieval_scoring import automatically_check, parse_answer
-from patchloop.events import Event, EventLogger
+from paraloop.evaluation.retrieval_experiment import AgentGold, AgentTask
+from paraloop.evaluation.retrieval_scoring import automatically_check, parse_answer
+from paraloop.events import Event, EventLogger
 
 
 def test_agent_evidence_requires_visible_source_and_safe_path(tmp_path):
@@ -276,9 +276,9 @@ def test_holdout_bootstraps_by_twelve_tasks(tmp_path):
 def test_shared_assessment_does_not_confuse_scorable_and_reliable(
     tmp_path, reason, category, reliable, stop
 ):
-    from patchloop.domain import Task
-    from patchloop.evaluation.retrieval_scoring import assess_trial, stage_assessment
-    from patchloop.events import Event, EventLogger
+    from paraloop.domain import Task
+    from paraloop.evaluation.retrieval_scoring import assess_trial, stage_assessment
+    from paraloop.events import Event, EventLogger
 
     trace = tmp_path / "trace.jsonl"
     EventLogger(trace).emit(
@@ -303,8 +303,8 @@ def test_shared_assessment_does_not_confuse_scorable_and_reliable(
 
 @pytest.mark.parametrize("cost_status,attempts", [("unknown", 0), ("estimated", 1)])
 def test_unknown_usage_takes_precedence_over_missing_receipts(tmp_path, cost_status, attempts):
-    from patchloop.domain import Task, TaskReport
-    from patchloop.evaluation.retrieval_scoring import assess_trial
+    from paraloop.domain import Task, TaskReport
+    from paraloop.evaluation.retrieval_scoring import assess_trial
 
     task = Task(
         goal="fixture",
@@ -321,9 +321,9 @@ def test_unknown_usage_takes_precedence_over_missing_receipts(tmp_path, cost_sta
 
 
 def test_repaired_validation_requires_matching_publication(tmp_path):
-    from patchloop.domain import Task
-    from patchloop.evaluation.retrieval_scoring import assess_trial
-    from patchloop.events import Event, EventLogger
+    from paraloop.domain import Task
+    from paraloop.evaluation.retrieval_scoring import assess_trial
+    from paraloop.events import Event, EventLogger
 
     trace = tmp_path / "trace.jsonl"
     logger = EventLogger(trace)

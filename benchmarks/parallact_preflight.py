@@ -9,18 +9,18 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from patchloop import cli
-from patchloop.domain import TaskExecutionConfig, ToolCall
-from patchloop.execution.approvals import ApprovalService
-from patchloop.project.models import Checks, JobStatus, ProjectStatus, TaskSpec
-from patchloop.project.runner import ProjectRunner
-from patchloop.project.service import ProjectService
-from patchloop.providers.base import ModelResponse, ModelUsage
-from patchloop.providers.config import ProfileResolver
-from patchloop.providers.fake import FakeProvider
-from patchloop.sandbox import DockerSandbox
-from patchloop.workspace.git import GitAdapter, GitCommandError
-from patchloop.workspace.native_submodules import local_module_objects
+from paraloop import cli
+from paraloop.domain import TaskExecutionConfig, ToolCall
+from paraloop.execution.approvals import ApprovalService
+from paraloop.project.models import Checks, JobStatus, ProjectStatus, TaskSpec
+from paraloop.project.runner import ProjectRunner
+from paraloop.project.service import ProjectService
+from paraloop.providers.base import ModelResponse, ModelUsage
+from paraloop.providers.config import ProfileResolver
+from paraloop.providers.fake import FakeProvider
+from paraloop.sandbox import DockerSandbox
+from paraloop.workspace.git import GitAdapter, GitCommandError
+from paraloop.workspace.native_submodules import local_module_objects
 
 
 def probe_worker(repo: Path, sandbox: DockerSandbox, command: list[str]) -> dict:

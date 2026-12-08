@@ -6,19 +6,19 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.domain import Task, TaskRuntimeCondition, TaskStatus, ToolCall, ToolResult
-from patchloop.execution.approvals import build_approval
-from patchloop.execution.effects import arguments_fingerprint
-from patchloop.execution.models import (
+from paraloop.domain import Task, TaskRuntimeCondition, TaskStatus, ToolCall, ToolResult
+from paraloop.execution.approvals import build_approval
+from paraloop.execution.effects import arguments_fingerprint
+from paraloop.execution.models import (
     Effect,
     EffectStatus,
     Execution,
 )
-from patchloop.execution.recovery import RecoveryService
-from patchloop.persistence import SQLiteStore
-from patchloop.persistence_contracts import LeaseGuard
-from patchloop.security import PolicyDecision
-from patchloop.session.models import Session
+from paraloop.execution.recovery import RecoveryService
+from paraloop.persistence import SQLiteStore
+from paraloop.persistence_contracts import LeaseGuard
+from paraloop.security import PolicyDecision
+from paraloop.session.models import Session
 from tests.support.fake_store import FakeStore
 
 
@@ -294,7 +294,7 @@ def test_confirm_result_rejects_changed_action_without_mutation(recovery_store: 
 
 
 def test_confirmation_after_pairing_adds_evidence_without_replacing_receipt(tmp_path):
-    from patchloop.persistence_contracts import RecoveryRequired
+    from paraloop.persistence_contracts import RecoveryRequired
 
     store = SQLiteStore(tmp_path / "paired.db")
     task, unknown = _unknown_effect(store)
@@ -325,8 +325,8 @@ def test_confirmation_after_pairing_adds_evidence_without_replacing_receipt(tmp_
 
 
 def test_unconsumed_legacy_retry_becomes_one_user_turn(tmp_path):
-    from patchloop.execution.models import RecoveryDisposition, RecoveryDispositionKind
-    from patchloop.sqlite_support import connect_write
+    from paraloop.execution.models import RecoveryDisposition, RecoveryDispositionKind
+    from paraloop.sqlite_support import connect_write
 
     store = SQLiteStore(tmp_path / "old-retry.db")
     task, old = _unknown_effect(store)

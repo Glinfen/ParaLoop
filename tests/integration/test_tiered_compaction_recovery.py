@@ -1,7 +1,7 @@
 import pytest
 
-from patchloop.domain import TaskRuntimeCondition, TaskStatus
-from patchloop.runtime import AgentRuntime
+from paraloop.domain import TaskRuntimeCondition, TaskStatus
+from paraloop.runtime import AgentRuntime
 from tests.support.runtime_hooks import RuntimeHookRuntime, WriterHookRuntime, install_scope_clock
 from tests.support.tiered_fixtures import response, selected, setup_runtime, summary
 
@@ -216,7 +216,7 @@ def test_uncommitted_sent_response_is_not_resent(tmp_path):
 
 @pytest.mark.parametrize("injection", ["response", "atomic_publish"])
 def test_pending_input_is_not_consumed_or_published(tmp_path, injection):
-    from patchloop.session.models import Turn, TurnRole
+    from paraloop.session.models import Turn, TurnRole
 
     class InputRuntime(WriterHookRuntime):
         def inject(self, task_id):
@@ -298,9 +298,9 @@ def test_large_tier_survives_above_legacy_cap(tmp_path):
 
 
 def test_later_local_rebase_republishes_accepted_summary(tmp_path, monkeypatch):
-    from patchloop.context.builder import ContextBuilder, parse_context_block
-    from patchloop.domain import ToolCall
-    from patchloop.providers.base import ModelResponse
+    from paraloop.context.builder import ContextBuilder, parse_context_block
+    from paraloop.domain import ToolCall
+    from paraloop.providers.base import ModelResponse
     from tests.support.tiered_fixtures import USAGE
 
     build = ContextBuilder.build
@@ -369,8 +369,8 @@ def test_evidence_profile_keeps_atomic_input_conflict_gate(tmp_path, monkeypatch
 
 
 def add_verification_before_read(runtime, provider):
-    from patchloop.domain import ToolCall
-    from patchloop.tools import PermissionLevel, RunTestsTool
+    from paraloop.domain import ToolCall
+    from paraloop.tools import PermissionLevel, RunTestsTool
     from tests.integration.test_verification_runtime import CountingSandbox
 
     sandbox = CountingSandbox()

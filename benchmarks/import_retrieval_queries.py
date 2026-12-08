@@ -9,7 +9,7 @@ import os
 from datetime import UTC, datetime
 from pathlib import Path
 
-from patchloop.evaluation.retrieval_experiment import OfflineTask
+from paraloop.evaluation.retrieval_experiment import OfflineTask
 
 
 def _sha(data: bytes) -> str:

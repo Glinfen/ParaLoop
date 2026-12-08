@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.evaluation.swebench import (
+from paraloop.evaluation.swebench import (
     ELIGIBLE_REPOS,
     EvaluationBudgetError,
     EvaluationBudgetLedger,
@@ -19,7 +19,7 @@ from patchloop.evaluation.swebench import (
     select_suite,
     verify_base_checkout,
 )
-from patchloop.sandbox import DockerSandboxConfig
+from paraloop.sandbox import DockerSandboxConfig
 
 ROOT = Path(__file__).parents[2]
 
@@ -307,7 +307,7 @@ def test_runner_reads_pinned_official_harness_report_layout(tmp_path, monkeypatc
             assert "localhost" in settings["noProxy"]
         run_id = argv[argv.index("--run_id") + 1]
         # Path contract from the pinned v4.1.0 harness, observed on the CVM.
-        report = cwd / "logs/run_evaluation" / run_id / "patchloop" / instance.instance_id
+        report = cwd / "logs/run_evaluation" / run_id / "paraloop" / instance.instance_id
         report.mkdir(parents=True)
         (report / "report.json").write_text(
             json.dumps(
@@ -393,8 +393,8 @@ def test_runner_uses_actual_runtime_and_persists_patch_without_gold(
     navigation,
     retry,
 ):
-    from patchloop.domain import TaskBudget, TaskStatus
-    from patchloop.providers.contracts import ProviderProtocol
+    from paraloop.domain import TaskBudget, TaskStatus
+    from paraloop.providers.contracts import ProviderProtocol
     from tests.e2e.test_provider_session import _binding
     from tests.unit.test_provider_gateway import FakeResponse, FakeTransport
 
@@ -452,7 +452,7 @@ def test_runner_uses_actual_runtime_and_persists_patch_without_gold(
         responses.append(FakeResponse(chunks=[json.dumps(body).encode()]))
     binding = _binding(ProviderProtocol.CHAT_COMPLETIONS)
     if retry:
-        from patchloop.providers.contracts import ProviderTransportConfig
+        from paraloop.providers.contracts import ProviderTransportConfig
         from tests.unit.test_provider_gateway import FakeClock
 
         binding = binding.model_copy(
@@ -533,7 +533,7 @@ def test_runner_uses_actual_runtime_and_persists_patch_without_gold(
     assert ("navigate_python" in tool_names) == (navigation == "jedi_v1")
     assert ("rewrite_todo_list" if layered else "update_plan") in tool_names
     if layered:
-        from patchloop.context.prompts import REPAIR_SCOPE_CHECK_V1
+        from paraloop.context.prompts import REPAIR_SCOPE_CHECK_V1
 
         assert task.execution.repair_scope_policy == "scope_check_v1"
         assert any(REPAIR_SCOPE_CHECK_V1 in (m.get("content") or "") for m in body["messages"])

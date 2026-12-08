@@ -8,9 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.context.engine import ContextBudgetError, ContextEngine
-from patchloop.context.presentation import ToolDiagnosticV1, recovery_tool_observation
-from patchloop.domain import (
+from paraloop.context.engine import ContextBudgetError, ContextEngine
+from paraloop.context.presentation import ToolDiagnosticV1, recovery_tool_observation
+from paraloop.domain import (
     AgentStep,
     ArgumentFailureDetails,
     ContextFeaturesV1,
@@ -24,11 +24,11 @@ from patchloop.domain import (
     ToolFailureV1,
     ToolResult,
 )
-from patchloop.execution.effects import persist_model_response_batch, revalidate_effect_call
-from patchloop.providers import ModelResponse
-from patchloop.providers.base import ModelMessage
-from patchloop.tools import PermissionLevel, ReplaceTextTool, ToolContext, ToolGateway, ToolPolicy
-from patchloop.tools.write import ApplyPatchTool
+from paraloop.execution.effects import persist_model_response_batch, revalidate_effect_call
+from paraloop.providers import ModelResponse
+from paraloop.providers.base import ModelMessage
+from paraloop.tools import PermissionLevel, ReplaceTextTool, ToolContext, ToolGateway, ToolPolicy
+from paraloop.tools.write import ApplyPatchTool
 
 
 def failure_result() -> ToolResult:

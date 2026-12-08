@@ -5,14 +5,14 @@ from pathlib import Path
 
 import pytest
 
-import patchloop.sandbox_supervisor as supervisor_module
-from patchloop.sandbox import (
+import paraloop.sandbox_supervisor as supervisor_module
+from paraloop.sandbox import (
     DockerSandbox,
     ManagedCommandIdentity,
     ManagedCommandStatus,
     SandboxTimeoutError,
 )
-from patchloop.sandbox_supervisor import Supervisor, SupervisorRequest
+from paraloop.sandbox_supervisor import Supervisor, SupervisorRequest
 
 _FAKE_SUPERVISOR = r"""
 import json

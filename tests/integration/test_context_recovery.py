@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pytest
 
-import patchloop.persistence.task_mutations as task_mutations
-from patchloop.domain import (
+import paraloop.persistence.task_mutations as task_mutations
+from paraloop.domain import (
     ContextFeaturesV1,
     Task,
     TaskBudget,
@@ -13,12 +13,12 @@ from patchloop.domain import (
     TaskStatus,
     ToolCall,
 )
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import FakeProvider, ModelResponse
-from patchloop.providers.base import ModelUsage, ProviderRequestPurpose
-from patchloop.runtime import AgentRuntime
-from patchloop.tools import ToolContext, ToolGateway
-from patchloop.tools.readonly import ReadFileTool
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import FakeProvider, ModelResponse
+from paraloop.providers.base import ModelUsage, ProviderRequestPurpose
+from paraloop.runtime import AgentRuntime
+from paraloop.tools import ToolContext, ToolGateway
+from paraloop.tools.readonly import ReadFileTool
 
 
 class _CrashAtNewEpoch(SQLiteStore):
@@ -154,7 +154,7 @@ def test_layered_harness_recovery_boundaries(tmp_path, point, wide, scope):
     runtime, task, first, store = setup_runtime(tmp_path, store_class=CrashStore)
     task.execution = task.execution.model_copy(update={"repair_scope_policy": scope})
     if wide:
-        from patchloop.prompt_cache.epoch import WIDE_HARNESS_TIERS
+        from paraloop.prompt_cache.epoch import WIDE_HARNESS_TIERS
 
         task.execution = TaskExecutionConfig.for_new_task(
             harness_summary_tiers_units=WIDE_HARNESS_TIERS
@@ -185,7 +185,7 @@ def test_layered_harness_recovery_boundaries(tmp_path, point, wide, scope):
     assert final.pending_context_compaction is None
     assert len(store.list_task_history(task.id, kind="tool_result")) == 2
     if scope != "off":
-        from patchloop.context.prompts import REPAIR_SCOPE_CHECK_V1
+        from paraloop.context.prompts import REPAIR_SCOPE_CHECK_V1
 
         for messages, _ in [*first.requests, *second.requests]:
             assert messages[0].content.count(REPAIR_SCOPE_CHECK_V1) == 1
@@ -398,7 +398,7 @@ def test_committed_tool_result_replays_without_reexecuting_after_crash(tmp_path:
 
 
 def test_on_demand_note_restore_rechecks_dependencies_without_rewriting_tool(tmp_path):
-    from patchloop.tools import WriteTaskNoteTool
+    from paraloop.tools import WriteTaskNoteTool
     from tests.support.layered_harness_fixtures import bound_fake
 
     repository = tmp_path / "repo"
@@ -447,11 +447,11 @@ def test_on_demand_note_restore_rechecks_dependencies_without_rewriting_tool(tmp
 def test_on_demand_read_exposure_recovers_with_mandatory_invalidation(tmp_path, after_commit):
     import json
 
-    from patchloop.context.builder import parse_context_block
-    from patchloop.context.mutations import PreparedTaskMutation
-    from patchloop.memory.notes import TaskNoteContentV1, file_hash, note_display
-    from patchloop.persistence import connect_write
-    from patchloop.tools import ReadHistoryTool
+    from paraloop.context.builder import parse_context_block
+    from paraloop.context.mutations import PreparedTaskMutation
+    from paraloop.memory.notes import TaskNoteContentV1, file_hash, note_display
+    from paraloop.persistence import connect_write
+    from paraloop.tools import ReadHistoryTool
     from tests.support.layered_harness_fixtures import bound_fake
 
     class CrashAtReadExposure(SQLiteStore):

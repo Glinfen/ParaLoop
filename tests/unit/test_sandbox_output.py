@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from patchloop.sandbox_output import (
+from paraloop.sandbox_output import (
     OutputCollectionInterrupted,
     OutputCollectionTimeout,
     collect_process_output,
@@ -52,7 +52,7 @@ def test_collect_process_output_is_bounded_for_large_dual_streams() -> None:
     )
     assert captured.history_missing_bytes == 14 * 1024 * 1024
     assert captured.history_capture_incomplete is True
-    from patchloop.sandbox_output import render_head_tail
+    from paraloop.sandbox_output import render_head_tail
 
     shown, omitted = render_head_tail(captured, 4096)
     assert len(shown) <= 4096 and omitted
@@ -119,7 +119,7 @@ def test_collect_process_output_stops_process_and_closes_readers(mode: str) -> N
     ids=["large", "stderr", "stdout", "empty", "unicode", "overlap"],
 )
 def test_head_tail_retains_both_ends_with_shared_budget(stdout, stderr):
-    from patchloop.sandbox_output import CapturedOutput, render_head_tail
+    from paraloop.sandbox_output import CapturedOutput, render_head_tail
 
     captured = CapturedOutput(
         stdout_head=stdout[:1000],

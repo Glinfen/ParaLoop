@@ -10,13 +10,13 @@ import pytest
 from benchmarks.framework_execution import REVISION, FrameworkManifest, trial_identity
 from benchmarks.post_stability_common import digest, read, ref
 from benchmarks.tiered_compaction_experiment import prepare_framework
-from patchloop.evaluation.manifest import repository_tree_sha256
-from patchloop.evaluation.retrieval_cny import CNY_RATES
-from patchloop.evaluation.swebench import write_json
-from patchloop.providers import FakeProvider
-from patchloop.providers.chat import ChatCompletionsAdapter
-from patchloop.providers.contracts import ProviderBinding, ProviderContinuation
-from patchloop.providers.gateway import LegacyProviderAdapter
+from paraloop.evaluation.manifest import repository_tree_sha256
+from paraloop.evaluation.retrieval_cny import CNY_RATES
+from paraloop.evaluation.swebench import write_json
+from paraloop.providers import FakeProvider
+from paraloop.providers.chat import ChatCompletionsAdapter
+from paraloop.providers.contracts import ProviderBinding, ProviderContinuation
+from paraloop.providers.gateway import LegacyProviderAdapter
 from tests.support.fragment_fixtures import deepseek_binding
 from tests.support.tiered_fixtures import response
 
@@ -175,7 +175,7 @@ def test_execution_rejects_missing_authorization_before_provider_use(tmp_path):
 
 def test_response_checkpoint_crash_resumes_without_resending(tmp_path, monkeypatch):
     from benchmarks.window_v2_experiment import run
-    from patchloop.execution.model_calls import ModelCallService
+    from paraloop.execution.model_calls import ModelCallService
 
     class Crash(BaseException):
         pass
@@ -265,8 +265,8 @@ def test_hard_process_exit_releases_locks_and_resumes_without_resending(
         from datetime import timedelta
         from functools import partial
 
-        from patchloop.execution.ownership import ExecutionOwnershipManager
-        from patchloop.persistence import SQLiteStore
+        from paraloop.execution.ownership import ExecutionOwnershipManager
+        from paraloop.persistence import SQLiteStore
 
         waiting = run(tmp_path, manifest, auth, provider=provider, resume=True)
         assert waiting["results"] == []
@@ -284,7 +284,7 @@ def test_hard_process_exit_releases_locks_and_resumes_without_resending(
         expired_at = expiry + timedelta(seconds=1)
         # Advance only the existing ownership clock; do not edit/clear persisted leases.
         monkeypatch.setattr(
-            "patchloop.execution.scope.ExecutionOwnershipManager",
+            "paraloop.execution.scope.ExecutionOwnershipManager",
             partial(ExecutionOwnershipManager, clock=lambda: expired_at),
         )
 
@@ -341,7 +341,7 @@ def test_task_mode_uses_real_retrieval_runtime_with_frozen_configuration(
     tmp_path, monkeypatch, interrupt, configuration
 ):
     from benchmarks.framework_execution import run, runtime_tool_schemas, verify
-    from patchloop.persistence import SQLiteStore
+    from paraloop.persistence import SQLiteStore
 
     manifest, auth, lock = fixture(tmp_path, configuration)
     corpus = tmp_path / "corpus"
@@ -382,7 +382,7 @@ def test_task_mode_uses_real_retrieval_runtime_with_frozen_configuration(
         else "verify_once_v1"
     )
     if review:
-        from patchloop.providers.base import ModelUsage
+        from paraloop.providers.base import ModelUsage
 
         provider.fake = FakeProvider(
             [
@@ -412,7 +412,7 @@ def test_task_mode_uses_real_retrieval_runtime_with_frozen_configuration(
         provider.adapter = LegacyProviderAdapter(provider.fake)
         assert lock["configurations"][0]["exploration_completion_policy"] == review_policy
     if interrupt:
-        from patchloop.execution.model_calls import ModelCallService
+        from paraloop.execution.model_calls import ModelCallService
 
         class Crash(BaseException):
             pass
@@ -469,8 +469,8 @@ def test_cli_manifest_check_and_execution_use_existing_dispatch(tmp_path, monkey
     import socket
     import sys
 
-    from patchloop.providers.config import CredentialResolver
-    from patchloop.providers.factory import ProviderFactory
+    from paraloop.providers.config import CredentialResolver
+    from paraloop.providers.factory import ProviderFactory
 
     manifest, auth, lock = fixture(tmp_path, "head_tail_v1-always_summarize-direct")
     provider = FakeGateway(
@@ -542,7 +542,7 @@ def test_run_rejects_budget_lock_and_resume_changes_without_sending(tmp_path):
 @pytest.mark.parametrize("point", ["outcome", "settled"])
 def test_outcome_ledger_interruption_finishes_without_reexecution(tmp_path, monkeypatch, point):
     from benchmarks.framework_execution import run
-    from patchloop.evaluation.swebench import EvaluationBudgetLedger
+    from paraloop.evaluation.swebench import EvaluationBudgetLedger
 
     class Crash(BaseException):
         pass
@@ -574,8 +574,8 @@ def test_outcome_ledger_interruption_finishes_without_reexecution(tmp_path, monk
 
 def test_shared_output_budget_blocks_second_trial_before_send(tmp_path, monkeypatch):
     from benchmarks.framework_execution import run
-    from patchloop.providers.config import CredentialResolver
-    from patchloop.providers.factory import ProviderFactory
+    from paraloop.providers.config import CredentialResolver
+    from paraloop.providers.factory import ProviderFactory
 
     manifest, auth, lock = fixture(tmp_path, "head_tail_v1-always_summarize-direct")
     manifest["trials"].append({**manifest["trials"][0], "name": "second", "repeat": 1})
@@ -606,9 +606,9 @@ def test_capacity_pass_with_failed_probe_requires_boundary_purpose(tmp_path):
     import json
 
     from benchmarks.framework_execution import run
-    from patchloop.context.history import content_hash
-    from patchloop.domain import ToolCall
-    from patchloop.providers.base import ModelMessage
+    from paraloop.context.history import content_hash
+    from paraloop.domain import ToolCall
+    from paraloop.providers.base import ModelMessage
 
     def fragmented(source):
         message = next(
@@ -670,7 +670,7 @@ def test_capacity_pass_with_failed_probe_requires_boundary_purpose(tmp_path):
 @pytest.mark.parametrize("condition", ["unknown_usage", "total_cost"])
 def test_cross_trial_cost_and_unknown_usage_are_conservative(tmp_path, condition):
     from benchmarks.framework_execution import run
-    from patchloop.providers.base import ModelUsage
+    from paraloop.providers.base import ModelUsage
 
     manifest, auth, lock = fixture(tmp_path, "head_tail_v1-always_summarize-direct")
     manifest["trials"].append({**manifest["trials"][0], "name": "second", "repeat": 1})

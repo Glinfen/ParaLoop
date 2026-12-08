@@ -15,7 +15,7 @@ from pathlib import Path
 import httpx
 from swe_rebench_support import command, load_suite, sha256
 
-from patchloop.evaluation.swebench import write_json
+from paraloop.evaluation.swebench import write_json
 
 
 def start_broker(root: Path) -> subprocess.Popen:
@@ -31,7 +31,7 @@ def start_broker(root: Path) -> subprocess.Popen:
                 "create",
                 "--internal",
                 "--label",
-                "patchloop.experiment=swerebench30-20261027",
+                "paraloop.experiment=swerebench30-20261027",
                 network_name,
             ]
         )

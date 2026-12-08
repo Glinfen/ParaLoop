@@ -3,17 +3,17 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.domain import AgentStep, Plan, PlanItem, StepStatus, Task, ToolCall
-from patchloop.execution.effects import (
+from paraloop.domain import AgentStep, Plan, PlanItem, StepStatus, Task, ToolCall
+from paraloop.execution.effects import (
     assert_file_preconditions,
     persist_model_response_batch,
     restore_file_preconditions,
     revalidate_effect_call,
 )
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import ModelResponse
-from patchloop.security import PolicyDecision, RiskLevel
-from patchloop.tools import (
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import ModelResponse
+from paraloop.security import PolicyDecision, RiskLevel
+from paraloop.tools import (
     CreateFileTool,
     PermissionLevel,
     ReplaceTextTool,
@@ -93,7 +93,7 @@ def test_prepare_records_missing_file_marker_and_restores_diff_baseline(tmp_path
     assert not (repository / "notes.txt").exists()
 
     # A saved V1 Effect can still restore the original diff for an actual creation.
-    from patchloop.execution.models import EffectStatus, FileEffectPrecondition
+    from paraloop.execution.models import EffectStatus, FileEffectPrecondition
 
     legacy = effects[0].model_copy(
         update={

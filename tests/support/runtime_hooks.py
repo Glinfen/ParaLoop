@@ -4,8 +4,8 @@ The overrides attach to the real writer entry, including saves made by context
 publication. Production services never call a Runtime compatibility method.
 """
 
-from patchloop.execution.scope import RuntimeExecutionScope
-from patchloop.runtime import AgentRuntime
+from paraloop.execution.scope import RuntimeExecutionScope
+from paraloop.runtime import AgentRuntime
 
 
 class RuntimeHookRuntime(AgentRuntime):

@@ -3,11 +3,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from patchloop.domain import PromptCacheLayout, Task, TaskBudget, TaskExecutionConfig, ToolCall
-from patchloop.evaluation import CacheBenchmarkRunner
-from patchloop.events import EventLogger
-from patchloop.persistence import RuntimeCheckpoint, SQLiteStore
-from patchloop.prompt_cache import (
+from paraloop.domain import PromptCacheLayout, Task, TaskBudget, TaskExecutionConfig, ToolCall
+from paraloop.evaluation import CacheBenchmarkRunner
+from paraloop.events import EventLogger
+from paraloop.persistence import RuntimeCheckpoint, SQLiteStore
+from paraloop.prompt_cache import (
     MEMORY_DELTA_PREFIX,
     MEMORY_SNAPSHOT_PREFIX,
     PROJECT_INSTRUCTIONS_PREFIX,
@@ -20,9 +20,9 @@ from patchloop.prompt_cache import (
     PromptLayout,
     fingerprint_request,
 )
-from patchloop.providers import FakeProvider, ModelMessage, ModelResponse, ModelUsage, ToolSpec
-from patchloop.runtime import SYSTEM_PROMPT, AgentRuntime
-from patchloop.tools import ListFilesTool, ReadFileTool, ToolContext, ToolGateway
+from paraloop.providers import FakeProvider, ModelMessage, ModelResponse, ModelUsage, ToolSpec
+from paraloop.runtime import SYSTEM_PROMPT, AgentRuntime
+from paraloop.tools import ListFilesTool, ReadFileTool, ToolContext, ToolGateway
 
 
 def _messages() -> list[ModelMessage]:

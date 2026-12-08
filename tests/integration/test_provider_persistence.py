@@ -9,12 +9,12 @@ from pathlib import Path
 
 import pytest
 
-import patchloop.persistence.journal as journal
-from patchloop.context.engine import ContextEngine
-from patchloop.domain import AgentStep, Task
-from patchloop.execution.models import Effect, Execution
-from patchloop.persistence import SQLiteStore
-from patchloop.persistence_contracts import (
+import paraloop.persistence.journal as journal
+from paraloop.context.engine import ContextEngine
+from paraloop.domain import AgentStep, Task
+from paraloop.execution.models import Effect, Execution
+from paraloop.persistence import SQLiteStore
+from paraloop.persistence_contracts import (
     LeaseGuard,
     LeaseLost,
     ProviderAttemptOutcome,
@@ -25,15 +25,15 @@ from patchloop.persistence_contracts import (
     ProviderRequestStatus,
     ProviderUsageStatus,
 )
-from patchloop.prompt_cache.diagnostics import fingerprint_request
-from patchloop.providers.base import ModelMessage, ModelResponse, ModelUsage, ProviderRequestPurpose
-from patchloop.providers.continuation import (
+from paraloop.prompt_cache.diagnostics import fingerprint_request
+from paraloop.providers.base import ModelMessage, ModelResponse, ModelUsage, ProviderRequestPurpose
+from paraloop.providers.continuation import (
     ContinuationCodec,
     ContinuationIntegrityError,
     ContinuationUnavailable,
     estimate_continuation_tokens,
 )
-from patchloop.providers.contracts import (
+from paraloop.providers.contracts import (
     ChatDialect,
     ProviderBinding,
     ProviderCapabilities,
@@ -44,7 +44,7 @@ from patchloop.providers.contracts import (
     ReasoningTransport,
     ValidatedResponseItem,
 )
-from patchloop.session.models import Session, SessionCheckpoint
+from paraloop.session.models import Session, SessionCheckpoint
 
 
 def _binding(*, deepseek: bool = False) -> ProviderBinding:

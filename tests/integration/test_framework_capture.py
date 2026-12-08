@@ -4,8 +4,8 @@ import pytest
 
 from benchmarks.framework_capture import AttributionRuntime
 from benchmarks.post_stability_common import sha
-from patchloop.context.presentation import semantic_hash
-from patchloop.domain import TaskStatus
+from paraloop.context.presentation import semantic_hash
+from paraloop.domain import TaskStatus
 from tests.support.fragment_fixtures import setup_fragment_runtime
 
 

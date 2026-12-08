@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from patchloop.domain import (
+from paraloop.domain import (
     ErrorKind,
     Plan,
     PlanItem,
@@ -12,7 +12,7 @@ from patchloop.domain import (
     ToolCall,
     ToolResult,
 )
-from patchloop.memory import (
+from paraloop.memory import (
     WORKING_MEMORY_PREFIX,
     MemoryKind,
     WorkingMemoryBudgetError,

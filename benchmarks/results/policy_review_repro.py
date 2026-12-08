@@ -4,15 +4,15 @@ import os
 
 import pytest
 
-from patchloop.evaluation.policy_audit import PolicyBypassCase, run_policy_case
-from patchloop.execution.policy import (
+from paraloop.evaluation.policy_audit import PolicyBypassCase, run_policy_case
+from paraloop.execution.policy import (
     ActionDescriptor,
     PolicyEngine,
     PolicyRule,
     digest,
     normalize_path,
 )
-from patchloop.tools.base import ToolContext
+from paraloop.tools.base import ToolContext
 
 
 @pytest.mark.parametrize("command", [["python", "-cprint(1)"], ["node", "--eval=console.log(1)"]])

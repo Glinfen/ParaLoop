@@ -2,8 +2,8 @@ import json
 
 import pytest
 
-from patchloop.compaction_config import tiered_experiment_profile
-from patchloop.context.reduction import (
+from paraloop.compaction_config import tiered_experiment_profile
+from paraloop.context.reduction import (
     can_commit_reduction,
     needs_framework_compaction,
     visible_text_units,
@@ -68,11 +68,11 @@ def test_framework_recovery_boundaries_and_hard_gates(policy, units, expected):
 
 
 def reduction_fixture(*, versions=("v1", "v1")):
-    from patchloop.context.fragments import build_catalog
-    from patchloop.context.history import content_hash
-    from patchloop.context.summary_evidence import Source
-    from patchloop.domain import ToolCall
-    from patchloop.providers.base import ModelMessage, ProviderRequest
+    from paraloop.context.fragments import build_catalog
+    from paraloop.context.history import content_hash
+    from paraloop.context.summary_evidence import Source
+    from paraloop.domain import ToolCall
+    from paraloop.providers.base import ModelMessage, ProviderRequest
 
     calls = [
         ToolCall(id=f"call-{index}", name="read_file", arguments={"path": "a.py"})
@@ -122,8 +122,8 @@ def reduction_fixture(*, versions=("v1", "v1")):
 
 
 def test_bounded_read_page_is_not_reduced_a_second_time():
-    from patchloop.context.fragments import build_catalog
-    from patchloop.context.reduction import plan_reduction
+    from paraloop.context.fragments import build_catalog
+    from paraloop.context.reduction import plan_reduction
 
     request, _, _, sources = reduction_fixture(versions=("v1", "v2"))
     sources[0] = sources[0].model_copy(update={"origin": {
@@ -144,7 +144,7 @@ def test_bounded_read_page_is_not_reduced_a_second_time():
 
 
 def test_log_folding_is_contiguous_and_does_not_guess_status():
-    from patchloop.context.reduction import fold_log_lines
+    from paraloop.context.reduction import fold_log_lines
 
     line = "same diagnostic observation, no status inferred\n"
     original = line * 8 + "different\n" + line * 8
@@ -162,9 +162,9 @@ def test_log_folding_is_contiguous_and_does_not_guess_status():
 
 
 def test_structured_log_budget_uses_folded_body_and_records_provenance():
-    from patchloop.context.fragments import build_catalog
-    from patchloop.context.history import content_hash
-    from patchloop.context.reduction import plan_reduction
+    from paraloop.context.fragments import build_catalog
+    from paraloop.context.history import content_hash
+    from paraloop.context.reduction import plan_reduction
 
     request, _, _, sources = reduction_fixture(versions=("v1",))
     text = "repeated diagnostic observation without status inference\n" * 60
@@ -209,12 +209,12 @@ def test_structured_log_budget_uses_folded_body_and_records_provenance():
 
 @pytest.mark.parametrize("same_version", [True, False])
 def test_search_overlap_merges_only_verified_same_version_lines(tmp_path, same_version):
-    from patchloop.context.fragments import build_catalog, freeze_fragment_sources
-    from patchloop.context.history import content_hash
-    from patchloop.context.reduction import plan_reduction
-    from patchloop.domain import Task, ToolCall
-    from patchloop.persistence import SQLiteStore
-    from patchloop.providers.base import ModelMessage, ProviderRequest
+    from paraloop.context.fragments import build_catalog, freeze_fragment_sources
+    from paraloop.context.history import content_hash
+    from paraloop.context.reduction import plan_reduction
+    from paraloop.domain import Task, ToolCall
+    from paraloop.persistence import SQLiteStore
+    from paraloop.providers.base import ModelMessage, ProviderRequest
 
     store = SQLiteStore(tmp_path / "state.db")
     task = store.create_task(Task(goal="search overlap", repository=str(tmp_path)))
@@ -303,7 +303,7 @@ def test_search_overlap_merges_only_verified_same_version_lines(tmp_path, same_v
 
 
 def test_reduction_keeps_nested_command_metadata():
-    from patchloop.context.reduction import plan_reduction
+    from paraloop.context.reduction import plan_reduction
 
     request, catalog, fragments, sources = reduction_fixture()
     messages = list(request.messages)
@@ -332,7 +332,7 @@ def test_reduction_keeps_nested_command_metadata():
 
 
 def test_reducers_share_budget_pool_and_preserve_envelopes():
-    from patchloop.context.reduction import plan_reduction
+    from paraloop.context.reduction import plan_reduction
 
     request, catalog, fragments, sources = reduction_fixture()
     config = tiered_experiment_profile("fragment-framework-v1")
@@ -362,7 +362,7 @@ def test_reducers_share_budget_pool_and_preserve_envelopes():
 
 
 def test_structured_reducer_does_not_deduplicate_other_versions():
-    from patchloop.context.reduction import plan_reduction
+    from paraloop.context.reduction import plan_reduction
 
     request, catalog, fragments, sources = reduction_fixture(versions=("v1", "v2"))
     plan = plan_reduction(
@@ -373,7 +373,7 @@ def test_structured_reducer_does_not_deduplicate_other_versions():
 
 
 def test_unknown_log_prose_is_not_parsed_as_a_test_result():
-    from patchloop.context.reduction import _parsed_failure_or_summary
+    from paraloop.context.reduction import _parsed_failure_or_summary
 
     assert not _parsed_failure_or_summary("Probably FAILED but maybe all tests passed")
     assert _parsed_failure_or_summary("FAILED tests/test_a.py::test_negative - AssertionError")
@@ -383,8 +383,8 @@ def test_unknown_log_prose_is_not_parsed_as_a_test_result():
 
 
 def test_native_continuation_preserves_whole_tool_group():
-    from patchloop.context.reduction import plan_reduction
-    from patchloop.providers.contracts import ProviderContinuation
+    from paraloop.context.reduction import plan_reduction
+    from paraloop.providers.contracts import ProviderContinuation
 
     request, catalog, fragments, sources = reduction_fixture()
     messages = list(request.messages)
@@ -416,9 +416,9 @@ def test_native_continuation_preserves_whole_tool_group():
 
 @pytest.mark.parametrize("policy", ["head_tail_v1", "structured_v1"])
 def test_deepseek_text_allows_tool_reduction_and_preserves_wire_history(policy):
-    from patchloop.context.reduction import plan_reduction
-    from patchloop.providers.chat import ChatCompletionsAdapter
-    from patchloop.providers.contracts import ProviderContinuation
+    from paraloop.context.reduction import plan_reduction
+    from paraloop.providers.chat import ChatCompletionsAdapter
+    from paraloop.providers.contracts import ProviderContinuation
     from tests.support.fragment_fixtures import deepseek_binding
 
     request, catalog, fragments, sources = reduction_fixture()
@@ -454,9 +454,9 @@ def test_deepseek_text_allows_tool_reduction_and_preserves_wire_history(policy):
 def test_non_replayable_and_mixed_continuation_stay_invalid():
     from pydantic import ValidationError
 
-    from patchloop.context.reduction import continuation_protection, plan_reduction
-    from patchloop.providers.chat import ChatCompletionsAdapter
-    from patchloop.providers.contracts import ProviderContinuation, ProviderError
+    from paraloop.context.reduction import continuation_protection, plan_reduction
+    from paraloop.providers.chat import ChatCompletionsAdapter
+    from paraloop.providers.contracts import ProviderContinuation, ProviderError
     from tests.support.fragment_fixtures import deepseek_binding
 
     request, catalog, fragments, sources = reduction_fixture()
@@ -509,9 +509,9 @@ def test_non_replayable_and_mixed_continuation_stay_invalid():
 
 
 def test_native_group_does_not_block_separate_text_group():
-    from patchloop.context.fragments import build_catalog
-    from patchloop.context.reduction import plan_reduction
-    from patchloop.providers.contracts import ProviderContinuation
+    from paraloop.context.fragments import build_catalog
+    from paraloop.context.reduction import plan_reduction
+    from paraloop.providers.contracts import ProviderContinuation
 
     request, _, _, sources = reduction_fixture()
     user, assistant, first, second = request.messages
@@ -556,9 +556,9 @@ def test_native_group_does_not_block_separate_text_group():
 
 
 def test_missing_deepseek_reasoning_is_not_repaired_by_reduction():
-    from patchloop.context.reduction import plan_reduction
-    from patchloop.providers.chat import ChatCompletionsAdapter
-    from patchloop.providers.contracts import ProviderError
+    from paraloop.context.reduction import plan_reduction
+    from paraloop.providers.chat import ChatCompletionsAdapter
+    from paraloop.providers.contracts import ProviderError
     from tests.support.fragment_fixtures import deepseek_binding
 
     request, catalog, fragments, sources = reduction_fixture()
@@ -573,7 +573,7 @@ def test_missing_deepseek_reasoning_is_not_repaired_by_reduction():
 
 
 def test_probe_reports_effect_separately_from_body_eligibility():
-    from patchloop.context.reduction import plan_reduction, reduction_probe_report
+    from paraloop.context.reduction import plan_reduction, reduction_probe_report
 
     request, catalog, fragments, sources = reduction_fixture()
     config = tiered_experiment_profile("fragment-framework-v1")
@@ -605,7 +605,7 @@ def test_probe_reports_effect_separately_from_body_eligibility():
 
 
 def test_zero_tail_layout_moves_the_last_complete_large_group():
-    from patchloop.context.compaction import partition_history
+    from paraloop.context.compaction import partition_history
 
     request, _, _, _ = reduction_fixture()
     partition = partition_history(

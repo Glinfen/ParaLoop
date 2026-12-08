@@ -5,14 +5,14 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.context.builder import parse_context_block
-from patchloop.domain import Task, TaskBudget, TaskExecutionConfig, TaskStatus, ToolCall
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import FakeProvider, ModelResponse
-from patchloop.providers.base import ModelUsage
-from patchloop.runtime import AgentRuntime
-from patchloop.tools import ToolContext, ToolGateway
-from patchloop.tools.readonly import ReadFileTool
+from paraloop.context.builder import parse_context_block
+from paraloop.domain import Task, TaskBudget, TaskExecutionConfig, TaskStatus, ToolCall
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import FakeProvider, ModelResponse
+from paraloop.providers.base import ModelUsage
+from paraloop.runtime import AgentRuntime
+from paraloop.tools import ToolContext, ToolGateway
+from paraloop.tools.readonly import ReadFileTool
 from tests.support.layered_harness_fixtures import fixture_binding
 
 USAGE = ModelUsage(
@@ -31,7 +31,7 @@ SUMMARY = {
 
 @pytest.mark.parametrize("soft", [False, True])
 def test_wide_harness_durable_checkpoint(tmp_path, soft):
-    from patchloop.prompt_cache.epoch import WIDE_HARNESS_TIERS
+    from paraloop.prompt_cache.epoch import WIDE_HARNESS_TIERS
 
     runtime, task, _provider, store = setup_runtime(tmp_path, mid=128 if soft else None)
     task.execution = TaskExecutionConfig.for_new_task(
@@ -99,10 +99,10 @@ def setup_runtime(tmp_path, *, store_class=SQLiteStore, mid=None):
 
 
 def test_harness_freezes_redacted_diff_and_resumes_after_publication(tmp_path):
-    from patchloop.context.presentation import semantic_hash
-    from patchloop.providers.base import ProviderRequestPurpose
-    from patchloop.security import SecretRedactor
-    from patchloop.tools.write import GetDiffTool
+    from paraloop.context.presentation import semantic_hash
+    from paraloop.providers.base import ProviderRequestPurpose
+    from paraloop.security import SecretRedactor
+    from paraloop.tools.write import GetDiffTool
 
     class FixtureRedactor(SecretRedactor):
         def redact_text(self, text):
@@ -171,7 +171,7 @@ def test_harness_freezes_redacted_diff_and_resumes_after_publication(tmp_path):
 
 
 def test_harness_freeze_rejects_changed_committed_tool_output(tmp_path):
-    from patchloop.events import EventLogger
+    from paraloop.events import EventLogger
 
     class DivergentStore(SQLiteStore):
         def save_checkpoint(self, checkpoint, **kwargs):
@@ -203,7 +203,7 @@ def test_harness_freeze_rejects_changed_committed_tool_output(tmp_path):
 
 
 def test_harness_rejects_another_tasks_paid_summary_reference(tmp_path):
-    from patchloop.events import EventLogger
+    from paraloop.events import EventLogger
 
     class SwappedReceiptStore(SQLiteStore):
         other_ref = None
@@ -488,7 +488,7 @@ def test_layered_harness_publication_tampering_is_atomic(tmp_path, field):
 
 @pytest.mark.parametrize("failure", ["truncated", "unknown_usage", "connection"])
 def test_layered_harness_failure_budget_and_backoff(tmp_path, failure):
-    from patchloop.providers.contracts import ProviderError, ProviderErrorKind
+    from paraloop.providers.contracts import ProviderError, ProviderErrorKind
 
     runtime, task, provider, store = setup_runtime(tmp_path)
     complete = provider.complete
@@ -537,7 +537,7 @@ def test_layered_harness_cancel_during_summary_does_not_publish(tmp_path):
 
 
 def test_layered_harness_new_input_during_summary_is_consumed_once(tmp_path):
-    from patchloop.session.models import Session, Turn, TurnRole
+    from paraloop.session.models import Session, Turn, TurnRole
 
     runtime, task, provider, store = setup_runtime(tmp_path)
     session = store.create_session(Session(workspace_ref=task.repository))
@@ -568,7 +568,7 @@ def test_layered_harness_new_input_during_summary_is_consumed_once(tmp_path):
 
 
 def test_layered_harness_lease_loss_cannot_publish(tmp_path):
-    from patchloop.persistence_contracts import LeaseLost
+    from paraloop.persistence_contracts import LeaseLost
 
     class LostStore(SQLiteStore):
         def save_checkpoint(self, checkpoint, **kwargs):
@@ -591,8 +591,8 @@ def test_layered_harness_lease_loss_cannot_publish(tmp_path):
 
 
 def test_layered_harness_repeated_compaction_and_local_rebase_keep_summary_and_notes(tmp_path):
-    from patchloop.events import EventLogger
-    from patchloop.tools import RewriteTodoListTool, UpdateTodoStatusTool, WriteTaskNoteTool
+    from paraloop.events import EventLogger
+    from paraloop.tools import RewriteTodoListTool, UpdateTodoStatusTool, WriteTaskNoteTool
 
     _, task, provider, store = setup_runtime(tmp_path)
     task.budget = task.budget.model_copy(update={"max_steps": 18, "max_context_tokens": 10000})
@@ -666,7 +666,7 @@ def test_layered_harness_repeated_compaction_and_local_rebase_keep_summary_and_n
 
 
 def test_wide_required_suffix_stops_without_summary_and_recovery_does_not_retry(tmp_path):
-    from patchloop.events import EventLogger
+    from paraloop.events import EventLogger
 
     runtime, task, provider, store = setup_runtime(tmp_path)
     task.execution = TaskExecutionConfig.for_new_task()
@@ -705,7 +705,7 @@ def test_same_deterministic_tool_sequence_needs_fewer_wide_compactions(tmp_path)
         root = tmp_path / str(wide)
         root.mkdir()
         runtime, task, provider, store = setup_runtime(root)
-        from patchloop.providers.contracts import ProviderBinding
+        from paraloop.providers.contracts import ProviderBinding
 
         binding_values = provider.binding.model_dump(exclude={"fingerprint"})
         binding_values["capabilities"]["context_window_tokens"] = 1050000
@@ -757,10 +757,10 @@ def test_wide_tools_todo_reproduction_and_paid_checkpoint_recovery(tmp_path, mon
     """Mock Docker verifies runtime wiring only; real isolation has its own acceptance gate."""
     import subprocess
 
-    from patchloop.events import EventLogger
-    from patchloop.providers.base import ProviderRequestPurpose
-    from patchloop.sandbox import DockerSandbox, DockerSandboxConfig, SandboxResult
-    from patchloop.tools import (
+    from paraloop.events import EventLogger
+    from paraloop.providers.base import ProviderRequestPurpose
+    from paraloop.sandbox import DockerSandbox, DockerSandboxConfig, SandboxResult
+    from paraloop.tools import (
         CreateFileTool,
         PermissionLevel,
         RewriteTodoListTool,
@@ -898,7 +898,7 @@ def test_wide_tools_todo_reproduction_and_paid_checkpoint_recovery(tmp_path, mon
             break
         for approval in store.list_approvals(task.id):
             if approval.status.value == "pending":
-                from patchloop.execution.approvals import ApprovalService
+                from paraloop.execution.approvals import ApprovalService
 
                 ApprovalService(store).decide_current(approval.id, approved=True, source="test")
         result = runtime().resume(store.get_task(task.id), store.get_checkpoint(task.id))
@@ -923,11 +923,11 @@ def test_wide_tools_todo_reproduction_and_paid_checkpoint_recovery(tmp_path, mon
         and event.data["raw_input_units"] != event.data["soft_pressure_units"]
         for event in trace.read()
     )
-    from patchloop.context.engine import ContextEngine
+    from paraloop.context.engine import ContextEngine
 
     ContextEngine._validate_tool_groups(checkpoint.messages)
     assert result.report.context_diagnostics["successful_compactions"] == 1
-    from patchloop.context.prompts import REPAIR_SCOPE_CHECK_V1
+    from paraloop.context.prompts import REPAIR_SCOPE_CHECK_V1
 
     assert all(
         messages[0].content.count(REPAIR_SCOPE_CHECK_V1) == 1 for messages, _ in provider.requests
@@ -937,7 +937,7 @@ def test_wide_tools_todo_reproduction_and_paid_checkpoint_recovery(tmp_path, mon
 @pytest.mark.parametrize("scope", ["off", "scope_check_v1"])
 @pytest.mark.parametrize("mode", ["direct", "read", "failed_tool", "budget"])
 def test_scope_prompt_does_not_add_model_rounds(tmp_path, scope, mode):
-    from patchloop.context.prompts import REPAIR_SCOPE_CHECK_V1
+    from paraloop.context.prompts import REPAIR_SCOPE_CHECK_V1
 
     runtime, task, _, store = setup_runtime(tmp_path)
     task.execution = task.execution.model_copy(update={"repair_scope_policy": scope})
@@ -972,8 +972,8 @@ def test_scope_prompt_does_not_add_model_rounds(tmp_path, scope, mode):
 
 @pytest.mark.parametrize("change", ["policy", "template"])
 def test_scope_checkpoint_rejects_policy_or_template_change(tmp_path, monkeypatch, change):
-    import patchloop.context.prompts as prompts
-    from patchloop.persistence import CheckpointSchemaError
+    import paraloop.context.prompts as prompts
+    from paraloop.persistence import CheckpointSchemaError
     from tests.integration.test_context_recovery import _CrashAfterFirstStep
 
     runtime, task, _, store = setup_runtime(tmp_path, store_class=_CrashAfterFirstStep)

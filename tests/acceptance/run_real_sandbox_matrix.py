@@ -29,11 +29,11 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from patchloop.domain import Task, TaskExecutionConfig
-from patchloop.execution.ownership import ExecutionOwnershipManager, LeasePolicy
-from patchloop.persistence import SQLiteStore
-from patchloop.persistence_contracts import RecoveryRequired
-from patchloop.sandbox import (
+from paraloop.domain import Task, TaskExecutionConfig
+from paraloop.execution.ownership import ExecutionOwnershipManager, LeasePolicy
+from paraloop.persistence import SQLiteStore
+from paraloop.persistence_contracts import RecoveryRequired
+from paraloop.sandbox import (
     DockerSandbox,
     DockerSandboxConfig,
     ManagedCommandIdentity,
@@ -1200,7 +1200,7 @@ print(json.dumps({'written': written, 'error': error}))
         worker_code = r"""
 import json, sys, time
 from pathlib import Path
-from patchloop.sandbox import DockerSandbox, DockerSandboxConfig
+from paraloop.sandbox import DockerSandbox, DockerSandboxConfig
 workspace, ready, go, result_path, config_path, docker_host = sys.argv[1:]
 Path(ready).write_text('ready')
 deadline = time.monotonic() + 15
@@ -1494,7 +1494,7 @@ print(json.dumps({{
         started_path.unlink(missing_ok=True)
         child_code = f"""
 from pathlib import Path
-from patchloop.sandbox import DockerSandbox, DockerSandboxConfig
+from paraloop.sandbox import DockerSandbox, DockerSandboxConfig
 sandbox = DockerSandbox(
     DockerSandboxConfig.model_validate_json({self.sandbox_config.model_dump_json()!r}),
     docker_host={self.docker_host!r},

@@ -9,18 +9,18 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.domain import Task, TaskRuntimeCondition, TaskStatus
-from patchloop.evaluation.retrieval_cny import CnyTrialProvider
-from patchloop.events import EventLogger
-from patchloop.persistence import SQLiteStore
-from patchloop.providers.base import ModelMessage, ProviderEventType, ProviderRequest
-from patchloop.providers.chat import ChatCompletionsAdapter
-from patchloop.providers.contracts import ProviderBinding, ProviderError
-from patchloop.providers.gateway import ProviderGateway
-from patchloop.providers.responses import ResponsesAdapter
-from patchloop.providers.transport import HttpxTransport
-from patchloop.runtime import AgentRuntime
-from patchloop.tools import ToolContext, ToolGateway
+from paraloop.domain import Task, TaskRuntimeCondition, TaskStatus
+from paraloop.evaluation.retrieval_cny import CnyTrialProvider
+from paraloop.events import EventLogger
+from paraloop.persistence import SQLiteStore
+from paraloop.providers.base import ModelMessage, ProviderEventType, ProviderRequest
+from paraloop.providers.chat import ChatCompletionsAdapter
+from paraloop.providers.contracts import ProviderBinding, ProviderError
+from paraloop.providers.gateway import ProviderGateway
+from paraloop.providers.responses import ResponsesAdapter
+from paraloop.providers.transport import HttpxTransport
+from paraloop.runtime import AgentRuntime
+from paraloop.tools import ToolContext, ToolGateway
 from tests.support.provider_http_server import ProviderHTTPServer
 
 
@@ -304,7 +304,7 @@ def test_real_paused_runtime_batch_stops_before_seventh_transport(
     import io
 
     from benchmarks import run_retrieval_improvement_agent as runner
-    from patchloop.evaluation.retrieval_corpus import repository_tree_sha256
+    from paraloop.evaluation.retrieval_corpus import repository_tree_sha256
 
     corpus = tmp_path / ".patchloop/retrieval_experiment/corpora/fixture"
     corpus.mkdir(parents=True)
@@ -332,7 +332,7 @@ def test_real_paused_runtime_batch_stops_before_seventh_transport(
     output.mkdir(parents=True)
     monkeypatch.setattr("sys.stdin", io.StringIO('{"key":"fake-local-test-key"}'))
     monkeypatch.setattr(runner, "offpeak_window", lambda *args: True)
-    monkeypatch.setattr("patchloop.evaluation.retrieval_cny.offpeak_window", lambda *args: True)
+    monkeypatch.setattr("paraloop.evaluation.retrieval_cny.offpeak_window", lambda *args: True)
     with ProviderHTTPServer() as server:
         selected = binding(server)
         success = response_body("chat_completions", "stop", True)

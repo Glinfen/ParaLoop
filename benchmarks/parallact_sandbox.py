@@ -6,9 +6,9 @@ import shutil
 import tempfile
 from pathlib import Path, PurePosixPath
 
-from patchloop.cli import WorkspaceServices, _session_runtime_service
-from patchloop.project.cli import project_checkout
-from patchloop.project.runner import ProjectRunner
+from paraloop.cli import WorkspaceServices, _session_runtime_service
+from paraloop.project.cli import project_checkout
+from paraloop.project.runner import ProjectRunner
 from swe_rebench_support import SWERebenchSandbox
 
 

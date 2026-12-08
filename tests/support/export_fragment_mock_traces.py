@@ -8,8 +8,8 @@ from pathlib import Path
 
 from benchmarks.compaction_statistics import from_traces
 from benchmarks.tiered_compaction_experiment import export_framework_review
-from patchloop.domain import TaskStatus
-from patchloop.runtime import AgentRuntime
+from paraloop.domain import TaskStatus
+from paraloop.runtime import AgentRuntime
 from tests.support.fragment_fixtures import setup_fragment_runtime
 from tests.support.runtime_hooks import RuntimeHookRuntime
 

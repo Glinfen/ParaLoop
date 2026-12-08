@@ -5,10 +5,10 @@ import json
 import sqlite3
 from pathlib import Path
 
-from patchloop.domain import ToolCall
-from patchloop.prompt_cache.epoch import harness_compression_instruction
-from patchloop.providers.base import ModelMessage, ModelResponse, ProviderRequest
-from patchloop.providers.continuation import ContinuationCodec
+from paraloop.domain import ToolCall
+from paraloop.prompt_cache.epoch import harness_compression_instruction
+from paraloop.providers.base import ModelMessage, ModelResponse, ProviderRequest
+from paraloop.providers.continuation import ContinuationCodec
 
 
 def rubric(facts):

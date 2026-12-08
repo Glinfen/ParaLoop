@@ -8,10 +8,10 @@ import pytest
 
 from benchmarks.post_stability_common import account, output_root, read, ref, verified_ref
 from benchmarks.run_post_stability_diagnostics import make_repair, validate_response
-from patchloop.evaluation.retrieval_improvement import batch_gate
-from patchloop.evaluation.swebench import write_json
-from patchloop.providers.base import ModelResponse
-from patchloop.providers.config import ProfileResolver
+from paraloop.evaluation.retrieval_improvement import batch_gate
+from paraloop.evaluation.swebench import write_json
+from paraloop.providers.base import ModelResponse
+from paraloop.providers.config import ProfileResolver
 from tests.support.post_stability_fixtures import fixture, setup_batch, summary
 
 
@@ -81,9 +81,9 @@ def test_v3_preflight_order_d0_review_and_source_without_credentials(tmp_path, m
 
     from benchmarks import run_retrieval_improvement_agent as runner
     from benchmarks.post_stability_common import REVISION, source_digest
-    from patchloop.domain import TaskBudget
-    from patchloop.evaluation.retrieval_cny import CNY_RATES
-    from patchloop.evaluation.retrieval_improvement import draft_schedule
+    from paraloop.domain import TaskBudget
+    from paraloop.evaluation.retrieval_cny import CNY_RATES
+    from paraloop.evaluation.retrieval_improvement import draft_schedule
 
     for name in ("providers.toml", "pyproject.toml", "uv.lock"):
         shutil.copyfile(name, tmp_path / name)

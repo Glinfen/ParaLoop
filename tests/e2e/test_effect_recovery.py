@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 from pydantic import BaseModel
 
-from patchloop.domain import (
+from paraloop.domain import (
     AgentStep,
     AppendOnlyOptimizationVersion,
     ErrorKind,
@@ -18,17 +18,17 @@ from patchloop.domain import (
     ToolCall,
     ToolResult,
 )
-from patchloop.execution.effects import (
+from paraloop.execution.effects import (
     persist_model_response_batch,
     stable_effect_id,
 )
-from patchloop.execution.models import ControlKind, ControlRequest, EffectStatus
-from patchloop.execution.recovery import RecoveryService
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import FakeProvider, ModelResponse, ModelUsage
-from patchloop.runtime import AgentRuntime
-from patchloop.session import SessionService
-from patchloop.tools import (
+from paraloop.execution.models import ControlKind, ControlRequest, EffectStatus
+from paraloop.execution.recovery import RecoveryService
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import FakeProvider, ModelResponse, ModelUsage
+from paraloop.runtime import AgentRuntime
+from paraloop.session import SessionService
+from paraloop.tools import (
     ListFilesTool,
     PermissionLevel,
     ReplaceTextTool,
@@ -38,7 +38,7 @@ from patchloop.tools import (
     ToolPolicy,
     UpdatePlanTool,
 )
-from patchloop.tools.base import ToolInputModel
+from paraloop.tools.base import ToolInputModel
 
 
 class _InterruptBeforeFirstToolGateway(ToolGateway):
@@ -599,7 +599,7 @@ def test_explicit_retry_submits_one_turn_and_runs_only_the_new_model_call(
             owner_id="worker-before-crash",
         ).run(task)
 
-    from patchloop.execution.ownership import ExecutionOwnershipManager
+    from paraloop.execution.ownership import ExecutionOwnershipManager
 
     current = store.get_task(task.id)
     manager = ExecutionOwnershipManager(store)

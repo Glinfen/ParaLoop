@@ -8,20 +8,20 @@ from pathlib import Path
 import pytest
 from pydantic import BaseModel
 
-from patchloop.domain import Task, TaskRuntimeCondition, TaskStatus, ToolCall
-from patchloop.execution.approvals import ApprovalService
-from patchloop.execution.policy import (
+from paraloop.domain import Task, TaskRuntimeCondition, TaskStatus, ToolCall
+from paraloop.execution.approvals import ApprovalService
+from paraloop.execution.policy import (
     ActionDescriptor,
     ApprovalScopeKind,
     PolicyAction,
     digest,
     normalize_network_target,
 )
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import FakeProvider, ModelResponse
-from patchloop.runtime import AgentRuntime
-from patchloop.security import RiskLevel
-from patchloop.tools import PermissionLevel, Tool, ToolContext, ToolGateway, ToolPolicy
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import FakeProvider, ModelResponse
+from paraloop.runtime import AgentRuntime
+from paraloop.security import RiskLevel
+from paraloop.tools import PermissionLevel, Tool, ToolContext, ToolGateway, ToolPolicy
 
 
 class NetworkInput(BaseModel):
@@ -282,7 +282,7 @@ def test_resource_grant_reuses_exact_target_across_new_session_after_restart(
 def test_legacy_once_approval_regenerates_descriptor_without_creating_grant(
     tmp_path: Path, approved_before_migration: bool
 ) -> None:
-    from patchloop.sqlite_support import connect_write
+    from paraloop.sqlite_support import connect_write
 
     store = SQLiteStore(tmp_path / "state.db")
     tool = RecordingNetworkTool()
@@ -389,8 +389,8 @@ def test_policy_version_drift_requires_new_approval_before_backend(tmp_path: Pat
 def test_expired_resource_grant_renews_before_backend(tmp_path: Path, monkeypatch) -> None:
     from datetime import UTC, datetime, timedelta
 
-    import patchloop.execution.models as models
-    import patchloop.execution.policy as policy
+    import paraloop.execution.models as models
+    import paraloop.execution.policy as policy
 
     store = SQLiteStore(tmp_path / "state.db")
     tool = RecordingNetworkTool()
@@ -452,7 +452,7 @@ def test_expired_resource_grant_renews_before_backend(tmp_path: Path, monkeypatc
     ],
 )
 def test_changed_package_or_skill_requires_linked_new_approval(tmp_path, action, initial, changed):
-    from patchloop.evaluation.policy_audit import _RecordingAdapter
+    from paraloop.evaluation.policy_audit import _RecordingAdapter
 
     store = SQLiteStore(tmp_path / "state.db")
     adapter = _RecordingAdapter(action)

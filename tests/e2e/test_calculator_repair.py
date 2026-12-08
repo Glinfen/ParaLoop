@@ -1,13 +1,13 @@
 import shutil
 from pathlib import Path
 
-from patchloop.domain import Task, TaskStatus, ToolCall
-from patchloop.events import EventLogger
-from patchloop.providers import FakeProvider, ModelResponse
-from patchloop.runtime import AgentRuntime
-from patchloop.sandbox import LocalProcessSandbox
-from patchloop.storage import ArtifactStore
-from patchloop.tools import (
+from paraloop.domain import Task, TaskStatus, ToolCall
+from paraloop.events import EventLogger
+from paraloop.providers import FakeProvider, ModelResponse
+from paraloop.runtime import AgentRuntime
+from paraloop.sandbox import LocalProcessSandbox
+from paraloop.storage import ArtifactStore
+from paraloop.tools import (
     ApplyPatchTool,
     GetDiffTool,
     PermissionLevel,

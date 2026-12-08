@@ -3,8 +3,8 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from patchloop.domain import TaskExecutionConfig
-from patchloop.providers import (
+from paraloop.domain import TaskExecutionConfig
+from paraloop.providers import (
     ChatCompletionsAdapter,
     ChatDialect,
     CredentialResolver,
@@ -16,7 +16,7 @@ from patchloop.providers import (
     ResponsesAdapter,
     provider_endpoint,
 )
-from patchloop.providers.transport import HttpxTransport
+from paraloop.providers.transport import HttpxTransport
 
 CONFIG = """
 schema_version = 1

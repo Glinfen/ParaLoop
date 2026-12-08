@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.context import ContextEngine
-from patchloop.domain import (
+from paraloop.context import ContextEngine
+from paraloop.domain import (
     AppendOnlyOptimizationVersion,
     PromptCacheLayout,
     Task,
@@ -19,23 +19,23 @@ from patchloop.domain import (
     TaskStatus,
     ToolCall,
 )
-from patchloop.persistence import CheckpointSchemaError, RuntimeCheckpoint, SQLiteStore
-from patchloop.persistence_contracts import LeaseLost, ProviderRequestStatus
-from patchloop.prompt_cache import SUMMARY_PREFIX, PromptCacheCoordinator
-from patchloop.prompt_cache.coordinator import compute_prefix_budget
-from patchloop.providers import FakeProvider, ModelResponse
-from patchloop.providers.base import ModelUsage, ProviderRequestPurpose
-from patchloop.providers.contracts import (
+from paraloop.persistence import CheckpointSchemaError, RuntimeCheckpoint, SQLiteStore
+from paraloop.persistence_contracts import LeaseLost, ProviderRequestStatus
+from paraloop.prompt_cache import SUMMARY_PREFIX, PromptCacheCoordinator
+from paraloop.prompt_cache.coordinator import compute_prefix_budget
+from paraloop.providers import FakeProvider, ModelResponse
+from paraloop.providers.base import ModelUsage, ProviderRequestPurpose
+from paraloop.providers.contracts import (
     ChatDialect,
     ProviderBinding,
     ProviderContinuation,
     ProviderError,
     ProviderErrorKind,
 )
-from patchloop.runtime import AgentRuntime
-from patchloop.session import SessionService
-from patchloop.tools import ToolContext, ToolGateway
-from patchloop.tools.base import Tool, ToolInputModel
+from paraloop.runtime import AgentRuntime
+from paraloop.session import SessionService
+from paraloop.tools import ToolContext, ToolGateway
+from paraloop.tools.base import Tool, ToolInputModel
 from tests.support.runtime_hooks import RuntimeHookRuntime
 
 
@@ -141,7 +141,7 @@ def test_restore_rejects_task_and_checkpoint_optimization_version_conflict(
         ToolGateway(ToolContext(tmp_path), []),
     )
 
-    from patchloop.context.runtime_contracts import ContextRuntimeSnapshot
+    from paraloop.context.runtime_contracts import ContextRuntimeSnapshot
 
     def restore(task, checkpoint):
         runtime._assembly.context_service.restore(

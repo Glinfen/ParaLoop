@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 import tests.acceptance.run_real_sandbox_matrix as matrix_module
-from patchloop.sandbox import ManagedCommandIdentity, SandboxCleanupError
+from paraloop.sandbox import ManagedCommandIdentity, SandboxCleanupError
 from tests.acceptance.run_real_sandbox_matrix import (
     Matrix,
     _container_exists,
@@ -270,7 +270,7 @@ def test_source_evidence_rejects_arbitrary_commit_and_hashes_untracked_source(
         return completed.stdout.strip()
 
     git("init", "-q")
-    git("config", "user.name", "PatchLoop Test")
+    git("config", "user.name", "ParaLoop Test")
     git("config", "user.email", "patchloop@example.invalid")
     tracked = tmp_path / "tracked.txt"
     tracked.write_text("baseline\n", encoding="utf-8")

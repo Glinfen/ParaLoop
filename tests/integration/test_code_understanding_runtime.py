@@ -3,15 +3,15 @@ import json
 import pytest
 from typer.testing import CliRunner
 
-from patchloop.context.tool_batch import bound_tool_batch, rebound_tool_batch
-from patchloop.domain import Task, TaskBudget, TaskExecutionConfig, TaskStatus, ToolCall
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import FakeProvider, ModelResponse
-from patchloop.providers.contracts import ProviderError, ProviderErrorKind
-from patchloop.runtime import AgentRuntime
-from patchloop.security import SecretRedactor
-from patchloop.tools import ToolContext, ToolGateway
-from patchloop.tools.catalog import repository_tools
+from paraloop.context.tool_batch import bound_tool_batch, rebound_tool_batch
+from paraloop.domain import Task, TaskBudget, TaskExecutionConfig, TaskStatus, ToolCall
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import FakeProvider, ModelResponse
+from paraloop.providers.contracts import ProviderError, ProviderErrorKind
+from paraloop.runtime import AgentRuntime
+from paraloop.security import SecretRedactor
+from paraloop.tools import ToolContext, ToolGateway
+from paraloop.tools.catalog import repository_tools
 from tests.support.layered_harness_fixtures import fixture_binding
 from tests.support.multilingual_repository import skip_without_code_index, write_mixed_repository
 
@@ -133,7 +133,7 @@ def test_partial_unicode_read_and_rebudget_cursor(tmp_path):
 
 
 def test_large_project_document_fits_small_window(tmp_path):
-    from patchloop.context.engine import ContextEngine
+    from paraloop.context.engine import ContextEngine
 
     runtime, task, provider, _store, repo = setup(tmp_path, [ModelResponse(content="Done.")])
     task.budget = task.budget.model_copy(update={"max_context_tokens": 5000})
@@ -177,8 +177,8 @@ def test_batched_reads_shrink_to_contiguous_truthful_prefixes(tmp_path):
 
 
 def test_compact_read_keeps_verified_fragment_provenance_after_rebudget(tmp_path):
-    from patchloop.context.fragments import build_catalog, freeze_fragment_sources
-    from patchloop.providers.base import ModelMessage
+    from paraloop.context.fragments import build_catalog, freeze_fragment_sources
+    from paraloop.providers.base import ModelMessage
     from tests.support.compaction_fidelity_fixtures import history
 
     (tmp_path / "source.go").write_text(
@@ -220,10 +220,10 @@ def test_compact_read_keeps_verified_fragment_provenance_after_rebudget(tmp_path
 @pytest.mark.parametrize("entry", ["run", "session"])
 @pytest.mark.parametrize("python_index", [False, True])
 def test_cli_and_session_preserve_python_opt_in(tmp_path, monkeypatch, entry, python_index):
-    from patchloop.cli import _session_runtime_service, _workspace_services, app
+    from paraloop.cli import _session_runtime_service, _workspace_services, app
 
     provider = FakeProvider([ModelResponse(content="Done.")])
-    monkeypatch.setattr("patchloop.cli._provider_from_env", lambda: provider)
+    monkeypatch.setattr("paraloop.cli._provider_from_env", lambda: provider)
     runner = CliRunner()
     if entry == "run":
         args = ["run", "Inspect files", "--repo", str(tmp_path)]
@@ -259,7 +259,7 @@ def test_cli_and_session_preserve_python_opt_in(tmp_path, monkeypatch, entry, py
 def test_multilingual_cli_resume_reads_reported_location(
     tmp_path, monkeypatch, entry, symbol, source_path
 ):
-    from patchloop.cli import app
+    from paraloop.cli import app
 
     skip_without_code_index()
     write_mixed_repository(tmp_path)
@@ -270,7 +270,7 @@ def test_multilingual_cli_resume_reads_reported_location(
             raise ProviderError(ProviderErrorKind.CONNECTION, "offline", request_sent=False)
 
     offline = Offline([])
-    monkeypatch.setattr("patchloop.cli._provider_from_env", lambda: offline)
+    monkeypatch.setattr("paraloop.cli._provider_from_env", lambda: offline)
     runner = CliRunner()
     if entry == "run":
         start = ["run", "Locate a definition", "--repo", str(tmp_path), "--code-index"]
@@ -330,7 +330,7 @@ def test_multilingual_cli_resume_reads_reported_location(
         yield ModelResponse(content="Located and read the definition.")
 
     provider = FakeProvider(replies())
-    monkeypatch.setattr("patchloop.cli._provider_from_env", lambda: provider)
+    monkeypatch.setattr("paraloop.cli._provider_from_env", lambda: provider)
     if entry == "run":
         resume = ["resume", task_id, "--repo", str(tmp_path)]
     else:

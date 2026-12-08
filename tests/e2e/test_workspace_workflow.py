@@ -9,12 +9,12 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from patchloop.cli import CliExitCode, app
-from patchloop.domain import ToolCall
-from patchloop.execution.approvals import ApprovalService
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import FakeProvider, ModelResponse
-from patchloop.session.service import SessionService
+from paraloop.cli import CliExitCode, app
+from paraloop.domain import ToolCall
+from paraloop.execution.approvals import ApprovalService
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import FakeProvider, ModelResponse
+from paraloop.session.service import SessionService
 
 
 def test_worktree_source_isolation_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -47,7 +47,7 @@ def test_worktree_source_isolation_and_cleanup(tmp_path: Path, monkeypatch: pyte
             ModelResponse(content="Done"),
         ]
     )
-    monkeypatch.setattr("patchloop.cli._provider_from_env", lambda: provider)
+    monkeypatch.setattr("paraloop.cli._provider_from_env", lambda: provider)
     start = ["session", "--repo", str(tmp_path), "start", session.id, "Read the tracked file"]
     pending = runner.invoke(app, start)
     assert pending.exit_code == CliExitCode.WAITING_FOR_APPROVAL, pending.output
@@ -133,9 +133,9 @@ def test_worktree_source_isolation_and_cleanup(tmp_path: Path, monkeypatch: pyte
 
 
 def test_runtime_lazily_binds_workspace_and_records_effect(tmp_path: Path) -> None:
-    from patchloop.domain import Task
-    from patchloop.runtime import AgentRuntime
-    from patchloop.tools import PermissionLevel, ToolContext, ToolGateway, ToolPolicy, WriteFileTool
+    from paraloop.domain import Task
+    from paraloop.runtime import AgentRuntime
+    from paraloop.tools import PermissionLevel, ToolContext, ToolGateway, ToolPolicy, WriteFileTool
 
     repo = tmp_path / "repo"
     repo.mkdir()

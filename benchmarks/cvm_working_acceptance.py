@@ -9,8 +9,8 @@ from benchmarks import cvm_framework_experiment as controller
 from benchmarks.framework_execution import verify
 from benchmarks.post_stability_common import digest, read, ref
 from benchmarks.tiered_compaction_experiment import prepare_framework
-from patchloop.evaluation.swebench import write_json
-from patchloop.providers.contracts import ProviderBinding
+from paraloop.evaluation.swebench import write_json
+from paraloop.providers.contracts import ProviderBinding
 
 DIRECTORY = Path(".patchloop/cvm-working-20261011")
 BASELINE = Path(".patchloop/cvm-framework-20261011")

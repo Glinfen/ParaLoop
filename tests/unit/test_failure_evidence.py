@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.context import ContextEngine
-from patchloop.domain import (
+from paraloop.context import ContextEngine
+from paraloop.domain import (
     ErrorKind,
     Task,
     TaskBudget,
@@ -17,19 +17,19 @@ from patchloop.domain import (
     TaskRuntimeCondition,
     ToolCall,
 )
-from patchloop.evaluation.evidence import summarize_failure_evidence, write_failure_evidence
-from patchloop.events import Event, EventLogger
-from patchloop.prompt_cache.coordinator import (
+from paraloop.evaluation.evidence import summarize_failure_evidence, write_failure_evidence
+from paraloop.events import Event, EventLogger
+from paraloop.prompt_cache.coordinator import (
     AppendOnlyOptimizationPolicy,
     PrefixBudget,
     decide_append_only_compression,
     observe_append_only_rebase,
 )
-from patchloop.prompt_cache.publication import MemoryDeltaPublisher, MemoryDeltaTooLarge
-from patchloop.providers import FakeProvider, ModelMessage
-from patchloop.runtime import AgentRuntime
-from patchloop.tools import ReadFileTool, SearchCodeTool, SearchTextTool, ToolContext, ToolGateway
-from patchloop.tools.readonly import SearchTextInput
+from paraloop.prompt_cache.publication import MemoryDeltaPublisher, MemoryDeltaTooLarge
+from paraloop.providers import FakeProvider, ModelMessage
+from paraloop.runtime import AgentRuntime
+from paraloop.tools import ReadFileTool, SearchCodeTool, SearchTextTool, ToolContext, ToolGateway
+from paraloop.tools.readonly import SearchTextInput
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures/failure_evidence"
 
@@ -205,7 +205,7 @@ def test_interrupted_index_cache_write_keeps_search_usable(tmp_path, monkeypatch
     def interrupted_replace(_source, _destination):
         raise OSError("simulated cache replace failure")
 
-    monkeypatch.setattr("patchloop.intelligence.models.os.replace", interrupted_replace)
+    monkeypatch.setattr("paraloop.intelligence.models.os.replace", interrupted_replace)
     result = search(gateway, "first")
     assert result.success
     assert "sample.py" in result.output

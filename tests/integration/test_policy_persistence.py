@@ -7,12 +7,12 @@ from typing import Any
 
 import pytest
 
-import patchloop.persistence.rows as rows
-from patchloop.domain import Task
-from patchloop.execution.approvals import ApprovalService, build_approval
-from patchloop.execution.models import Approval, Effect
-from patchloop.execution.ownership import ExecutionOwnership, ExecutionOwnershipManager
-from patchloop.execution.policy import (
+import paraloop.persistence.rows as rows
+from paraloop.domain import Task
+from paraloop.execution.approvals import ApprovalService, build_approval
+from paraloop.execution.models import Approval, Effect
+from paraloop.execution.ownership import ExecutionOwnership, ExecutionOwnershipManager
+from paraloop.execution.policy import (
     ActionDescriptor,
     ApprovalScopeKind,
     PolicyAction,
@@ -20,11 +20,11 @@ from patchloop.execution.policy import (
     ResourceSelector,
     digest,
 )
-from patchloop.persistence import RUNTIME_SCHEMA_VERSION, SQLiteStore
-from patchloop.persistence_contracts import ApprovalConflict, LeaseLost, StaleVersion
-from patchloop.security import RiskLevel
-from patchloop.session.models import Session
-from patchloop.sqlite_support import connect, connect_write, runtime_schema_version
+from paraloop.persistence import RUNTIME_SCHEMA_VERSION, SQLiteStore
+from paraloop.persistence_contracts import ApprovalConflict, LeaseLost, StaleVersion
+from paraloop.security import RiskLevel
+from paraloop.session.models import Session
+from paraloop.sqlite_support import connect, connect_write, runtime_schema_version
 from tests.support.fake_store import FakeStore
 
 
@@ -180,8 +180,8 @@ def test_lazy_expiry_is_persisted_once(
     prepared: tuple[SQLiteStore | FakeStore, Approval, ActionDescriptor],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import patchloop.execution.models as models
-    import patchloop.execution.policy as policy
+    import paraloop.execution.models as models
+    import paraloop.execution.policy as policy
 
     store, approval, action = prepared
     expires = datetime.now(UTC) + timedelta(hours=1)
@@ -254,7 +254,7 @@ def test_cli_scope_grant_list_explain_and_revoke(
 
     from typer.testing import CliRunner
 
-    import patchloop.cli as cli
+    import paraloop.cli as cli
 
     store, approval, action = prepared
     monkeypatch.setattr(cli, "_sqlite_store", lambda repository: store)
@@ -462,7 +462,7 @@ def test_approval_replacement_preserves_history_and_rejects_stale_submission(
 
 
 def test_direct_grant_consumption_rechecks_deny_rules(prepared):
-    from patchloop.execution.policy import PolicyRule, PolicyRuleEffect
+    from paraloop.execution.policy import PolicyRule, PolicyRuleEffect
 
     store, approval, action = prepared
     resolution = ApprovalService(store).decide_current(

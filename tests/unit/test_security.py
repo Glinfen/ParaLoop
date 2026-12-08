@@ -3,10 +3,10 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.domain import ErrorKind, Task, ToolCall, ToolResult
-from patchloop.events import Event, EventLogger
-from patchloop.persistence import SQLiteStore
-from patchloop.security import (
+from paraloop.domain import ErrorKind, Task, ToolCall, ToolResult
+from paraloop.events import Event, EventLogger
+from paraloop.persistence import SQLiteStore
+from paraloop.security import (
     CredentialBinding,
     PolicyDecision,
     RiskLevel,
@@ -16,7 +16,7 @@ from patchloop.security import (
     UntrustedContentGuard,
     persist_tool_arguments,
 )
-from patchloop.tools import (
+from paraloop.tools import (
     PermissionLevel,
     ReplaceTextTool,
     RunCommandTool,

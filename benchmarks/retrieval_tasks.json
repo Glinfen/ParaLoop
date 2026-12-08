@@ -17,7 +17,7 @@
     "id": "checkpoint-persistence",
     "repository": ".",
     "query": "checkpoint database persistence",
-    "expected_paths": ["src/patchloop/persistence.py"],
+    "expected_paths": ["src/paraloop/persistence/checkpoints.py"],
     "k": 1
   },
   {

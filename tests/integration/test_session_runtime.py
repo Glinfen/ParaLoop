@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.agent_loop.loop import AgentLoop
-from patchloop.domain import (
+from paraloop.agent_loop.loop import AgentLoop
+from paraloop.domain import (
     PromptCacheLayout,
     Task,
     TaskBudget,
@@ -18,24 +18,24 @@ from patchloop.domain import (
     TaskStatus,
     ToolCall,
 )
-from patchloop.execution.approvals import ApprovalService
-from patchloop.execution.driver import RuntimeAdvance, RuntimeDriver
-from patchloop.execution.models import (
+from paraloop.execution.approvals import ApprovalService
+from paraloop.execution.driver import RuntimeAdvance, RuntimeDriver
+from paraloop.execution.models import (
     ApprovalStatus,
     ControlKind,
     ControlRequest,
     Execution,
     ExecutionStatus,
 )
-from patchloop.persistence import CheckpointSchemaError, RuntimeCheckpoint, SQLiteStore
-from patchloop.persistence_contracts import AdvanceStatus, LeaseConflict
-from patchloop.prompt_cache import CacheEpoch
-from patchloop.providers import FakeProvider, ModelMessage, ModelResponse, ModelUsage
-from patchloop.runtime import AgentRuntime
-from patchloop.security import RiskLevel
-from patchloop.session import SessionService
-from patchloop.session.models import Turn, TurnRole
-from patchloop.tools import (
+from paraloop.persistence import CheckpointSchemaError, RuntimeCheckpoint, SQLiteStore
+from paraloop.persistence_contracts import AdvanceStatus, LeaseConflict
+from paraloop.prompt_cache import CacheEpoch
+from paraloop.providers import FakeProvider, ModelMessage, ModelResponse, ModelUsage
+from paraloop.runtime import AgentRuntime
+from paraloop.security import RiskLevel
+from paraloop.session import SessionService
+from paraloop.session.models import Turn, TurnRole
+from paraloop.tools import (
     CreateFileTool,
     ListFilesTool,
     PermissionLevel,

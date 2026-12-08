@@ -8,11 +8,11 @@ from pathlib import Path
 import pytest
 
 from benchmarks import run_retrieval_agent as runner
-from patchloop.domain import Task, TaskReport, TaskStatus
-from patchloop.evaluation import retrieval_runtime_repair as repair
-from patchloop.evaluation.manifest import repository_tree_sha256
-from patchloop.evaluation.swebench import write_json
-from patchloop.providers.contracts import (
+from paraloop.domain import Task, TaskReport, TaskStatus
+from paraloop.evaluation import retrieval_runtime_repair as repair
+from paraloop.evaluation.manifest import repository_tree_sha256
+from paraloop.evaluation.swebench import write_json
+from paraloop.providers.contracts import (
     ProviderAuth,
     ProviderBinding,
     ProviderCapabilities,
@@ -30,12 +30,12 @@ def repair_batch(tmp_path, monkeypatch):
     (private / "gold").mkdir(parents=True)
     source = tmp_path / "runtime.py"
     source.write_text("original runtime")
-    retrieval = tmp_path / "src/patchloop/intelligence/search.py"
+    retrieval = tmp_path / "src/paraloop/intelligence/search.py"
     retrieval.parent.mkdir(parents=True)
     retrieval.write_text("frozen retrieval logic")
     paths = sorted([source, retrieval])
     monkeypatch.setattr(repair, "_source_paths", lambda _root: paths)
-    monkeypatch.setattr("patchloop.evaluation.retrieval_lock._source_paths", lambda _root: paths)
+    monkeypatch.setattr("paraloop.evaluation.retrieval_lock._source_paths", lambda _root: paths)
     baseline_inventory = private / "source-inventory.json"
     write_json(baseline_inventory, {"files": repair.inventory(tmp_path)})
     write_json(
@@ -256,7 +256,7 @@ def test_staged_schedule_resumes_without_duplicate_attempts_or_resetting_spend(r
 
 
 def test_lock_uses_the_actual_recovery_tool_schema(repair_batch):
-    from patchloop.tools.readonly import ReadFileTool
+    from paraloop.tools.readonly import ReadFileTool
 
     _, directory, _, _ = repair_batch
     schema = next(
@@ -312,7 +312,7 @@ def test_e2_cannot_skip_e1_and_e3_cannot_use_old_or_failed_score(repair_batch):
 
 def test_freeze_rejects_changed_retrieval_logic_and_ledger_reset(repair_batch):
     root, directory, _, _ = repair_batch
-    (root / "src/patchloop/intelligence/search.py").write_text("new ranking")
+    (root / "src/paraloop/intelligence/search.py").write_text("new ranking")
     with pytest.raises(ValueError, match="preserve frozen"):
         repair.retrieval_logic_hashes(root, root / ".patchloop/retrieval_experiment")
     ledger = root / ".patchloop/retrieval_experiment/evaluation-budget.json"

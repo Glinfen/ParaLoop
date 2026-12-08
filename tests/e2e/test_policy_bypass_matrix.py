@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.evaluation.policy_audit import PolicyBypassCase, PolicyBypassMatrix, run_policy_case
+from paraloop.evaluation.policy_audit import PolicyBypassCase, PolicyBypassMatrix, run_policy_case
 
 MATRIX_PATH = Path(__file__).parents[1] / "fixtures" / "policy_bypass_matrix.json"
 MATRIX = PolicyBypassMatrix.model_validate_json(MATRIX_PATH.read_text(encoding="utf-8"))

@@ -3,13 +3,13 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 
-from patchloop.domain import Task, TaskStatus, ToolCall
-from patchloop.events import EventLogger
-from patchloop.memory import CompressionReport, MemoryRecord, MemorySource, MemoryStoreError
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import ModelMessage, ModelResponse, ToolSpec
-from patchloop.runtime import AgentRuntime
-from patchloop.tools import ReadFileTool, ToolContext, ToolGateway
+from paraloop.domain import Task, TaskStatus, ToolCall
+from paraloop.events import EventLogger
+from paraloop.memory import CompressionReport, MemoryRecord, MemorySource, MemoryStoreError
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import ModelMessage, ModelResponse, ToolSpec
+from paraloop.runtime import AgentRuntime
+from paraloop.tools import ReadFileTool, ToolContext, ToolGateway
 
 
 class WriteFailingMemoryStore:

@@ -15,11 +15,11 @@ from benchmarks.tiered_compaction_experiment import (
     framework_configurations,
     framework_retention_policy,
 )
-from patchloop.domain import TaskBudget
-from patchloop.evaluation.manifest import repository_tree_sha256
-from patchloop.evaluation.retrieval_cny import CNY_RATES, SERVICE_INPUT_CEILING
-from patchloop.providers.base import ToolSpec
-from patchloop.providers.contracts import ProviderBinding
+from paraloop.domain import TaskBudget
+from paraloop.evaluation.manifest import repository_tree_sha256
+from paraloop.evaluation.retrieval_cny import CNY_RATES, SERVICE_INPUT_CEILING
+from paraloop.providers.base import ToolSpec
+from paraloop.providers.contracts import ProviderBinding
 
 REVISION = "compaction-framework-v1"
 
@@ -43,9 +43,9 @@ def runtime_tool_schemas(corpus, arm, corpus_sha256):
     """Freeze the exact existing retrieval Gateway surface, without executing a tool."""
     from tempfile import TemporaryDirectory
 
-    from patchloop.evaluation.retrieval_agent import build_gateway
-    from patchloop.events import EventLogger
-    from patchloop.tools import ToolContext
+    from paraloop.evaluation.retrieval_agent import build_gateway
+    from paraloop.events import EventLogger
+    from paraloop.tools import ToolContext
 
     with TemporaryDirectory(prefix="framework-tool-schema-") as temporary:
         context = ToolContext(corpus)
@@ -250,9 +250,9 @@ class DeferredClient:
 
     def complete_request(self, request, *, control=None, on_event=None):
         if self.client is None:
-            from patchloop.providers.config import CredentialResolver
-            from patchloop.providers.factory import ProviderFactory
-            from patchloop.providers.transport import HttpxTransport
+            from paraloop.providers.config import CredentialResolver
+            from paraloop.providers.factory import ProviderFactory
+            from paraloop.providers.transport import HttpxTransport
 
             credential = CredentialResolver().resolve(self.binding, env_file=self.root / ".env")
             self.client = ProviderFactory().create(
@@ -276,7 +276,7 @@ class RunOutputGuard:
         return self.delegate.name
 
     def complete_request(self, request, *, control=None, on_event=None):
-        from patchloop.providers.contracts import ProviderError, ProviderErrorKind
+        from paraloop.providers.contracts import ProviderError, ProviderErrorKind
 
         spent = 0
         for path in self.output.glob("*/receipt.json"):
@@ -303,8 +303,8 @@ class RunOutputGuard:
 def _finalize_trial(directory, manifest, manifest_hash, trial, identity, ledger):
     """Complete the outcome/ledger pair after any interruption, without a model call."""
     from benchmarks.post_stability_common import sha
-    from patchloop.evaluation.retrieval_cny import CnyTrialProvider
-    from patchloop.evaluation.swebench import write_json
+    from paraloop.evaluation.retrieval_cny import CnyTrialProvider
+    from paraloop.evaluation.swebench import write_json
 
     outcome = read(directory / "trial-outcome.json")
     result = outcome["result"]
@@ -352,16 +352,16 @@ def run(root, manifest_data, authorization=None, *, check_only=False, resume=Fal
         diagnostic_task,
         export_framework_review,
     )
-    from patchloop.evaluation.locking import exclusive_process_lock
-    from patchloop.evaluation.retrieval_cny import CnyTrialProvider
-    from patchloop.evaluation.swebench import (
+    from paraloop.evaluation.locking import exclusive_process_lock
+    from paraloop.evaluation.retrieval_cny import CnyTrialProvider
+    from paraloop.evaluation.swebench import (
         EvaluationBudgetError,
         EvaluationBudgetLedger,
         write_json,
     )
-    from patchloop.events import EventLogger
-    from patchloop.persistence import SQLiteStore
-    from patchloop.persistence_contracts import LeaseConflict
+    from paraloop.events import EventLogger
+    from paraloop.persistence import SQLiteStore
+    from paraloop.persistence_contracts import LeaseConflict
 
     root = root.resolve()
     manifest, manifest_hash, out, resolved = verify(
@@ -495,8 +495,8 @@ def run(root, manifest_data, authorization=None, *, check_only=False, resume=Fal
                         checkpoint.last_tiered_compaction or checkpoint.last_context_reduction
                     )
                 else:
-                    from patchloop.evaluation.retrieval_agent import run_agent_trial
-                    from patchloop.runtime import AgentRuntime
+                    from paraloop.evaluation.retrieval_agent import run_agent_trial
+                    from paraloop.runtime import AgentRuntime
 
                     runtime_factory = AgentRuntime
                     if trial.capture_context:

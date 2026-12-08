@@ -3,13 +3,13 @@
 import json
 from pathlib import Path
 
-from patchloop.compaction_config import TieredCompactionConfig
-from patchloop.domain import Task, TaskBudget, TaskExecutionConfig, ToolCall
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import FakeProvider
-from patchloop.providers.base import ModelResponse, ModelUsage
-from patchloop.tools import ToolContext, ToolGateway
-from patchloop.tools.readonly import ReadFileTool
+from paraloop.compaction_config import TieredCompactionConfig
+from paraloop.domain import Task, TaskBudget, TaskExecutionConfig, ToolCall
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import FakeProvider
+from paraloop.providers.base import ModelResponse, ModelUsage
+from paraloop.tools import ToolContext, ToolGateway
+from paraloop.tools.readonly import ReadFileTool
 
 USAGE = ModelUsage(
     input_tokens=100, output_tokens=20, input_tokens_reported=True, output_tokens_reported=True
@@ -59,7 +59,7 @@ def summary(text=None, tier="small"):
 
 
 def setup_runtime(tmp_path: Path, candidates, *, runtime_class=None, tier_config=None):
-    from patchloop.runtime import AgentRuntime
+    from paraloop.runtime import AgentRuntime
 
     repo = tmp_path / "repo"
     repo.mkdir(exist_ok=True)

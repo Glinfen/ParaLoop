@@ -2,7 +2,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from patchloop.evaluation import (
+from paraloop.evaluation import (
     CacheAcceptanceEvaluator,
     CacheBenchmarkRunner,
     CacheRolloutPolicy,
@@ -10,9 +10,9 @@ from patchloop.evaluation import (
     MemoryQualityEvidence,
     RealProviderCacheCollector,
 )
-from patchloop.events import Event
-from patchloop.prompt_cache import CacheLayoutTrace
-from patchloop.providers import ModelUsage
+from paraloop.events import Event
+from paraloop.prompt_cache import CacheLayoutTrace
+from paraloop.providers import ModelUsage
 
 
 def _quality() -> MemoryQualityEvidence:

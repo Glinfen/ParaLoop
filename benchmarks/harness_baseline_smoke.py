@@ -9,18 +9,18 @@ import sqlite3
 from pathlib import Path
 
 from benchmarks.engineering_closeout_smoke import write_new
-from patchloop.domain import Task, TaskBudget, TaskExecutionConfig
-from patchloop.events import EventLogger
-from patchloop.persistence import SQLiteStore
-from patchloop.persistence_contracts import ProviderRequestRecord
-from patchloop.providers.base import ProviderRequestPurpose
-from patchloop.providers.config import CredentialResolver
-from patchloop.providers.continuation import ContinuationCodec
-from patchloop.providers.contracts import ProviderBinding
-from patchloop.providers.factory import ProviderFactory
-from patchloop.providers.transport import HttpxTransport
-from patchloop.runtime import AgentRuntime
-from patchloop.tools import ReadFileTool, ToolContext, ToolGateway
+from paraloop.domain import Task, TaskBudget, TaskExecutionConfig
+from paraloop.events import EventLogger
+from paraloop.persistence import SQLiteStore
+from paraloop.persistence_contracts import ProviderRequestRecord
+from paraloop.providers.base import ProviderRequestPurpose
+from paraloop.providers.config import CredentialResolver
+from paraloop.providers.continuation import ContinuationCodec
+from paraloop.providers.contracts import ProviderBinding
+from paraloop.providers.factory import ProviderFactory
+from paraloop.providers.transport import HttpxTransport
+from paraloop.runtime import AgentRuntime
+from paraloop.tools import ReadFileTool, ToolContext, ToolGateway
 
 FILES = [f"record-{i:02d}.txt" for i in range(1, 25)]
 
@@ -256,9 +256,9 @@ def inspect(
             }
         )
     if task.execution.harness_summary_mid_units is not None:
-        from patchloop.context import ContextEngine
-        from patchloop.prompt_cache.epoch import SUMMARY_PREFIX, validate_compression_summary
-        from patchloop.providers import ModelMessage
+        from paraloop.context import ContextEngine
+        from paraloop.prompt_cache.epoch import SUMMARY_PREFIX, validate_compression_summary
+        from paraloop.providers import ModelMessage
 
         publication_checks = []
         for record in records:

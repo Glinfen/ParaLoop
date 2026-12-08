@@ -4,9 +4,9 @@ import json
 
 import pytest
 
-from patchloop.context.engine import ContextEngine
-from patchloop.memory.working import WORKING_MEMORY_PREFIX
-from patchloop.prompt_cache import (
+from paraloop.context.engine import ContextEngine
+from paraloop.memory.working import WORKING_MEMORY_PREFIX
+from paraloop.prompt_cache import (
     MEMORY_DELTA_PREFIX,
     MEMORY_DELTA_V2_PREFIX,
     MEMORY_SNAPSHOT_PREFIX,

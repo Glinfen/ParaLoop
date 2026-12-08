@@ -3,15 +3,15 @@ from pathlib import Path
 
 import pytest
 
-from patchloop.domain import TaskStatus, ToolCall
-from patchloop.evaluation import (
+from paraloop.domain import TaskStatus, ToolCall
+from paraloop.evaluation import (
     CodingBenchmarkRunner,
     CodingTaskManifest,
     load_coding_manifest,
     repository_tree_sha256,
 )
-from patchloop.providers import FakeProvider, ModelResponse
-from patchloop.sandbox import LocalProcessSandbox
+from paraloop.providers import FakeProvider, ModelResponse
+from paraloop.sandbox import LocalProcessSandbox
 
 
 @pytest.mark.full_evaluation

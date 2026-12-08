@@ -23,11 +23,11 @@ from swe_rebench_support import (
     task_prompt,
 )
 
-from patchloop.domain import TaskBudget, TaskExecutionConfig
-from patchloop.evaluation.swebench import export_patch, write_json
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import ProfileResolver
-from patchloop.providers.contracts import ProviderBinding
+from paraloop.domain import TaskBudget, TaskExecutionConfig
+from paraloop.evaluation.swebench import export_patch, write_json
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import ProfileResolver
+from paraloop.providers.contracts import ProviderBinding
 
 
 def repository_benchmark_budget(overrides: dict | None = None) -> TaskBudget:
@@ -280,7 +280,7 @@ def run_cell(
     prior_seconds = 0.0
     if resume_request_id:
         if agent != "patchloop" or state["phase"] != "paused":
-            raise ValueError("explicit provider resume requires a paused PatchLoop cell")
+            raise ValueError("explicit provider resume requires a paused ParaLoop cell")
         _, task, checkpoint = resume_checkpoint(cell, resume_request_id)
         archive = cell / "records" / f"resume-{time.time_ns()}"
         archive.mkdir(parents=True)

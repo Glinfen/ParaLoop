@@ -96,7 +96,7 @@ def agent_config(root: Path, row: dict, agent: str) -> dict:
     if agent == "patchloop":
         return {
             **common,
-            "import_path": "harbor_agent:PatchLoopAgent",
+            "import_path": "harbor_agent:ParaLoopAgent",
             "kwargs": {"image_reference": row["image"], "experiment_protocol": protocol},
             "model_api_format": "openai_chat_completions",
         }

@@ -12,8 +12,8 @@ from pathlib import Path
 from benchmarks.framework_execution import REVISION, run, verify
 from benchmarks.post_stability_common import digest, read, ref
 from benchmarks.tiered_compaction_experiment import framework_configurations, prepare_framework
-from patchloop.evaluation.swebench import write_json
-from patchloop.providers.contracts import ProviderBinding
+from paraloop.evaluation.swebench import write_json
+from paraloop.providers.contracts import ProviderBinding
 
 DIRECTORY = Path(".patchloop/cvm-framework-20261011")
 AUTHORIZATION = (
@@ -24,7 +24,7 @@ AUTHORIZATION = (
 
 
 def prepare(root: Path):
-    from patchloop.evaluation.retrieval_cny import CNY_RATES
+    from paraloop.evaluation.retrieval_cny import CNY_RATES
 
     out = root / DIRECTORY
     out.mkdir(parents=True, exist_ok=True)
@@ -117,7 +117,7 @@ def execute(root: Path, plan: Path, *, limit: int | None):
     from decimal import Decimal
 
     from benchmarks.post_stability_common import verified_ref
-    from patchloop.evaluation.locking import exclusive_process_lock
+    from paraloop.evaluation.locking import exclusive_process_lock
 
     protocol = read(plan)
     cells = []
@@ -165,8 +165,8 @@ def execute(root: Path, plan: Path, *, limit: int | None):
 
 def prepare_runtime(root: Path):
     from benchmarks.framework_execution import runtime_tool_schemas
-    from patchloop.evaluation.manifest import repository_tree_sha256
-    from patchloop.evaluation.retrieval_cny import CNY_RATES
+    from paraloop.evaluation.manifest import repository_tree_sha256
+    from paraloop.evaluation.retrieval_cny import CNY_RATES
 
     out = root / DIRECTORY
     plan_path = out / "runtime-plan.json"
@@ -263,7 +263,7 @@ def prepare_runtime(root: Path):
 def prepare_repair(root: Path, *, provenance: bool = False):
     from decimal import Decimal
 
-    from patchloop.context.fragments import SUMMARY_RENDER_VERSION
+    from paraloop.context.fragments import SUMMARY_RENDER_VERSION
 
     expected = "shared_provenance_v3" if provenance else "sparse_metadata_v2"
     if expected != SUMMARY_RENDER_VERSION:

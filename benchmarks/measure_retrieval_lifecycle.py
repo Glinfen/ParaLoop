@@ -18,28 +18,29 @@ from types import ModuleType
 
 from pydantic import TypeAdapter
 
-from patchloop.evaluation.manifest import repository_tree_sha256
-from patchloop.evaluation.retrieval_experiment import INDEX_SCHEMA_VERSION, OfflineTask
-from patchloop.evaluation.retrieval_lock import source_digest
-from patchloop.tools.base import ToolContext
-from patchloop.tools.intelligence import (
+from paraloop.evaluation.manifest import repository_tree_sha256
+from paraloop.evaluation.retrieval_experiment import INDEX_SCHEMA_VERSION, OfflineTask
+from paraloop.evaluation.retrieval_lock import source_digest
+from paraloop.tools.base import ToolContext
+from paraloop.tools.intelligence import (
     ExperimentSearchCodeTool,
 )
 
 
 def frozen_l0_tool(root: Path, revision: str) -> tuple[object, str]:
-    """Load the repository's unmodified SearchCodeTool from the frozen commit."""
-    source = subprocess.check_output(
-        [
-            "git",
-            "-C",
-            str(root),
-            "show",
-            f"{revision}:src/patchloop/tools/intelligence.py",
-        ]
-    )
-    module = ModuleType("patchloop_retrieval_frozen_l0")
-    exec(compile(source, f"git:{revision}:tools/intelligence.py", "exec"), module.__dict__)
+    """Load SearchCodeTool and fingerprint the original blob, including pre-rename commits."""
+    git = ["git", "-C", str(root)]
+    paths = ["src/paraloop/tools/intelligence.py", "src/patchloop/tools/intelligence.py"]
+    path = subprocess.check_output(
+        [*git, "ls-tree", "-r", "--name-only", revision, "--", *paths], text=True
+    ).strip()
+    if path not in paths:
+        raise ValueError("expected one search tool source in the frozen commit")
+    source = subprocess.check_output([*git, "show", f"{revision}:{path}"])
+    module = ModuleType("paraloop_retrieval_frozen_l0")
+    # Historical tools import their dependencies from the currently installed runtime.
+    executable = source.replace(b"from patchloop.", b"from paraloop.")
+    exec(compile(executable, f"git:{revision}:{path}", "exec"), module.__dict__)
     return module.SearchCodeTool(), hashlib.sha256(source).hexdigest()
 
 
@@ -159,7 +160,7 @@ def measure(root: Path, *, rounds: int, queries_per_repo: int) -> Path:
                     "-c",
                     "import json,sys; from pathlib import Path; "
                     "from time import perf_counter; "
-                    "from patchloop.evaluation.retrieval_experiment import load_snapshot; "
+                    "from paraloop.evaluation.retrieval_experiment import load_snapshot; "
                     "m={}; t=perf_counter(); "
                     "load_snapshot(Path(sys.argv[1]),sys.argv[2],Path(sys.argv[3]),m); "
                     "print(json.dumps({'elapsed_ms':(perf_counter()-t)*1000,'diagnostics':m}))",

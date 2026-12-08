@@ -6,9 +6,9 @@ from functools import partial
 
 import worker
 
-from patchloop.project.conflict_probe import ConflictProbe
-from patchloop.project.coordination import is_live
-from patchloop.project.models import RECEIPT_MODES, WORK_SHARING_MODES
+from paraloop.project.conflict_probe import ConflictProbe
+from paraloop.project.coordination import is_live
+from paraloop.project.models import RECEIPT_MODES, WORK_SHARING_MODES
 
 
 def observe(project, stop):

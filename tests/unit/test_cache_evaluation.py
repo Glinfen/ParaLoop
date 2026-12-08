@@ -3,9 +3,9 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from patchloop.cli import app
-from patchloop.domain import PromptCacheLayout
-from patchloop.evaluation import (
+from paraloop.cli import app
+from paraloop.domain import PromptCacheLayout
+from paraloop.evaluation import (
     ALL_CACHE_SCENARIOS,
     ALL_CACHE_VARIANTS,
     CacheBenchmarkRunner,
@@ -13,10 +13,10 @@ from patchloop.evaluation import (
     provider_cache_capability,
     serialize_cache_controls,
 )
-from patchloop.evaluation.cache_simulator import DeterministicPrefixCacheSimulator
-from patchloop.events import Event
-from patchloop.prompt_cache import CacheLayoutReason, CacheLayoutTrace
-from patchloop.providers import (
+from paraloop.evaluation.cache_simulator import DeterministicPrefixCacheSimulator
+from paraloop.events import Event
+from paraloop.prompt_cache import CacheLayoutReason, CacheLayoutTrace
+from paraloop.providers import (
     FakeProvider,
     ModelMessage,
     ModelResponse,

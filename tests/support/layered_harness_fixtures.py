@@ -1,7 +1,7 @@
 """Explicit zero-cost Provider capacity for tests of the product creation defaults."""
 
-from patchloop.providers import FakeProvider
-from patchloop.providers.contracts import (
+from paraloop.providers import FakeProvider
+from paraloop.providers.contracts import (
     ProviderAuth,
     ProviderBinding,
     ProviderCapabilities,

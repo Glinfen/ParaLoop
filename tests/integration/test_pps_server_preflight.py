@@ -8,19 +8,19 @@ from types import SimpleNamespace
 import pytest
 
 from benchmarks import run_pps_server as runner
-from patchloop.domain import Task, TaskRuntimeCondition
-from patchloop.evaluation.cache import (
+from paraloop.domain import Task, TaskRuntimeCondition
+from paraloop.evaluation.cache import (
     aop_source_fingerprint,
     append_only_overhead_fixture_fingerprint,
 )
-from patchloop.evaluation.gates import (
+from paraloop.evaluation.gates import (
     AopEvidenceFile,
     AopReadinessReport,
     CacheGateCheck,
     GateStatus,
 )
-from patchloop.persistence import SQLiteStore
-from patchloop.session import SessionService
+from paraloop.persistence import SQLiteStore
+from paraloop.session import SessionService
 
 
 def _readiness(tmp_path: Path) -> Path:

@@ -7,8 +7,8 @@ from pathlib import Path
 import pytest
 from pydantic import Field
 
-from patchloop.context import ContextEngine
-from patchloop.domain import (
+from paraloop.context import ContextEngine
+from paraloop.domain import (
     AppendOnlyOptimizationVersion,
     PromptCacheLayout,
     Task,
@@ -17,18 +17,18 @@ from patchloop.domain import (
     TaskStatus,
     ToolCall,
 )
-from patchloop.events import EventLogger
-from patchloop.memory.retrieval import (
+from paraloop.events import EventLogger
+from paraloop.memory.retrieval import (
     RetrievalLayer,
     RetrievalSelection,
 )
-from patchloop.persistence import SQLiteStore
-from patchloop.prompt_cache import MemoryDeltaPublisher, compute_prefix_budget
-from patchloop.providers import FakeProvider, ModelMessage, ModelResponse
-from patchloop.runtime import AgentRuntime
-from patchloop.session.service import SessionService
-from patchloop.tools.base import Tool, ToolContext, ToolInputModel
-from patchloop.tools.gateway import ToolGateway
+from paraloop.persistence import SQLiteStore
+from paraloop.prompt_cache import MemoryDeltaPublisher, compute_prefix_budget
+from paraloop.providers import FakeProvider, ModelMessage, ModelResponse
+from paraloop.runtime import AgentRuntime
+from paraloop.session.service import SessionService
+from paraloop.tools.base import Tool, ToolContext, ToolInputModel
+from paraloop.tools.gateway import ToolGateway
 from tests.support.runtime_hooks import RuntimeHookRuntime
 
 

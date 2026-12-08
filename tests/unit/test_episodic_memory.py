@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from patchloop.domain import ErrorKind, Plan, PlanItem, StepStatus, ToolCall, ToolResult
-from patchloop.memory import (
+from paraloop.domain import ErrorKind, Plan, PlanItem, StepStatus, ToolCall, ToolResult
+from paraloop.memory import (
     EPISODIC_MEMORY_PREFIX,
     EpisodeOutcome,
     EpisodicMemoryManager,

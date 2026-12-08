@@ -4,8 +4,8 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from patchloop.domain import Task, ToolCall, ToolResult
-from patchloop.memory import (
+from paraloop.domain import Task, ToolCall, ToolResult
+from paraloop.memory import (
     MemoryCompressionPolicy,
     MemoryEventCursor,
     MemoryManager,
@@ -14,7 +14,7 @@ from patchloop.memory import (
     MemorySource,
     MemoryStoreError,
 )
-from patchloop.persistence import SQLiteStore
+from paraloop.persistence import SQLiteStore
 
 
 class CompressionFailingStore:

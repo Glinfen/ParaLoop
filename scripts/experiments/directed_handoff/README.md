@@ -1,6 +1,6 @@
 # 开发期间的定向协调实验
 
-同一个仓库先接收任务 A，再接收任务 B。两组都启动两个 PatchLoop 开发 worker，都使用独立 worktree、相同到达间隔、检查、联合发布和返工流程。唯一的策略变量是 `project init --coordination off|directed_v1`。使用 DeepSeek Flash，推理强度 high，每组限时 1500 秒。两组按题同时运行，评分等两组停止后再执行。
+同一个仓库先接收任务 A，再接收任务 B。两组都启动两个 ParaLoop 开发 worker，都使用独立 worktree、相同到达间隔、检查、联合发布和返工流程。唯一的策略变量是 `project init --coordination off|directed_v1`。使用 DeepSeek Flash，推理强度 high，每组限时 1500 秒。两组按题同时运行，评分等两组停止后再执行。
 
 | 任务对 | B 晚到 | 选择原因 |
 | --- | ---: | --- |

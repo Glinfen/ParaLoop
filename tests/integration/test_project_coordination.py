@@ -5,21 +5,21 @@ from unittest.mock import Mock
 import pytest
 from pydantic import ValidationError
 
-from patchloop.project.conflict_probe import Conflict, WorkerEdits, conflict_excerpt
-from patchloop.project.coordination import (
+from paraloop.project.conflict_probe import Conflict, WorkerEdits, conflict_excerpt
+from paraloop.project.coordination import (
     TextConflictReminder,
     enable_scope_schemas,
     intent_conflict,
 )
-from patchloop.project.models import (
+from paraloop.project.models import (
     IntentScope,
     JointCheck,
     ProjectTask,
     TaskSpec,
     effective_declarations,
 )
-from patchloop.tools.plan import RewriteTodoListTool, UpdatePlanTool
-from patchloop.workspace.git import GitAdapter
+from paraloop.tools.plan import RewriteTodoListTool, UpdatePlanTool
+from paraloop.workspace.git import GitAdapter
 
 
 @pytest.mark.parametrize(
@@ -160,7 +160,7 @@ def test_custom_or_binary_merge_policy_excludes_text_probe(tmp_path: Path) -> No
 
 
 def test_shared_part_preserves_compatible_edits_and_refuses_conflicts() -> None:
-    from patchloop.project.shared_work import text_merge
+    from paraloop.project.shared_work import text_merge
 
     base = "one\n2\n3\n4\n5\n6\nseven\n"
     local = base.replace("one", "first")
@@ -175,7 +175,7 @@ def test_shared_part_preserves_compatible_edits_and_refuses_conflicts() -> None:
 
 
 def test_interface_trigger_distinguishes_a_shared_file_from_a_changed_call() -> None:
-    from patchloop.project.interfaces import changes, touched
+    from paraloop.project.interfaces import changes, touched
 
     path = "pkg/core.py"
     base = "class Editor:\n    def edit_file(self, file):\n        return file\n"

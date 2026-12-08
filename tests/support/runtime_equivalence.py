@@ -14,12 +14,14 @@ from itertools import count
 from pathlib import Path
 from uuid import UUID
 
-from patchloop.domain import Task
-from patchloop.events import EventLogger
-from patchloop.providers.fake import FakeProvider
-from patchloop.tools.gateway import ToolGateway
+from paraloop.context import prompts
+from paraloop.domain import Task
+from paraloop.events import EventLogger
+from paraloop.providers.fake import FakeProvider
+from paraloop.tools.gateway import ToolGateway
 
 FIXED_TIME = datetime(2026, 10, 16, 0, 0, tzinfo=UTC)
+FROZEN_SANDBOX_IMAGE = "patchloop-sandbox:py313"
 ELAPSED_FIELDS = {
     "duration_ms",
     "read_duration_ms",
@@ -34,6 +36,12 @@ ELAPSED_FIELDS = {
 
 def freeze_runtime_sources(monkeypatch):
     serial = count(1)
+    # Keep pre-rename prompt bytes so the frozen token counts and cache hashes still apply.
+    for name in ("SYSTEM_PROMPT", "FEEDBACK_SYSTEM_PROMPT"):
+        prompt = getattr(prompts, name)
+        monkeypatch.setattr(
+            prompts, name, prompt.replace("You are ParaLoop,", "You are PatchLoop,", 1)
+        )
 
     class FixedDatetimeMeta(type):
         def __instancecheck__(cls, instance):
@@ -48,7 +56,7 @@ def freeze_runtime_sources(monkeypatch):
         return UUID(int=next(serial))
 
     for name, module in list(sys.modules.items()):
-        if not name.startswith("patchloop.") or module is None:
+        if not name.startswith("paraloop.") or module is None:
             continue
         if getattr(module, "datetime", None) is datetime:
             monkeypatch.setattr(module, "datetime", FixedDatetime)

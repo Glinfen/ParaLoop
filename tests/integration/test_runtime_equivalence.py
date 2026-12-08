@@ -7,15 +7,15 @@ from unittest.mock import Mock
 
 import pytest
 
-from patchloop.domain import Task, TaskBudget, TaskExecutionConfig, TaskStatus, ToolCall
-from patchloop.events import EventLogger
-from patchloop.persistence import SQLiteStore
-from patchloop.providers import FakeProvider, ModelResponse
-from patchloop.runtime import AgentRuntime
-from patchloop.tools import ListFilesTool, ReadFileTool, ToolContext, ToolGateway
+from paraloop.domain import Task, TaskBudget, TaskExecutionConfig, TaskStatus, ToolCall
+from paraloop.events import EventLogger
+from paraloop.persistence import SQLiteStore
+from paraloop.providers import FakeProvider, ModelResponse
+from paraloop.runtime import AgentRuntime
+from paraloop.tools import ListFilesTool, ReadFileTool, ToolContext, ToolGateway
 from tests.integration.test_layered_harness_runtime import setup_runtime
 from tests.support.layered_harness_fixtures import bound_fake
-from tests.support.runtime_equivalence import freeze_runtime_sources, trace
+from tests.support.runtime_equivalence import FROZEN_SANDBOX_IMAGE, freeze_runtime_sources, trace
 
 FIXTURES = Path(__file__).parents[1] / "fixtures" / "runtime_equivalence"
 
@@ -109,6 +109,7 @@ def capture_runtime_trace(tmp_path, monkeypatch, scenario):
         gateway = runtime.gateway
         runtime.event_logger = events
         gateway.event_logger = events
+    task.execution = task.execution.model_copy(update={"sandbox_image": FROZEN_SANDBOX_IMAGE})
     result = runtime.run(task)
     checkpoint = None if store is None else store.get_checkpoint(task.id)
     return trace(result, provider, gateway, events, tmp_path, checkpoint)

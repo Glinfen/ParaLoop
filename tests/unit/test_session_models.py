@@ -1,16 +1,16 @@
 import pytest
 from pydantic import ValidationError
 
-from patchloop.domain import (
+from paraloop.domain import (
     Task,
     TaskOutcome,
     TaskRuntimeCondition,
     TaskStatus,
 )
-from patchloop.persistence import RuntimeCheckpoint
-from patchloop.prompt_cache import AppendOnlyPromptState
-from patchloop.providers import ModelMessage
-from patchloop.session.models import Session, SessionCheckpoint, Turn, TurnRole
+from paraloop.persistence import RuntimeCheckpoint
+from paraloop.prompt_cache import AppendOnlyPromptState
+from paraloop.providers import ModelMessage
+from paraloop.session.models import Session, SessionCheckpoint, Turn, TurnRole
 
 
 def test_legacy_task_status_is_projected_to_new_state_dimensions(tmp_path) -> None:

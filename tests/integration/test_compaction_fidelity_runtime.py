@@ -4,10 +4,10 @@ import json
 
 import pytest
 
-import patchloop.persistence.task_mutations as task_mutations
-from patchloop.context import tiered
-from patchloop.domain import TaskRuntimeCondition, TaskStatus
-from patchloop.runtime import AgentRuntime
+import paraloop.persistence.task_mutations as task_mutations
+from paraloop.context import tiered
+from paraloop.domain import TaskRuntimeCondition, TaskStatus
+from paraloop.runtime import AgentRuntime
 from tests.integration.test_tiered_compaction_recovery import Crash
 from tests.support.compaction_fidelity_fixtures import (
     candidate,
@@ -159,8 +159,8 @@ def test_corrupt_accepted_state_stops_without_new_call(tmp_path, damage):
 
 
 def test_selected_finding_ref_can_be_read_after_epoch(tmp_path):
-    from patchloop.domain import ToolCall
-    from patchloop.providers import FakeProvider
+    from paraloop.domain import ToolCall
+    from paraloop.providers import FakeProvider
 
     runtime, task, original, store = setup_evidence_runtime(
         tmp_path, [selected(), evidence_response(candidate())]
@@ -203,10 +203,10 @@ def test_selected_finding_ref_can_be_read_after_epoch(tmp_path):
 
 @pytest.mark.parametrize("change", ["policy", "note_atomic", "history_atomic"])
 def test_authority_and_note_conflicts_do_not_advance_epoch(tmp_path, change):
-    from patchloop.context.mutations import PreparedTaskMutation
-    from patchloop.domain import ToolCall
-    from patchloop.memory.notes import TaskNoteContentV1
-    from patchloop.persistence import connect_write
+    from paraloop.context.mutations import PreparedTaskMutation
+    from paraloop.domain import ToolCall
+    from paraloop.memory.notes import TaskNoteContentV1
+    from paraloop.persistence import connect_write
 
     class ConflictRuntime(WriterHookRuntime):
         def configure_model_calls(self, calls):
@@ -263,10 +263,10 @@ def test_authority_and_note_conflicts_do_not_advance_epoch(tmp_path, change):
 
 
 def setup_window_runtime(tmp_path, candidates, runtime_class=AgentRuntime):
-    from patchloop.compaction_config import tiered_experiment_profile
-    from patchloop.domain import TaskBudget, TaskExecutionConfig, ToolCall
-    from patchloop.providers import FakeProvider
-    from patchloop.providers.base import ModelResponse
+    from paraloop.compaction_config import tiered_experiment_profile
+    from paraloop.domain import TaskBudget, TaskExecutionConfig, ToolCall
+    from paraloop.providers import FakeProvider
+    from paraloop.providers.base import ModelResponse
     from tests.support.tiered_fixtures import USAGE
     from tests.unit.test_context_window_policy import wide_binding
 
@@ -321,14 +321,14 @@ def setup_window_runtime(tmp_path, candidates, runtime_class=AgentRuntime):
         max_steps=6, max_context_tokens=9000, max_tool_output_chars=20000, max_output_tokens=600000
     )
     runtime = runtime_class(provider, runtime.gateway, state_store=store)
-    from patchloop.providers.contracts import ProviderBinding
+    from paraloop.providers.contracts import ProviderBinding
 
     data = wide_binding().model_dump(mode="json")
     data["dialect"] = "deepseek"
     data["generation"]["reasoning_enabled"] = False
     data["fingerprint"] = ""
     runtime.provider_binding = ProviderBinding.model_validate(data)
-    from patchloop.events import EventLogger
+    from paraloop.events import EventLogger
 
     runtime.event_logger = EventLogger(tmp_path / "trace.jsonl")
     return runtime, task, provider, store
@@ -346,7 +346,7 @@ def test_window_v2_publish_preserves_tail_and_continues(tmp_path):
     assert {r.request.max_output_tokens for r in state.requests} == {65536}
     assert state.partition["replaced_input_units"] > 1000
     final = provider.requests[-1][0]
-    from patchloop.context.builder import parse_context_block
+    from paraloop.context.builder import parse_context_block
 
     summary_index = next(
         i for i, m in enumerate(final) if (parse_context_block(m) or {}).get("kind") == "summary"
@@ -394,7 +394,7 @@ def test_window_v2_three_failures_terminal_survives_restart(tmp_path):
 
 
 def thought(value, length):
-    from patchloop.providers.contracts import ProviderContinuation
+    from paraloop.providers.contracts import ProviderContinuation
 
     return value.model_copy(
         update={"continuation": ProviderContinuation(deepseek_reasoning_content="reason " * length)}
@@ -494,7 +494,7 @@ def test_window_v2_recovery_freezes_budget_and_publishes_once(tmp_path, point, m
         runtime.run(task)
     checkpoint = store.get_checkpoint(task.id)
     # The adapter must be constructed with the saved binding, without resolving the profile again.
-    from patchloop.providers.config import ProfileResolver
+    from paraloop.providers.config import ProfileResolver
 
     def changed_profile(*args, **kwargs):
         raise AssertionError("must not reload providers.toml during recovery")
@@ -511,7 +511,7 @@ def test_window_v2_recovery_freezes_budget_and_publishes_once(tmp_path, point, m
 
 
 def test_window_v2_new_user_message_after_initial_check_cannot_bypass_trigger(tmp_path):
-    from patchloop.providers.base import ModelMessage
+    from paraloop.providers.base import ModelMessage
 
     class IncomingUser(RuntimeHookRuntime):
         injected = False
@@ -545,7 +545,7 @@ def test_window_v2_new_user_message_after_initial_check_cannot_bypass_trigger(tm
 
 
 def test_window_v2_atomic_publication_rejects_changed_layout(tmp_path):
-    from patchloop.providers.base import ModelMessage
+    from paraloop.providers.base import ModelMessage
 
     class ChangedPublication(WriterHookRuntime):
         def _persist_checkpoint(self, checkpoint):
