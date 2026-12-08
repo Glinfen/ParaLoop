@@ -1,0 +1,43 @@
+@startuml
+!pragma layout smetana
+skinparam shadowing false
+skinparam defaultFontName Microsoft YaHei
+skinparam defaultFontSize 15
+skinparam arrowFontSize 13
+skinparam arrowColor #536578
+skinparam arrowFontColor #35475B
+skinparam roundCorner 8
+skinparam nodesep 50
+skinparam ranksep 36
+skinparam rectangle {
+  BorderColor #8194A9
+  BackgroundColor #F8FAFC
+  FontColor #1F3045
+}
+skinparam database {
+  BorderColor #427B71
+  BackgroundColor #EDF8F5
+  FontColor #205A50
+}
+
+rectangle "AgentRuntime" as Runtime
+rectangle "**AgentLoop**\n连续推进任务" as Loop #E4EFFD
+rectangle "ModelPhase" as Model
+rectangle "ToolPhase" as Tools
+rectangle "ContextService" as Context
+rectangle "ModelCallService\nProvider" as Calls
+rectangle "ToolExecutionService" as Execute
+database "Session / SQLite" as Session
+
+Runtime --> Loop : run_until_yield()
+Loop --> Model : prepare()
+Loop --> Tools : execute()
+Model --> Context : 组装上下文
+Model --> Calls : 提交冻结请求
+Tools --> Execute : 审批与执行
+
+Model ..> Session : 输入与响应
+Calls ..> Session : 请求与重试记录
+Loop ..> Session : 检查点与最终答复
+Execute ..> Session : 工具回执
+@enduml

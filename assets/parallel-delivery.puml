@@ -1,0 +1,53 @@
+@startuml
+hide footbox
+skinparam shadowing false
+skinparam defaultFontName Microsoft YaHei
+skinparam defaultFontSize 14
+skinparam ParticipantPadding 20
+skinparam sequence {
+  ParticipantBorderColor #8194A9
+  ParticipantBackgroundColor #F8FAFC
+  ParticipantFontColor #1F3045
+  LifeLineBorderColor #A2AEBB
+  ArrowColor #425C76
+  ArrowFontColor #233749
+  GroupBorderColor #94A5B8
+  GroupBackgroundColor #F0F4F8
+  GroupHeaderFontColor #35475B
+}
+
+participant "CLI" as CLI
+participant "协调者" as Coordinator #E4EFFD
+participant "Worker A\nworktree A" as A
+participant "Worker B\nworktree B" as B
+participant "合并队列" as Queue #EDF8F5
+
+CLI -> Coordinator : 提交任务 A
+Coordinator ->> A : 启动会话
+activate A
+CLI -> Coordinator : 提交任务 B
+Coordinator ->> B : 启动会话\n附上 A 的目标
+activate B
+opt 检测到 B 与 A 的文本冲突
+  Coordinator --> B : 反馈三方冲突片段
+end
+
+A --> Coordinator : A 完成开发与自测
+deactivate A
+Coordinator -> Queue : 冻结 A 的改动并入队
+Queue -> Queue : 集成 A
+B --> Coordinator : B 完成开发与自测
+deactivate B
+Coordinator -> Queue : 冻结 B 的改动并入队
+Queue -> Queue : 在 A 的基础上集成 B
+opt 合并冲突或可复现的检查失败
+  Queue --> Coordinator : 返回冲突或失败证据
+  create participant "返工 Worker" as Repair
+  Coordinator ->> Repair : 原始需求与失败证据
+  Repair --> Coordinator : 返回修复结果
+  Coordinator -> Queue : 重新入队，最多一次
+end
+Queue --> Coordinator : 记录集成结果
+CLI -> Coordinator : project result
+Coordinator --> CLI : 全部交付后导出分支
+@enduml
